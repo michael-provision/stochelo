@@ -442,11 +442,12 @@ def test_opt_in_manager_slice4():
 
 def test_slice4_sound_fallbacks_preserve_django_semantics():
     with stochelo.patch_django():
-        # Reverse-FK aggregate on Model QuerySet falls back
+        # Reverse-FK aggregate on Model QuerySet runs natively in Slice 5
         stochelo.reset_telemetry()
         teams = list(Team.objects.annotate(metric_count=Count("metrics")).order_by("id"))
         assert [(t.name, t.metric_count) for t in teams] == [("Core", 3), ("Infra", 2)]
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # DecimalField arithmetic & Sum(DecimalField) fall back
         stochelo.reset_telemetry()

@@ -7,3 +7,5 @@ import Stochelo.Joins
 import Stochelo.JoinProofs
 import Stochelo.Expressions
 import Stochelo.ExprProofs
+import Stochelo.MultiHop
+import Stochelo.MultiHopProofs

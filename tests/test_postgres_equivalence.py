@@ -406,3 +406,53 @@ def test_postgres_slice4_expressions_aggregations_and_group_by():
             assert type(row["avg_score"]) is float
     assert snap.native_executions == 5
     assert snap.fallback_executions == 0
+
+
+def test_postgres_slice5_multihop_reverse_fk_and_prefetch():
+    from django.db.models import Count, Prefetch
+    from django.test.utils import CaptureQueriesContext
+
+    # Reverse FK annotate(Count("pgbook")) + HAVING + prefetch_related("pgbook_set") + forward prefetch
+    def run_queries():
+        ann = [
+            (a.name, a.book_count)
+            for a in PgAuthor.objects.annotate(book_count=Count("pgbook"))
+            .filter(book_count__gte=1)
+            .order_by("id")
+        ]
+        rev_filter = [
+            a.name
+            for a in PgAuthor.objects.filter(pgbook__title="B1").order_by("id")
+        ]
+        pf_rev = [
+            (a.name, [b.title for b in a.pgbook_set.all()])
+            for a in PgAuthor.objects.prefetch_related("pgbook_set").order_by("id")
+        ]
+        pf_custom = [
+            (a.name, [b.title for b in a.b1_only])
+            for a in PgAuthor.objects.prefetch_related(
+                Prefetch("pgbook_set", queryset=PgBook.objects.filter(title="B1"), to_attr="b1_only")
+            ).order_by("id")
+        ]
+        pf_fwd = [
+            (b.title, b.author.name if b.author else None)
+            for b in PgBook.objects.prefetch_related("author").order_by("id")
+        ]
+        return ann, rev_filter, pf_rev, pf_custom, pf_fwd
+
+    stock = run_queries()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            native = run_queries()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == [("Ada", 1), ("Stochelo", 1)]
+    assert native[1] == ["Ada"]
+    assert native[2] == [("Ada", ["B1"]), ("Stochelo", ["B2"])]
+    assert native[3] == [("Ada", ["B1"]), ("Stochelo", [])]
+    assert native[4] == [("B1", "Ada"), ("B2", "Stochelo"), ("B3", None)]
+    # 1(ann) + 1(rev_filter) + 2(pf_rev) + 2(pf_custom) + 2(pf_fwd) = 8 queries total
+    assert len(ctx) == 8
+    assert snap.fallback_executions == 0

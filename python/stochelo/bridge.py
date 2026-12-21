@@ -13,9 +13,11 @@ from stochelo._native import NativeAgg, NativeExpr, NativeFilter
 from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
-    ForwardFkSpec,
+    JoinEdge,
     ModelNativeSchema,
     get_native_schema,
+    get_reverse_rels_by_accessor,
+    get_reverse_rels_by_query_name,
 )
 
 I64_MIN = -(1 << 63)
@@ -173,6 +175,8 @@ def _prep_scalar_value(
         if isinstance(value, models.Model):
             if not isinstance(value, fk.related_model):
                 return False, None
+            if value.pk is None:
+                return False, None
             pk_val = getattr(value, fk.target_field.attname)
             if pk_val is None:
                 return False, None
@@ -201,12 +205,113 @@ def _prep_scalar_value(
     return False, None
 
 
+def _prep_target_pk_value(
+    target_schema: ModelNativeSchema,
+    value: Any,
+) -> tuple[bool, Any]:
+    if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+        return False, None
+    if isinstance(value, models.Model):
+        if not isinstance(value, target_schema.model):
+            return False, None
+        pk_val = getattr(value, target_schema.pk_spec.attname)
+        if pk_val is None:
+            return False, None
+        value = pk_val
+    return _prep_scalar_value(target_schema.pk_spec, value, "exact")
+
+
+def resolve_join_path(
+    base_schema: ModelNativeSchema,
+    segments: list[str] | tuple[str, ...],
+    *,
+    allow_multi_valued: bool,
+    for_select_related: bool,
+) -> tuple[list[JoinEdge] | None, ModelNativeSchema | None, str | None, bool, str | None]:
+    """Walk an arbitrary-length relation path (`a__b__c`) across forward FKs/O2Os,
+    reverse O2Os, and (when `allow_multi_valued=True`) reverse FKs."""
+    cur_schema = base_schema
+    cur_key: str | None = None
+    edges: list[JoinEdge] = []
+    has_multi_valued = False
+
+    for seg in segments:
+        fk = cur_schema.forward_fks_by_name.get(seg)
+        if fk is not None:
+            target_schema = get_native_schema(fk.target_model)
+            if target_schema is None:
+                return None, None, None, False, "model_inheritance_or_proxy"
+            next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            edges.append(
+                JoinEdge(
+                    join_key=next_key,
+                    parent_join_key=cur_key,
+                    left_col=fk.fk_col,
+                    target_schema=target_schema,
+                    right_col=fk.target_join_col,
+                    nullable=fk.nullable,
+                    is_multi_valued=False,
+                    cache_name=fk.fk_name,
+                    reverse_cache_name=fk.reverse_cache_name,
+                )
+            )
+            cur_schema = target_schema
+            cur_key = next_key
+            continue
+
+        rev_map = (
+            get_reverse_rels_by_accessor(cur_schema)
+            if for_select_related
+            else get_reverse_rels_by_query_name(cur_schema)
+        )
+        rev = rev_map.get(seg)
+        if rev is not None:
+            if not rev.is_one_to_one:
+                if for_select_related or not allow_multi_valued:
+                    return None, None, None, False, "has_joins_or_relations"
+                has_multi_valued = True
+            target_schema = get_native_schema(rev.target_model)
+            if target_schema is None:
+                return None, None, None, False, "model_inheritance_or_proxy"
+            next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            edges.append(
+                JoinEdge(
+                    join_key=next_key,
+                    parent_join_key=cur_key,
+                    left_col=rev.source_col,
+                    target_schema=target_schema,
+                    right_col=rev.target_fk_col,
+                    nullable=True,
+                    is_multi_valued=(not rev.is_one_to_one),
+                    cache_name=rev.cache_name,
+                    reverse_cache_name=(rev.target_fk_name if rev.is_one_to_one else None),
+                )
+            )
+            cur_schema = target_schema
+            cur_key = next_key
+            continue
+
+        return None, None, None, False, "has_joins_or_relations"
+
+    return edges, cur_schema, cur_key, has_multi_valued, None
+
+
+def _record_edges(
+    required_joins: dict[str, JoinEdge],
+    edges: list[JoinEdge],
+) -> None:
+    for edge in edges:
+        if edge.join_key not in required_joins:
+            required_joins[edge.join_key] = edge
+
+
 def build_native_scalar_expr(
     schema: ModelNativeSchema,
     expr: Any,
     annotations: dict[str, AnnotationMeta],
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
     allow_other_col: bool = False,
+    allow_multi_valued: bool = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     expr_type = type(expr)
 
@@ -224,50 +329,98 @@ def build_native_scalar_expr(
 
         if "__" in name:
             parts = name.split("__")
-            if len(parts) != 2:
-                return None, "has_joins_or_relations"
-            fk_name, target_field_name = parts
-            fk_spec = schema.forward_fks_by_name.get(fk_name)
-            if fk_spec is None:
-                return None, "has_joins_or_relations"
-            target_schema = get_native_schema(fk_spec.target_model)
-            if target_schema is None:
-                return None, "model_inheritance_or_proxy"
-            target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
-            if target_spec is None:
-                return None, "has_joins_or_relations"
-            kind = _field_value_kind(target_spec)
+            edges, target_schema, join_key, _, reason = resolve_join_path(
+                schema,
+                parts[:-1],
+                allow_multi_valued=allow_multi_valued,
+                for_select_related=False,
+            )
+            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+                target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
+                if target_spec is not None:
+                    kind = _field_value_kind(target_spec)
+                    if kind == "other" and not allow_other_col:
+                        return None, "has_annotations_or_expressions"
+                    _record_edges(required_joins, edges)
+                    eff_nullable = any(e.nullable for e in edges) or target_spec.nullable
+                    return (
+                        ScalarExprMeta(
+                            native_expr=NativeExpr.col(target_spec.column, join_key),
+                            value_kind=kind,
+                            is_col=True,
+                            nullable=eff_nullable,
+                            col_ref=(join_key, target_spec.column),
+                        ),
+                        None,
+                    )
+            # Check if the full path terminates at a reverse relation (e.g. Count("author__books"))
+            edges_full, target_schema_full, join_key_full, _, reason_full = resolve_join_path(
+                schema,
+                parts,
+                allow_multi_valued=allow_multi_valued,
+                for_select_related=False,
+            )
+            if (
+                reason_full is None
+                and edges_full is not None
+                and target_schema_full is not None
+                and join_key_full is not None
+                and allow_other_col
+            ):
+                pk_spec = target_schema_full.pk_spec
+                kind = _field_value_kind(pk_spec)
+                _record_edges(required_joins, edges_full)
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.col(pk_spec.column, join_key_full),
+                        value_kind=kind,
+                        is_col=True,
+                        nullable=True,
+                        col_ref=(join_key_full, pk_spec.column),
+                    ),
+                    None,
+                )
+            return None, reason or "has_joins_or_relations"
+
+        spec = schema.fields_by_lookup_name.get(name)
+        if spec is not None:
+            kind = _field_value_kind(spec)
             if kind == "other" and not allow_other_col:
                 return None, "has_annotations_or_expressions"
-            required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
-            eff_nullable = fk_spec.nullable or target_spec.nullable
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.col(target_spec.column, fk_spec.fk_name),
+                    native_expr=NativeExpr.col(spec.column, None),
                     value_kind=kind,
                     is_col=True,
-                    nullable=eff_nullable,
-                    col_ref=(fk_spec.fk_name, target_spec.column),
+                    nullable=spec.nullable,
+                    col_ref=(None, spec.column),
                 ),
                 None,
             )
 
-        spec = schema.fields_by_lookup_name.get(name)
-        if spec is None:
-            return None, "has_joins_or_relations"
-        kind = _field_value_kind(spec)
-        if kind == "other" and not allow_other_col:
-            return None, "has_annotations_or_expressions"
-        return (
-            ScalarExprMeta(
-                native_expr=NativeExpr.col(spec.column, None),
-                value_kind=kind,
-                is_col=True,
-                nullable=spec.nullable,
-                col_ref=(None, spec.column),
-            ),
-            None,
-        )
+        # Single-segment reverse relation in Count("books") / Count("profile")
+        if allow_other_col:
+            edges, target_schema, join_key, _, reason = resolve_join_path(
+                schema,
+                [name],
+                allow_multi_valued=allow_multi_valued,
+                for_select_related=False,
+            )
+            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+                pk_spec = target_schema.pk_spec
+                kind = _field_value_kind(pk_spec)
+                _record_edges(required_joins, edges)
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.col(pk_spec.column, join_key),
+                        value_kind=kind,
+                        is_col=True,
+                        nullable=True,
+                        col_ref=(join_key, pk_spec.column),
+                    ),
+                    None,
+                )
+        return None, "has_joins_or_relations"
 
     if expr_type is Value:
         if _has_explicit_output_field(expr):
@@ -332,12 +485,22 @@ def build_native_scalar_expr(
         if op not in ARITH_OPS:
             return None, "has_annotations_or_expressions"
         left_meta, reason = build_native_scalar_expr(
-            schema, expr.lhs, annotations, required_joins, allow_other_col=False
+            schema,
+            expr.lhs,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
         )
         if reason is not None or left_meta is None:
             return None, reason or "has_annotations_or_expressions"
         right_meta, reason = build_native_scalar_expr(
-            schema, expr.rhs, annotations, required_joins, allow_other_col=False
+            schema,
+            expr.rhs,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
         )
         if reason is not None or right_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -368,7 +531,12 @@ def build_native_scalar_expr(
         parsed: list[ScalarExprMeta] = []
         for sub in src_exprs:
             sub_meta, reason = build_native_scalar_expr(
-                schema, sub, annotations, required_joins, allow_other_col=False
+                schema,
+                sub,
+                annotations,
+                required_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
             )
             if reason is not None or sub_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -398,7 +566,8 @@ def build_native_agg(
     alias: str,
     agg_obj: Any,
     annotations: dict[str, AnnotationMeta],
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
+    allow_multi_valued: bool = True,
 ) -> tuple[AggMeta | None, str | None]:
     agg_type = type(agg_obj)
     if agg_type not in SUPPORTED_AGG_TYPES:
@@ -445,13 +614,20 @@ def build_native_agg(
             return None, "has_annotations_or_expressions"
         q_cond = raw_filter.source_expressions[0]
         wf, hf, flt_joins, flt_reason, flt_empty = build_native_filter(
-            schema, (q_cond,), {}, annotations=annotations, under_negation=False
+            schema,
+            (q_cond,),
+            {},
+            annotations=annotations,
+            under_negation=False,
+            existing_multi_valued_joins=frozenset(),
         )
         if flt_reason is not None or hf is not None:
             return None, flt_reason or "has_annotations_or_expressions"
         if not flt_empty and wf is not None:
             native_agg_filter = wf
-            required_joins.update(flt_joins)
+            for k, edge in flt_joins.items():
+                if k not in required_joins:
+                    required_joins[k] = edge
 
     src0 = src_exprs[0]
 
@@ -462,7 +638,12 @@ def build_native_agg(
             native_agg = NativeAgg.make(alias, "count_star", None, False, None, native_agg_filter)
         else:
             src_meta, reason = build_native_scalar_expr(
-                schema, src0, annotations, required_joins, allow_other_col=True
+                schema,
+                src0,
+                annotations,
+                required_joins,
+                allow_other_col=True,
+                allow_multi_valued=allow_multi_valued,
             )
             if reason is not None or src_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -482,7 +663,12 @@ def build_native_agg(
         )
 
     src_meta, reason = build_native_scalar_expr(
-        schema, src0, annotations, required_joins, allow_other_col=False
+        schema,
+        src0,
+        annotations,
+        required_joins,
+        allow_other_col=False,
+        allow_multi_valued=allow_multi_valued,
     )
     if reason is not None or src_meta is None:
         return None, reason or "has_annotations_or_expressions"
@@ -659,6 +845,40 @@ def _build_lookup_atom(
     return None, "has_unsupported_lookup"
 
 
+def _build_reverse_rel_atom(
+    target_schema: ModelNativeSchema,
+    join_key: str,
+    lookup_name: str,
+    value: Any,
+) -> tuple[NativeFilter | None, str | None]:
+    pk_spec = target_schema.pk_spec
+    if lookup_name == "isnull":
+        if type(value) is not bool:
+            return None, "has_unsupported_lookup"
+        return NativeFilter.atom(pk_spec.column, "isnull", value, join_key), None
+    if lookup_name == "exact":
+        if value is None:
+            return NativeFilter.atom(pk_spec.column, "isnull", True, join_key), None
+        ok, prepped = _prep_target_pk_value(target_schema, value)
+        if not ok:
+            return None, "has_unsupported_lookup"
+        return NativeFilter.atom(pk_spec.column, "exact", prepped, join_key), None
+    if lookup_name == "in":
+        if not isinstance(value, (list, tuple, set, frozenset)):
+            return None, "has_unsupported_lookup"
+        items: list[Any] = []
+        for item in value:
+            if item is None:
+                items.append(None)
+                continue
+            ok, prepped = _prep_target_pk_value(target_schema, item)
+            if not ok:
+                return None, "has_unsupported_lookup"
+            items.append(prepped)
+        return NativeFilter.atom(pk_spec.column, "in", items, join_key), None
+    return None, "has_unsupported_lookup"
+
+
 def _field_name_exists_on_related(spec: FieldSpec, candidate: str) -> bool:
     if not spec.is_foreign_key:
         return False
@@ -678,7 +898,7 @@ def _build_col_vs_expr_filter(
     value: Any,
     join_key: str | None,
     annotations: dict[str, AnnotationMeta],
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
     under_negation: bool,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS:
@@ -688,7 +908,9 @@ def _build_col_vs_expr_filter(
     lhs_kind = _field_value_kind(spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
-    rhs_meta, reason = build_native_scalar_expr(schema, value, annotations, required_joins)
+    rhs_meta, reason = build_native_scalar_expr(
+        schema, value, annotations, required_joins, allow_multi_valued=False
+    )
     if reason is not None or rhs_meta is None:
         return None, reason or "has_annotations_or_expressions"
     if rhs_meta.value_kind == "null":
@@ -707,7 +929,7 @@ def _build_annotation_filter(
     lookup_name: str,
     value: Any,
     annotations: dict[str, AnnotationMeta],
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
     under_negation: bool,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
     if ann.is_agg and ann.agg is not None:
@@ -742,7 +964,9 @@ def _build_annotation_filter(
         if isinstance(value, (BaseExpression, Combinable)):
             if isinstance(value, QuerySet):
                 return None, None, "has_annotations_or_expressions"
-            rhs_meta, reason = build_native_scalar_expr(schema, value, annotations, required_joins)
+            rhs_meta, reason = build_native_scalar_expr(
+                schema, value, annotations, required_joins, allow_multi_valued=False
+            )
             if reason is not None or rhs_meta is None or rhs_meta.value_kind == "null":
                 return None, None, reason or "has_annotations_or_expressions"
             if not _kinds_comparable(ann.scalar.value_kind, rhs_meta.value_kind):
@@ -773,13 +997,26 @@ def _build_annotation_filter(
     return None, None, "has_annotations_or_expressions"
 
 
+def _check_multi_valued_allowed(
+    edges: list[JoinEdge],
+    under_negation: bool,
+    existing_multi_valued_joins: frozenset[str],
+) -> bool:
+    for edge in edges:
+        if edge.is_multi_valued:
+            if under_negation or edge.join_key in existing_multi_valued_joins:
+                return False
+    return True
+
+
 def _build_atom_filter(
     schema: ModelNativeSchema,
     key: str,
     value: Any,
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
     annotations: dict[str, AnnotationMeta],
     under_negation: bool,
+    existing_multi_valued_joins: frozenset[str],
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, "has_unsupported_lookup"
@@ -797,19 +1034,38 @@ def _build_atom_filter(
         )
 
     is_expr_rhs = isinstance(value, (BaseExpression, Combinable))
+    allow_mv = not under_negation
 
     if len(parts) == 1:
         spec = schema.fields_by_lookup_name.get(parts[0])
-        if spec is None:
-            return None, None, "has_joins_or_relations"
-        if is_expr_rhs:
-            wf, reason = _build_col_vs_expr_filter(
-                schema, spec, "exact", value, None, annotations, required_joins, under_negation
-            )
+        if spec is not None:
+            if is_expr_rhs:
+                wf, reason = _build_col_vs_expr_filter(
+                    schema, spec, "exact", value, None, annotations, required_joins, under_negation
+                )
+                return wf, None, reason
+            wf, reason = _build_lookup_atom(spec, "exact", value, None)
             return wf, None, reason
-        wf, reason = _build_lookup_atom(spec, "exact", value, None)
-        return wf, None, reason
+        # Check reverse O2O or reverse FK exact match (e.g. filter(profile=p) / filter(books=b))
+        if not is_expr_rhs:
+            edges, target_schema, join_key, has_mv, reason = resolve_join_path(
+                schema, parts, allow_multi_valued=allow_mv, for_select_related=False
+            )
+            if (
+                reason is None
+                and edges is not None
+                and target_schema is not None
+                and join_key is not None
+                and _check_multi_valued_allowed(edges, under_negation, existing_multi_valued_joins)
+            ):
+                wf, atom_reason = _build_reverse_rel_atom(target_schema, join_key, "exact", value)
+                if atom_reason is not None:
+                    return None, None, atom_reason
+                _record_edges(required_joins, edges)
+                return wf, None, None
+        return None, None, "has_joins_or_relations"
 
+    # Fast check for base field + lookup (e.g. score__gt=10 or fk__isnull=True when part1 is not a field on fk)
     if len(parts) == 2:
         part0, part1 = parts
         fk_spec = schema.forward_fks_by_name.get(part0)
@@ -817,6 +1073,17 @@ def _build_atom_filter(
             target_schema = get_native_schema(fk_spec.target_model)
             if target_schema is not None and part1 in target_schema.fields_by_lookup_name:
                 target_spec = target_schema.fields_by_lookup_name[part1]
+                edge = JoinEdge(
+                    join_key=fk_spec.fk_name,
+                    parent_join_key=None,
+                    left_col=fk_spec.fk_col,
+                    target_schema=target_schema,
+                    right_col=fk_spec.target_join_col,
+                    nullable=fk_spec.nullable,
+                    is_multi_valued=False,
+                    cache_name=fk_spec.fk_name,
+                    reverse_cache_name=fk_spec.reverse_cache_name,
+                )
                 if is_expr_rhs:
                     wf, reason = _build_col_vs_expr_filter(
                         schema,
@@ -832,7 +1099,7 @@ def _build_atom_filter(
                     wf, reason = _build_lookup_atom(target_spec, "exact", value, fk_spec.fk_name)
                 if reason is not None:
                     return None, None, reason
-                required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+                _record_edges(required_joins, [edge])
                 return wf, None, None
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
             if _field_name_exists_on_related(base_fk_field_spec, part1):
@@ -853,47 +1120,120 @@ def _build_atom_filter(
             return wf, None, reason
 
         spec = schema.fields_by_lookup_name.get(part0)
-        if spec is None:
-            return None, None, "has_joins_or_relations"
-        if is_expr_rhs:
-            wf, reason = _build_col_vs_expr_filter(
-                schema, spec, part1, value, None, annotations, required_joins, under_negation
-            )
-        else:
-            wf, reason = _build_lookup_atom(spec, part1, value, None)
-        return wf, None, reason
+        if spec is not None:
+            if is_expr_rhs:
+                wf, reason = _build_col_vs_expr_filter(
+                    schema, spec, part1, value, None, annotations, required_joins, under_negation
+                )
+            else:
+                wf, reason = _build_lookup_atom(spec, part1, value, None)
+            return wf, None, reason
 
-    if len(parts) == 3:
-        fk_name, target_field_name, lookup_name = parts
-        fk_spec = schema.forward_fks_by_name.get(fk_name)
-        if fk_spec is None:
-            return None, None, "has_joins_or_relations"
-        target_schema = get_native_schema(fk_spec.target_model)
-        if target_schema is None:
-            return None, None, "model_inheritance_or_proxy"
-        target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
-        if target_spec is None:
-            return None, None, "has_joins_or_relations"
-        if target_spec.is_foreign_key and target_field_name == target_spec.name:
-            if _field_name_exists_on_related(target_spec, lookup_name):
-                return None, None, "has_joins_or_relations"
+    # General multi-hop path resolution (supports 1..N hops across forward FKs, reverse O2Os, reverse FKs):
+    # Priority 1: parts[:-1] is a join path and parts[-1] is a concrete field on the final model (exact).
+    edges1, target_schema1, join_key1, _, reason1 = resolve_join_path(
+        schema, parts[:-1], allow_multi_valued=allow_mv, for_select_related=False
+    )
+    if (
+        reason1 is None
+        and edges1 is not None
+        and target_schema1 is not None
+        and join_key1 is not None
+        and parts[-1] in target_schema1.fields_by_lookup_name
+        and _check_multi_valued_allowed(edges1, under_negation, existing_multi_valued_joins)
+    ):
+        target_spec = target_schema1.fields_by_lookup_name[parts[-1]]
         if is_expr_rhs:
             wf, reason = _build_col_vs_expr_filter(
                 schema,
                 target_spec,
-                lookup_name,
+                "exact",
                 value,
-                fk_spec.fk_name,
+                join_key1,
                 annotations,
                 required_joins,
                 under_negation,
             )
         else:
-            wf, reason = _build_lookup_atom(target_spec, lookup_name, value, fk_spec.fk_name)
+            wf, reason = _build_lookup_atom(target_spec, "exact", value, join_key1)
         if reason is not None:
             return None, None, reason
-        required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+        _record_edges(required_joins, edges1)
         return wf, None, None
+
+    # Priority 2: parts[:-1] is a join path ending in a reverse relation + lookup (e.g. profile__isnull=True, books__in=[...])
+    if (
+        not is_expr_rhs
+        and reason1 is None
+        and edges1 is not None
+        and target_schema1 is not None
+        and join_key1 is not None
+        and parts[-1] in ("isnull", "exact", "in")
+        and parts[-1] not in target_schema1.fields_by_lookup_name
+        and _check_multi_valued_allowed(edges1, under_negation, existing_multi_valued_joins)
+    ):
+        # Ensure parts[-1] is not a reverse relation on target_schema1 either
+        if parts[-1] not in get_reverse_rels_by_query_name(target_schema1):
+            wf, atom_reason = _build_reverse_rel_atom(target_schema1, join_key1, parts[-1], value)
+            if atom_reason is not None:
+                return None, None, atom_reason
+            _record_edges(required_joins, edges1)
+            return wf, None, None
+
+    # Priority 3: parts[:-2] is a join path, parts[-2] is a concrete field, parts[-1] is a lookup
+    if len(parts) >= 3:
+        edges2, target_schema2, join_key2, _, reason2 = resolve_join_path(
+            schema, parts[:-2], allow_multi_valued=allow_mv, for_select_related=False
+        )
+        if (
+            reason2 is None
+            and edges2 is not None
+            and target_schema2 is not None
+            and join_key2 is not None
+            and _check_multi_valued_allowed(edges2, under_negation, existing_multi_valued_joins)
+        ):
+            target_field_name = parts[-2]
+            lookup_name = parts[-1]
+            target_spec = target_schema2.fields_by_lookup_name.get(target_field_name)
+            if target_spec is not None:
+                if target_spec.is_foreign_key and target_field_name == target_spec.name:
+                    if _field_name_exists_on_related(target_spec, lookup_name):
+                        return None, None, "has_joins_or_relations"
+                if is_expr_rhs:
+                    wf, reason = _build_col_vs_expr_filter(
+                        schema,
+                        target_spec,
+                        lookup_name,
+                        value,
+                        join_key2,
+                        annotations,
+                        required_joins,
+                        under_negation,
+                    )
+                else:
+                    wf, reason = _build_lookup_atom(target_spec, lookup_name, value, join_key2)
+                if reason is not None:
+                    return None, None, reason
+                _record_edges(required_joins, edges2)
+                return wf, None, None
+
+    # Priority 4: entire `parts` is a multi-hop reverse relation exact filter (e.g. author__profile=p)
+    if not is_expr_rhs:
+        edges3, target_schema3, join_key3, _, reason3 = resolve_join_path(
+            schema, parts, allow_multi_valued=allow_mv, for_select_related=False
+        )
+        if (
+            reason3 is None
+            and edges3 is not None
+            and target_schema3 is not None
+            and join_key3 is not None
+            and _check_multi_valued_allowed(edges3, under_negation, existing_multi_valued_joins)
+        ):
+            wf, atom_reason = _build_reverse_rel_atom(target_schema3, join_key3, "exact", value)
+            if atom_reason is not None:
+                return None, None, atom_reason
+            _record_edges(required_joins, edges3)
+            return wf, None, None
 
     return None, None, "has_joins_or_relations"
 
@@ -911,9 +1251,10 @@ def _combine_filters(filters: list[NativeFilter], connector: str) -> NativeFilte
 def _build_q_filter(
     schema: ModelNativeSchema,
     q_obj: Q,
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    required_joins: dict[str, JoinEdge],
     annotations: dict[str, AnnotationMeta],
     under_negation: bool,
+    existing_multi_valued_joins: frozenset[str],
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, "has_annotations_or_expressions", False
@@ -927,7 +1268,12 @@ def _build_q_filter(
     for child in q_obj.children:
         if isinstance(child, Q):
             w_sub, h_sub, reason, is_empty = _build_q_filter(
-                schema, child, required_joins, annotations, child_negated
+                schema,
+                child,
+                required_joins,
+                annotations,
+                child_negated,
+                existing_multi_valued_joins,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -939,7 +1285,13 @@ def _build_q_filter(
         elif isinstance(child, tuple) and len(child) == 2:
             key, val = child
             w_atom, h_atom, reason = _build_atom_filter(
-                schema, key, val, required_joins, annotations, child_negated
+                schema,
+                key,
+                val,
+                required_joins,
+                annotations,
+                child_negated,
+                existing_multi_valued_joins,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -981,22 +1333,28 @@ def build_native_filter(
     kwargs: dict[str, Any],
     annotations: dict[str, AnnotationMeta] | None = None,
     under_negation: bool = False,
+    existing_multi_valued_joins: frozenset[str] = frozenset(),
 ) -> tuple[
     NativeFilter | None,
     NativeFilter | None,
-    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    dict[str, JoinEdge],
     str | None,
     bool,
 ]:
     ann_map = annotations or {}
     where_parts: list[NativeFilter] = []
     having_parts: list[NativeFilter] = []
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
+    required_joins: dict[str, JoinEdge] = {}
 
     for arg in args:
         if isinstance(arg, Q):
             w_sub, h_sub, reason, is_empty = _build_q_filter(
-                schema, arg, required_joins, ann_map, under_negation
+                schema,
+                arg,
+                required_joins,
+                ann_map,
+                under_negation,
+                existing_multi_valued_joins,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -1010,7 +1368,13 @@ def build_native_filter(
 
     for key, val in kwargs.items():
         w_atom, h_atom, reason = _build_atom_filter(
-            schema, key, val, required_joins, ann_map, under_negation
+            schema,
+            key,
+            val,
+            required_joins,
+            ann_map,
+            under_negation,
+            existing_multi_valued_joins,
         )
         if reason is not None:
             return None, None, {}, reason, False
@@ -1037,13 +1401,13 @@ def build_native_order_by(
     selected_agg_aliases: frozenset[str] = frozenset(),
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
-    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    dict[str, JoinEdge],
     str | None,
     bool,
 ]:
     ann_map = annotations or {}
     items: list[tuple[str, Any, bool]] = []
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
+    required_joins: dict[str, JoinEdge] = {}
     has_non_col = False
 
     for item in field_names:
@@ -1057,7 +1421,7 @@ def build_native_order_by(
                 has_non_col = True
                 continue
             expr_meta, reason = build_native_scalar_expr(
-                schema, inner, ann_map, required_joins, allow_other_col=True
+                schema, inner, ann_map, required_joins, allow_other_col=True, allow_multi_valued=False
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -1074,7 +1438,7 @@ def build_native_order_by(
                 has_non_col = True
                 continue
             expr_meta, reason = build_native_scalar_expr(
-                schema, item, ann_map, required_joins, allow_other_col=True
+                schema, item, ann_map, required_joins, allow_other_col=True, allow_multi_valued=False
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -1110,22 +1474,20 @@ def build_native_order_by(
 
         if "__" in raw:
             parts = raw.split("__")
-            if len(parts) != 2:
-                return None, {}, "has_joins_or_relations", False
-            fk_name, target_field_name = parts
-            fk_spec = schema.forward_fks_by_name.get(fk_name)
-            if fk_spec is None:
-                return None, {}, "has_joins_or_relations", False
-            target_schema = get_native_schema(fk_spec.target_model)
-            if target_schema is None:
-                return None, {}, "model_inheritance_or_proxy", False
+            edges, target_schema, join_key, _, reason = resolve_join_path(
+                schema, parts[:-1], allow_multi_valued=False, for_select_related=False
+            )
+            if reason is not None or edges is None or target_schema is None or join_key is None:
+                return None, {}, reason or "has_joins_or_relations", False
+            target_field_name = parts[-1]
             target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
             if target_spec is None or (
                 target_spec.is_foreign_key and target_field_name == target_spec.name
             ):
+                # Multi-hop ending in FK with Meta.ordering falls back cleanly
                 return None, {}, "has_joins_or_relations", False
-            required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
-            items.append(("col", (fk_spec.fk_name, target_spec.column), descending))
+            _record_edges(required_joins, edges)
+            items.append(("col", (join_key, target_spec.column), descending))
             continue
 
         fk_spec = schema.forward_fks_by_name.get(raw)
@@ -1136,7 +1498,18 @@ def build_native_order_by(
             if not target_schema.default_ordering:
                 items.append(("col", (None, fk_spec.fk_col), descending))
             else:
-                required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+                edge = JoinEdge(
+                    join_key=fk_spec.fk_name,
+                    parent_join_key=None,
+                    left_col=fk_spec.fk_col,
+                    target_schema=target_schema,
+                    right_col=fk_spec.target_join_col,
+                    nullable=fk_spec.nullable,
+                    is_multi_valued=False,
+                    cache_name=fk_spec.fk_name,
+                    reverse_cache_name=fk_spec.reverse_cache_name,
+                )
+                _record_edges(required_joins, [edge])
                 for _, t_col, t_desc in target_schema.default_ordering:
                     items.append(("col", (fk_spec.fk_name, t_col), t_desc ^ descending))
             continue
@@ -1156,7 +1529,7 @@ def build_native_select_fields(
 ) -> tuple[
     tuple[str, ...] | None,
     tuple[tuple[str, Any], ...] | None,
-    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    dict[str, JoinEdge],
     str | None,
 ]:
     ann_map = annotations or {}
@@ -1174,7 +1547,7 @@ def build_native_select_fields(
 
     out_keys = []
     out_items = []
-    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
+    required_joins: dict[str, JoinEdge] = {}
 
     for item in fields:
         if not isinstance(item, str):
@@ -1192,28 +1565,40 @@ def build_native_select_fields(
 
         if "__" in item:
             parts = item.split("__")
-            if len(parts) != 2:
-                return None, None, {}, "has_joins_or_relations"
-            fk_name, target_field_name = parts
-            fk_spec = schema.forward_fks_by_name.get(fk_name)
-            if fk_spec is None:
-                return None, None, {}, "has_joins_or_relations"
-            target_schema = get_native_schema(fk_spec.target_model)
-            if target_schema is None:
-                return None, None, {}, "model_inheritance_or_proxy"
-            target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
-            if target_spec is None:
-                return None, None, {}, "has_joins_or_relations"
-            required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
-            out_keys.append(item)
-            out_items.append(("col", (fk_spec.fk_name, target_spec.column)))
-            continue
+            edges, target_schema, join_key, _, reason = resolve_join_path(
+                schema, parts[:-1], allow_multi_valued=True, for_select_related=False
+            )
+            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+                target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
+                if target_spec is not None:
+                    _record_edges(required_joins, edges)
+                    out_keys.append(item)
+                    out_items.append(("col", (join_key, target_spec.column)))
+                    continue
+            return None, None, {}, reason or "has_joins_or_relations"
 
         spec = schema.fields_by_lookup_name.get(item)
-        if spec is None:
-            return None, None, {}, "has_joins_or_relations"
-        out_keys.append(item)
-        out_items.append(("col", (None, spec.column)))
+        if spec is not None:
+            out_keys.append(item)
+            out_items.append(("col", (None, spec.column)))
+            continue
+
+        # Reverse relation PK selection (e.g. Author.objects.values("id", "books"))
+        edges_rev, target_schema_rev, join_key_rev, _, reason_rev = resolve_join_path(
+            schema, [item], allow_multi_valued=True, for_select_related=False
+        )
+        if (
+            reason_rev is None
+            and edges_rev is not None
+            and target_schema_rev is not None
+            and join_key_rev is not None
+        ):
+            _record_edges(required_joins, edges_rev)
+            out_keys.append(item)
+            out_items.append(("col", (join_key_rev, target_schema_rev.pk_column)))
+            continue
+
+        return None, None, {}, "has_joins_or_relations"
 
     return tuple(out_keys), tuple(out_items), required_joins, None
 
@@ -1303,6 +1688,8 @@ def prepare_create_payload(
             fk = spec.field
             if not isinstance(val, fk.related_model):
                 return False, None, None, None, False, "unsupported_filter_or_value"
+            if val.pk is None:
+                return False, None, None, None, False, "unsupported_filter_or_value"
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
                 return False, None, None, None, False, "unsupported_filter_or_value"
@@ -1368,8 +1755,10 @@ def prepare_update_assignments(
             lhs_kind = _field_value_kind(spec)
             if lhs_kind == "other":
                 return None, "has_annotations_or_expressions"
-            expr_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
-            expr_meta, reason = build_native_scalar_expr(schema, val, {}, expr_joins)
+            expr_joins: dict[str, JoinEdge] = {}
+            expr_meta, reason = build_native_scalar_expr(
+                schema, val, {}, expr_joins, allow_multi_valued=False
+            )
             if reason is not None or expr_meta is None:
                 return None, reason or "has_annotations_or_expressions"
             if expr_joins:
@@ -1390,6 +1779,8 @@ def prepare_update_assignments(
                 continue
             fk = spec.field
             if not isinstance(val, fk.related_model):
+                return None, "unsupported_filter_or_value"
+            if val.pk is None:
                 return None, "unsupported_filter_or_value"
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:

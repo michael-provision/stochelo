@@ -530,6 +530,7 @@ struct RelationHydrateSpec<'py> {
     col_start: usize,
     pk_col_offset: usize,
     reverse_cache_name_ptr: Option<*mut ffi::PyObject>,
+    parent_rel_idx: Option<usize>,
 }
 
 #[cfg(feature = "python")]
@@ -581,6 +582,11 @@ pub fn hydrate_models_with_relations<'py>(
         } else {
             Some(rev_name_obj.as_ptr())
         };
+        let parent_rel_idx: Option<usize> = if tup.len() >= 8 {
+            tup.get_item(7)?.extract()?
+        } else {
+            None
+        };
 
         let rel_new = rel_cls.getattr("__new__")?;
         let mut attname_ptrs = Vec::with_capacity(rel_attnames.len());
@@ -596,6 +602,7 @@ pub fn hydrate_models_with_relations<'py>(
             col_start,
             pk_col_offset,
             reverse_cache_name_ptr,
+            parent_rel_idx,
         });
     }
 
@@ -637,23 +644,35 @@ pub fn hydrate_models_with_relations<'py>(
             ffi::Py_DECREF(inst_dict);
         }
 
+        let mut hydrated_rels: Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyDict>)>> =
+            Vec::with_capacity(rel_specs.len());
+
         for rel in &rel_specs {
+            let (parent_inst_ptr, parent_cache_ptr) = match rel.parent_rel_idx {
+                None => (base_inst.as_ptr(), base_fields_cache.as_ptr()),
+                Some(p_idx) => match &hydrated_rels[p_idx] {
+                    Some((p_inst, p_cache)) => (p_inst.as_ptr(), p_cache.as_ptr()),
+                    None => {
+                        hydrated_rels.push(None);
+                        continue;
+                    }
+                },
+            };
+
             let pk_ptr = unsafe {
                 ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), rel.pk_col_offset as isize)
             };
             if pk_ptr == py_none.as_ptr() {
                 unsafe {
-                    ffi::PyDict_SetItem(
-                        base_fields_cache.as_ptr(),
-                        rel.fk_name_ptr,
-                        py_none.as_ptr(),
-                    );
+                    ffi::PyDict_SetItem(parent_cache_ptr, rel.fk_name_ptr, py_none.as_ptr());
                 }
+                hydrated_rels.push(None);
                 continue;
             }
 
             let rel_inst = rel.model_new.call1((&rel.model_cls,))?;
             let rel_state = state_new.call1((state_cls,))?;
+            let rel_fields_cache = PyDict::new(py);
             unsafe {
                 let r_state_dict =
                     ffi::PyObject_GenericGetDict(rel_state.as_ptr(), std::ptr::null_mut());
@@ -663,14 +682,13 @@ pub fn hydrate_models_with_relations<'py>(
                 ffi::PyDict_SetItem(r_state_dict, key_db.as_ptr(), db_alias.as_ptr());
                 ffi::PyDict_SetItem(r_state_dict, key_adding.as_ptr(), py_false.as_ptr());
                 if let Some(rev_ptr) = rel.reverse_cache_name_ptr {
-                    let rev_cache = PyDict::new(py);
-                    ffi::PyDict_SetItem(rev_cache.as_ptr(), rev_ptr, base_inst.as_ptr());
-                    ffi::PyDict_SetItem(
-                        r_state_dict,
-                        key_fields_cache.as_ptr(),
-                        rev_cache.as_ptr(),
-                    );
+                    ffi::PyDict_SetItem(rel_fields_cache.as_ptr(), rev_ptr, parent_inst_ptr);
                 }
+                ffi::PyDict_SetItem(
+                    r_state_dict,
+                    key_fields_cache.as_ptr(),
+                    rel_fields_cache.as_ptr(),
+                );
                 ffi::Py_DECREF(r_state_dict);
 
                 let r_inst_dict =
@@ -696,16 +714,115 @@ pub fn hydrate_models_with_relations<'py>(
                 }
                 ffi::Py_DECREF(r_inst_dict);
 
-                ffi::PyDict_SetItem(
-                    base_fields_cache.as_ptr(),
-                    rel.fk_name_ptr,
-                    rel_inst.as_ptr(),
-                );
+                ffi::PyDict_SetItem(parent_cache_ptr, rel.fk_name_ptr, rel_inst.as_ptr());
             }
+            hydrated_rels.push(Some((rel_inst, rel_fields_cache)));
         }
 
         result.append(base_inst)?;
     }
 
     Ok(result)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (model_cls, state_cls, db_alias, attnames, bool_mask, key_col_idx, back_link_name, parent_by_key, rows))]
+#[allow(clippy::too_many_arguments)]
+pub fn hydrate_and_group_by_key<'py>(
+    py: Python<'py>,
+    model_cls: &Bound<'py, PyAny>,
+    state_cls: &Bound<'py, PyAny>,
+    db_alias: &Bound<'py, PyString>,
+    attnames: &Bound<'py, PyTuple>,
+    bool_mask: Vec<bool>,
+    key_col_idx: usize,
+    back_link_name: Option<&Bound<'py, PyString>>,
+    parent_by_key: Option<&Bound<'py, PyDict>>,
+    rows: &Bound<'py, PyList>,
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyDict>)> {
+    let row_count = rows.len();
+    let field_count = attnames.len();
+    let all_objects = PyList::empty(py);
+    let grouped = PyDict::new(py);
+
+    let key_state = PyString::intern(py, "_state");
+    let key_db = PyString::intern(py, "db");
+    let key_adding = PyString::intern(py, "adding");
+    let key_fields_cache = PyString::intern(py, "fields_cache");
+    let py_true = true.into_pyobject(py)?.to_owned();
+    let py_false = false.into_pyobject(py)?.to_owned();
+    let py_none = py.None();
+
+    let model_new = model_cls.getattr("__new__")?;
+    let state_new = state_cls.getattr("__new__")?;
+
+    let mut attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
+    for idx in 0..field_count {
+        attname_ptrs.push(attnames.get_item(idx)?.as_ptr());
+    }
+
+    let back_link_ptr = back_link_name.map(|s| s.as_ptr());
+    let parent_map_ptr = parent_by_key.map(|d| d.as_ptr());
+
+    for row_idx in 0..row_count {
+        let row = rows.get_item(row_idx)?;
+        let row_tuple = row.cast::<PyTuple>()?;
+
+        let instance = model_new.call1((model_cls,))?;
+        let state = state_new.call1((state_cls,))?;
+
+        unsafe {
+            let group_key_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), key_col_idx as isize);
+
+            let state_dict = ffi::PyObject_GenericGetDict(state.as_ptr(), std::ptr::null_mut());
+            if state_dict.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            ffi::PyDict_SetItem(state_dict, key_db.as_ptr(), db_alias.as_ptr());
+            ffi::PyDict_SetItem(state_dict, key_adding.as_ptr(), py_false.as_ptr());
+
+            if let (Some(bl_ptr), Some(pm_ptr)) = (back_link_ptr, parent_map_ptr) {
+                let parent_ptr = ffi::PyDict_GetItem(pm_ptr, group_key_ptr);
+                if !parent_ptr.is_null() {
+                    let fc = PyDict::new(py);
+                    ffi::PyDict_SetItem(fc.as_ptr(), bl_ptr, parent_ptr);
+                    ffi::PyDict_SetItem(state_dict, key_fields_cache.as_ptr(), fc.as_ptr());
+                }
+            }
+            ffi::Py_DECREF(state_dict);
+
+            let inst_dict = ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut());
+            if inst_dict.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), state.as_ptr());
+            for col_idx in 0..field_count {
+                let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
+                let is_bool = bool_mask.get(col_idx).copied().unwrap_or(false);
+                let val_ptr = maybe_convert_bool_ptr(
+                    raw_ptr,
+                    is_bool,
+                    py_true.as_ptr(),
+                    py_false.as_ptr(),
+                    py_none.as_ptr(),
+                );
+                ffi::PyDict_SetItem(inst_dict, attname_ptrs[col_idx], val_ptr);
+            }
+            ffi::Py_DECREF(inst_dict);
+
+            let bucket_ptr = ffi::PyDict_GetItem(grouped.as_ptr(), group_key_ptr);
+            if bucket_ptr.is_null() {
+                let bucket = PyList::empty(py);
+                ffi::PyList_Append(bucket.as_ptr(), instance.as_ptr());
+                ffi::PyDict_SetItem(grouped.as_ptr(), group_key_ptr, bucket.as_ptr());
+            } else {
+                ffi::PyList_Append(bucket_ptr, instance.as_ptr());
+            }
+        }
+
+        all_objects.append(instance)?;
+    }
+
+    Ok((all_objects, grouped))
 }

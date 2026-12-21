@@ -15,6 +15,7 @@ class StocheloQuerySet(QuerySet):
         else:
             patch._ORIG_METHODS.setdefault("__init__", QuerySet.__init__)
             patch._ORIG_METHODS.setdefault("__getstate__", QuerySet.__getstate__)
+            patch._ORIG_METHODS.setdefault("__deepcopy__", QuerySet.__deepcopy__)
             patch._ORIG_METHODS.setdefault("query", QuerySet.__dict__["query"])
             patch._ORIG_METHODS.setdefault("_clone", QuerySet._clone)
             patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
@@ -24,6 +25,7 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("aggregate", QuerySet.aggregate)
             patch._ORIG_METHODS.setdefault("order_by", QuerySet.order_by)
             patch._ORIG_METHODS.setdefault("select_related", QuerySet.select_related)
+            patch._ORIG_METHODS.setdefault("prefetch_related", QuerySet.prefetch_related)
             patch._ORIG_METHODS.setdefault("reverse", QuerySet.reverse)
             patch._ORIG_METHODS.setdefault("distinct", QuerySet.distinct)
             patch._ORIG_METHODS.setdefault("none", QuerySet.none)
@@ -31,6 +33,9 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("values_list", QuerySet.values_list)
             patch._ORIG_METHODS.setdefault("__getitem__", QuerySet.__getitem__)
             patch._ORIG_METHODS.setdefault("_fetch_all", QuerySet._fetch_all)
+            patch._ORIG_METHODS.setdefault(
+                "_prefetch_related_objects", QuerySet._prefetch_related_objects
+            )
             patch._ORIG_METHODS.setdefault("count", QuerySet.count)
             patch._ORIG_METHODS.setdefault("exists", QuerySet.exists)
             patch._ORIG_METHODS.setdefault("get", QuerySet.get)
@@ -57,6 +62,9 @@ class StocheloQuerySet(QuerySet):
     def __getstate__(self):
         return patch._patched_getstate(self)
 
+    def __deepcopy__(self, memo):
+        return patch._patched_deepcopy(self, memo)
+
     def _clone(self):
         return patch._patched_clone(self)
 
@@ -78,6 +86,9 @@ class StocheloQuerySet(QuerySet):
     def select_related(self, *fields):
         return patch._patched_select_related(self, *fields)
 
+    def prefetch_related(self, *lookups):
+        return patch._patched_prefetch_related(self, *lookups)
+
     def reverse(self):
         return patch._patched_reverse(self)
 
@@ -98,6 +109,9 @@ class StocheloQuerySet(QuerySet):
 
     def _fetch_all(self) -> None:
         patch._patched_fetch_all(self)
+
+    def _prefetch_related_objects(self) -> None:
+        patch._patched_prefetch_related_objects(self)
 
     def count(self) -> int:
         return patch._patched_count(self)

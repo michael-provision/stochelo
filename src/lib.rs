@@ -18,8 +18,8 @@ mod py_bindings {
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
-        hydrate_models, hydrate_models_with_relations, hydrate_single_model, hydrate_values,
-        hydrate_values_list,
+        hydrate_and_group_by_key, hydrate_models, hydrate_models_with_relations,
+        hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
         AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinSpec, Lookup,
@@ -692,6 +692,7 @@ mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key=None))]
         fn with_join(
             &self,
             py: Python<'_>,
@@ -701,6 +702,7 @@ mod py_bindings {
             target_pk_col: String,
             fk_nullable: bool,
             target_columns: Vec<(String, bool)>,
+            parent_join_key: Option<String>,
         ) -> Self {
             let mut next = self.clone_with_py(py);
             if next.joins.iter().any(|j| j.fk_name == fk_name) {
@@ -713,6 +715,7 @@ mod py_bindings {
             }
             next.joins.push(JoinSpec {
                 fk_name,
+                parent_join_key,
                 fk_col,
                 target_table,
                 target_alias: alias,
@@ -1114,6 +1117,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(compile_pg_unnest_insert, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models_with_relations, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_and_group_by_key, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_single_model, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;

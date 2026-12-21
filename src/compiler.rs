@@ -1,7 +1,7 @@
 use crate::ir::{
-    choose_join_kind, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinKind,
-    JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, SelectItem, SliceSpec, SqlParam,
-    TableSchema, UpdateValue,
+    resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode,
+    JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, SelectItem, SliceSpec,
+    SqlParam, TableSchema, UpdateValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -548,7 +548,15 @@ fn push_from_and_joins(out: &mut String, base_table: &str, joins: &[(JoinSpec, J
         out.push_str(" AS ");
         quote_identifier(out, &spec.target_alias);
         out.push_str(" ON (");
-        push_qualified_col(out, base_table, &spec.fk_col);
+        let left_qualifier = match &spec.parent_join_key {
+            None => base_table,
+            Some(parent_key) => joins
+                .iter()
+                .find(|(s, _)| s.fk_name == *parent_key)
+                .map(|(s, _)| s.target_alias.as_str())
+                .unwrap_or(base_table),
+        };
+        push_qualified_col(out, left_qualifier, &spec.fk_col);
         out.push_str(" = ");
         push_qualified_col(out, &spec.target_alias, &spec.target_pk_col);
         out.push(')');
@@ -556,13 +564,7 @@ fn push_from_and_joins(out: &mut String, base_table: &str, joins: &[(JoinSpec, J
 }
 
 fn resolve_joins(joins: &[JoinSpec], simplified_filter: &FilterNode) -> Vec<(JoinSpec, JoinKind)> {
-    joins
-        .iter()
-        .map(|spec| {
-            let kind = choose_join_kind(spec, simplified_filter);
-            (spec.clone(), kind)
-        })
-        .collect()
+    resolve_join_kinds(joins, simplified_filter)
 }
 
 fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
@@ -1148,6 +1150,7 @@ mod tests {
         target_nullable.insert("country".to_string(), true);
         JoinSpec {
             fk_name: "author".to_string(),
+            parent_join_key: None,
             fk_col: "author_id".to_string(),
             target_table: "authors".to_string(),
             target_alias: "j1".to_string(),
@@ -1552,5 +1555,92 @@ mod tests {
             "SELECT \"items\".\"tag\", COUNT(\"items\".\"id\") AS \"n\", COALESCE(SUM(\"items\".\"score\"), %s) AS \"total\" FROM \"items\" GROUP BY \"items\".\"tag\" HAVING COUNT(\"items\".\"id\") > %s ORDER BY \"n\" DESC"
         );
         assert_eq!(res_grp.params, vec![SqlParam::Int(0), SqlParam::Int(1)]);
+    }
+
+    #[test]
+    fn multi_hop_left_propagation_and_strict_child_promotion() {
+        let schema = sample_schema();
+        let j1 = author_join(true);
+        let mut pub_nullable = HashMap::new();
+        pub_nullable.insert("id".to_string(), false);
+        pub_nullable.insert("name".to_string(), false);
+        let j2 = JoinSpec {
+            fk_name: "author__publisher".to_string(),
+            parent_join_key: Some("author".to_string()),
+            fk_col: "publisher_id".to_string(),
+            target_table: "publishers".to_string(),
+            target_alias: "j2".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: false,
+            target_nullable_by_col: pub_nullable,
+        };
+        let joins = vec![j1, j2];
+
+        // Unfiltered: nullable j1 -> non-null j2 MUST propagate LEFT OUTER to j2
+        let res_unfiltered = compile_select(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::joined("author__publisher", "name")),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(res_unfiltered
+            .sql
+            .contains("LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"items\".\"author_id\" = \"j1\".\"id\") LEFT OUTER JOIN \"publishers\" AS \"j2\" ON (\"j1\".\"publisher_id\" = \"j2\".\"id\")"));
+
+        // Strict filter on j2 promotes BOTH j1 and j2 to INNER JOIN
+        let strict_j2 = FilterNode::Atom {
+            col_ref: ColRef::joined("author__publisher", "name"),
+            lookup: Lookup::Exact(SqlParam::Str("Acme".to_string())),
+        };
+        let res_promoted = compile_select(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &strict_j2,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(res_promoted
+            .sql
+            .contains("INNER JOIN \"authors\" AS \"j1\" ON (\"items\".\"author_id\" = \"j1\".\"id\") INNER JOIN \"publishers\" AS \"j2\" ON (\"j1\".\"publisher_id\" = \"j2\".\"id\")"));
+
+        // Negated filter on j2 keeps BOTH LEFT OUTER and guards j2.name IS NOT NULL
+        let excl_j2 = FilterNode::Not(Box::new(strict_j2));
+        let res_excl = compile_select(
+            &schema,
+            &joins,
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &excl_j2,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(res_excl.sql.contains("LEFT OUTER JOIN \"authors\" AS \"j1\""));
+        assert!(res_excl.sql.contains("LEFT OUTER JOIN \"publishers\" AS \"j2\""));
+        assert!(res_excl
+            .sql
+            .ends_with("WHERE NOT ((\"j2\".\"name\" = %s AND \"j2\".\"name\" IS NOT NULL))"));
     }
 }

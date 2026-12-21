@@ -785,3 +785,250 @@ def test_three_way_differential_expr_agg_lean_rust_django(filter_ir):
     assert lean_out["aggregates"] == stock_aggs == native_aggs
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
+
+
+class DiffPublisher(models.Model):
+    name = models.CharField(max_length=32)
+    region = models.CharField(max_length=16, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class DiffWriter(models.Model):
+    name = models.CharField(max_length=32)
+    # Non-nullable FK from Writer -> Publisher to test LEFT OUTER propagation after nullable Book -> Writer!
+    publisher = models.ForeignKey(DiffPublisher, on_delete=models.CASCADE, null=False)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class DiffVolume(models.Model):
+    title = models.CharField(max_length=32)
+    writer = models.ForeignKey(DiffWriter, on_delete=models.SET_NULL, null=True, related_name="volumes")
+    pages = models.IntegerField(default=10)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+MH_PUB_ROWS = [
+    {"id": 1, "name": "PressA", "region": "EU"},
+    {"id": 2, "name": "PressB", "region": None},
+]
+MH_WRITER_ROWS = [
+    {"id": 1, "name": "W1", "publisher_id": 1},
+    {"id": 2, "name": "W2", "publisher_id": 2},
+    {"id": 3, "name": "W3", "publisher_id": 1},
+]
+MH_VOL_ROWS = [
+    {"id": 1, "title": "V1", "writer_id": 1, "pages": 100},
+    {"id": 2, "title": "V2", "writer_id": 1, "pages": 200},
+    {"id": 3, "title": "V3", "writer_id": 2, "pages": 150},
+    {"id": 4, "title": "V4", "writer_id": None, "pages": 50},
+    {"id": 5, "title": "V5", "writer_id": None, "pages": 75},
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_multihop_diff_tables():
+    with connection.schema_editor() as editor:
+        editor.create_model(DiffPublisher)
+        editor.create_model(DiffWriter)
+        editor.create_model(DiffVolume)
+    DiffPublisher.objects.bulk_create([DiffPublisher(**r) for r in MH_PUB_ROWS])
+    DiffWriter.objects.bulk_create([DiffWriter(**r) for r in MH_WRITER_ROWS])
+    DiffVolume.objects.bulk_create([DiffVolume(**r) for r in MH_VOL_ROWS])
+
+
+mh_atom_strategy = st.one_of(
+    st.builds(
+        lambda v: {"kind": "atom", "col": "title", "join_idx": None, "op": "exact", "value": v},
+        st.sampled_from(["V1", "V3", "V4", "missing"]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "name", "join_idx": 0, "op": "exact", "value": v},
+        st.sampled_from(["W1", "W2", "W3", "missing"]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "name", "join_idx": 1, "op": "exact", "value": v},
+        st.sampled_from(["PressA", "PressB", "missing"]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "region", "join_idx": 1, "op": "exact", "value": v},
+        st.sampled_from(["EU", "US", None]),
+    ),
+    st.builds(
+        lambda f: {"kind": "atom", "col": "region", "join_idx": 1, "op": "isnull", "value": f},
+        st.booleans(),
+    ),
+)
+
+mh_filter_strategy = st.recursive(
+    mh_atom_strategy,
+    lambda children: st.one_of(
+        st.builds(lambda l, r: {"kind": "and", "left": l, "right": r}, children, children),
+        st.builds(lambda l, r: {"kind": "or", "left": l, "right": r}, children, children),
+        st.builds(lambda inner: {"kind": "not", "inner": inner}, children),
+    ),
+    max_leaves=4,
+)
+
+
+def mh_ir_to_q(node: dict) -> Q:
+    kind = node["kind"]
+    if kind == "atom":
+        col = node["col"]
+        op = node["op"]
+        val = node["value"]
+        j = node.get("join_idx")
+        prefix = col if j is None else (f"writer__{col}" if j == 0 else f"writer__publisher__{col}")
+        key = prefix if op == "exact" else f"{prefix}__{op}"
+        return Q(**{key: val})
+    if kind == "and":
+        return mh_ir_to_q(node["left"]) & mh_ir_to_q(node["right"])
+    if kind == "or":
+        return mh_ir_to_q(node["left"]) | mh_ir_to_q(node["right"])
+    if kind == "not":
+        return ~mh_ir_to_q(node["inner"])
+    raise ValueError(kind)
+
+
+@hyp_settings(max_examples=60, deadline=None)
+@given(filter_ir=mh_filter_strategy)
+def test_three_way_differential_multihop_lean_rust_django(filter_ir):
+    payload = {
+        "op": "multihop_select",
+        "dialect": "sqlite",
+        "table": DiffVolume._meta.db_table,
+        "columns": [
+            {"name": "id", "nullable": False},
+            {"name": "title", "nullable": False},
+            {"name": "writer_id", "nullable": True},
+            {"name": "pages", "nullable": False},
+        ],
+        "edges": [
+            {
+                "parent_idx": None,
+                "fk_col": "writer_id",
+                "target_table": DiffWriter._meta.db_table,
+                "target_alias": "j1",
+                "target_pk_col": "id",
+                "fk_nullable": True,
+                "is_multi_valued": False,
+                "target_columns": [
+                    {"name": "id", "nullable": False},
+                    {"name": "name", "nullable": False},
+                    {"name": "publisher_id", "nullable": False},
+                ],
+            },
+            {
+                "parent_idx": 0,
+                "fk_col": "publisher_id",
+                "target_table": DiffPublisher._meta.db_table,
+                "target_alias": "j2",
+                "target_pk_col": "id",
+                "fk_nullable": False,
+                "is_multi_valued": False,
+                "target_columns": [
+                    {"name": "id", "nullable": False},
+                    {"name": "name", "nullable": False},
+                    {"name": "region", "nullable": True},
+                ],
+            },
+        ],
+        "filter": filter_ir,
+        "select_refs": [
+            {"col": "id", "join_idx": None},
+            {"col": "name", "join_idx": 0},
+            {"col": "name", "join_idx": 1},
+        ],
+        "rows": MH_VOL_ROWS,
+        "target_rows": [MH_WRITER_ROWS, MH_PUB_ROWS],
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert lean_out["django_sql_agree"] is True
+
+    q_obj = mh_ir_to_q(filter_ir)
+    stock_rows = [
+        [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
+        for v in DiffVolume.objects.select_related("writer__publisher").filter(q_obj).order_by("id")
+    ]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_rows = [
+            [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
+            for v in DiffVolume.objects.select_related("writer__publisher").filter(q_obj).order_by("id")
+        ]
+        snap = stochelo.get_telemetry()
+
+    assert lean_out["rows"] == native_rows
+    assert snap.native_executions == 1
+    assert snap.fallback_executions == 0
+
+    if stock_rows != native_rows:
+        q_swapped = mh_ir_to_q(_swap_or_branches(filter_ir))
+        stock_swapped = [
+            [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
+            for v in DiffVolume.objects.select_related("writer__publisher").filter(q_swapped).order_by("id")
+        ]
+        assert stock_rows != stock_swapped and native_rows == stock_swapped
+    else:
+        assert lean_out["rows"] == stock_rows == native_rows
+
+
+@hyp_settings(max_examples=40, deadline=None)
+@given(writer_ids=st.lists(st.sampled_from([1, 2, 3]), unique=True))
+def test_three_way_differential_prefetch_rev_fk_lean_rust_django(writer_ids):
+    from django.db.models import Count
+
+    selected_writers = [r for r in MH_WRITER_ROWS if r["id"] in writer_ids]
+    payload = {
+        "op": "prefetch_rev_fk",
+        "parent_pk_col": "id",
+        "child_fk_col": "writer_id",
+        "child_pk_col": "id",
+        "parents": selected_writers,
+        "children": MH_VOL_ROWS,
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert lean_out["batch_nplus1_agree"] is True
+
+    def run_orm():
+        ws = list(DiffWriter.objects.filter(id__in=writer_ids).prefetch_related("volumes").order_by("id"))
+        groups = [{"parent_id": w.id, "child_ids": [v.id for v in w.volumes.all()]} for w in ws]
+        counts = [
+            {"parent_id": w.id, "count": w.vcnt}
+            for w in DiffWriter.objects.filter(id__in=writer_ids).annotate(vcnt=Count("volumes")).order_by("id")
+        ]
+        return groups, counts
+
+    stock_groups, stock_counts = run_orm()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_groups, native_counts = run_orm()
+        snap = stochelo.get_telemetry()
+
+    assert lean_out["groups"] == stock_groups == native_groups
+    assert lean_out["counts"] == stock_counts == native_counts
+    assert snap.fallback_executions == 0

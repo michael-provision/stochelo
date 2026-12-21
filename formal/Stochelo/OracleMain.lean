@@ -8,6 +8,8 @@ import Stochelo.Joins
 import Stochelo.JoinProofs
 import Stochelo.Expressions
 import Stochelo.ExprProofs
+import Stochelo.MultiHop
+import Stochelo.MultiHopProofs
 
 open Lean (Json)
 open Stochelo
@@ -372,6 +374,132 @@ private def evalExprAndAgg (j : Json) : Except String Json := do
     ("aggregates", Json.mkObj aggPairs)
   ]
 
+private def parseMultiHopEdge (j : Json) : Except String MultiHopEdge := do
+  let parentIdx : Option Nat ←
+    match j.getObjVal? "parent_idx" with
+    | .ok .null => pure none
+    | .ok idxJ => pure (some (← idxJ.getNat?))
+    | .error _ => pure none
+  let fkCol ← j.getObjValAs? String "fk_col"
+  let targetTable ← j.getObjValAs? String "target_table"
+  let targetAlias ← j.getObjValAs? String "target_alias"
+  let targetPkCol ← j.getObjValAs? String "target_pk_col"
+  let fkNullable ← j.getObjValAs? Bool "fk_nullable"
+  let isMultiValued := match j.getObjValAs? Bool "is_multi_valued" with | .ok b => b | .error _ => false
+  let targetColsJson ← (← j.getObjVal? "target_columns").getArr?
+  let targetCols ← targetColsJson.toList.mapM parseColumn
+  return {
+    parentIdx, fkCol, targetTable, targetAlias, targetPkCol, fkNullable, isMultiValued,
+    targetSchema := { table := targetTable, columns := targetCols }
+  }
+
+private def evalMultiHopEnv
+    (edges : List MultiHopEdge) (kinds : List JoinKind)
+    (targetTables : List (List Row)) (baseRow : Row) : Option JoinedEnv :=
+  let step (acc : List (Option Row)) (idx : Nat) : Option (List (Option Row)) :=
+    match edges[idx]?, kinds[idx]? with
+    | some edge, some kind =>
+      let parentRowOpt : Option Row :=
+        match edge.parentIdx with
+        | none => some baseRow
+        | some p => (acc[p]?).join
+      let matchedOpt : Option Row :=
+        match parentRowOpt with
+        | none => none
+        | some prow =>
+          let tRows := targetTables[idx]?.getD []
+          lookupTargetRow tRows edge.targetPkCol (prow edge.fkCol)
+      match matchedOpt, kind with
+      | none, .inner => none
+      | optRow, _ => some (acc ++ [optRow])
+    | _, _ => some acc
+  match (List.range edges.length).foldlM step [] with
+  | none => none
+  | some resolvedRows =>
+    some (baseRow, fun idx => (resolvedRows[idx]?).join)
+
+private def evalMultiHopSelect (j : Json) : Except String Json := do
+  let dialect ← parseDialect (← j.getObjValAs? String "dialect")
+  let table ← j.getObjValAs? String "table"
+  let colsJson ← (← j.getObjVal? "columns").getArr?
+  let columns ← colsJson.toList.mapM parseColumn
+  let baseSchema : TableSchema := { table, columns }
+  let edgesJson ← (← j.getObjVal? "edges").getArr?
+  let edges ← edgesJson.toList.mapM parseMultiHopEdge
+  let filterNode ← parseJoinFilter (← j.getObjVal? "filter")
+  let selectRefsJson ← (← j.getObjVal? "select_refs").getArr?
+  let selectRefs ← selectRefsJson.toList.mapM (fun item => do
+    let col ← item.getObjValAs? String "col"
+    match item.getObjVal? "join_idx" with
+    | .ok .null => pure (.base col)
+    | .ok idxJ => pure (.joined (← idxJ.getNat?) col)
+    | .error _ => pure (.base col))
+  let baseRowsJson ← (← j.getObjVal? "rows").getArr?
+  let baseRows ← baseRowsJson.toList.mapM parseRow
+  let targetRowsJson ← (← j.getObjVal? "target_rows").getArr?
+  let targetTables ← targetRowsJson.toList.mapM (fun tblJ => do
+    let arr ← tblJ.getArr?
+    let parsed ← arr.toList.mapM parseRow
+    pure (parsed.map lookupRow))
+
+  let js := buildMultiHopSchema baseSchema edges filterNode
+  let kinds := (List.range edges.length).map (fun i => resolveEdgeKind edges filterNode i)
+  let compiled := compileJoinFilter js false filterNode
+  let (whereSql, params) := materializeSql (renderJoinExprTokens dialect js compiled)
+
+  let envs := baseRows.filterMap (fun entries =>
+    evalMultiHopEnv edges kinds targetTables (lookupRow entries))
+  let matchedDjango := envs.filter (fun env => evalJoinFilterDjango filterNode env)
+  let matchedSql := envs.filter (fun env => (evalJoinSqlExpr compiled env).isTrue)
+  let projected := matchedDjango.map (fun env =>
+    Json.arr (selectRefs.map (fun cref => valToJson (evalColRef env cref))).toArray)
+  let joinKindStrs := kinds.map (fun k =>
+    Json.str (match k with | .inner => "INNER" | .leftOuter => "LEFT OUTER"))
+
+  return Json.mkObj [
+    ("where_sql", Json.str whereSql),
+    ("params", Json.arr (params.map valToJson).toArray),
+    ("join_kinds", Json.arr joinKindStrs.toArray),
+    ("django_sql_agree", Json.bool (matchedDjango.length == matchedSql.length)),
+    ("rows", Json.arr projected.toArray),
+    ("count", Json.num matchedDjango.length)
+  ]
+
+private def evalPrefetchRevFk (j : Json) : Except String Json := do
+  let parentPkCol ← j.getObjValAs? String "parent_pk_col"
+  let childFkCol ← j.getObjValAs? String "child_fk_col"
+  let childPkCol ← j.getObjValAs? String "child_pk_col"
+  let parentsJson ← (← j.getObjVal? "parents").getArr?
+  let parentEntries ← parentsJson.toList.mapM parseRow
+  let childrenJson ← (← j.getObjVal? "children").getArr?
+  let childEntries ← childrenJson.toList.mapM parseRow
+
+  let parentRows := parentEntries.map lookupRow
+  let childRows := childEntries.map lookupRow
+  let batched := prefetchReverseFkBatch parentPkCol childFkCol parentRows childRows
+  let nPlusOne := prefetchReverseFkNPlusOne parentPkCol childFkCol parentRows childRows
+  let counts := evalReverseFkGroupCount parentPkCol childFkCol childPkCol parentRows childRows
+
+  let batchIds := batched.map (fun (p, cs) =>
+    Json.mkObj [
+      ("parent_id", valToJson (p parentPkCol)),
+      ("child_ids", Json.arr (cs.map (fun c => valToJson (c childPkCol))).toArray)
+    ])
+  let countObjs := counts.map (fun (p, cnt) =>
+    Json.mkObj [
+      ("parent_id", valToJson (p parentPkCol)),
+      ("count", Json.num cnt)
+    ])
+  let agree := batched.length == nPlusOne.length &&
+    (batched.zip nPlusOne).all (fun ((_, bcs), (_, ncs)) =>
+      bcs.map (fun c => c childPkCol) == ncs.map (fun c => c childPkCol))
+
+  return Json.mkObj [
+    ("batch_nplus1_agree", Json.bool agree),
+    ("groups", Json.arr batchIds.toArray),
+    ("counts", Json.arr countObjs.toArray)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -381,6 +509,10 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalJoinSelect j
   if op == "expr_agg" then
     return ← evalExprAndAgg j
+  if op == "multihop_select" then
+    return ← evalMultiHopSelect j
+  if op == "prefetch_rev_fk" then
+    return ← evalPrefetchRevFk j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

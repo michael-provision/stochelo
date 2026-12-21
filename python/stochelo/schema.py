@@ -5,6 +5,7 @@ from weakref import WeakKeyDictionary
 from django.db import models
 from django.db.models import lookups as django_lookups
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
+from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.signals import (
     post_delete,
     post_init,
@@ -73,12 +74,57 @@ class FieldSpec:
 @dataclass(frozen=True)
 class ForwardFkSpec:
     fk_name: str
+    fk_attname: str
     fk_col: str
     nullable: bool
     is_one_to_one: bool
     reverse_cache_name: str | None
     target_model: type[models.Model]
     target_join_col: str
+    target_attname: str
+
+
+@dataclass(frozen=True)
+class ReverseRelSpec:
+    query_name: str
+    accessor_name: str
+    cache_name: str
+    is_one_to_one: bool
+    source_col: str
+    source_attname: str
+    target_model: type[models.Model]
+    target_fk_col: str
+    target_fk_attname: str
+    target_fk_name: str
+    target_fk_field: models.ForeignKey
+
+
+@dataclass(frozen=True)
+class M2MRelSpec:
+    accessor_name: str
+    cache_name: str
+    reverse_query_name: str | None
+    source_col: str
+    source_attname: str
+    target_model: type[models.Model]
+    target_pk_col: str
+    through_table: str
+    through_from_col: str
+    through_to_col: str
+    is_reverse: bool
+
+
+@dataclass(frozen=True)
+class JoinEdge:
+    join_key: str
+    parent_join_key: str | None
+    left_col: str
+    target_schema: "ModelNativeSchema"
+    right_col: str
+    nullable: bool
+    is_multi_valued: bool
+    cache_name: str
+    reverse_cache_name: str | None
 
 
 @dataclass
@@ -118,6 +164,16 @@ class ModelNativeSchema:
 _SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
     WeakKeyDictionary()
 )
+_REL_CACHE: WeakKeyDictionary[
+    type[models.Model],
+    tuple[
+        int,
+        int,
+        dict[str, ReverseRelSpec],
+        dict[str, ReverseRelSpec],
+        dict[str, M2MRelSpec],
+    ],
+] = WeakKeyDictionary()
 
 
 def _is_standard_field_class(field: models.Field) -> bool:
@@ -172,6 +228,20 @@ def _has_standard_save_methods(model: type[models.Model]) -> bool:
     return model.save is models.Model.save and model.save_base is models.Model.save_base
 
 
+def has_standard_manager(model: type[models.Model]) -> bool:
+    for attr in ("_default_manager", "_base_manager"):
+        mgr = getattr(model, attr, None)
+        if mgr is None:
+            return False
+        mgr_cls = type(mgr)
+        if mgr_cls is models.Manager:
+            continue
+        if mgr_cls.__name__ == "StocheloManager" and mgr_cls.__module__ == "stochelo.queryset":
+            continue
+        return False
+    return True
+
+
 def _field_supports_native_insert(field: models.Field) -> bool:
     if getattr(field, "generated", False):
         return False
@@ -218,12 +288,14 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                 rev_cache = field.remote_field.cache_name if is_o2o else None
                 forward_fks_by_name[field.name] = ForwardFkSpec(
                     fk_name=field.name,
+                    fk_attname=field.attname,
                     fk_col=field.column,
                     nullable=bool(field.null),
                     is_one_to_one=is_o2o,
                     reverse_cache_name=rev_cache,
                     target_model=field.related_model,
                     target_join_col=target_field.column,
+                    target_attname=target_field.attname,
                 )
 
     pk_spec = by_lookup.get(pk.name)
@@ -324,6 +396,143 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     return schema
 
 
+def _get_relation_maps(
+    schema: ModelNativeSchema,
+) -> tuple[dict[str, ReverseRelSpec], dict[str, ReverseRelSpec], dict[str, M2MRelSpec]]:
+    model = schema.model
+    meta = model._meta
+    rel_objs = meta.related_objects
+    m2m_fields = meta.many_to_many
+    rel_id = id(rel_objs)
+    m2m_id = id(m2m_fields)
+    cached = _REL_CACHE.get(model)
+    if cached is not None and cached[0] == rel_id and cached[1] == m2m_id:
+        return cached[2], cached[3], cached[4]
+
+    by_query_name: dict[str, ReverseRelSpec] = {}
+    by_accessor: dict[str, ReverseRelSpec] = {}
+    m2m_by_accessor: dict[str, M2MRelSpec] = {}
+
+    for rel in rel_objs:
+        if isinstance(rel, ManyToOneRel):
+            fk_field = rel.field
+            if not isinstance(fk_field, models.ForeignKey):
+                continue
+            target_field = getattr(fk_field, "target_field", None)
+            if target_field is None or getattr(target_field, "column", None) is None:
+                continue
+            if getattr(fk_field, "column", None) is None:
+                continue
+            related_model = rel.related_model
+            if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+                continue
+            is_o2o = isinstance(rel, OneToOneRel)
+            qname = rel.name
+            accessor = rel.get_accessor_name()
+            cache_name = rel.cache_name
+            if not qname or not accessor or accessor.endswith("+"):
+                continue
+            spec = ReverseRelSpec(
+                query_name=qname,
+                accessor_name=accessor,
+                cache_name=cache_name,
+                is_one_to_one=is_o2o,
+                source_col=target_field.column,
+                source_attname=target_field.attname,
+                target_model=related_model,
+                target_fk_col=fk_field.column,
+                target_fk_attname=fk_field.attname,
+                target_fk_name=fk_field.name,
+                target_fk_field=fk_field,
+            )
+            by_query_name[qname] = spec
+            by_accessor[accessor] = spec
+        elif isinstance(rel, ManyToManyRel):
+            m2m_field = rel.field
+            through = getattr(rel, "through", None)
+            if through is None or not through._meta.auto_created:
+                continue
+            accessor = rel.get_accessor_name()
+            if not accessor or accessor.endswith("+"):
+                continue
+            related_model = rel.related_model
+            if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+                continue
+            target_pk = related_model._meta.pk
+            if target_pk is None or getattr(target_pk, "column", None) is None:
+                continue
+            try:
+                from_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
+                to_field = through._meta.get_field(m2m_field.m2m_field_name())
+            except Exception:
+                continue
+            if getattr(from_field, "column", None) is None or getattr(to_field, "column", None) is None:
+                continue
+            m2m_by_accessor[accessor] = M2MRelSpec(
+                accessor_name=accessor,
+                cache_name=rel.cache_name,
+                reverse_query_name=m2m_field.name,
+                source_col=schema.pk_column,
+                source_attname=schema.pk_spec.attname,
+                target_model=related_model,
+                target_pk_col=target_pk.column,
+                through_table=through._meta.db_table,
+                through_from_col=from_field.column,
+                through_to_col=to_field.column,
+                is_reverse=True,
+            )
+
+    for m2m_field in m2m_fields:
+        remote = getattr(m2m_field, "remote_field", None)
+        through = getattr(remote, "through", None) if remote is not None else None
+        if through is None or not through._meta.auto_created:
+            continue
+        related_model = m2m_field.related_model
+        if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+            continue
+        target_pk = related_model._meta.pk
+        if target_pk is None or getattr(target_pk, "column", None) is None:
+            continue
+        try:
+            from_field = through._meta.get_field(m2m_field.m2m_field_name())
+            to_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
+        except Exception:
+            continue
+        if getattr(from_field, "column", None) is None or getattr(to_field, "column", None) is None:
+            continue
+        rev_qname = m2m_field.related_query_name()
+        if not rev_qname or rev_qname.endswith("+"):
+            rev_qname = None
+        m2m_by_accessor[m2m_field.name] = M2MRelSpec(
+            accessor_name=m2m_field.name,
+            cache_name=m2m_field.name,
+            reverse_query_name=rev_qname,
+            source_col=schema.pk_column,
+            source_attname=schema.pk_spec.attname,
+            target_model=related_model,
+            target_pk_col=target_pk.column,
+            through_table=through._meta.db_table,
+            through_from_col=from_field.column,
+            through_to_col=to_field.column,
+            is_reverse=False,
+        )
+
+    _REL_CACHE[model] = (rel_id, m2m_id, by_query_name, by_accessor, m2m_by_accessor)
+    return by_query_name, by_accessor, m2m_by_accessor
+
+
+def get_reverse_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, ReverseRelSpec]:
+    return _get_relation_maps(schema)[0]
+
+
+def get_reverse_rels_by_accessor(schema: ModelNativeSchema) -> dict[str, ReverseRelSpec]:
+    return _get_relation_maps(schema)[1]
+
+
+def get_m2m_rels_by_accessor(schema: ModelNativeSchema) -> dict[str, M2MRelSpec]:
+    return _get_relation_maps(schema)[2]
+
+
 def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
     if not schema.standard_model_methods:
         return False
@@ -379,7 +588,7 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
 def resolve_colref_converters(
     base_schema: ModelNativeSchema,
     col_refs: tuple[tuple[str | None, str], ...],
-    joins_by_fk: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    joins_by_key: dict[str, JoinEdge],
     connection: Any,
 ) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
     is_sqlite = connection.vendor == "sqlite"
@@ -387,7 +596,7 @@ def resolve_colref_converters(
     converters: list[tuple[int, Any, list[Any]]] = []
 
     for idx, (join_key, column) in enumerate(col_refs):
-        target_schema = base_schema if join_key is None else joins_by_fk[join_key][1]
+        target_schema = base_schema if join_key is None else joins_by_key[join_key].target_schema
         spec = target_schema.fields_by_column[column]
         if is_sqlite and spec.is_boolean and _is_standard_field_class(spec.field):
             bool_mask.append(True)

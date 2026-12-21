@@ -256,10 +256,10 @@ def test_joined_values_and_values_list():
 
 
 def test_slice3_guards_and_sound_fallbacks():
-    # Two-hop join falls back cleanly
+    # Two-hop join is now native in Slice 5
     _assert_same_titles(
         lambda: Album.objects.filter(lead__studio__city="Paris"),
-        expect_native=False,
+        expect_native=True,
     )
 
     with stochelo.patch_django():

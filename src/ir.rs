@@ -47,6 +47,7 @@ pub enum JoinKind {
 #[derive(Debug, Clone)]
 pub struct JoinSpec {
     pub fk_name: String,
+    pub parent_join_key: Option<String>,
     pub fk_col: String,
     pub target_table: String,
     pub target_alias: String,
@@ -249,12 +250,47 @@ impl FilterNode {
     }
 }
 
-pub fn choose_join_kind(spec: &JoinSpec, simplified_filter: &FilterNode) -> JoinKind {
-    if !spec.fk_nullable || simplified_filter.join_strict(&spec.fk_name) {
-        JoinKind::Inner
-    } else {
-        JoinKind::LeftOuter
+pub fn resolve_join_kinds(
+    joins: &[JoinSpec],
+    simplified_filter: &FilterNode,
+) -> Vec<(JoinSpec, JoinKind)> {
+    let n = joins.len();
+    let mut strict = vec![false; n];
+    for (i, spec) in joins.iter().enumerate() {
+        strict[i] = simplified_filter.join_strict(&spec.fk_name);
     }
+    // Bottom-up upward strictness: a strict child join forces its entire ancestor chain strict.
+    for i in (0..n).rev() {
+        if strict[i] {
+            if let Some(parent_key) = &joins[i].parent_join_key {
+                if let Some(pi) = joins.iter().position(|j| j.fk_name == *parent_key) {
+                    strict[pi] = true;
+                }
+            }
+        }
+    }
+    // Top-down LEFT OUTER propagation: a LEFT OUTER parent forces non-strict children LEFT OUTER.
+    let mut resolved: Vec<(JoinSpec, JoinKind)> = Vec::with_capacity(n);
+    for (i, spec) in joins.iter().enumerate() {
+        let kind = if strict[i] {
+            JoinKind::Inner
+        } else {
+            let parent_is_left = match &spec.parent_join_key {
+                None => false,
+                Some(parent_key) => resolved
+                    .iter()
+                    .find(|(s, _)| s.fk_name == *parent_key)
+                    .is_some_and(|(_, k)| matches!(k, JoinKind::LeftOuter)),
+            };
+            if parent_is_left || spec.fk_nullable {
+                JoinKind::LeftOuter
+            } else {
+                JoinKind::Inner
+            }
+        };
+        resolved.push((spec.clone(), kind));
+    }
+    resolved
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
