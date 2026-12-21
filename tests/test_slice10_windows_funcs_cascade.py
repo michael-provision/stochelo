@@ -726,7 +726,7 @@ def test_native_cascade_protect_restrict_and_sound_fallbacks():
         assert S10GenericNote.objects.count() == 0
         assert stochelo.get_telemetry().fallback_reasons.get("has_cascade_or_private_relations") == 1
 
-        # Sound fallback 2: signal receiver on descendant child model
+        # Native signal-bearing cascade delete: signal receiver on descendant child model
         org = S10Org.objects.create(name="sig_org")
         team = S10Team.objects.create(org=org, name="sig_team")
         S10Task.objects.create(team=team, title="sig_task")
@@ -740,7 +740,8 @@ def test_native_cascade_protect_restrict_and_sound_fallbacks():
             stochelo.reset_telemetry()
             S10Org.objects.filter(pk=org.pk).delete()
             assert seen_tasks == ["sig_task"]
-            assert stochelo.get_telemetry().fallback_reasons.get("has_signals") == 1
+            assert stochelo.get_telemetry().fallback_executions == 0
+            assert stochelo.get_telemetry().native_executions == 1
         finally:
             post_delete.disconnect(on_task_delete, sender=S10Task)
 

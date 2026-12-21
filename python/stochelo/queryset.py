@@ -19,11 +19,13 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("__getstate__", QuerySet.__getstate__)
             patch._ORIG_METHODS.setdefault("__deepcopy__", QuerySet.__deepcopy__)
             patch._ORIG_METHODS.setdefault("query", QuerySet.__dict__["query"])
+            patch._ORIG_METHODS.setdefault("_chain", QuerySet._chain)
             patch._ORIG_METHODS.setdefault("_clone", QuerySet._clone)
             patch._ORIG_METHODS.setdefault(
                 "_not_support_combined_queries", QuerySet._not_support_combined_queries
             )
             patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
+            patch._ORIG_METHODS.setdefault("_filter_or_exclude", QuerySet._filter_or_exclude)
             patch._ORIG_METHODS.setdefault(
                 "_filter_or_exclude_inplace", QuerySet._filter_or_exclude_inplace
             )
@@ -64,7 +66,9 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("get_or_create", QuerySet.get_or_create)
             patch._ORIG_METHODS.setdefault("update_or_create", QuerySet.update_or_create)
             patch._ORIG_METHODS.setdefault("update", QuerySet.update)
+            patch._ORIG_METHODS.setdefault("_update", QuerySet._update)
             patch._ORIG_METHODS.setdefault("delete", QuerySet.delete)
+            patch._ORIG_METHODS.setdefault("_raw_delete", QuerySet._raw_delete)
             patch._ORIG_METHODS.setdefault("union", QuerySet.union)
             patch._ORIG_METHODS.setdefault("intersection", QuerySet.intersection)
             patch._ORIG_METHODS.setdefault("difference", QuerySet.difference)
@@ -88,8 +92,14 @@ class StocheloQuerySet(QuerySet):
     def __deepcopy__(self, memo):
         return patch._patched_deepcopy(self, memo)
 
+    def _chain(self):
+        return patch._patched_chain(self)
+
     def _clone(self):
         return patch._patched_clone(self)
+
+    def _filter_or_exclude(self, negate, args, kwargs):
+        return patch._patched_filter_or_exclude(self, negate, args, kwargs)
 
     def _filter_or_exclude_inplace(self, negate, args, kwargs):
         return patch._patched_filter_or_exclude_inplace(self, negate, args, kwargs)
@@ -219,8 +229,19 @@ class StocheloQuerySet(QuerySet):
     def update(self, **kwargs) -> int:
         return patch._patched_update(self, **kwargs)
 
+    def _update(self, values, returning_fields=None):
+        return patch._patched_update_internal(self, values, returning_fields=returning_fields)
+
+    _update.alters_data = True
+    _update.queryset_only = False
+
     def delete(self):
         return patch._patched_delete(self)
+
+    def _raw_delete(self, using):
+        return patch._patched_raw_delete(self, using)
+
+    _raw_delete.alters_data = True
 
     def union(self, *other_qs, all: bool = False):
         return patch._patched_union(self, *other_qs, all=all)

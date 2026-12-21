@@ -29,6 +29,7 @@ from stochelo.schema import (
     can_hydrate_model_natively,
     get_m2m_rels_by_query_name,
     get_native_schema,
+    hydrate_models_from_db,
     resolve_colref_converters,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
@@ -188,6 +189,14 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
 def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if not isinstance(qs, QuerySet):
         return False
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
     if getattr(qs, "_query", None) is not None:
         return False
     if getattr(qs, "_native_has_outer_ref", False):
@@ -794,10 +803,6 @@ def execute_combinator_fetch(
         orig_fetch_all(qs)
         return
 
-    if iterable_cls is ModelIterable and not can_hydrate_model_natively(schema):
-        record_fallback_execution("has_custom_init_or_signals")
-        orig_fetch_all(qs)
-        return
     if iterable_cls not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
         record_fallback_execution("has_custom_init_or_signals")
         orig_fetch_all(qs)
@@ -837,14 +842,23 @@ def execute_combinator_fetch(
         rows = apply_row_coercions_fn(rows, coercions, is_sqlite)
 
     if iterable_cls is ModelIterable:
-        qs._result_cache = hydrate_models(
-            qs.model,
-            ModelState,
-            qs.db,
-            schema.attnames,
-            bool_mask,
-            rows,
-        )
+        if can_hydrate_model_natively(schema):
+            qs._result_cache = hydrate_models(
+                qs.model,
+                ModelState,
+                qs.db,
+                schema.attnames,
+                bool_mask,
+                rows,
+            )
+        else:
+            qs._result_cache = hydrate_models_from_db(
+                qs.model,
+                qs.db,
+                schema.attnames,
+                bool_mask,
+                rows,
+            )
     elif iterable_cls is ValuesIterable:
         qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)
     elif iterable_cls is FlatValuesListIterable:
