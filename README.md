@@ -7,7 +7,7 @@ Instead of a big-bang rewrite, `stochelo` intercepts Django `QuerySet` chains in
 ## Architecture Decisions
 
 - **Language (Rust/PyO3 over Go/c-shared)**: Selected via head-to-head benchmarking ([ADR-001](docs/ADR-001-rust-vs-go.md)). Rust beat Go across every measured metric: `0.78 us` vs `2.08 us` (flat C ABI) / `9.96 us` (JSON) SQL compilation, `19.7 us` native CPython C-API hydration for 100 `Model` instances (which Go cannot do without a separate C extension), `+0.21 MB` RSS and `1` OS thread on import vs `+3.65 MB` and `7` OS threads for Go (`os.fork()` prefork safety).
-- **Formal Verification (Lean 4.37.1)**: All 11 slices (SQL 3-valued `NULL` negation, chained slicing, write transitions, PostgreSQL `UNNEST`, single-hop and multi-hop `INNER` vs `LEFT OUTER JOIN` promotion, post-left-join effective nullability, scalar expression nullability, `Coalesce` and `Concat` non-null optimization, `Case`/`When` first-match and empty-branch elimination, `NullIf` and string function null propagation, `Exists` 2-valuedness, empty-subquery identities, `NOT IN` nullable-subquery soundness, empty-set aggregate defaults, batched `prefetch_related` equivalence, rich-type encoding and `only`/`defer`/`select_for_update`/`DISTINCT ON` invariants, `bulk_update`/`ON CONFLICT` upsert/`get_or_create`/`update_or_create`/`Model.save()` state transitions, anti-join `NOT EXISTS` equivalence on 1-to-N reverse FKs, M2M through-table joins, proxy models, `UNION`/`INTERSECT`/`EXCEPT` set algebra, window function partition ordering and `Greatest`/`Least` null laws, DAG cascade/`SET_NULL`/`PROTECT` deletion integrity, direct Rust wire hydration and transaction snapshot visibility guards, parameter bijection, and strangler routing soundness) are machine-checked across 11 proof modules in `formal/Stochelo/*Proofs.lean` (**144 public theorems**, **zero `sorry`s**, and only standard axioms `propext`, `Classical.choice`, `Quot.sound`). The same Lean specification compiles to an executable reference oracle (`lake exe stochelo_oracle`) used in 3-way Hypothesis differential testing (`Lean 4 Oracle == Rust Native == Django 6.0.11`).
+- **Formal Verification (Lean 4.37.1)**: All 13 slices plus shadow/canary verification and upstream Django 3VL counterexample proofs (SQL 3-valued `NULL` negation, chained slicing, write transitions, PostgreSQL `UNNEST`, single-hop and multi-hop `INNER` vs `LEFT OUTER JOIN` promotion, post-left-join effective nullability, scalar expression nullability, `Coalesce` and `Concat` non-null optimization, `Case`/`When` first-match and empty-branch elimination, `NullIf` and string function null propagation, `Exists` 2-valuedness, empty-subquery identities, `NOT IN` nullable-subquery soundness, empty-set aggregate defaults, batched `prefetch_related` equivalence, rich-type encoding and `only`/`defer`/`select_for_update`/`DISTINCT ON` invariants, `bulk_update`/`ON CONFLICT` upsert/`get_or_create`/`update_or_create`/`Model.save()` state transitions, anti-join `NOT EXISTS` equivalence on 1-to-N reverse FKs, M2M through-table joins, proxy models, `UNION`/`INTERSECT`/`EXCEPT` set algebra, window function partition ordering and `Greatest`/`Least` null laws, DAG cascade/`SET_NULL`/`PROTECT` deletion integrity, direct Rust wire hydration and unified backend savepoint/async snapshot visibility guards, date/time extracts, JSON path associativity, linear multi-table inheritance inner joins, chunked `iterator()` streaming, `ExpressionWrapper(Q)` 3VL semantics, shadow/canary result selection invariants, universal OR-commutativity and De Morgan laws, parameter bijection, and strangler routing soundness) are machine-checked across 15 proof modules in `formal/Stochelo/*Proofs.lean` (**190 public theorems**, **zero `sorry`s**, and only standard axioms `propext`, `Classical.choice`, `Quot.sound`). The same Lean specification compiles to an executable reference oracle (`lake exe stochelo_oracle`) used in 3-way Hypothesis differential testing (`Lean 4 Oracle == Rust Native == Django 6.0.11`).
 - **Slice 1 (Reads)**: Single-table QuerySet read/filter/select/hydrate pipeline (`filter`, `exclude`, nested `Q`/`~Q`, 15 built-in lookups, `order_by`, `reverse`, `distinct`, chained slicing, `values`, `values_list`, `count`, `exists`, `get`, `first`, `last`, `none`, `using`, `transaction.atomic()` compatibility, SQLite and PostgreSQL dialects). See [ADR-002](docs/ADR-002-slice-1-strangler.md).
 - **Slice 2 (Writes)**: Single-table writes (`create`, `bulk_create` with PostgreSQL columnar `UNNEST`, `update`, and fast-path `delete`) with verified signal, override, cascade, and transaction-rollback routing guards. See [ADR-003](docs/ADR-003-slice-2-writes.md).
 - **Slice 3 (Single-Hop FK Joins)**: Forward `ForeignKey` and `OneToOneField` joins (`select_related`, `fk__field` / `fk__field__lookup` filters and excludes, `values`/`values_list` over joined fields, `order_by("fk__field")` and `order_by("fk")` target-ordering expansion, self-joins, multi-FK aliasing, and single-pass C-API relation hydration). See [ADR-004](docs/ADR-004-slice-3-joins.md).
@@ -19,6 +19,10 @@ Instead of a big-bang rewrite, `stochelo` intercepts Django `QuerySet` chains in
 - **Slice 9 (M2M Joins, Anti-Join `NOT EXISTS`, Proxy Models & Combinators)**: Anti-join `NOT EXISTS` compilation for negated multi-valued reverse-FK `exclude()`, 2-hop auto-created `ManyToManyField` filtering and annotation plus M2M mutators, `Meta.proxy = True` model support, and SQL set combinators (`union`, `intersection`, `difference`). See [ADR-010](docs/ADR-010-slice-9-m2m-antijoin-combinators.md).
 - **Slice 10 (Window Functions, Extended DB Functions & Native Cascade `delete()`)**: `Window` expressions (`RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, windowed aggregates, `RowRange`/`ValueRange` frames, frame exclusion), extended DB functions (`Cast`, `Greatest`, `Least`, `Abs`, `Trim`/`LTrim`/`RTrim`, `Left`/`Right`/`Substr`/`Replace`), and dependency-graph native cascade `delete()` (`CASCADE`, `SET_NULL`, `SET_DEFAULT`, `PROTECT`, `RESTRICT`, M2M through rows). See [ADR-011](docs/ADR-011-slice-10-windows-funcs-cascade.md).
 - **Slice 11 (Direct Rust Wire Execution Driver)**: Optional zero-tuple-allocation execution via `rusqlite` (file-backed SQLite) and `postgres` crate (PostgreSQL binary wire protocol) hydrating directly into CPython `Model`/`dict`/`tuple` objects with Lean-verified transaction (`in_atomic_block`/`autocommit`) and debug-cursor (`CaptureQueriesContext`) guards. See [ADR-012](docs/ADR-012-slice-11-direct-rust-wire-driver.md).
+- **Slice 12 (Date/Time, JSONField, Regex, Concrete MTI, `iterator()`, `ExpressionWrapper(Q)` & Decimal `HAVING`)**: Native date/time lookup transforms (`__year`, `__month`, `__day`, `__hour`, `__minute`, `__second`, `__date`), `Extract*` and `TruncDate`, `JSONField` nested key/index path lookups (`__exact`, `__gt`/`__gte`/`__lt`/`__lte`, `__in`, `__isnull`, `__has_key`), `regex`/`iregex`, linear concrete multi-table inheritance (`INNER JOIN` parent-chain reads), chunked streaming `iterator(chunk_size=...)`, `ExpressionWrapper(Q(...), output_field=BooleanField())`, and SQLite `Decimal` `HAVING` comparisons. See [ADR-014](docs/ADR-014-slice-12-datetime-json-inheritance-iterator.md).
+- **Slice 13 (Unified Rust DB Backends & Native Async `tokio-postgres` Wire)**: Drop-in Django database backends (`stochelo.backends.sqlite3` and `stochelo.backends.postgresql`) owning the active Rust session so `direct_driver()` runs inside `transaction.atomic()`, `savepoint()`, `ATOMIC_REQUESTS = True`, and `:memory:` SQLite with full uncommitted-write visibility, plus a GIL-free `tokio-postgres` connection pool powering native concurrent `aget()`, `acount()`, `aexists()`, `afirst()`, `alast()`, and `stochelo.alist()`. See [ADR-015](docs/ADR-015-slice-13-unified-rust-backends-async-wire.md).
+- **Production Readiness (`StocheloConfig`, Shadow/Canary Verification & CI)**: Zero-boilerplate Django `INSTALLED_APPS` integration (`settings.STOCHELO`), sampled shadow/canary verification (`shadow_check()` / `enable_shadow_check()`) comparing Stochelo against stock Django on live read queries while returning stock results by default, live telemetry hooks, PostgreSQL official-suite test runner, and multi-job GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). See [ADR-013](docs/ADR-013-production-readiness-shadow-mode-ci.md).
+- **Upstream Django 6.0.11 3VL Bug Reports**: Lean 4 + Hypothesis differential testing uncovered two silent NULL-FK row-dropping bugs in stock Django 6.0.11 (`django/db/models/sql/query.py:1641-1647`) reproducing identically on SQLite and PostgreSQL 18.7, documented with standalone reproducers, a 1-line upstream fix, and 12 Lean 4 counterexample and universality proofs in [`docs/upstream-django-bugs/`](docs/upstream-django-bugs/README.md).
 
 ## Benchmarks
 
@@ -161,7 +165,85 @@ Measured on Apple Silicon (`darwin/arm64`, CPython 3.14.5, Django 6.0.11, Rust 1
 | `exists()` | `92.44 us` | `23.05 us` | `16.61 us` | **5.57x** | `153.81 us` | `77.01 us` | `62.49 us` | **2.46x** |
 | `aggregate()` multi-metric | `280.27 us` | `81.17 us` | `69.19 us` | **4.05x** | `333.65 us` | `147.48 us` | `122.84 us` | **2.72x** |
 
+### End-to-End Slice 12 Date/Time, JSONField, Regex, Concrete MTI, `iterator()` & Decimal `HAVING` Speedups
+
+| Workload | SQLite Stock | SQLite Native | SQLite Speedup | PostgreSQL 18.7 Stock | PostgreSQL 18.7 Native | Postgres Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Date/time `__year` filter + `Extract*`/`TruncDate` (100 rows) | `1,029.54 us` | `758.69 us` | **1.36x** | `1,327.20 us` | `1,005.06 us` | **1.32x** |
+| `regex` / `iregex` filter (100 rows) | `608.14 us` | `424.76 us` | **1.43x** | `1,123.19 us` | `1,020.79 us` | **1.10x** |
+| `JSONField` nested path + `has_key` filter (100 rows) | `684.31 us` | `459.71 us` | **1.49x** | `1,079.18 us` | `810.50 us` | **1.33x** |
+| Concrete MTI child filter + hydrate (100 rows) | `271.89 us` | `88.04 us` | **3.09x** | `588.47 us` | `214.28 us` | **2.75x** |
+| `iterator(chunk_size=50)` over 400 rows | `1,738.50 us` | `1,215.64 us` | **1.43x** | `3,243.26 us` | `2,934.06 us` | **1.11x** |
+| `ExpressionWrapper(Q(...), BooleanField)` annotate (100 rows) | `589.62 us` | `337.91 us` | **1.74x** | `945.76 us` | `664.77 us` | **1.42x** |
+| `Decimal` `GROUP BY` + `HAVING` | `183.43 us` | `96.41 us` | **1.90x** | `379.76 us` | `151.66 us` | **2.50x** |
+
+### End-to-End Slice 13 Unified Rust DB Backends (In-Transaction & `:memory:`) and Native Async `tokio-postgres`
+
+| In-Transaction / `:memory:` Workload | SQLite Stock | SQLite Unified Rust | SQLite Speedup | PG 18.7 Stock | PG 18.7 Unified Rust | PG Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `:memory:` SQLite `select` 100 `Model` rows | `376.04 us` | `62.37 us` | **6.03x** | N/A | N/A | N/A |
+| Inside `atomic()`: `select` 100 `Model` rows | `386.61 us` | `84.53 us` | **4.57x** | `442.49 us` | `223.06 us` | **1.98x** |
+| Inside `atomic()`: `select_related` 100 rows (300 models) | `882.24 us` | `227.98 us` | **3.87x** | `1,087.86 us` | `450.75 us` | **2.41x** |
+| Inside `atomic()`: 5-query request batch | `1,066.51 us` | `283.32 us` | **3.76x** | `1,640.89 us` | `670.04 us` | **2.45x** |
+| Inside `atomic()`: read + write cycle | `806.41 us` | `446.08 us` | **1.81x** | `944.42 us` | `512.51 us` | **1.84x** |
+| Inside `atomic()`: `aggregate()` multi-metric | `252.97 us` | `77.66 us` | **3.26x** | `369.72 us` | `208.41 us` | **1.77x** |
+
+| Concurrent Async PostgreSQL 18.7 Workload (`asyncio.gather` x 20) | Stock Django Async (`sync_to_async`) | Stochelo `tokio-postgres` Pool | Speedup |
+|---|---:|---:|---:|
+| 20 concurrent `aget(pk=...)` | `3,723.38 us` | `1,439.13 us` | **2.59x** |
+| 20 concurrent `acount()` | `4,880.81 us` | `1,418.37 us` | **3.44x** |
+| 20 concurrent `aexists()` | `4,296.08 us` | `1,299.53 us` | **3.31x** |
+| 20 concurrent `alist(qs.select_related(...)[:25])` | `15,697.17 us` | `3,194.88 us` | **4.91x** |
+
 ## Usage
+
+### Django `INSTALLED_APPS` + shadow/canary rollout
+
+```python
+# settings.py
+INSTALLED_APPS = [
+    "stochelo",
+    # ...
+]
+
+STOCHELO = {
+    "ENABLED": True,
+    "DIRECT_DRIVER": False,         # True enables direct Rust wire reads
+    "SHADOW_SAMPLE_RATE": 0.05,     # Compare 5% of read queries against stock Django
+    "SHADOW_ON_MISMATCH": "log",    # "log" | "raise" | callable
+    "SHADOW_RETURN_NATIVE": False,  # False always returns stock Django during shadow rollout
+}
+```
+
+### Unified Rust database backends + native async PostgreSQL
+
+```python
+# settings.py
+DATABASES = {
+    "default": {
+        "ENGINE": "stochelo.backends.postgresql",  # or "stochelo.backends.sqlite3"
+        "NAME": "app_db",
+        "ATOMIC_REQUESTS": True,
+    }
+}
+```
+
+```python
+import asyncio
+import stochelo
+
+stochelo.install()
+stochelo.enable_direct_driver()
+
+# Runs directly over the unified Rust session inside transaction.atomic(),
+# or concurrently on a GIL-free tokio-postgres pool for async reads:
+async def load_dashboard():
+    total, recent = await asyncio.gather(
+        Article.objects.filter(published=True).acount(),
+        stochelo.alist(Article.objects.select_related("author").order_by("-id")[:25]),
+    )
+    return total, recent
+```
 
 ### Global drop-in mode (with optional direct Rust wire driver)
 
@@ -191,12 +273,13 @@ class Article(models.Model):
 
 | Verification Layer | Command | Result |
 |---|---|---|
-| Lean 4 machine-checked proofs (0 `sorry`, standard axioms only) | `cd formal && lake build` | **144 public theorems** verified (Slices 1 through 11) |
-| Rust core unit tests | `cargo test --no-default-features` | **34/34 passed** (0 warnings) |
-| SQLite + Lean 4 oracle equivalence & fuzzing suites (Slices 1 through 10) | `pytest tests/test_slice1..10 tests/test_differential_lean_oracle.py` | **148/148 passed** (**920+** 3-way Lean 4 oracle Hypothesis fuzz cases) |
-| Direct Rust wire driver tests (file SQLite + live PostgreSQL 18.7 + Lean oracle) | `pytest tests/test_slice11_direct_wire_driver.py` | **11/11 passed** |
-| Live PostgreSQL 18.7 equivalence suites (Slices 1 through 10) | `pytest tests/test_postgres_equivalence.py tests/test_slice7_postgres.py tests/test_slice8_postgres.py tests/test_slice9_postgres.py tests/test_slice10_postgres.py` | **40/40 passed** |
-| Official Django 6.0.11 ORM test suites (**45 suites**) | `python tests/run_django_official_tests.py select_related select_related_onetoone select_related_regress bulk_create update update_only_fields get_or_create delete delete_regress signals basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions aggregation aggregation_regress annotations expressions expressions_case expressions_window db_functions prefetch_related many_to_one many_to_one_null one_to_one reverse_lookup defer defer_regress select_for_update distinct_on_fields model_fields many_to_many m2m_regress m2m_recursive m2m_through m2m_intermediary proxy_models proxy_model_inheritance` | **3,257/3,257 passed, 0 failures** (`9,169` native Rust executions, `64.35%` coverage, `5.865s` vs `5.887s` stock) |
+| Lean 4 machine-checked proofs (0 `sorry`, standard axioms only) | `cd formal && lake build` | **190 public theorems** verified across 15 proof modules (Slices 1 through 13, shadow mode, and upstream Django 3VL counterexamples) |
+| Rust core unit tests & Clippy lint gate | `cargo test --no-default-features && cargo clippy --no-default-features -- -D warnings` | **44/44 passed**, **0 warnings** |
+| SQLite + Lean 4 oracle + production readiness suites (Slices 1 through 10 & 12) | `pytest tests/test_slice1..10 tests/test_slice12_coverage_ext.py tests/test_differential_lean_oracle.py tests/test_production_readiness.py` | **165/165 passed** (**975+** 3-way Lean 4 oracle Hypothesis fuzz cases) |
+| Direct wire v1/v2, unified backends & async `tokio-postgres`, upstream Django bugs, and live PostgreSQL 18.7 suites | `pytest` across all 9 wire / async / bug / PostgreSQL test files | **77/77 passed** (**242/242** total pytest tests) |
+| Official Django 6.0.11 ORM test suites on SQLite (**47 suites**) | `python tests/run_django_official_tests.py ...` (47 suites) | **3,346/3,346 passed, 0 failures** (`9,532` native Rust executions, `65.64%` native coverage) |
+| Official Django 6.0.11 ORM test suites on live PostgreSQL 18.7 (**47 suites**) | `python tests/run_django_official_tests_postgres.py ...` (47 suites) | **3,346/3,346 passed, 0 failures** (`9,652` native Rust executions, `65.65%` native coverage; 23-suite core run `68.61%` native in `7.103s` vs `7.416s` stock) |
+| Official Django 6.0.11 `transactions` suite on unified `stochelo.backends.sqlite3` + `direct_driver()` | Verified via `test_slice13_wire_v2_backends_async.py` + `runtests.py transactions` | **87/87 passed, 0 failures** |
 
 ## Quickstart
 
@@ -209,32 +292,44 @@ uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python "django==6.0.11" pytest hypothesis maturin "psycopg[binary]"
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
-# 3. Run all verification suites
+# 3. Run Rust, Clippy, SQLite, Lean oracle, production, wire, async, upstream-bug, and PostgreSQL suites
+cargo clippy --no-default-features -- -D warnings
 cargo test --no-default-features
-.venv/bin/pytest -q tests/test_slice1_equivalence.py
-.venv/bin/pytest -q tests/test_slice2_writes.py
-.venv/bin/pytest -q tests/test_slice3_joins.py
-.venv/bin/pytest -q tests/test_slice4_expressions_aggregations.py
-.venv/bin/pytest -q tests/test_slice5_multihop_prefetch.py
-.venv/bin/pytest -q tests/test_slice6_advanced_exprs_subqueries.py
-.venv/bin/pytest -q tests/test_slice7_rich_types_locking_defer.py
-.venv/bin/pytest -q tests/test_slice8_upserts_instance_writes.py
-.venv/bin/pytest -q tests/test_slice9_m2m_antijoin_combinators.py
-.venv/bin/pytest -q tests/test_slice10_windows_funcs_cascade.py
-.venv/bin/pytest -q tests/test_slice11_direct_wire_driver.py
-.venv/bin/pytest -q tests/test_differential_lean_oracle.py
-.venv/bin/pytest -q tests/test_postgres_equivalence.py
-.venv/bin/pytest -q tests/test_slice7_postgres.py
-.venv/bin/pytest -q tests/test_slice8_postgres.py
-.venv/bin/pytest -q tests/test_slice9_postgres.py
-.venv/bin/pytest -q tests/test_slice10_postgres.py
+.venv/bin/pytest -q \
+  tests/test_slice1_equivalence.py \
+  tests/test_slice2_writes.py \
+  tests/test_slice3_joins.py \
+  tests/test_slice4_expressions_aggregations.py \
+  tests/test_slice5_multihop_prefetch.py \
+  tests/test_slice6_advanced_exprs_subqueries.py \
+  tests/test_slice7_rich_types_locking_defer.py \
+  tests/test_slice8_upserts_instance_writes.py \
+  tests/test_slice9_m2m_antijoin_combinators.py \
+  tests/test_slice10_windows_funcs_cascade.py \
+  tests/test_slice12_coverage_ext.py \
+  tests/test_differential_lean_oracle.py \
+  tests/test_production_readiness.py
+for f in \
+  tests/test_slice11_direct_wire_driver.py \
+  tests/test_slice13_wire_v2_backends_async.py \
+  tests/test_upstream_django_bugs.py \
+  tests/test_postgres_equivalence.py \
+  tests/test_slice7_postgres.py \
+  tests/test_slice8_postgres.py \
+  tests/test_slice9_postgres.py \
+  tests/test_slice10_postgres.py \
+  tests/test_slice12_postgres.py; do
+  .venv/bin/pytest -q "$f"
+done
 
-# 4. Clone Django 6.0.11 tests and run the official suites (45 suites)
+# 4. Clone Django 6.0.11 tests and run all 47 official suites on SQLite and live PostgreSQL
 git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
 git -C vendor/django sparse-checkout set tests django
-.venv/bin/python tests/run_django_official_tests.py select_related select_related_onetoone select_related_regress bulk_create update update_only_fields get_or_create delete delete_regress signals basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions aggregation aggregation_regress annotations expressions expressions_case expressions_window db_functions prefetch_related many_to_one many_to_one_null one_to_one reverse_lookup defer defer_regress select_for_update distinct_on_fields model_fields many_to_many m2m_regress m2m_recursive m2m_through m2m_intermediary proxy_models proxy_model_inheritance
+SUITES="select_related select_related_onetoone select_related_regress bulk_create update update_only_fields get_or_create delete delete_regress signals basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions aggregation aggregation_regress annotations expressions expressions_case expressions_window db_functions prefetch_related many_to_one many_to_one_null one_to_one reverse_lookup defer defer_regress select_for_update distinct_on_fields model_fields many_to_many m2m_regress m2m_recursive m2m_through m2m_intermediary proxy_models proxy_model_inheritance model_inheritance model_inheritance_regress"
+.venv/bin/python tests/run_django_official_tests.py $SUITES
+.venv/bin/python tests/run_django_official_tests_postgres.py $SUITES
 
-# 5. Reproduce benchmarks (Slices 1 through 11)
+# 5. Reproduce benchmarks (Slices 1 through 13)
 .venv/bin/python benchmarks/slice1_before_after.py sqlite
 .venv/bin/python benchmarks/slice1_before_after.py postgres
 .venv/bin/python benchmarks/slice2_writes_before_after.py sqlite
@@ -257,4 +352,8 @@ git -C vendor/django sparse-checkout set tests django
 .venv/bin/python benchmarks/slice10_windows_cascade_before_after.py postgres
 .venv/bin/python benchmarks/slice11_wire_driver_before_after.py sqlite
 .venv/bin/python benchmarks/slice11_wire_driver_before_after.py postgres
+.venv/bin/python benchmarks/slice12_coverage_ext_before_after.py sqlite
+.venv/bin/python benchmarks/slice12_coverage_ext_before_after.py postgres
+.venv/bin/python benchmarks/slice13_wire_v2_before_after.py sqlite
+.venv/bin/python benchmarks/slice13_wire_v2_before_after.py postgres
 ```

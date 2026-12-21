@@ -178,13 +178,13 @@ pub fn coverage_ext_expr_can_be_null(
         CoverageExtExpr::DateExtract { expr, .. } | CoverageExtExpr::TruncDate { expr } => {
             scalar_expr_can_be_null(schema, joins, expr)
         }
-        CoverageExtExpr::BoolFilter(node) => match node.as_ref() {
+        CoverageExtExpr::BoolFilter(node) => !matches!(
+            node.as_ref(),
             FilterNode::AlwaysTrue
-            | FilterNode::AlwaysFalse
-            | FilterNode::Exists(_)
-            | FilterNode::Not(_) => false,
-            _ => true,
-        },
+                | FilterNode::AlwaysFalse
+                | FilterNode::Exists(_)
+                | FilterNode::Not(_)
+        ),
     }
 }
 
@@ -362,15 +362,13 @@ pub fn format_sqlite_json_path(path: &[String], final_key_always_str: bool) -> S
     let last_idx = path.len().saturating_sub(1);
     for (i, seg) in path.iter().enumerate() {
         let force_key = final_key_always_str && i == last_idx;
-        if !force_key {
-            if let Ok(num) = seg.parse::<i64>() {
-                if num < 0 {
-                    out.push_str(&format!("[#{num}]"));
-                } else {
-                    out.push_str(&format!("[{num}]"));
-                }
-                continue;
+        if !force_key && let Ok(num) = seg.parse::<i64>() {
+            if num < 0 {
+                out.push_str(&format!("[#{num}]"));
+            } else {
+                out.push_str(&format!("[{num}]"));
             }
+            continue;
         }
         out.push('.');
         push_json_quoted_str(&mut out, seg);

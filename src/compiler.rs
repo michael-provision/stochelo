@@ -429,15 +429,17 @@ fn render_subquery_body(
         );
     }
 
-    if !subq.group_by.is_empty() {
-        out.push_str(" GROUP BY ");
-        for (idx, cref) in subq.group_by.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(", ");
-            }
-            push_col_ref(out, sub_alias, &resolved_joins, cref);
-        }
-    }
+    push_group_by_with_order_cols(
+        out,
+        sub_alias,
+        &resolved_joins,
+        &subq.group_by,
+        if !exists_mode || subq.slice.is_sliced() {
+            &subq.order_by
+        } else {
+            &[]
+        },
+    );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having =
@@ -1288,6 +1290,38 @@ pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: Slice
     }
 }
 
+fn push_group_by_with_order_cols(
+    out: &mut String,
+    base_qualifier: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    group_by: &[ColRef],
+    order_by: &[OrderTerm],
+) {
+    if group_by.is_empty() {
+        return;
+    }
+    out.push_str(" GROUP BY ");
+    let mut emitted: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
+    for cref in group_by {
+        if !emitted.contains(&cref) {
+            if !emitted.is_empty() {
+                out.push_str(", ");
+            }
+            push_col_ref(out, base_qualifier, joins, cref);
+            emitted.push(cref);
+        }
+    }
+    for term in order_by {
+        if let OrderTarget::Col(cref) = &term.target
+            && !emitted.contains(&cref)
+        {
+            out.push_str(", ");
+            push_col_ref(out, base_qualifier, joins, cref);
+            emitted.push(cref);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_order_by_ctx(
     out: &mut String,
@@ -1527,15 +1561,7 @@ pub fn compile_select_with_options(
         );
     }
 
-    if !group_by.is_empty() {
-        sql.push_str(" GROUP BY ");
-        for (idx, cref) in group_by.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
-        }
-    }
+    push_group_by_with_order_cols(&mut sql, &schema.table, &resolved_joins, group_by, order_by);
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
@@ -1652,15 +1678,17 @@ pub fn compile_subquery_for_combinator(
         );
     }
 
-    if !subq.group_by.is_empty() {
-        sql.push_str(" GROUP BY ");
-        for (idx, cref) in subq.group_by.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            push_col_ref(&mut sql, &subq.schema.table, &resolved_joins, cref);
-        }
-    }
+    push_group_by_with_order_cols(
+        &mut sql,
+        &subq.schema.table,
+        &resolved_joins,
+        &subq.group_by,
+        if !exists_mode || subq.slice.is_sliced() {
+            &subq.order_by
+        } else {
+            &[]
+        },
+    );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having =
@@ -2010,15 +2038,13 @@ pub fn compile_exists_with_options(
         );
     }
 
-    if !group_by.is_empty() {
-        sql.push_str(" GROUP BY ");
-        for (idx, cref) in group_by.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
-        }
-    }
+    push_group_by_with_order_cols(
+        &mut sql,
+        &schema.table,
+        &resolved_joins,
+        group_by,
+        if slice.is_sliced() { order_by } else { &[] },
+    );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);

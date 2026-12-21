@@ -976,7 +976,12 @@ def build_native_subquery_plan(
         return inner_plan, "bool", False, None
 
     if for_in:
+        if not inner_plan.is_sliced():
+            inner_plan = inner_plan.with_order_by([])
+            has_expr_order = False
         if not has_values:
+            if inner_plan.is_sliced() and has_expr_order:
+                return None, None, True, "has_annotations_or_expressions"
             inner_plan = inner_plan.with_select_columns([(None, inner_schema.pk_column)])
             pk_kind = _field_value_kind(inner_schema.pk_spec)
             if pk_kind == "other":

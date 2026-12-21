@@ -691,9 +691,10 @@ def get_m2m_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, M2MRelSpe
 
 
 def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
-    if not schema.standard_model_methods:
+    model = schema.model
+    if not (schema.standard_model_methods and _has_standard_model_methods(model)):
         return False
-    if pre_init.has_listeners(schema.model) or post_init.has_listeners(schema.model):
+    if pre_init.has_listeners(model) or post_init.has_listeners(model):
         return False
     return True
 
@@ -701,11 +702,16 @@ def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
 def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     if schema.is_mti:
         return False, "model_inheritance_or_proxy"
-    if not (schema.standard_model_methods and schema.standard_save_methods):
+    model = schema.model
+    if not (
+        schema.standard_model_methods
+        and schema.standard_save_methods
+        and _has_standard_model_methods(model)
+        and _has_standard_save_methods(model)
+    ):
         return False, "custom_save_or_init"
     if not schema.standard_insert_fields:
         return False, "custom_field_presave_or_default"
-    model = schema.model
     if (
         pre_init.has_listeners(model)
         or post_init.has_listeners(model)
