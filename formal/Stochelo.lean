@@ -40,3 +40,5 @@ import Stochelo.SubqueryCastReplace
 import Stochelo.SubqueryCastReplaceProofs
 import Stochelo.WireRichTypes
 import Stochelo.WireRichTypesProofs
+import Stochelo.SubqueryUsingAndAggValues
+import Stochelo.SubqueryUsingAndAggValuesProofs

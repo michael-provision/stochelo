@@ -137,7 +137,12 @@ def _resolve_async_pg_target(qs: QuerySet) -> tuple[str | None, Any, str | None]
     if not is_direct_driver_enabled():
         return None, None, "direct_driver_disabled"
 
-    conn = connections[qs.db]
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        return None, None, "cross_db_subquery"
+
+    conn = connections[db_alias]
     if conn.vendor != "postgresql":
         return None, conn, "non_postgres_vendor"
 

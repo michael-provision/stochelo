@@ -121,6 +121,7 @@ def _build_window_expr(
     annotations: dict[str, Any],
     required_joins: dict[str, Any],
     outer_ctx: Any,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[Any, str | None]:
     if expr.template != Window.template or getattr(expr, "extra", None):
         return None, "has_annotations_or_expressions"
@@ -180,6 +181,7 @@ def _build_window_expr(
             allow_other_col=False,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if (
             reason is not None
@@ -199,6 +201,7 @@ def _build_window_expr(
                 allow_other_col=False,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if def_reason is not None or def_meta is None or def_meta.contains_window:
                 return None, def_reason or "has_annotations_or_expressions"
@@ -234,6 +237,7 @@ def _build_window_expr(
             allow_other_col=False,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if (
             reason is not None
@@ -266,6 +270,7 @@ def _build_window_expr(
             required_joins,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or agg_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -304,6 +309,7 @@ def _build_window_expr(
                 allow_other_col=True,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if p_reason is not None or p_meta is None or p_meta.contains_window:
                 return None, p_reason or "has_annotations_or_expressions"
@@ -336,6 +342,7 @@ def _build_window_expr(
                 allow_other_col=True,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if o_reason is not None or o_meta is None or o_meta.contains_window:
                 return None, o_reason or "has_annotations_or_expressions"
@@ -423,11 +430,14 @@ def build_slice10_scalar_expr(
     required_joins: dict[str, Any],
     allow_multi_valued: bool = False,
     outer_ctx: Any = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 
     if expr_type is Window:
-        return _build_window_expr(bridge, schema, expr, annotations, required_joins, outer_ctx)
+        return _build_window_expr(
+            bridge, schema, expr, annotations, required_joins, outer_ctx, subquery_dbs=subquery_dbs
+        )
 
     if expr_type is Cast:
         if (
@@ -454,6 +464,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or inner_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -498,6 +509,7 @@ def build_slice10_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -555,6 +567,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -605,6 +618,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or arg_meta is None or arg_meta.value_kind != "str":
             return None, reason or "has_annotations_or_expressions"
@@ -644,6 +658,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if s_reason is not None or s_meta is None or s_meta.value_kind != "str":
             return None, s_reason or "has_annotations_or_expressions"
@@ -655,6 +670,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if l_reason is not None or l_meta is None or l_meta.value_kind != "int":
             return None, l_reason or "has_annotations_or_expressions"
@@ -695,6 +711,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if s_reason is not None or s_meta is None or s_meta.value_kind != "str":
             return None, s_reason or "has_annotations_or_expressions"
@@ -706,6 +723,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if p_reason is not None or p_meta is None or p_meta.value_kind != "int":
             return None, p_reason or "has_annotations_or_expressions"
@@ -719,6 +737,7 @@ def build_slice10_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if l_reason is not None or l_meta is None or l_meta.value_kind != "int":
                 return None, l_reason or "has_annotations_or_expressions"
@@ -761,6 +780,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if e_reason is not None or e_meta is None or e_meta.value_kind not in ("str", "null"):
             return None, e_reason or "has_annotations_or_expressions"
@@ -772,6 +792,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if t_reason is not None or t_meta is None or t_meta.value_kind not in ("str", "null"):
             return None, t_reason or "has_annotations_or_expressions"
@@ -783,6 +804,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if r_reason is not None or r_meta is None or r_meta.value_kind not in ("str", "null"):
             return None, r_reason or "has_annotations_or_expressions"

@@ -320,6 +320,10 @@ def _init_combinator_queryset(
     qs._native_for_update = None
     qs._native_distinct_fields = ()
     qs._native_fallback_reason = None
+    qs._native_subquery_dbs = frozenset().union(
+        getattr(primary, "_native_subquery_dbs", frozenset()),
+        *(getattr(b, "_native_subquery_dbs", frozenset()) for b in branches),
+    )
     qs._native_combinator_plan = comb_plan
     qs._native_combinator_op = comb_op
     qs._native_combinator_all = comb_all
@@ -795,7 +799,13 @@ def execute_combinator_fetch(
 ) -> None:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
-    conn = connections[qs.db]
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        record_fallback_execution("cross_db_subquery")
+        orig_fetch_all(qs)
+        return
+    conn = connections[db_alias]
     iterable_cls = qs._iterable_class
 
     if schema is None or conn.vendor not in SUPPORTED_VENDORS:
@@ -871,7 +881,12 @@ def execute_combinator_fetch(
 
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    conn = connections[qs.db]
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        record_fallback_execution("cross_db_subquery")
+        return orig_count(qs)
+    conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
@@ -896,7 +911,12 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
 
 def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    conn = connections[qs.db]
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        record_fallback_execution("cross_db_subquery")
+        return orig_exists(qs)
+    conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         record_fallback_execution("unsupported_vendor")
         return orig_exists(qs)

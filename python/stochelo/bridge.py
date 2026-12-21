@@ -81,6 +81,7 @@ TEXT_LOOKUPS = frozenset(
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid"})
+CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/"})
 SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
 
@@ -299,6 +300,7 @@ class AnnotationMeta:
     scalar: ScalarExprMeta | None = None
     agg: AggMeta | None = None
     selected: bool = True
+    uses_joins: bool = False
 
 
 def _field_value_kind(spec: FieldSpec) -> str:
@@ -809,10 +811,54 @@ def _single_select_item_meta(
     return None
 
 
+def can_project_post_agg_values(
+    select_items: tuple[tuple[str, Any], ...],
+    group_by_cols: tuple[tuple[str | None, str], ...],
+    schema: ModelNativeSchema,
+    annotations: dict[str, AnnotationMeta],
+    had_values: bool,
+    prev_select_items: tuple[tuple[str, Any], ...],
+    has_expr_order: bool,
+) -> bool:
+    if not group_by_cols:
+        return False
+    group_by_set = set(group_by_cols)
+    all_base_grouped = all(ref in group_by_set for ref in schema.select_refs)
+    for kind, payload in select_items:
+        if kind == "col":
+            if payload not in group_by_set:
+                return False
+        elif kind == "agg":
+            continue
+        elif kind == "expr":
+            alias, scalar_meta = payload
+            ann = annotations.get(alias)
+            if (
+                ann is None
+                or ann.uses_joins
+                or scalar_meta.contains_window
+                or not all_base_grouped
+            ):
+                return False
+        else:
+            return False
+    if has_expr_order:
+        prev_agg_aliases = (
+            {p.alias for k, p in prev_select_items if k == "agg"}
+            if had_values
+            else {a for a, m in annotations.items() if m.is_agg and m.selected}
+        )
+        new_agg_aliases = {p.alias for k, p in select_items if k == "agg"}
+        if not prev_agg_aliases.issubset(new_agg_aliases):
+            return False
+    return True
+
+
 def _replay_inner_ops_with_outer(
     inner_qs: QuerySet,
     inner_schema: ModelNativeSchema,
     outer_ctx: OuterRefContext,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[
     NativeQueryPlan | None,
     tuple[tuple[str, Any], ...] | None,
@@ -827,6 +873,7 @@ def _replay_inner_ops_with_outer(
     annotations: dict[str, AnnotationMeta] = {}
     select_items: tuple[tuple[str, Any], ...] = tuple(("col", ref) for ref in inner_schema.select_refs)
     select_keys: tuple[str, ...] = inner_schema.attnames
+    group_by_cols: tuple[tuple[str | None, str], ...] = ()
     has_values = False
     has_agg = False
     order_explicit = False
@@ -843,6 +890,7 @@ def _replay_inner_ops_with_outer(
                 under_negation=negate,
                 existing_multi_valued_joins=mv_joins,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None:
                 return None, None, {}, False, False, False, reason
@@ -864,6 +912,7 @@ def _replay_inner_ops_with_outer(
                 annotations,
                 selected_agg_aliases,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or order_items is None:
                 return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
@@ -890,8 +939,6 @@ def _replay_inner_ops_with_outer(
         elif op_kind == "empty":
             plan = plan.with_empty()
         elif op_kind == "values":
-            if has_agg:
-                return None, None, {}, False, False, False, "has_annotations_or_expressions"
             fields = payload
             if not fields and inner_qs._iterable_class is FlatValuesListIterable:
                 keys = (inner_schema.concrete_fields[0].attname,)
@@ -906,6 +953,16 @@ def _replay_inner_ops_with_outer(
                 )
             if reason is not None or keys is None or items is None:
                 return None, None, {}, False, False, False, reason or "has_joins_or_relations"
+            if has_agg and not can_project_post_agg_values(
+                items,
+                group_by_cols,
+                inner_schema,
+                annotations,
+                has_values,
+                select_items,
+                has_expr_order,
+            ):
+                return None, None, {}, False, False, False, "has_annotations_or_expressions"
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)
             if all(k == "col" for k, _ in items):
                 plan = plan.with_select_columns([p for _, p in items])
@@ -944,6 +1001,7 @@ def _replay_inner_ops_with_outer(
                         scalar=existing_ann.scalar,
                         agg=existing_ann.agg,
                         selected=True,
+                        uses_joins=existing_ann.uses_joins,
                     )
                     if existing_ann.is_agg:
                         added_agg = True
@@ -957,6 +1015,7 @@ def _replay_inner_ops_with_outer(
                         req_joins,
                         allow_multi_valued=True,
                         outer_ctx=outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     )
                     if reason is not None or agg_m is None:
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
@@ -965,19 +1024,30 @@ def _replay_inner_ops_with_outer(
                     )
                     added_agg = True
                 else:
+                    expr_joins: dict[str, JoinEdge] = {}
                     sc_m, reason = build_native_scalar_expr(
                         inner_schema,
                         a_expr,
                         annotations,
-                        req_joins,
+                        expr_joins,
                         allow_multi_valued=False,
                         outer_ctx=outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     )
                     if reason is not None or sc_m is None or sc_m.value_kind == "null":
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
-                    annotations[alias] = AnnotationMeta(
-                        alias=alias, is_agg=False, scalar=sc_m, selected=is_selected
+                    _record_edges(req_joins, list(expr_joins.values()))
+                    prior_joined = any(
+                        a.uses_joins for a in annotations.values() if not a.is_agg
                     )
+                    annotations[alias] = AnnotationMeta(
+                        alias=alias,
+                        is_agg=False,
+                        scalar=sc_m,
+                        selected=is_selected,
+                        uses_joins=bool(expr_joins) or prior_joined,
+                    )
+            was_agg = has_agg
             has_agg = has_agg or added_agg
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)
             if has_values:
@@ -1005,21 +1075,34 @@ def _replay_inner_ops_with_outer(
                             return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     if not group_cols:
                         return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                    if was_agg and not is_selected and set(group_cols) != set(group_by_cols):
+                        return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     plan = plan.with_group_by(group_cols)
+                    group_by_cols = tuple(group_cols)
                 select_keys = tuple(keys_list)
                 select_items = tuple(items_list)
                 plan = plan.with_select_items(_select_items_to_rust(select_items))
             elif has_agg:
-                if any(a.selected and not a.is_agg for a in annotations.values()):
+                if any(
+                    a.selected
+                    and not a.is_agg
+                    and (a.uses_joins or a.scalar is None or a.scalar.contains_window)
+                    for a in annotations.values()
+                ):
                     return None, None, {}, False, False, False, "has_annotations_or_expressions"
                 base_group = list(inner_schema.select_refs)
                 m_items: list[tuple[str, Any]] = [("col", ref) for ref in inner_schema.select_refs]
-                for ann in annotations.values():
-                    if ann.selected and ann.agg is not None:
+                for a_alias, ann in annotations.items():
+                    if not ann.selected:
+                        continue
+                    if ann.is_agg and ann.agg is not None:
                         m_items.append(("agg", ann.agg))
+                    elif ann.scalar is not None:
+                        m_items.append(("expr", (a_alias, ann.scalar)))
                 plan = plan.with_group_by(base_group).with_select_items(
                     _select_items_to_rust(tuple(m_items))
                 )
+                group_by_cols = tuple(base_group)
         elif op_kind in ("only", "defer"):
             if op_kind == "defer" and payload == (None,):
                 continue
@@ -1046,6 +1129,7 @@ def build_native_subquery_plan(
     for_in: bool,
     outer_ctx: OuterRefContext | None = None,
     in_target_column: str | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeQueryPlan | None, str | None, bool, str | None]:
     explicit_out: Any = None
     if isinstance(subq_or_qs, Subquery):
@@ -1078,13 +1162,19 @@ def build_native_subquery_plan(
 
     if getattr(inner_qs, "_query", None) is not None:
         return None, None, True, "direct_query_access"
-    if getattr(inner_qs, "_db", None) is not None:
-        return None, None, True, "has_annotations_or_expressions"
 
     inner_plan: NativeQueryPlan | None = getattr(inner_qs, "_native_plan", None)
     inner_schema: ModelNativeSchema | None = getattr(inner_qs, "_native_schema", None)
     if inner_plan is None or inner_schema is None:
         return None, None, True, "has_annotations_or_expressions"
+
+    local_sub_dbs: set[str] = set()
+    inner_db = getattr(inner_qs, "_db", None)
+    if inner_db is not None:
+        local_sub_dbs.add(inner_db)
+    inner_nested_dbs = getattr(inner_qs, "_native_subquery_dbs", ())
+    if inner_nested_dbs:
+        local_sub_dbs.update(inner_nested_dbs)
 
     if getattr(inner_qs, "_native_has_outer_ref", False):
         local_outer_joins: dict[str, JoinEdge] = {}
@@ -1102,7 +1192,9 @@ def build_native_subquery_plan(
             order_explicit,
             has_expr_order,
             reason,
-        ) = _replay_inner_ops_with_outer(inner_qs, inner_schema, next_outer_ctx)
+        ) = _replay_inner_ops_with_outer(
+            inner_qs, inner_schema, next_outer_ctx, subquery_dbs=local_sub_dbs
+        )
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, None, True, reason or "has_annotations_or_expressions"
         _record_edges(outer_required_joins, list(local_outer_joins.values()))
@@ -1113,6 +1205,9 @@ def build_native_subquery_plan(
         has_values = inner_qs._fields is not None
         order_explicit = bool(getattr(inner_qs, "_native_order_explicit", False))
         has_expr_order = bool(getattr(inner_qs, "_native_has_expr_order", False))
+
+    if local_sub_dbs and subquery_dbs is None:
+        return None, None, True, "has_annotations_or_expressions"
 
     if inner_plan.subquery_depth() > sys.getrecursionlimit() // 16:
         raise RecursionError("Maximum recursion depth exceeded: too many subqueries.")
@@ -1133,6 +1228,8 @@ def build_native_subquery_plan(
             return None, None, True, "distinct_on_fields"
         if inner_plan.is_sliced() and has_expr_order:
             return None, None, True, "has_annotations_or_expressions"
+        if local_sub_dbs and subquery_dbs is not None:
+            subquery_dbs.update(local_sub_dbs)
         return inner_plan, "bool", False, None
 
     if for_in:
@@ -1159,6 +1256,8 @@ def build_native_subquery_plan(
                     ref not in selected_refs for ref in inner_plan.effective_order_refs()
                 ):
                     return None, None, True, "distinct_on_fields"
+            if local_sub_dbs and subquery_dbs is not None:
+                subquery_dbs.update(local_sub_dbs)
             return inner_plan, target_kind, target_spec.nullable, None
         if len(inner_select_items) != 1:
             return None, None, True, "has_annotations_or_expressions"
@@ -1174,6 +1273,8 @@ def build_native_subquery_plan(
             ):
                 return None, None, True, "distinct_on_fields"
         vk, col_nullable = meta
+        if local_sub_dbs and subquery_dbs is not None:
+            subquery_dbs.update(local_sub_dbs)
         return inner_plan, vk, col_nullable, None
 
     # Scalar Subquery(qs)
@@ -1194,6 +1295,8 @@ def build_native_subquery_plan(
         if out_kind is None:
             return None, None, True, "has_annotations_or_expressions"
         vk = out_kind
+    if local_sub_dbs and subquery_dbs is not None:
+        subquery_dbs.update(local_sub_dbs)
     return inner_plan, vk, True, None
 
 
@@ -1205,6 +1308,7 @@ def build_native_scalar_expr(
     allow_other_col: bool = False,
     allow_multi_valued: bool = False,
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     expr_type = type(expr)
 
@@ -1541,6 +1645,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or left_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1552,6 +1657,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or right_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1599,6 +1705,7 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -1660,6 +1767,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1698,6 +1806,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or a_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1709,6 +1818,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or b_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1754,6 +1864,7 @@ def build_native_scalar_expr(
         if not flat_args or len(flat_args) < 2:
             return None, "has_annotations_or_expressions"
         parsed_concat: list[ScalarExprMeta] = []
+        concat_exprs: list[NativeExpr] = []
         has_str = False
         for arg in flat_args:
             arg_meta, reason = build_native_scalar_expr(
@@ -1764,20 +1875,28 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or arg_meta is None:
                 return None, reason or "has_annotations_or_expressions"
-            if arg_meta.value_kind not in ("str", "null"):
+            if arg_meta.value_kind not in CONCAT_SCALAR_KINDS:
                 return None, "has_annotations_or_expressions"
             if arg_meta.value_kind == "str":
                 has_str = True
+                concat_exprs.append(arg_meta.native_expr)
+            elif arg_meta.value_kind == "null":
+                concat_exprs.append(arg_meta.native_expr)
+            else:
+                if explicit_out is None:
+                    return None, "has_annotations_or_expressions"
+                concat_exprs.append(NativeExpr.cast(arg_meta.native_expr, "text", "text"))
             parsed_concat.append(arg_meta)
         if not has_str and explicit_out is None:
             return None, "has_annotations_or_expressions"
         hw, he, hb = _merge_win_flags(*parsed_concat)
         return (
             ScalarExprMeta(
-                native_expr=NativeExpr.concat([m.native_expr for m in parsed_concat]),
+                native_expr=NativeExpr.concat(concat_exprs),
                 value_kind="str",
                 is_col=False,
                 nullable=False,
@@ -1810,6 +1929,7 @@ def build_native_scalar_expr(
                 existing_multi_valued_joins=frozenset(),
                 outer_ctx=outer_ctx,
                 allow_antijoin=False,
+                subquery_dbs=subquery_dbs,
             )
             if cond_reason is not None or cond_hf is not None or cond_empty or cond_wf is None:
                 return None, cond_reason or "has_annotations_or_expressions"
@@ -1823,6 +1943,7 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if then_reason is not None or then_meta is None:
                 return None, then_reason or "has_annotations_or_expressions"
@@ -1837,6 +1958,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if def_reason is not None or default_meta is None:
             return None, def_reason or "has_annotations_or_expressions"
@@ -1895,6 +2017,7 @@ def build_native_scalar_expr(
                 annotations,
                 required_joins,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
         inner_meta, reason = build_native_scalar_expr(
             schema,
@@ -1904,6 +2027,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or inner_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1935,6 +2059,7 @@ def build_native_scalar_expr(
             for_exists=False,
             for_in=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or sub_plan is None or sub_kind is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1942,7 +2067,11 @@ def build_native_scalar_expr(
         coerce_kind = (
             _output_field_value_kind(explicit_out)
             if explicit_out is not None
-            else (sub_kind if sub_kind in RICH_VALUE_KINDS else None)
+            else (
+                sub_kind
+                if (sub_kind in ("int", "float", "bool") or sub_kind in RICH_VALUE_KINDS)
+                else None
+            )
         )
         return (
             ScalarExprMeta(
@@ -1964,6 +2093,7 @@ def build_native_scalar_expr(
             for_exists=True,
             for_in=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or sub_plan is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1986,6 +2116,7 @@ def build_native_scalar_expr(
             for_exists=True,
             for_in=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or sub_plan is None:
             return None, reason or "has_annotations_or_expressions"
@@ -2011,6 +2142,7 @@ def build_native_scalar_expr(
             required_joins,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
 
     if is_slice12_expr(expr):
@@ -2022,6 +2154,7 @@ def build_native_scalar_expr(
             required_joins,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
 
     return None, "has_annotations_or_expressions"
@@ -2035,6 +2168,8 @@ def build_native_agg(
     required_joins: dict[str, JoinEdge],
     allow_multi_valued: bool = True,
     outer_ctx: OuterRefContext | None = None,
+    filter_annotations: dict[str, AnnotationMeta] | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[AggMeta | None, str | None]:
     agg_type = type(agg_obj)
     if agg_type not in SUPPORTED_AGG_TYPES:
@@ -2084,11 +2219,12 @@ def build_native_agg(
             schema,
             (q_cond,),
             {},
-            annotations=annotations,
+            annotations=(filter_annotations if filter_annotations is not None else annotations),
             under_negation=False,
             existing_multi_valued_joins=frozenset(),
             outer_ctx=outer_ctx,
             allow_antijoin=False,
+            subquery_dbs=subquery_dbs,
         )
         if flt_reason is not None or hf is not None:
             return None, flt_reason or "has_annotations_or_expressions"
@@ -2114,8 +2250,16 @@ def build_native_agg(
                 allow_other_col=True,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
-            if reason is not None or src_meta is None or src_meta.contains_window:
+            if (
+                reason is not None
+                or src_meta is None
+                or src_meta.contains_window
+                or NativeQueryPlan(schema.native_schema)
+                .with_select_items([("expr", ("_s", src_meta.native_expr))])
+                .has_subquery()
+            ):
                 return None, reason or "has_annotations_or_expressions"
             native_agg = NativeAgg.make(
                 alias, "count", src_meta.native_expr, is_distinct, None, native_agg_filter
@@ -2140,8 +2284,16 @@ def build_native_agg(
         allow_other_col=False,
         allow_multi_valued=allow_multi_valued,
         outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
     )
-    if reason is not None or src_meta is None or src_meta.contains_window:
+    if (
+        reason is not None
+        or src_meta is None
+        or src_meta.contains_window
+        or NativeQueryPlan(schema.native_schema)
+        .with_select_items([("expr", ("_s", src_meta.native_expr))])
+        .has_subquery()
+    ):
         return None, reason or "has_annotations_or_expressions"
 
     if agg_type is Sum:
@@ -2475,6 +2627,7 @@ def _build_col_vs_expr_filter(
     required_joins: dict[str, JoinEdge],
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS:
         return None, "has_annotations_or_expressions"
@@ -2490,6 +2643,7 @@ def _build_col_vs_expr_filter(
         required_joins,
         allow_multi_valued=False,
         outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
     )
     if reason is not None or rhs_meta is None or rhs_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
@@ -2513,6 +2667,7 @@ def _build_col_in_subquery_filter(
     required_joins: dict[str, JoinEdge],
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if not _lookup_class_is_standard(spec.field, "in"):
         return None, "has_unsupported_lookup"
@@ -2544,6 +2699,7 @@ def _build_col_in_subquery_filter(
         for_in=True,
         outer_ctx=outer_ctx,
         in_target_column=in_target_column,
+        subquery_dbs=subquery_dbs,
     )
     if reason is not None or sub_plan is None or sub_kind is None:
         return None, reason or "has_annotations_or_expressions"
@@ -2563,6 +2719,7 @@ def _build_reverse_rel_in_subquery(
     required_joins: dict[str, JoinEdge],
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if (
         isinstance(value, QuerySet)
@@ -2582,6 +2739,7 @@ def _build_reverse_rel_in_subquery(
         for_exists=False,
         for_in=True,
         outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
     )
     if reason is not None or sub_plan is None or sub_kind is None:
         return None, reason or "has_annotations_or_expressions"
@@ -2601,6 +2759,7 @@ def _build_annotation_filter(
     required_joins: dict[str, JoinEdge],
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
     if ann.is_agg and ann.agg is not None:
         if isinstance(value, (BaseExpression, Combinable, QuerySet)):
@@ -2648,6 +2807,7 @@ def _build_annotation_filter(
                     for_exists=False,
                     for_in=True,
                     outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
                 )
                 if reason is not None or sub_plan is None or sub_kind is None:
                     return None, None, reason or "has_annotations_or_expressions"
@@ -2685,6 +2845,24 @@ def _build_annotation_filter(
             if not (ok_lo and ok_hi):
                 return None, None, "has_annotations_or_expressions"
             return NativeFilter.expr_range(ann.scalar.native_expr, lo, hi), None, None
+        if lookup_name in TEXT_LOOKUPS:
+            if (
+                ann.scalar.is_col
+                and ann.scalar.col_ref is not None
+                and ann.scalar.value_kind == "str"
+                and not (under_negation and ann.scalar.nullable)
+            ):
+                if type(value) is str:
+                    val_str = value
+                elif isinstance(value, str):
+                    val_str = str(value)
+                elif isinstance(value, uuid.UUID) or type(value) is int:
+                    val_str = str(value)
+                else:
+                    return None, None, "has_unsupported_lookup"
+                col_jk, col_name = ann.scalar.col_ref
+                return NativeFilter.atom(col_name, lookup_name, val_str, col_jk), None, None
+            return None, None, "has_annotations_or_expressions"
         if lookup_name not in EXPR_CMP_LOOKUPS:
             return None, None, "has_annotations_or_expressions"
         if isinstance(value, (BaseExpression, Combinable)):
@@ -2697,6 +2875,7 @@ def _build_annotation_filter(
                 required_joins,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or rhs_meta is None or rhs_meta.value_kind == "null" or rhs_meta.contains_window:
                 return None, None, reason or "has_annotations_or_expressions"
@@ -2754,6 +2933,7 @@ def _build_atom_filter(
     outer_ctx: OuterRefContext | None = None,
     negated_mv_roots: set[str] | None = None,
     allow_antijoin: bool = True,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, "has_unsupported_lookup"
@@ -2765,7 +2945,15 @@ def _build_atom_filter(
         ann = annotations[parts[0]]
         lookup_name = "exact" if len(parts) == 1 else parts[1]
         return _build_annotation_filter(
-            schema, ann, lookup_name, value, annotations, required_joins, under_negation, outer_ctx
+            schema,
+            ann,
+            lookup_name,
+            value,
+            annotations,
+            required_joins,
+            under_negation,
+            outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
 
     is_expr_rhs = isinstance(value, (BaseExpression, Combinable))
@@ -2799,6 +2987,7 @@ def _build_atom_filter(
                 required_joins,
                 under_negation,
                 outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
         if isinstance(value, QuerySet):
             return None, "has_annotations_or_expressions"
@@ -2818,6 +3007,7 @@ def _build_atom_filter(
                     required_joins,
                     under_negation,
                     outer_ctx,
+                    subquery_dbs=subquery_dbs,
                 )
             return _build_col_vs_expr_filter(
                 schema,
@@ -2829,6 +3019,7 @@ def _build_atom_filter(
                 required_joins,
                 under_negation,
                 outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
         if target_spec.is_json and lookup_name not in ("isnull", "exact"):
             return build_json_path_filter(
@@ -2849,6 +3040,7 @@ def _build_atom_filter(
                 required_joins,
                 under_negation,
                 outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
         return _build_lookup_atom(target_spec, lookup_name, value, jk)
 
@@ -2904,6 +3096,7 @@ def _build_atom_filter(
                             required_joins,
                             under_negation,
                             outer_ctx,
+                            subquery_dbs=subquery_dbs,
                         ),
                     )
                 return _finalize_joined_atom(
@@ -2943,17 +3136,16 @@ def _build_atom_filter(
                 _record_edges(required_joins, [edge])
                 return wf, None, None
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
-            if _field_name_exists_on_related(base_fk_field_spec, part1):
-                return None, None, "has_joins_or_relations"
-            wf, reason = _build_field_filter(
-                base_fk_field_spec, part0, part1, base_fk_field_spec.parent_join_key
-            )
-            return wf, None, reason
-
-        spec = schema.fields_by_lookup_name.get(part0)
-        if spec is not None:
-            wf, reason = _build_field_filter(spec, part0, part1, spec.parent_join_key)
-            return wf, None, reason
+            if not _field_name_exists_on_related(base_fk_field_spec, part1):
+                wf, reason = _build_field_filter(
+                    base_fk_field_spec, part0, part1, base_fk_field_spec.parent_join_key
+                )
+                return wf, None, reason
+        else:
+            spec = schema.fields_by_lookup_name.get(part0)
+            if spec is not None:
+                wf, reason = _build_field_filter(spec, part0, part1, spec.parent_join_key)
+                return wf, None, reason
 
     # Base JSONField nested path (e.g. payload__nested__key=val, payload__arr__0=val, payload__k__isnull=True)
     # and base Date/DateTime transform + lookup (e.g. dt__year__gt=2020, dt__date__range=(d1, d2))
@@ -2980,6 +3172,7 @@ def _build_atom_filter(
                         required_joins,
                         under_negation,
                         outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     )
                     return wf, None, reason
 
@@ -3031,6 +3224,7 @@ def _build_atom_filter(
                         required_joins,
                         sub_under_neg,
                         outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     ),
                 )
             if parts[-1] == "exact" and is_expr_rhs and not isinstance(value, QuerySet):
@@ -3048,6 +3242,7 @@ def _build_atom_filter(
                         required_joins,
                         under_negation,
                         outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     ),
                 )
             if not is_expr_rhs and not is_subq_rhs:
@@ -3072,10 +3267,11 @@ def _build_atom_filter(
             target_field_name = parts[-2]
             lookup_name = parts[-1]
             target_spec = target_schema2.fields_by_lookup_name.get(target_field_name)
-            if target_spec is not None:
-                if target_spec.is_foreign_key and target_field_name == target_spec.name:
-                    if _field_name_exists_on_related(target_spec, lookup_name):
-                        return None, None, "has_joins_or_relations"
+            if target_spec is not None and not (
+                target_spec.is_foreign_key
+                and target_field_name == target_spec.name
+                and _field_name_exists_on_related(target_spec, lookup_name)
+            ):
                 return _finalize_joined_atom(
                     edges2,
                     has_mv2,
@@ -3128,6 +3324,7 @@ def _build_atom_filter(
                             required_joins,
                             under_negation,
                             outer_ctx,
+                            subquery_dbs=subquery_dbs,
                         ),
                     )
 
@@ -3157,6 +3354,7 @@ def _build_atom_filter(
                         required_joins,
                         under_negation,
                         outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     ),
                 )
             return _finalize_joined_atom(
@@ -3189,6 +3387,7 @@ def _build_q_filter(
     outer_ctx: OuterRefContext | None = None,
     negated_mv_roots: set[str] | None = None,
     allow_antijoin: bool = True,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, "has_annotations_or_expressions", False
@@ -3211,6 +3410,7 @@ def _build_q_filter(
                 outer_ctx,
                 negated_mv_roots,
                 allow_antijoin,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -3228,6 +3428,7 @@ def _build_q_filter(
                 for_exists=True,
                 for_in=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_plan is None:
                 return None, None, reason or "has_annotations_or_expressions", False
@@ -3241,6 +3442,7 @@ def _build_q_filter(
                 for_exists=True,
                 for_in=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_plan is None:
                 return None, None, reason or "has_annotations_or_expressions", False
@@ -3258,6 +3460,7 @@ def _build_q_filter(
                 outer_ctx,
                 negated_mv_roots,
                 allow_antijoin,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -3302,6 +3505,7 @@ def build_native_filter(
     existing_multi_valued_joins: frozenset[str] = frozenset(),
     outer_ctx: OuterRefContext | None = None,
     allow_antijoin: bool = True,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[
     NativeFilter | None,
     NativeFilter | None,
@@ -3327,6 +3531,7 @@ def build_native_filter(
                 outer_ctx,
                 negated_mv_roots,
                 allow_antijoin,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -3344,6 +3549,7 @@ def build_native_filter(
                 for_exists=True,
                 for_in=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_plan is None:
                 return None, None, {}, reason or "has_annotations_or_expressions", False
@@ -3357,6 +3563,7 @@ def build_native_filter(
                 for_exists=True,
                 for_in=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or sub_plan is None:
                 return None, None, {}, reason or "has_annotations_or_expressions", False
@@ -3376,6 +3583,7 @@ def build_native_filter(
             outer_ctx,
             negated_mv_roots,
             allow_antijoin,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None:
             return None, None, {}, reason, False
@@ -3404,6 +3612,7 @@ def build_native_order_by(
     annotations: dict[str, AnnotationMeta] | None = None,
     selected_agg_aliases: frozenset[str] = frozenset(),
     outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -3439,6 +3648,7 @@ def build_native_order_by(
                 allow_other_col=True,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -3468,6 +3678,7 @@ def build_native_order_by(
                 allow_other_col=True,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -3487,6 +3698,7 @@ def build_native_order_by(
                 allow_other_col=True,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -4088,6 +4300,7 @@ def prepare_create_payload(
 def prepare_update_assignments(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[list[tuple[str, Any]] | None, str | None]:
     assignments: list[tuple[str, Any]] = []
     seen_columns: set[str] = set()
@@ -4108,7 +4321,7 @@ def prepare_update_assignments(
                 return None, "has_annotations_or_expressions"
             expr_joins: dict[str, JoinEdge] = {}
             expr_meta, reason = build_native_scalar_expr(
-                schema, val, {}, expr_joins, allow_multi_valued=False
+                schema, val, {}, expr_joins, allow_multi_valued=False, subquery_dbs=subquery_dbs
             )
             if reason is not None or expr_meta is None or expr_meta.contains_window:
                 return None, reason or "has_annotations_or_expressions"
@@ -4153,6 +4366,7 @@ def prepare_update_assignments(
 def prepare_internal_update_assignments(
     schema: ModelNativeSchema,
     values: Any,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[list[tuple[str, Any]] | None, str | None]:
     assignments: list[tuple[str, Any]] = []
     seen_columns: set[str] = set()
@@ -4179,7 +4393,7 @@ def prepare_internal_update_assignments(
                 return None, "has_annotations_or_expressions"
             expr_joins: dict[str, JoinEdge] = {}
             expr_meta, reason = build_native_scalar_expr(
-                schema, val, {}, expr_joins, allow_multi_valued=False
+                schema, val, {}, expr_joins, allow_multi_valued=False, subquery_dbs=subquery_dbs
             )
             if reason is not None or expr_meta is None or expr_meta.contains_window:
                 return None, reason or "has_annotations_or_expressions"
