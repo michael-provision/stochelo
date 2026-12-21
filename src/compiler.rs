@@ -1,7 +1,7 @@
 use crate::ir::{
     resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode,
-    JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectItem,
-    SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
+    JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
+    SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,7 +131,9 @@ pub fn scalar_expr_can_be_null(
         ScalarExpr::Coalesce(args) => {
             args.is_empty() || args.iter().all(|a| scalar_expr_can_be_null(schema, joins, a))
         }
-        ScalarExpr::UnaryFunc { arg, .. } => scalar_expr_can_be_null(schema, joins, arg),
+        ScalarExpr::UnaryFunc { arg, .. } | ScalarExpr::CastNumeric(arg) => {
+            scalar_expr_can_be_null(schema, joins, arg)
+        }
         ScalarExpr::NullIf { .. } => true,
         ScalarExpr::Concat(_) => false,
         ScalarExpr::Case { branches, default } => {
@@ -694,6 +696,34 @@ fn render_scalar_expr_ctx(
                 out.push(')');
             }
         }
+        ScalarExpr::CastNumeric(inner) => match dialect {
+            Dialect::Sqlite => {
+                out.push_str("CAST(");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    inner,
+                );
+                out.push_str(" AS NUMERIC)");
+            }
+            Dialect::Postgres => {
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    inner,
+                );
+            }
+        },
     }
 }
 
@@ -1208,6 +1238,16 @@ fn push_order_by_ctx(
                 expr,
             ),
             OrderTarget::Alias(alias) => quote_identifier(out, alias),
+            OrderTarget::Agg(agg) => render_agg_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                agg,
+            ),
         }
         let desc = term.descending ^ reversed;
         out.push_str(if desc { " DESC" } else { " ASC" });
@@ -1236,6 +1276,50 @@ fn push_order_by(
     );
 }
 
+fn push_for_update(
+    out: &mut String,
+    dialect: Dialect,
+    base_table: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    for_update: Option<&SelectForUpdateSpec>,
+) {
+    let Some(spec) = for_update else {
+        return;
+    };
+    if dialect != Dialect::Postgres {
+        return;
+    }
+    out.push_str(if spec.no_key {
+        " FOR NO KEY UPDATE"
+    } else {
+        " FOR UPDATE"
+    });
+    if !spec.of_join_keys.is_empty() {
+        out.push_str(" OF ");
+        for (idx, jk) in spec.of_join_keys.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            match jk {
+                None => quote_identifier(out, base_table),
+                Some(join_key) => {
+                    let alias = joins
+                        .iter()
+                        .find(|(s, _)| s.fk_name == *join_key)
+                        .map(|(s, _)| s.target_alias.as_str())
+                        .unwrap_or(base_table);
+                    quote_identifier(out, alias);
+                }
+            }
+        }
+    }
+    if spec.nowait {
+        out.push_str(" NOWAIT");
+    } else if spec.skip_locked {
+        out.push_str(" SKIP LOCKED");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_select(
     schema: &TableSchema,
@@ -1250,6 +1334,41 @@ pub fn compile_select(
     distinct: bool,
     slice: SliceSpec,
     force_empty: bool,
+) -> CompiledQuery {
+    compile_select_with_options(
+        schema,
+        joins,
+        dialect,
+        select_items,
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        distinct,
+        &[],
+        slice,
+        force_empty,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_select_with_options(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct: bool,
+    distinct_on: &[ColRef],
+    slice: SliceSpec,
+    force_empty: bool,
+    for_update: Option<&SelectForUpdateSpec>,
 ) -> CompiledQuery {
     let simplified_where = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
@@ -1269,7 +1388,20 @@ pub fn compile_select(
     let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
     let mut params = Vec::new();
 
-    sql.push_str(if distinct { "SELECT DISTINCT " } else { "SELECT " });
+    if !distinct_on.is_empty() && dialect == Dialect::Postgres {
+        sql.push_str("SELECT DISTINCT ON (");
+        for (idx, cref) in distinct_on.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+        }
+        sql.push_str(") ");
+    } else if distinct {
+        sql.push_str("SELECT DISTINCT ");
+    } else {
+        sql.push_str("SELECT ");
+    }
     for (index, item) in select_items.iter().enumerate() {
         if index > 0 {
             sql.push_str(", ");
@@ -1345,6 +1477,7 @@ pub fn compile_select(
         reversed,
     );
     push_limit_offset(&mut sql, dialect, slice);
+    push_for_update(&mut sql, dialect, &schema.table, &resolved_joins, for_update);
 
     CompiledQuery {
         empty_result_set: false,
@@ -1418,6 +1551,39 @@ pub fn compile_count(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
+    compile_count_with_options(
+        schema,
+        joins,
+        dialect,
+        select_items,
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        distinct,
+        &[],
+        slice,
+        force_empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_count_with_options(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct: bool,
+    distinct_on: &[ColRef],
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     if force_empty
@@ -1432,20 +1598,35 @@ pub fn compile_count(
         };
     }
 
-    if slice.is_sliced() || distinct || !group_by.is_empty() {
-        let inner = compile_select(
+    if slice.is_sliced() || distinct || !distinct_on.is_empty() || !group_by.is_empty() {
+        let dummy_select = [SelectItem::Expr {
+            alias: "__c".to_string(),
+            expr: ScalarExpr::Lit(SqlParam::Int(1)),
+        }];
+        let inner_items = if !distinct_on.is_empty()
+            && !order_by
+                .iter()
+                .any(|t| matches!(t.target, OrderTarget::Alias(_)))
+        {
+            &dummy_select[..]
+        } else {
+            select_items
+        };
+        let inner = compile_select_with_options(
             schema,
             joins,
             dialect,
-            select_items,
+            inner_items,
             &simplified,
             group_by,
             &simplified_having,
             order_by,
             reversed,
             distinct,
+            distinct_on,
             slice,
             false,
+            None,
         );
         return CompiledQuery {
             empty_result_set: false,
@@ -1493,6 +1674,37 @@ pub fn compile_exists(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
+    compile_exists_with_options(
+        schema,
+        joins,
+        dialect,
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        &[],
+        slice,
+        force_empty,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_exists_with_options(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct_on: &[ColRef],
+    slice: SliceSpec,
+    force_empty: bool,
+    for_update: Option<&SelectForUpdateSpec>,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     if force_empty
@@ -1522,7 +1734,18 @@ pub fn compile_exists(
     let resolved_joins = resolve_joins(joins, &simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
-    sql.push_str("SELECT 1 AS \"a\"");
+    if !distinct_on.is_empty() && dialect == Dialect::Postgres {
+        sql.push_str("SELECT DISTINCT ON (");
+        for (idx, cref) in distinct_on.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+        }
+        sql.push_str(") 1 AS \"a\"");
+    } else {
+        sql.push_str("SELECT 1 AS \"a\"");
+    }
     push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
@@ -1573,6 +1796,7 @@ pub fn compile_exists(
         );
     }
     push_limit_offset(&mut sql, dialect, exists_slice);
+    push_for_update(&mut sql, dialect, &schema.table, &resolved_joins, for_update);
 
     CompiledQuery {
         empty_result_set: false,
@@ -2394,5 +2618,199 @@ mod tests {
             false,
         );
         assert!(empty_res.empty_result_set);
+    }
+
+    #[test]
+    fn postgres_select_for_update_variants_and_sqlite_noop() {
+        let schema = sample_schema();
+        let joins = vec![author_join(true)];
+        let lock_full = SelectForUpdateSpec {
+            nowait: true,
+            skip_locked: false,
+            no_key: true,
+            of_join_keys: vec![None, Some("author".to_string())],
+        };
+        let pg_res = compile_select_with_options(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            &[],
+            SliceSpec {
+                start: 0,
+                stop: Some(5),
+            },
+            false,
+            Some(&lock_full),
+        );
+        assert!(pg_res
+            .sql
+            .ends_with("LIMIT 5 FOR NO KEY UPDATE OF \"items\", \"j1\" NOWAIT"));
+
+        let lock_skip = SelectForUpdateSpec {
+            nowait: false,
+            skip_locked: true,
+            no_key: false,
+            of_join_keys: vec![],
+        };
+        let pg_skip = compile_select_with_options(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            &[],
+            SliceSpec::default(),
+            false,
+            Some(&lock_skip),
+        );
+        assert!(pg_skip.sql.ends_with("FOR UPDATE SKIP LOCKED"));
+
+        let sq_res = compile_select_with_options(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            &[],
+            SliceSpec::default(),
+            false,
+            Some(&lock_skip),
+        );
+        assert!(!sq_res.sql.contains("FOR UPDATE"));
+
+        let pg_exists = compile_exists_with_options(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            &[],
+            SliceSpec::default(),
+            false,
+            Some(&lock_skip),
+        );
+        assert_eq!(
+            pg_exists.sql,
+            "SELECT 1 AS \"a\" FROM \"items\" LIMIT 1 FOR UPDATE SKIP LOCKED"
+        );
+    }
+
+    #[test]
+    fn postgres_distinct_on_and_unselected_agg_order_by() {
+        let schema = sample_schema();
+        let joins = vec![author_join(true)];
+        let distinct_cols = vec![ColRef::base("tag"), ColRef::joined("author", "name")];
+        let order_terms = vec![
+            OrderTerm {
+                target: OrderTarget::Col(ColRef::base("tag")),
+                descending: false,
+            },
+            OrderTerm {
+                target: OrderTarget::Col(ColRef::joined("author", "name")),
+                descending: false,
+            },
+            OrderTerm {
+                target: OrderTarget::Col(ColRef::base("id")),
+                descending: true,
+            },
+        ];
+
+        let pg_dist = compile_select_with_options(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::base("tag")),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &order_terms,
+            false,
+            true,
+            &distinct_cols,
+            SliceSpec::default(),
+            false,
+            None,
+        );
+        assert!(pg_dist
+            .sql
+            .starts_with("SELECT DISTINCT ON (\"items\".\"tag\", \"j1\".\"name\") \"items\".\"id\", \"items\".\"tag\""));
+
+        let pg_cnt = compile_count_with_options(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::joined("author", "id")),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &order_terms,
+            false,
+            true,
+            &distinct_cols,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_cnt
+            .sql
+            .starts_with("SELECT COUNT(*) FROM (SELECT DISTINCT ON (\"items\".\"tag\", \"j1\".\"name\") %s AS \"__c\""));
+
+        let agg_order = AggSpec {
+            alias: "cnt".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::base("id")),
+                distinct: false,
+            },
+            default_val: None,
+            filter: None,
+        };
+        let alias_ord = compile_select_with_options(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("tag"))],
+            &FilterNode::AlwaysTrue,
+            &[ColRef::base("tag")],
+            &FilterNode::AlwaysTrue,
+            &[OrderTerm {
+                target: OrderTarget::Agg(agg_order),
+                descending: true,
+            }],
+            false,
+            false,
+            &[],
+            SliceSpec::default(),
+            false,
+            None,
+        );
+        assert_eq!(
+            alias_ord.sql,
+            "SELECT \"items\".\"tag\" FROM \"items\" GROUP BY \"items\".\"tag\" ORDER BY COUNT(\"items\".\"id\") DESC"
+        );
     }
 }

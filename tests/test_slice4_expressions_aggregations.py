@@ -449,10 +449,19 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         assert stochelo.get_telemetry().native_executions == 1
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # DecimalField arithmetic & Sum(DecimalField) fall back
+        # Sum(DecimalField) runs natively in Slice 7; DecimalField arithmetic still falls back
         stochelo.reset_telemetry()
         dec_sum = Metric.objects.aggregate(s=Sum("amount"))
         assert dec_sum == {"s": Decimal("80.00")}
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+        dec_arith = list(
+            Metric.objects.filter(amount__isnull=False)
+            .annotate(doubled_amt=F("amount") * 2)
+            .order_by("id")
+            .values_list("doubled_amt", flat=True)
+        )
+        assert dec_arith[0] == Decimal("20.00")
         assert stochelo.get_telemetry().fallback_executions == 1
 
         # DateField + timedelta falls back

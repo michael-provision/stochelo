@@ -19,13 +19,20 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("query", QuerySet.__dict__["query"])
             patch._ORIG_METHODS.setdefault("_clone", QuerySet._clone)
             patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
+            patch._ORIG_METHODS.setdefault(
+                "_filter_or_exclude_inplace", QuerySet._filter_or_exclude_inplace
+            )
             patch._ORIG_METHODS.setdefault("filter", QuerySet.filter)
             patch._ORIG_METHODS.setdefault("exclude", QuerySet.exclude)
             patch._ORIG_METHODS.setdefault("annotate", QuerySet.annotate)
+            patch._ORIG_METHODS.setdefault("alias", QuerySet.alias)
             patch._ORIG_METHODS.setdefault("aggregate", QuerySet.aggregate)
             patch._ORIG_METHODS.setdefault("order_by", QuerySet.order_by)
             patch._ORIG_METHODS.setdefault("select_related", QuerySet.select_related)
             patch._ORIG_METHODS.setdefault("prefetch_related", QuerySet.prefetch_related)
+            patch._ORIG_METHODS.setdefault("defer", QuerySet.defer)
+            patch._ORIG_METHODS.setdefault("only", QuerySet.only)
+            patch._ORIG_METHODS.setdefault("select_for_update", QuerySet.select_for_update)
             patch._ORIG_METHODS.setdefault("reverse", QuerySet.reverse)
             patch._ORIG_METHODS.setdefault("distinct", QuerySet.distinct)
             patch._ORIG_METHODS.setdefault("none", QuerySet.none)
@@ -38,9 +45,13 @@ class StocheloQuerySet(QuerySet):
             )
             patch._ORIG_METHODS.setdefault("count", QuerySet.count)
             patch._ORIG_METHODS.setdefault("exists", QuerySet.exists)
+            patch._ORIG_METHODS.setdefault("contains", QuerySet.contains)
+            patch._ORIG_METHODS.setdefault("in_bulk", QuerySet.in_bulk)
             patch._ORIG_METHODS.setdefault("get", QuerySet.get)
             patch._ORIG_METHODS.setdefault("first", QuerySet.first)
             patch._ORIG_METHODS.setdefault("last", QuerySet.last)
+            patch._ORIG_METHODS.setdefault("earliest", QuerySet.earliest)
+            patch._ORIG_METHODS.setdefault("latest", QuerySet.latest)
             patch._ORIG_METHODS.setdefault("create", QuerySet.create)
             patch._ORIG_METHODS.setdefault("bulk_create", QuerySet.bulk_create)
             patch._ORIG_METHODS.setdefault("update", QuerySet.update)
@@ -68,6 +79,9 @@ class StocheloQuerySet(QuerySet):
     def _clone(self):
         return patch._patched_clone(self)
 
+    def _filter_or_exclude_inplace(self, negate, args, kwargs):
+        return patch._patched_filter_or_exclude_inplace(self, negate, args, kwargs)
+
     def filter(self, *args, **kwargs):
         return patch._patched_filter(self, *args, **kwargs)
 
@@ -76,6 +90,9 @@ class StocheloQuerySet(QuerySet):
 
     def annotate(self, *args, **kwargs):
         return patch._patched_annotate(self, *args, **kwargs)
+
+    def alias(self, *args, **kwargs):
+        return patch._patched_alias(self, *args, **kwargs)
 
     def aggregate(self, *args, **kwargs):
         return patch._patched_aggregate(self, *args, **kwargs)
@@ -88,6 +105,17 @@ class StocheloQuerySet(QuerySet):
 
     def prefetch_related(self, *lookups):
         return patch._patched_prefetch_related(self, *lookups)
+
+    def defer(self, *fields):
+        return patch._patched_defer(self, *fields)
+
+    def only(self, *fields):
+        return patch._patched_only(self, *fields)
+
+    def select_for_update(self, nowait=False, skip_locked=False, of=(), no_key=False):
+        return patch._patched_select_for_update(
+            self, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
+        )
 
     def reverse(self):
         return patch._patched_reverse(self)
@@ -119,6 +147,12 @@ class StocheloQuerySet(QuerySet):
     def exists(self) -> bool:
         return patch._patched_exists(self)
 
+    def contains(self, obj: Any) -> bool:
+        return patch._patched_contains(self, obj)
+
+    def in_bulk(self, id_list: Any = None, *, field_name: str = "pk"):
+        return patch._patched_in_bulk(self, id_list=id_list, field_name=field_name)
+
     def get(self, *args, **kwargs):
         return patch._patched_get(self, *args, **kwargs)
 
@@ -127,6 +161,12 @@ class StocheloQuerySet(QuerySet):
 
     def last(self):
         return patch._patched_last(self)
+
+    def earliest(self, *fields):
+        return patch._patched_earliest(self, *fields)
+
+    def latest(self, *fields):
+        return patch._patched_latest(self, *fields)
 
     def create(self, **kwargs):
         return patch._patched_create(self, **kwargs)
