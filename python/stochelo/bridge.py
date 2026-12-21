@@ -7,8 +7,8 @@ from django.db.models import Q
 from django.db.models.expressions import BaseExpression, Combinable
 from django.db.models.query import QuerySet
 
-from manouche._native import NativeFilter
-from manouche.schema import (
+from stochelo._native import NativeFilter
+from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
     ModelNativeSchema,

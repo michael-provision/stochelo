@@ -14,7 +14,7 @@ We evaluated `.create()`, `.filter()`, and `.select()` as candidates for Slice 1
 3. **Transaction & instrumentation parity**: Native queries execute on Django's active `connections[self.db].cursor()`, preserving `transaction.atomic()`, savepoints, `TestCase` rollback, `using()`, `execute_wrapper`, and `assertNumQueries()`.
 4. **Live telemetry**: Every execution increments `native_executions`, `native_empty_short_circuits`, or `fallback_executions` + `fallback_reasons` so strangler coverage is directly observable.
 
-## Formal Guarantees in Lean 4 (`formal/Manouche/Proofs.lean`)
+## Formal Guarantees in Lean 4 (`formal/Stochelo/Proofs.lean`)
 
 All theorems below compile under Lean 4.37.1 with zero `sorry`s and only standard axioms:
 

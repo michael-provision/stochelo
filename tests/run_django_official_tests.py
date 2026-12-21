@@ -36,11 +36,11 @@ sys.path.insert(0, {str(DJANGO_TESTS_DIR)!r})
 os.chdir({str(DJANGO_TESTS_DIR)!r})
 os.environ["DJANGO_SETTINGS_MODULE"] = "test_sqlite"
 
-import manouche
+import stochelo
 strangler_enabled = {strangler_enabled!r}
 if strangler_enabled:
-    manouche.install()
-    manouche.reset_telemetry()
+    stochelo.install()
+    stochelo.reset_telemetry()
 
 import runtests
 old_stderr = sys.stderr
@@ -65,7 +65,7 @@ failures = runtests.django_tests(
     shuffle=False,
     durations=None,
 )
-snap = manouche.get_telemetry() if strangler_enabled else None
+snap = stochelo.get_telemetry() if strangler_enabled else None
 result = {{
     "strangler_enabled": strangler_enabled,
     "suites": {suites!r},

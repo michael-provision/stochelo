@@ -2,14 +2,14 @@
 
 ## Scope
 
-Slice 2 extends `manouche` from read-only single-table queries (Slice 1) to single-table mutations while preserving full Django 6.0.11 semantics for transactions, signals, cascades, and validation errors:
+Slice 2 extends `stochelo` from read-only single-table queries (Slice 1) to single-table mutations while preserving full Django 6.0.11 semantics for transactions, signals, cascades, and validation errors:
 
 - **`QuerySet.create(**kwargs)`**: Pre-compiled single-row `INSERT ... RETURNING` SQL cached per model schema, fast primitive scalar preparation, FK `fields_cache` population (avoiding follow-up queries on `instance.fk`), callable/static defaults, explicit PK vs auto PK support, and native CPython C-API single-model hydration (`hydrate_single_model`).
 - **`QuerySet.bulk_create(objs, batch_size=None)`**: Single-pass CPython C-API extraction and per-column type-tag validation before touching the DB (preventing partial inserts on fallback), splitting `objs_with_pk` vs `objs_without_pk`, automatic multi-batch `transaction.atomic(savepoint=False)` atomicity, `RETURNING` PK writeback via `finalize_bulk_insert_objs`, and **PostgreSQL columnar `UNNEST(%s::type[], ...)`** bulk inserts (`extract_bulk_insert_columnar`).
 - **`QuerySet.update(**kwargs)`**: Reuses Slice 1's proven `NativeQueryPlan` WHERE compiler (including 3-valued SQL `NULL` negation guards), `SET` params strictly preceding `WHERE` params, empty-kwargs and `EmptyResultSet` zero-query short-circuits, slice guards, and `transaction.mark_for_rollback_on_error`.
 - **`QuerySet.delete()`**: Fast-delete path matching Django's `Collector.can_fast_delete` contract (no reverse non-`DO_NOTHING` FK relations, no M2M, no `GenericRelation`/`bulk_related_objects`, no `pre_delete`/`post_delete` signal listeners), returning exact `(count, {model_label: count})` or `(0, {})`, wrapped in `transaction.atomic(savepoint=False)`.
 
-## Formal Proofs in Lean 4 (`formal/Manouche/Writes.lean`, `WriteProofs.lean`)
+## Formal Proofs in Lean 4 (`formal/Stochelo/Writes.lean`, `WriteProofs.lean`)
 
 14 new machine-checked theorems (25 total across Slices 1 and 2, zero `sorry`s, standard axioms only):
 
@@ -28,5 +28,5 @@ Slice 2 extends `manouche` from read-only single-table queries (Slice 1) to sing
 ## Validation Summary
 
 - **1,064/1,064** official Django 6.0.11 tests passed across 16 read + write suites (`bulk_create`, `update`, `delete`, `delete_regress`, `signals`, `basic`, `ordering`, `null_queries`, `or_lookups`, `lookup`, `queries`, `empty`, `get_earliest_or_latest`, `get_object_or_404`, `pagination`, `transactions`), increasing native Rust coverage from `38.55%` to **`68.42%`** (`4,625 / 6,760` queries).
-- **160** Hypothesis 3-way differential fuzz tests (`SELECT`, `UPDATE`, `DELETE`) confirmed 100% agreement between `manouche_oracle` (Lean 4), `manouche` (Rust/PyO3), and stock Django 6.0.11.
+- **160** Hypothesis 3-way differential fuzz tests (`SELECT`, `UPDATE`, `DELETE`) confirmed 100% agreement between `stochelo_oracle` (Lean 4), `stochelo` (Rust/PyO3), and stock Django 6.0.11.
 - **22/22** live PostgreSQL 18.7 equivalence tests passed.

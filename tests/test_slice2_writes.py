@@ -20,7 +20,7 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.test.utils import CaptureQueriesContext
 import pytest
 
-import manouche
+import stochelo
 
 
 _counter = 0
@@ -66,7 +66,7 @@ class CustomSaveWidget(models.Model):
 class OptInWidget(models.Model):
     name = models.CharField(max_length=100)
     score = models.IntegerField(null=True)
-    objects = manouche.ManoucheManager()
+    objects = stochelo.StocheloManager()
 
     class Meta:
         app_label = "contenttypes"
@@ -89,8 +89,8 @@ def clean_tables():
 
 
 def test_native_create_defaults_fk_cache_and_explicit_pk():
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         owner = ParentOwner.objects.create(name="Ada")
         assert owner.pk is not None
         assert owner._state.adding is False
@@ -112,7 +112,7 @@ def test_native_create_defaults_fk_cache_and_explicit_pk():
         assert w2.score is None
         assert w2.active is False
 
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.native_executions == 3
         assert snap.fallback_executions == 0
 
@@ -121,8 +121,8 @@ def test_native_create_defaults_fk_cache_and_explicit_pk():
 
 
 def test_native_bulk_create_batches_mixed_pk_and_atomicity():
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         assert LeafWidget.objects.bulk_create([]) == []
 
         with pytest.raises(ValueError, match="positive integer"):
@@ -142,7 +142,7 @@ def test_native_bulk_create_batches_mixed_pk_and_atomicity():
         assert res_mixed[0].id == 5000
         assert res_mixed[1].id is not None and res_mixed[1].id != 5000
 
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.native_executions >= 3
         assert snap.fallback_executions == 0
 
@@ -157,7 +157,7 @@ def test_native_bulk_create_batches_mixed_pk_and_atomicity():
 
 
 def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         LeafWidget.objects.bulk_create(
             [
                 LeafWidget(name="u1", tag="x", score=10, active=True),
@@ -165,7 +165,7 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
                 LeafWidget(name="u3", tag="y", score=None, active=False),
             ]
         )
-        manouche.reset_telemetry()
+        stochelo.reset_telemetry()
 
         updated = LeafWidget.objects.exclude(tag="x").update(score=77, active=False)
         assert updated == 2
@@ -177,7 +177,7 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
             assert LeafWidget.objects.all().update() == 0
         assert len(ctx) == 0
 
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.native_empty_short_circuits == 2
         assert snap.fallback_executions == 0
 
@@ -188,15 +188,15 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
             LeafWidget.objects.all().update(nonexistent=1)
 
         # F() expression cleanly falls back
-        manouche.reset_telemetry()
+        stochelo.reset_telemetry()
         cnt = LeafWidget.objects.filter(name="u1").update(score=F("score") + 5)
         assert cnt == 1
         assert LeafWidget.objects.get(name="u1").score == 15
-        assert manouche.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 1
 
 
 def test_native_delete_fast_path_and_cascade_signal_fallbacks():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         owner = ParentOwner.objects.create(name="Grace")
         LeafWidget.objects.bulk_create(
             [
@@ -205,7 +205,7 @@ def test_native_delete_fast_path_and_cascade_signal_fallbacks():
                 LeafWidget(name="d3", tag="drop", score=3, owner=None),
             ]
         )
-        manouche.reset_telemetry()
+        stochelo.reset_telemetry()
 
         # LeafWidget has no reverse relations -> fast native DELETE
         count, per_model = LeafWidget.objects.exclude(tag="keep").delete()
@@ -217,7 +217,7 @@ def test_native_delete_fast_path_and_cascade_signal_fallbacks():
             assert LeafWidget.objects.filter(tag__in=[]).delete() == (0, {})
         assert len(ctx) == 0
 
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.native_executions == 3
         assert snap.fallback_executions == 0
 
@@ -227,20 +227,20 @@ def test_native_delete_fast_path_and_cascade_signal_fallbacks():
             LeafWidget.objects.values("name").delete()
 
         # ParentOwner HAS reverse CASCADE FK from LeafWidget -> MUST fallback and cascade!
-        manouche.reset_telemetry()
+        stochelo.reset_telemetry()
         del_total, del_map = ParentOwner.objects.filter(pk=owner.pk).delete()
         assert del_total == 2
         assert del_map == {"contenttypes.LeafWidget": 1, "contenttypes.ParentOwner": 1}
         assert LeafWidget.objects.count() == 0
-        assert manouche.get_telemetry().fallback_reasons.get("has_cascade_or_private_relations") == 1
+        assert stochelo.get_telemetry().fallback_reasons.get("has_cascade_or_private_relations") == 1
 
 
 def test_write_fallbacks_for_custom_save_and_signals():
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         c = CustomSaveWidget.objects.create(name="hello")
         assert c.name == "HELLO"
-        assert manouche.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 1
 
         events: list[str] = []
 
@@ -257,7 +257,7 @@ def test_write_fallbacks_for_custom_save_and_signals():
         post_save.connect(on_post_save, sender=LeafWidget)
         post_delete.connect(on_post_delete, sender=LeafWidget)
         try:
-            manouche.reset_telemetry()
+            stochelo.reset_telemetry()
             w = LeafWidget.objects.create(name="sig_obj")
             LeafWidget.objects.filter(pk=w.pk).delete()
             assert events == [
@@ -265,20 +265,20 @@ def test_write_fallbacks_for_custom_save_and_signals():
                 "post_save:sig_obj:True",
                 "post_delete:sig_obj",
             ]
-            assert manouche.get_telemetry().fallback_reasons.get("has_signals") == 2
+            assert stochelo.get_telemetry().fallback_reasons.get("has_signals") == 2
         finally:
             pre_save.disconnect(on_pre_save, sender=LeafWidget)
             post_save.disconnect(on_post_save, sender=LeafWidget)
             post_delete.disconnect(on_post_delete, sender=LeafWidget)
 
 
-def test_per_model_manouche_manager_writes():
-    assert not manouche.is_installed()
-    manouche.reset_telemetry()
+def test_per_model_stochelo_manager_writes():
+    assert not stochelo.is_installed()
+    stochelo.reset_telemetry()
     w = OptInWidget.objects.create(name="opt1", score=10)
     OptInWidget.objects.bulk_create([OptInWidget(name="opt2", score=None), OptInWidget(name="opt3", score=30)])
     assert OptInWidget.objects.exclude(score=10).update(score=99) == 2
     assert OptInWidget.objects.filter(pk=w.pk).delete() == (1, {"contenttypes.OptInWidget": 1})
-    snap = manouche.get_telemetry()
+    snap = stochelo.get_telemetry()
     assert snap.native_executions == 4
     assert snap.fallback_executions == 0

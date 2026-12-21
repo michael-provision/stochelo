@@ -3,10 +3,10 @@ from typing import Any
 from django.db.models.manager import BaseManager
 from django.db.models.query import QuerySet
 
-from manouche import patch
+from stochelo import patch
 
 
-class ManoucheQuerySet(QuerySet):
+class StocheloQuerySet(QuerySet):
     """Per-model opt-in QuerySet using the Rust/PyO3 native engine."""
 
     def __init__(self, model=None, query=None, using=None, hints=None) -> None:
@@ -131,5 +131,5 @@ class ManoucheQuerySet(QuerySet):
         return patch._patched_delete(self)
 
 
-class ManoucheManager(BaseManager.from_queryset(ManoucheQuerySet)):
-    """Per-model drop-in Django Manager backed by ManoucheQuerySet."""
+class StocheloManager(BaseManager.from_queryset(StocheloQuerySet)):
+    """Per-model drop-in Django Manager backed by StocheloQuerySet."""

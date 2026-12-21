@@ -1,10 +1,10 @@
-name = "manouche"
+name = "stochelo"
 version = "0.1.0"
-defaultTargets = ["Manouche", "manouche_oracle"]
+defaultTargets = ["Stochelo", "stochelo_oracle"]
 
 [[lean_lib]]
-name = "Manouche"
+name = "Stochelo"
 
 [[lean_exe]]
-name = "manouche_oracle"
-root = "Manouche.OracleMain"
+name = "stochelo_oracle"
+root = "Stochelo.OracleMain"

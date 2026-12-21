@@ -1,9 +1,9 @@
-import Manouche.Semantics
-import Manouche.Compiler
-import Manouche.Proofs
-import Manouche.Writes
+import Stochelo.Semantics
+import Stochelo.Compiler
+import Stochelo.Proofs
+import Stochelo.Writes
 
-namespace Manouche
+namespace Stochelo
 
 def TableWellTyped (schema : TableSchema) (rows : List Row) : Prop :=
   ∀ r ∈ rows, RowWellTyped schema r
@@ -273,4 +273,4 @@ theorem routeDelete_sound (req : DeleteRequest) :
     cases v1 <;> cases v2 <;> cases v3 <;> cases v4 <;> cases v5 <;> cases v6 <;> cases v7 <;>
       simp [routeDelete, SupportedDelete]
 
-end Manouche
+end Stochelo

@@ -1,7 +1,7 @@
-import Manouche.Semantics
-import Manouche.Compiler
+import Stochelo.Semantics
+import Stochelo.Compiler
 
-namespace Manouche
+namespace Stochelo
 
 def applyAssignments (assignments : List (String × Val)) (row : Row) : Row :=
   fun col =>
@@ -224,4 +224,4 @@ def routeDelete (req : DeleteRequest) : WriteRouteDecision :=
   else if !req.filterSupported then .fallbackDjango .unsupportedFilterOrValue
   else .native
 
-end Manouche
+end Stochelo

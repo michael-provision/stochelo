@@ -1,14 +1,14 @@
-from manouche.patch import install, is_installed, patch_django, uninstall
-from manouche.queryset import ManoucheManager, ManoucheQuerySet
-from manouche.telemetry import (
+from stochelo.patch import install, is_installed, patch_django, uninstall
+from stochelo.queryset import StocheloManager, StocheloQuerySet
+from stochelo.telemetry import (
     TelemetrySnapshot,
     get_telemetry,
     reset_telemetry,
 )
 
 __all__ = [
-    "ManoucheManager",
-    "ManoucheQuerySet",
+    "StocheloManager",
+    "StocheloQuerySet",
     "TelemetrySnapshot",
     "get_telemetry",
     "install",

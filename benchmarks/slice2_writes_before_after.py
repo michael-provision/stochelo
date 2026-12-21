@@ -29,7 +29,7 @@ settings.configure(
 django.setup()
 
 from django.db import connection, models, transaction
-import manouche
+import stochelo
 
 
 class WriteBenchRow(models.Model):
@@ -40,7 +40,7 @@ class WriteBenchRow(models.Model):
 
     class Meta:
         app_label = "contenttypes"
-        db_table = "manouche_write_bench_rows"
+        db_table = "stochelo_write_bench_rows"
 
 
 def measure(fn, iterations: int, rounds: int = 7) -> dict:
@@ -80,10 +80,10 @@ def bench_create(use_native: bool, iterations: int) -> dict:
             transaction.set_rollback(True)
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_executions == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -98,10 +98,10 @@ def bench_bulk_create(use_native: bool, batch_rows: int, iterations: int) -> dic
             transaction.set_rollback(True)
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_executions == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -119,10 +119,10 @@ def bench_update(use_native: bool, iterations: int) -> dict:
             transaction.set_rollback(True)
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_executions == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -140,10 +140,10 @@ def bench_delete(use_native: bool, iterations: int) -> dict:
             transaction.set_rollback(True)
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_executions == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -154,10 +154,10 @@ def bench_empty_update(use_native: bool, iterations: int) -> dict:
         assert WriteBenchRow.objects.filter(tag__in=[]).update(score=1) == 0
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_empty_short_circuits == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -168,10 +168,10 @@ def bench_empty_delete(use_native: bool, iterations: int) -> dict:
         assert WriteBenchRow.objects.filter(tag__in=[]).delete() == (0, {})
 
     if use_native:
-        with manouche.patch_django():
-            manouche.reset_telemetry()
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
             run_once()
-            snap = manouche.get_telemetry()
+            snap = stochelo.get_telemetry()
             assert snap.native_empty_short_circuits == 1 and snap.fallback_executions == 0, snap
             return measure(run_once, iterations)
     return measure(run_once, iterations)
@@ -180,7 +180,7 @@ def bench_empty_delete(use_native: bool, iterations: int) -> dict:
 def main() -> None:
     if BACKEND == "postgres":
         with connection.cursor() as cur:
-            cur.execute('DROP TABLE IF EXISTS "manouche_write_bench_rows" CASCADE')
+            cur.execute('DROP TABLE IF EXISTS "stochelo_write_bench_rows" CASCADE')
 
     with connection.schema_editor() as editor:
         editor.create_model(WriteBenchRow)
@@ -202,15 +202,15 @@ def main() -> None:
         for name, runner in specs:
             if BACKEND == "postgres":
                 with connection.cursor() as cur:
-                    cur.execute('VACUUM FULL ANALYZE "manouche_write_bench_rows"')
+                    cur.execute('VACUUM FULL ANALYZE "stochelo_write_bench_rows"')
             stock = runner(False)
             if BACKEND == "postgres":
                 with connection.cursor() as cur:
-                    cur.execute('VACUUM FULL ANALYZE "manouche_write_bench_rows"')
+                    cur.execute('VACUUM FULL ANALYZE "stochelo_write_bench_rows"')
             native = runner(True)
             results["workloads"][name] = {
                 "django_stock": stock,
-                "manouche_native": native,
+                "stochelo_native": native,
                 "speedup_x": round(stock["median_us"] / native["median_us"], 2),
             }
 
@@ -220,7 +220,7 @@ def main() -> None:
     finally:
         if BACKEND == "postgres":
             with connection.cursor() as cur:
-                cur.execute('DROP TABLE IF EXISTS "manouche_write_bench_rows" CASCADE')
+                cur.execute('DROP TABLE IF EXISTS "stochelo_write_bench_rows" CASCADE')
 
 
 if __name__ == "__main__":

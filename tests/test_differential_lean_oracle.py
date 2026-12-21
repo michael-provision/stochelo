@@ -22,9 +22,9 @@ from django.db.models import Q
 from hypothesis import given, settings as hyp_settings, strategies as st
 import pytest
 
-import manouche
+import stochelo
 
-ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "manouche_oracle"
+ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "stochelo_oracle"
 
 
 class DiffRow(models.Model):
@@ -213,12 +213,12 @@ def test_three_way_differential_lean_rust_django(filter_ir, desc, slice_start, s
     stock_count = build_django_qs(filter_ir, order_by, 0, None).count()
     stock_exists = build_django_qs(filter_ir, order_by, 0, None).exists()
 
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         native_rows = normalize_rows(list(build_django_qs(filter_ir, order_by, slice_start, slice_stop)))
         native_count = build_django_qs(filter_ir, order_by, 0, None).count()
         native_exists = build_django_qs(filter_ir, order_by, 0, None).exists()
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
 
     assert lean_out["rows"] == stock_rows == native_rows
     assert lean_out["count"] == stock_count == native_count
@@ -244,10 +244,10 @@ def test_chained_slice_three_way_with_null_order_and_exclude():
         return DiffRow.objects.exclude(Q(tag="x") | Q(score=20)).order_by("id")[1:5][1:3]
 
     stock_rows = normalize_rows(list(build_chained()))
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         native_rows = normalize_rows(list(build_chained()))
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
 
     assert lean_out["rows"] == stock_rows == native_rows
     assert snap.native_executions == 1
@@ -305,12 +305,12 @@ def test_three_way_differential_update_lean_rust_django(filter_ir, new_score, ne
 
     try:
         with transaction.atomic():
-            with manouche.patch_django():
-                manouche.reset_telemetry()
+            with stochelo.patch_django():
+                stochelo.reset_telemetry()
                 qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
                 native_affected = qs.update(**assignments)
                 native_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
-                snap = manouche.get_telemetry()
+                snap = stochelo.get_telemetry()
             raise RuntimeError("rollback_native")
     except RuntimeError:
         pass
@@ -341,12 +341,12 @@ def test_three_way_differential_delete_lean_rust_django(filter_ir):
 
     try:
         with transaction.atomic():
-            with manouche.patch_django():
-                manouche.reset_telemetry()
+            with stochelo.patch_django():
+                stochelo.reset_telemetry()
                 qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
                 native_deleted, _ = qs.delete()
                 native_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
-                snap = manouche.get_telemetry()
+                snap = stochelo.get_telemetry()
             raise RuntimeError("rollback_native")
     except RuntimeError:
         pass

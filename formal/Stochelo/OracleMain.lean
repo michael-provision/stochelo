@@ -1,12 +1,12 @@
 import Lean.Data.Json
-import Manouche.Semantics
-import Manouche.Compiler
-import Manouche.Proofs
-import Manouche.Writes
-import Manouche.WriteProofs
+import Stochelo.Semantics
+import Stochelo.Compiler
+import Stochelo.Proofs
+import Stochelo.Writes
+import Stochelo.WriteProofs
 
 open Lean (Json)
-open Manouche
+open Stochelo
 
 namespace Oracle
 

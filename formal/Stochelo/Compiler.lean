@@ -1,6 +1,6 @@
-import Manouche.Semantics
+import Stochelo.Semantics
 
-namespace Manouche
+namespace Stochelo
 
 inductive Dialect where
   | sqlite
@@ -239,4 +239,4 @@ def routeQuery (req : StranglerRequest) : RouteDecision :=
   else if !req.noDirectQueryAccess then .fallbackDjango .directQueryAccess
   else .native
 
-end Manouche
+end Stochelo

@@ -27,9 +27,9 @@ from django.db import connection, models, transaction
 from django.db.models import Q
 import pytest
 
-import manouche
+import stochelo
 
-ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "manouche_oracle"
+ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "stochelo_oracle"
 
 
 class PgItem(models.Model):
@@ -43,14 +43,14 @@ class PgItem(models.Model):
 
     class Meta:
         app_label = "contenttypes"
-        db_table = "manouche_pg_test_items"
+        db_table = "stochelo_pg_test_items"
         ordering = ["id"]
 
 
 @pytest.fixture(scope="module", autouse=True)
 def setup_pg_table():
     with connection.cursor() as cursor:
-        cursor.execute('DROP TABLE IF EXISTS "manouche_pg_test_items" CASCADE')
+        cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_items" CASCADE')
     with connection.schema_editor() as editor:
         editor.create_model(PgItem)
     try:
@@ -97,7 +97,7 @@ def setup_pg_table():
         yield
     finally:
         with connection.cursor() as cursor:
-            cursor.execute('DROP TABLE IF EXISTS "manouche_pg_test_items" CASCADE')
+            cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_items" CASCADE')
 
 
 def _snap(obj: PgItem) -> tuple:
@@ -144,12 +144,12 @@ def test_postgres_parity_with_stock_django(build_qs):
     stock_count = build_qs().count()
     stock_exists = build_qs().exists()
 
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         native = [_snap(x) for x in build_qs()]
         native_count = build_qs().count()
         native_exists = build_qs().exists()
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
 
     assert native == stock
     assert native_count == stock_count
@@ -159,7 +159,7 @@ def test_postgres_parity_with_stock_django(build_qs):
 
 
 def test_postgres_case_sensitive_vs_insensitive_and_lean_oracle():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         assert [x.name for x in PgItem.objects.filter(name__contains="Alpha")] == ["Alpha"]
         assert [x.name for x in PgItem.objects.filter(name__icontains="alpha")] == ["Alpha", "alpha"]
 
@@ -169,7 +169,7 @@ def test_postgres_case_sensitive_vs_insensitive_and_lean_oracle():
     ]
     payload = {
         "dialect": "postgres",
-        "table": "manouche_pg_test_items",
+        "table": "stochelo_pg_test_items",
         "columns": [
             {"name": "id", "nullable": False},
             {"name": "name", "nullable": False},
@@ -196,13 +196,13 @@ def test_postgres_case_sensitive_vs_insensitive_and_lean_oracle():
             check=True,
         ).stdout
     )
-    with manouche.patch_django():
+    with stochelo.patch_django():
         native = [[o.id, o.name] for o in PgItem.objects.exclude(tag="rust").order_by("id")]
     assert lean_out["rows"] == native
 
 
 def test_postgres_transaction_atomic_rollback():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         try:
             with transaction.atomic():
                 obj = PgItem.objects.create(name="PgTx", tag="tx", score=77, active=True)
@@ -214,10 +214,10 @@ def test_postgres_transaction_atomic_rollback():
 
 
 def test_postgres_slice2_native_writes_and_lean_oracle():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         try:
             with transaction.atomic():
-                manouche.reset_telemetry()
+                stochelo.reset_telemetry()
                 created = PgItem.objects.create(name="PgCreate", tag="w2", score=11, active=True)
                 assert created.pk is not None
                 assert created._state.adding is False
@@ -239,7 +239,7 @@ def test_postgres_slice2_native_writes_and_lean_oracle():
                 assert deleted_count == 3
                 assert del_map == {"contenttypes.PgItem": 3}
 
-                snap = manouche.get_telemetry()
+                snap = stochelo.get_telemetry()
                 assert snap.native_executions >= 5
                 assert snap.fallback_executions == 0
                 raise RuntimeError("rollback_cleanup")

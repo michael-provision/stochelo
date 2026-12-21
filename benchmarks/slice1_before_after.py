@@ -30,7 +30,7 @@ django.setup()
 
 from django.db import connection, models
 from django.db.models import Q
-import manouche
+import stochelo
 
 
 class BenchRecord(models.Model):
@@ -41,7 +41,7 @@ class BenchRecord(models.Model):
 
     class Meta:
         app_label = "contenttypes"
-        db_table = "manouche_bench_records"
+        db_table = "stochelo_bench_records"
 
 
 def measure(fn, iterations: int, rounds: int = 7) -> dict:
@@ -64,7 +64,7 @@ def measure(fn, iterations: int, rounds: int = 7) -> dict:
 def main() -> None:
     if BACKEND == "postgres":
         with connection.cursor() as cur:
-            cur.execute('DROP TABLE IF EXISTS "manouche_bench_records" CASCADE')
+            cur.execute('DROP TABLE IF EXISTS "stochelo_bench_records" CASCADE')
 
     with connection.schema_editor() as editor:
         editor.create_model(BenchRecord)
@@ -130,10 +130,10 @@ def main() -> None:
             stock_val = fn()
             stock_metrics = measure(fn, iters)
 
-            with manouche.patch_django():
-                manouche.reset_telemetry()
+            with stochelo.patch_django():
+                stochelo.reset_telemetry()
                 native_val = fn()
-                snap = manouche.get_telemetry()
+                snap = stochelo.get_telemetry()
                 assert snap.native_executions == 1 and snap.fallback_executions == 0, (name, snap)
                 if isinstance(stock_val, list) and stock_val and isinstance(stock_val[0], BenchRecord):
                     assert [(o.id, o.name, o.tag, o.score, o.active) for o in native_val] == [
@@ -158,7 +158,7 @@ def main() -> None:
     finally:
         if BACKEND == "postgres":
             with connection.cursor() as cur:
-                cur.execute('DROP TABLE IF EXISTS "manouche_bench_records" CASCADE')
+                cur.execute('DROP TABLE IF EXISTS "stochelo_bench_records" CASCADE')
 
 
 if __name__ == "__main__":

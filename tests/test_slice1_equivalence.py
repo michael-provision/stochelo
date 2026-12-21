@@ -25,7 +25,7 @@ from django.db.models.signals import post_init
 from django.test.utils import CaptureQueriesContext
 import pytest
 
-import manouche
+import stochelo
 
 
 class Publisher(models.Model):
@@ -66,7 +66,7 @@ class CustomInitModel(models.Model):
 class OptInArticle(models.Model):
     title = models.CharField(max_length=100)
     score = models.IntegerField(null=True)
-    objects = manouche.ManoucheManager()
+    objects = stochelo.StocheloManager()
 
     class Meta:
         app_label = "contenttypes"
@@ -177,17 +177,17 @@ def _snapshot(obj: Article) -> tuple:
 
 
 def _assert_same_queryset(build_qs, *, expect_native: bool = True):
-    assert not manouche.is_installed()
+    assert not stochelo.is_installed()
     stock = [_snapshot(x) for x in build_qs()]
     stock_count = build_qs().count()
     stock_exists = build_qs().exists()
 
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         native_objs = list(build_qs())
         native_count = build_qs().count()
         native_exists = build_qs().exists()
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
 
     assert [_snapshot(x) for x in native_objs] == stock
     assert native_count == stock_count
@@ -264,12 +264,12 @@ def test_fk_object_filter_and_values():
     stock_vl = list(Article.objects.order_by("id").values_list("title", "flag"))
     stock_flat = list(Article.objects.order_by("id").values_list("published", flat=True))
 
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         nat_vals = list(Article.objects.filter(published=True).values("title", "publisher", "published"))
         nat_vl = list(Article.objects.order_by("id").values_list("title", "flag"))
         nat_flat = list(Article.objects.order_by("id").values_list("published", flat=True))
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
 
     assert nat_vals == stock_vals
     assert nat_vl == stock_vl
@@ -280,16 +280,16 @@ def test_fk_object_filter_and_values():
 
 
 def test_get_first_last_indexing_and_errors():
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         one = Article.objects.get(title="Rust ORM")
         assert one.title == "Rust ORM"
         assert Article.objects.order_by("id").first().title == "Rust ORM"
         assert Article.objects.order_by("id").last().title == "ZERO score"
         assert Article.objects.order_by("id")[2].title == "Django 100%_raw\\path"
         assert [a.id for a in Article.objects.order_by("id")[::2]] == [1, 3, 5]
-        assert manouche.get_telemetry().native_executions >= 5
-        assert manouche.get_telemetry().fallback_executions == 0
+        assert stochelo.get_telemetry().native_executions >= 5
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         with pytest.raises(Article.DoesNotExist):
             Article.objects.get(title="nope")
@@ -306,8 +306,8 @@ def test_get_first_last_indexing_and_errors():
 
 
 def test_empty_result_set_executes_zero_queries():
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         with CaptureQueriesContext(connection) as ctx:
             assert list(Article.objects.filter(tag__in=[])) == []
             assert Article.objects.filter(tag__in=[]).count() == 0
@@ -315,13 +315,13 @@ def test_empty_result_set_executes_zero_queries():
             assert list(Article.objects.none()) == []
             assert list(Article.objects.all()[3:1]) == []
         assert len(ctx) == 0
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.native_empty_short_circuits == 5
         assert snap.fallback_executions == 0
 
 
 def test_transaction_atomic_visibility_between_django_and_native():
-    with manouche.patch_django():
+    with stochelo.patch_django():
         try:
             with transaction.atomic():
                 created = Article.objects.create(title="Transient", tag="tx", score=99, published=True)
@@ -345,8 +345,8 @@ def test_sound_fallbacks_preserve_exact_django_behavior():
         expect_native=False,
     )
 
-    with manouche.patch_django():
-        manouche.reset_telemetry()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
         annotated = list(Article.objects.annotate(c=Count("id")).order_by("id"))
         assert len(annotated) == 5
         assert annotated[0].c == 1
@@ -371,18 +371,18 @@ def test_sound_fallbacks_preserve_exact_django_behavior():
         assert "WHERE" in sql_text
         assert len(list(qs)) == 2
 
-        snap = manouche.get_telemetry()
+        snap = stochelo.get_telemetry()
         assert snap.fallback_executions >= 4
         assert "has_custom_init_or_signals" in snap.fallback_reasons
         assert "direct_query_access" in snap.fallback_reasons
 
 
 def test_per_model_strangler_manager_opt_in():
-    assert not manouche.is_installed()
-    manouche.reset_telemetry()
+    assert not stochelo.is_installed()
+    stochelo.reset_telemetry()
     items = list(OptInArticle.objects.exclude(score=1))
     assert [x.title for x in items] == ["two", "three"]
     assert OptInArticle.objects.filter(score__isnull=True).count() == 1
-    snap = manouche.get_telemetry()
+    snap = stochelo.get_telemetry()
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0

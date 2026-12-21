@@ -14,7 +14,7 @@ from django.db.models.signals import (
     pre_save,
 )
 
-from manouche._native import NativeSchema, compile_insert
+from stochelo._native import NativeSchema, compile_insert
 
 STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "exact": django_lookups.Exact,

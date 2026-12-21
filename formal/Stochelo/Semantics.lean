@@ -1,4 +1,4 @@
-namespace Manouche
+namespace Stochelo
 
 inductive TriBool where
   | t
@@ -323,4 +323,4 @@ structure QueryIr where
   slice : SliceSpec := {}
   deriving DecidableEq, Repr
 
-end Manouche
+end Stochelo

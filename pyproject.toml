@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "manouche"
+name = "stochelo"
 version = "0.1.0"
 description = "Formally verified (Lean 4) Rust/PyO3 drop-in strangler replacement for Django ORM"
 readme = "README.md"
@@ -14,5 +14,5 @@ dependencies = [
 
 [tool.maturin]
 python-source = "python"
-module-name = "manouche._native"
+module-name = "stochelo._native"
 features = ["pyo3/extension-module"]

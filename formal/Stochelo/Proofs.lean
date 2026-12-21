@@ -1,7 +1,7 @@
-import Manouche.Semantics
-import Manouche.Compiler
+import Stochelo.Semantics
+import Stochelo.Compiler
 
-namespace Manouche
+namespace Stochelo
 
 -- Section 1: 3-Valued Logic (SQL TriBool) Laws
 
@@ -482,4 +482,4 @@ theorem strangler_fallback_when_unsupported (req : StranglerRequest)
   | fallbackDjango r =>
     exact ⟨r, rfl⟩
 
-end Manouche
+end Stochelo

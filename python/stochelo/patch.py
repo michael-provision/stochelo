@@ -14,7 +14,7 @@ from django.db.models.query import (
     ValuesListIterable,
 )
 
-from manouche._native import (
+from stochelo._native import (
     NativeQueryPlan,
     compile_insert,
     compile_pg_unnest_insert,
@@ -26,7 +26,7 @@ from manouche._native import (
     hydrate_values,
     hydrate_values_list,
 )
-from manouche.bridge import (
+from stochelo.bridge import (
     apply_row_converters,
     build_native_filter,
     build_native_order_by,
@@ -34,7 +34,7 @@ from manouche.bridge import (
     prepare_create_payload,
     prepare_update_assignments,
 )
-from manouche.schema import (
+from stochelo.schema import (
     ModelNativeSchema,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -43,7 +43,7 @@ from manouche.schema import (
     get_native_schema,
     resolve_column_converters,
 )
-from manouche.telemetry import (
+from stochelo.telemetry import (
     record_fallback_execution,
     record_native_execution,
 )
