@@ -2620,6 +2620,10 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
     if plan.is_sliced():
         raise TypeError("Cannot use 'limit' or 'offset' with delete().")
+    if getattr(self, "_native_distinct_fields", ()):
+        raise TypeError("Cannot call delete() after .distinct(*fields).")
+    if plan.is_distinct():
+        raise TypeError("Cannot call delete() after .distinct().")
     if self._fields is not None:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 

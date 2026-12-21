@@ -628,7 +628,7 @@ def _prepare_exact_lookup_kwargs(
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
                 return False, None, None
-            ok, prepped = _prep_write_scalar(spec, pk_val)
+            ok, prepped, _ = _prep_write_scalar(spec, pk_val)
             if not ok:
                 return False, None, None
             terms.append((spec.column, False))
@@ -639,7 +639,7 @@ def _prepare_exact_lookup_kwargs(
             terms.append((spec.column, True))
             continue
 
-        ok, prepped = _prep_write_scalar(spec, val)
+        ok, prepped, _ = _prep_write_scalar(spec, val)
         if not ok:
             return False, None, None
         terms.append((spec.column, False))
@@ -1194,7 +1194,7 @@ def native_model_refresh_from_db(
     pk_val = instance.__dict__.get(schema.pk_spec.attname)
     if pk_val is None:
         return _fallback("unsupported_filter_or_value")
-    ok_pk, prepped_pk = _prep_write_scalar(schema.pk_spec, pk_val)
+    ok_pk, prepped_pk, _ = _prep_write_scalar(schema.pk_spec, pk_val)
     if not ok_pk:
         return _fallback("unsupported_filter_or_value")
 

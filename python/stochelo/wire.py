@@ -429,7 +429,7 @@ def try_execute_wire_select(
             base_len = len(base_attnames)
             base_coercions_b = coercions_b[:base_len]
             rel_payload = []
-            for _join_key, edge, col_start, parent_rel_idx in rel_offsets:
+            for _join_key, edge, col_start, parent_rel_idx, _rel_fields in rel_offsets:
                 target_schema = edge.target_schema
                 t_len = len(target_schema.columns)
                 t_coercions_b = coercions_b[col_start : col_start + t_len]

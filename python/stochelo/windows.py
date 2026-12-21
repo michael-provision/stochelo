@@ -196,7 +196,11 @@ def _build_window_expr(
                 res_kind = "float"
             def_expr = def_meta.native_expr
         func_kind = "lag" if src_type is Lag else "lead"
-        coerce_kind = "bool" if res_kind == "bool" else ("float" if res_kind == "float" else None)
+        coerce_kind = (
+            res_kind
+            if res_kind in bridge.RICH_VALUE_KINDS
+            else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+        )
         nullable = True
     elif src_type in (FirstValue, LastValue):
         if (
@@ -227,7 +231,11 @@ def _build_window_expr(
         arg_expr = val_meta.native_expr
         res_kind = val_meta.value_kind
         func_kind = "first_value" if src_type is FirstValue else "last_value"
-        coerce_kind = "bool" if res_kind == "bool" else ("float" if res_kind == "float" else None)
+        coerce_kind = (
+            res_kind
+            if res_kind in bridge.RICH_VALUE_KINDS
+            else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+        )
         nullable = True
     elif src_type in _WINDOW_AGG_TYPES:
         if (
@@ -260,6 +268,8 @@ def _build_window_expr(
             coerce_kind = "float"
         elif agg_meta.coerce_kind == "bool_sqlite":
             coerce_kind = "bool"
+        elif res_kind in bridge.RICH_VALUE_KINDS:
+            coerce_kind = res_kind
         else:
             coerce_kind = None
         nullable = src_type is not Count
@@ -493,16 +503,19 @@ def build_slice10_scalar_expr(
             if len(non_null_kinds) != 1:
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
+        if res_kind == "decimal":
+            return None, "has_annotations_or_expressions"
         res_nullable = any(p.nullable for p in parsed)
         hw, he, hb = _merge_win_flags(*parsed)
         ctor = NativeExpr.greatest if expr_type is Greatest else NativeExpr.least
+        out_coerce = explicit_kind or (res_kind if res_kind in bridge.RICH_VALUE_KINDS else None)
         return (
             bridge.ScalarExprMeta(
                 native_expr=ctor([p.native_expr for p in parsed]),
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
-                coerce_kind=explicit_kind,
+                coerce_kind=out_coerce,
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,

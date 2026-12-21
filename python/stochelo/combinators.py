@@ -23,7 +23,6 @@ from stochelo._native import (
     hydrate_values,
     hydrate_values_list,
 )
-from stochelo.bridge import resolve_db_params
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
@@ -812,6 +811,8 @@ def execute_combinator_fetch(
         qs._result_cache = []
         return
 
+    from stochelo.bridge import resolve_db_params
+
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         rows = cursor.fetchall()
@@ -868,6 +869,8 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_native_execution(empty_short_circuit=True)
         return 0
 
+    from stochelo.bridge import resolve_db_params
+
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         row = cursor.fetchone()
@@ -890,6 +893,8 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         return False
+
+    from stochelo.bridge import resolve_db_params
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

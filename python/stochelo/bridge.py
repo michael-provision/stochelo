@@ -2326,6 +2326,8 @@ def _build_annotation_filter(
             return None, NativeFilter.agg_cmp(ann.agg.native_agg, "isnull_true", None), None
         if lookup_name not in EXPR_CMP_LOOKUPS or value is None:
             return None, None, "has_annotations_or_expressions"
+        if ann.agg.value_kind == "decimal":
+            return None, None, "has_annotations_or_expressions"
         if under_negation and ann.agg.nullable:
             return None, None, "has_annotations_or_expressions"
         ok, prepped = _prep_kind_value(ann.agg.value_kind, value)

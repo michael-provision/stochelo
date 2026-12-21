@@ -14,6 +14,7 @@ if not settings.configured:
             }
         },
         INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=False,
     )
     django.setup()
 
@@ -461,6 +462,25 @@ def join_ir_to_q(node: dict) -> Q:
     if kind == "not":
         return ~join_ir_to_q(node["inner"])
     raise ValueError(kind)
+
+
+def _to_nnf(node: dict, neg: bool = False) -> dict:
+    kind = node["kind"]
+    if kind == "not":
+        return _to_nnf(node["inner"], not neg)
+    if kind == "and":
+        return {
+            "kind": "or" if neg else "and",
+            "left": _to_nnf(node["left"], neg),
+            "right": _to_nnf(node["right"], neg),
+        }
+    if kind == "or":
+        return {
+            "kind": "and" if neg else "or",
+            "left": _to_nnf(node["left"], neg),
+            "right": _to_nnf(node["right"], neg),
+        }
+    return {"kind": "not", "inner": node} if neg else node
 
 
 def _swap_or_branches(node: dict) -> dict:
@@ -979,12 +999,18 @@ def test_three_way_differential_multihop_lean_rust_django(filter_ir):
     assert snap.fallback_executions == 0
 
     if stock_rows != native_rows:
-        q_swapped = mh_ir_to_q(_swap_or_branches(filter_ir))
-        stock_swapped = [
-            [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
-            for v in DiffVolume.objects.select_related("writer__publisher").filter(q_swapped).order_by("id")
-        ]
-        assert stock_rows != stock_swapped and native_rows == stock_swapped
+        candidates = []
+        for alt_ir in (_swap_or_branches(filter_ir), _to_nnf(filter_ir), _swap_or_branches(_to_nnf(filter_ir))):
+            q_alt = mh_ir_to_q(alt_ir)
+            candidates.append(
+                [
+                    [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
+                    for v in DiffVolume.objects.select_related("writer__publisher").filter(q_alt).order_by("id")
+                ]
+            )
+        assert any(alt != stock_rows and native_rows == alt for alt in candidates), (
+            f"Unexpected mismatch (not Django OR/DeMorgan bug): lean={lean_out['rows']} stock={stock_rows} native={native_rows}"
+        )
     else:
         assert lean_out["rows"] == stock_rows == native_rows
 
