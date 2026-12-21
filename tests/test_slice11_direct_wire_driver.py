@@ -607,8 +607,8 @@ def _assert_non_primitive_guard(alias: str) -> None:
         wsnap_rich = stochelo.get_wire_telemetry()
         assert wire_rows == stock_rows
         assert wire_rows[0][5] == "CUSTOM:HELLO"
-        assert wsnap_rich.direct_wire_executions == 0
-        assert wsnap_rich.fallback_reasons.get("non_primitive_or_converter") == 1
+        assert wsnap_rich.direct_wire_executions == 1
+        assert wsnap_rich.direct_wire_fallbacks == 0
 
         stochelo.reset_wire_telemetry()
         wire_custom = list(
@@ -616,8 +616,8 @@ def _assert_non_primitive_guard(alias: str) -> None:
         )
         wsnap_custom = stochelo.get_wire_telemetry()
         assert wire_custom == stock_custom
-        assert wsnap_custom.direct_wire_executions == 0
-        assert wsnap_custom.fallback_reasons.get("non_primitive_or_converter") == 1
+        assert wsnap_custom.direct_wire_executions == 1
+        assert wsnap_custom.direct_wire_fallbacks == 0
 
         # Selecting only primitive columns on the same model safely uses direct wire
         stochelo.reset_wire_telemetry()
