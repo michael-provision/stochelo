@@ -16,6 +16,8 @@ import Stochelo.RichTypes
 import Stochelo.RichTypesProofs
 import Stochelo.Upserts
 import Stochelo.UpsertsProofs
+import Stochelo.RelationsCombinators
+import Stochelo.RelationsCombinatorsProofs
 import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec
@@ -1024,6 +1026,97 @@ private def evalWireExec (j : Json) : Except String Json := do
     ("direct_wire_ids", Json.arr (wireIds.map valToJson).toArray)
   ]
 
+private def parseTuple (j : Json) : Except String RowTuple := do
+  let arr ← j.getArr?
+  arr.toList.mapM jsonToVal
+
+private def tupleToJson (t : RowTuple) : Json :=
+  Json.arr (t.map valToJson).toArray
+
+private def evalRelComb (j : Json) : Except String Json := do
+  let subop ← j.getObjValAs? String "subop"
+  match subop with
+  | "anti_join" =>
+    let parentPkCol ← j.getObjValAs? String "parent_pk_col"
+    let childFkCol ← j.getObjValAs? String "child_fk_col"
+    let childFilter ← parseFilter (← j.getObjVal? "child_filter")
+    let parentsJson ← (← j.getObjVal? "parents").getArr?
+    let parentEntries ← parentsJson.toList.mapM parseRow
+    let childrenJson ← (← j.getObjVal? "children").getArr?
+    let childEntries ← childrenJson.toList.mapM parseRow
+    let parentRows := parentEntries.map lookupRow
+    let childRows := childEntries.map lookupRow
+    let pred : Row → Bool := fun c => evalFilterDjango childFilter c
+    let keptDjango := parentRows.filter (fun p =>
+      evalDjangoReverseFkExclude parentPkCol childFkCol childRows pred p)
+    let keptSql := parentRows.filter (fun p =>
+      (evalAntiJoinSql parentPkCol childFkCol childRows pred p).isTrue)
+    let djangoIds := keptDjango.map (fun p => valToJson (p parentPkCol))
+    let sqlIds := keptSql.map (fun p => valToJson (p parentPkCol))
+    return Json.mkObj [
+      ("django_sql_agree", Json.bool (djangoIds == sqlIds)),
+      ("kept_ids", Json.arr djangoIds.toArray)
+    ]
+  | "m2m_join" =>
+    let basePkCol ← j.getObjValAs? String "base_pk_col"
+    let throughFromCol ← j.getObjValAs? String "through_from_col"
+    let throughToCol ← j.getObjValAs? String "through_to_col"
+    let targetPkCol ← j.getObjValAs? String "target_pk_col"
+    let targetFilter ← parseFilter (← j.getObjVal? "target_filter")
+    let baseRows := (← (← (← j.getObjVal? "base_rows").getArr?).toList.mapM parseRow).map lookupRow
+    let throughRows := (← (← (← j.getObjVal? "through_rows").getArr?).toList.mapM parseRow).map lookupRow
+    let targetRows := (← (← (← j.getObjVal? "target_rows").getArr?).toList.mapM parseRow).map lookupRow
+    let matchingBaseIds := (baseRows.filter (fun b =>
+      let joined := evalM2mTwoHopJoin basePkCol throughFromCol throughToCol targetPkCol throughRows targetRows b
+      joined.any (fun tgt => evalFilterDjango targetFilter tgt))).map (fun b => valToJson (b basePkCol))
+    let counts := baseRows.map (fun b =>
+      let joined := evalM2mTwoHopJoin basePkCol throughFromCol throughToCol targetPkCol throughRows targetRows b
+      Json.mkObj [
+        ("id", valToJson (b basePkCol)),
+        ("count", Json.num joined.length)
+      ])
+    return Json.mkObj [
+      ("matched_base_ids", Json.arr matchingBaseIds.toArray),
+      ("counts", Json.arr counts.toArray)
+    ]
+  | "combinator" =>
+    let kindStr ← j.getObjValAs? String "combinator"
+    let kind ← match kindStr with
+      | "union" => pure CombinatorKind.union
+      | "union_all" => pure CombinatorKind.unionAll
+      | "intersection" => pure CombinatorKind.intersection
+      | "difference" => pure CombinatorKind.difference
+      | other => throw s!"unknown combinator: {other}"
+    let lhs ← (← (← j.getObjVal? "lhs").getArr?).toList.mapM parseTuple
+    let rhs ← (← (← j.getObjVal? "rhs").getArr?).toList.mapM parseTuple
+    let out := evalCombinator kind lhs rhs
+    return Json.mkObj [
+      ("rows", Json.arr (out.map tupleToJson).toArray),
+      ("count", Json.num out.length)
+    ]
+  | "proxy" =>
+    let table ← j.getObjValAs? String "table"
+    let proxyName ← j.getObjValAs? String "proxy_name"
+    let colsJson ← (← j.getObjVal? "columns").getArr?
+    let columns ← colsJson.toList.mapM parseColumn
+    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let rows := (← (← (← j.getObjVal? "rows").getArr?).toList.mapM parseRow).map lookupRow
+    let spec : ProxyModelSpec := {
+      concreteSchema := { table, columns },
+      proxyName := proxyName,
+      isProxy := true
+    }
+    let concreteRes := evalConcreteQuery filterNode rows
+    let proxyRes := evalProxyQuery spec filterNode rows
+    let concreteIds := concreteRes.map (fun r => valToJson (r "id"))
+    let proxyIds := proxyRes.map (fun h => valToJson (h.data "id"))
+    let allTagged := proxyRes.all (fun h => h.modelTag == proxyName)
+    return Json.mkObj [
+      ("equiv", Json.bool (concreteIds == proxyIds && allTagged)),
+      ("ids", Json.arr proxyIds.toArray)
+    ]
+  | other => throw s!"unknown rel_comb subop: {other}"
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -1043,6 +1136,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalRichTypes j
   if op == "upserts" then
     return ← evalUpserts j
+  if op == "rel_comb" then
+    return ← evalRelComb j
   if op == "win_cascade" then
     return ← evalWinCascade j
   if op == "wire_exec" then

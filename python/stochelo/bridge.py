@@ -30,11 +30,13 @@ from django.db.models.query import FlatValuesListIterable, QuerySet
 from django.utils import timezone
 
 from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
+from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
 from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
     JoinEdge,
     ModelNativeSchema,
+    get_m2m_rels_by_query_name,
     get_native_schema,
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
@@ -384,6 +386,8 @@ def _prep_scalar_value(
         return False, None
 
     if spec.is_foreign_key:
+        if isinstance(value, tuple) and len(value) == 1 and lookup_name == "exact":
+            value = value[0]
         fk = spec.field
         if isinstance(value, models.Model):
             if not isinstance(value, fk.related_model):
@@ -539,9 +543,42 @@ def resolve_join_path(
             cur_key = next_key
             continue
 
+        m2m_edges, m2m_target, m2m_key, m2m_reason = resolve_m2m_hop_edges(
+            cur_schema,
+            seg,
+            cur_key,
+            allow_multi_valued=allow_multi_valued,
+            for_select_related=for_select_related,
+        )
+        if m2m_reason is not None:
+            return None, None, None, False, m2m_reason
+        if m2m_edges is not None and m2m_target is not None and m2m_key is not None:
+            edges.extend(m2m_edges)
+            has_multi_valued = True
+            cur_schema = m2m_target
+            cur_key = m2m_key
+            continue
+
         return None, None, None, False, "has_joins_or_relations"
 
     return edges, cur_schema, cur_key, has_multi_valued, None
+
+
+def _trim_m2m_pk_hop(
+    edges: list[JoinEdge],
+    target_schema: ModelNativeSchema,
+) -> tuple[list[JoinEdge], str, str]:
+    """When projecting or counting the PK of an auto-created M2M target, trim the redundant
+    second join to the target table and reference `through.to_col` directly."""
+    if (
+        len(edges) >= 2
+        and edges[-2].is_multi_valued
+        and edges[-1].parent_join_key == edges[-2].join_key
+        and edges[-1].right_col == target_schema.pk_column
+        and edges[-1].left_col in edges[-2].target_schema.fields_by_column
+    ):
+        return edges[:-1], edges[-2].join_key, edges[-1].left_col
+    return edges, edges[-1].join_key, target_schema.pk_column
 
 
 def _record_edges(
@@ -1097,14 +1134,15 @@ def build_native_scalar_expr(
             ):
                 pk_spec = target_schema_full.pk_spec
                 kind = _field_value_kind(pk_spec)
-                _record_edges(required_joins, edges_full)
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_full, target_schema_full)
+                _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.col(pk_spec.column, join_key_full),
+                        native_expr=NativeExpr.col(eff_col, eff_jk),
                         value_kind=kind,
                         is_col=True,
                         nullable=True,
-                        col_ref=(join_key_full, pk_spec.column),
+                        col_ref=(eff_jk, eff_col),
                     ),
                     None,
                 )
@@ -1137,14 +1175,15 @@ def build_native_scalar_expr(
             if reason is None and edges is not None and target_schema is not None and join_key is not None:
                 pk_spec = target_schema.pk_spec
                 kind = _field_value_kind(pk_spec)
-                _record_edges(required_joins, edges)
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges, target_schema)
+                _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.col(pk_spec.column, join_key),
+                        native_expr=NativeExpr.col(eff_col, eff_jk),
                         value_kind=kind,
                         is_col=True,
                         nullable=True,
-                        col_ref=(join_key, pk_spec.column),
+                        col_ref=(eff_jk, eff_col),
                     ),
                     None,
                 )
@@ -1559,6 +1598,7 @@ def build_native_scalar_expr(
                 under_negation=False,
                 existing_multi_valued_joins=frozenset(),
                 outer_ctx=outer_ctx,
+                allow_antijoin=False,
             )
             if cond_reason is not None or cond_hf is not None or cond_empty or cond_wf is None:
                 return None, cond_reason or "has_annotations_or_expressions"
@@ -1816,6 +1856,7 @@ def build_native_agg(
             under_negation=False,
             existing_multi_valued_joins=frozenset(),
             outer_ctx=outer_ctx,
+            allow_antijoin=False,
         )
         if flt_reason is not None or hf is not None:
             return None, flt_reason or "has_annotations_or_expressions"
@@ -2369,6 +2410,8 @@ def _build_atom_filter(
     under_negation: bool,
     existing_multi_valued_joins: frozenset[str],
     outer_ctx: OuterRefContext | None = None,
+    negated_mv_roots: set[str] | None = None,
+    allow_antijoin: bool = True,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, "has_unsupported_lookup"
@@ -2384,7 +2427,14 @@ def _build_atom_filter(
         )
 
     is_expr_rhs = isinstance(value, (BaseExpression, Combinable))
-    allow_mv = not under_negation
+    can_antijoin = (
+        allow_antijoin
+        and under_negation
+        and outer_ctx is None
+        and not is_expr_rhs
+        and not is_subq_rhs
+    )
+    allow_mv = (not under_negation) or can_antijoin
 
     def _build_field_filter(
         target_spec: FieldSpec,
@@ -2420,12 +2470,33 @@ def _build_atom_filter(
             )
         return _build_lookup_atom(target_spec, lookup_name, value, jk)
 
+    def _finalize_joined_atom(
+        edges: list[JoinEdge],
+        has_mv: bool,
+        lookup_name: str,
+        build_fn: Any,
+    ) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
+        if has_mv and under_negation:
+            if not can_antijoin:
+                return None, None, "has_joins_or_relations"
+            wf, aj_reason = build_antijoin_exists_filter(
+                schema, edges, lookup_name, value, build_fn, negated_mv_roots
+            )
+            return wf, None, aj_reason
+        if not _check_multi_valued_allowed(edges, under_negation, existing_multi_valued_joins):
+            return None, None, "has_joins_or_relations"
+        wf, atom_reason = build_fn(edges[-1].join_key)
+        if atom_reason is not None:
+            return None, None, atom_reason
+        _record_edges(required_joins, edges)
+        return wf, None, None
+
     if len(parts) == 1:
         spec = schema.fields_by_lookup_name.get(parts[0])
         if spec is not None:
             wf, reason = _build_field_filter(spec, parts[0], "exact", None)
             return wf, None, reason
-        # Check reverse O2O or reverse FK exact match (e.g. filter(profile=p) / filter(books=b))
+        # Check reverse O2O, reverse FK, or M2M exact match (e.g. filter(profile=p) / filter(books=b) / exclude(topics=t))
         if not is_expr_rhs and not is_subq_rhs:
             edges, target_schema, join_key, has_mv, reason = resolve_join_path(
                 schema, parts, allow_multi_valued=allow_mv, for_select_related=False
@@ -2435,13 +2506,13 @@ def _build_atom_filter(
                 and edges is not None
                 and target_schema is not None
                 and join_key is not None
-                and _check_multi_valued_allowed(edges, under_negation, existing_multi_valued_joins)
             ):
-                wf, atom_reason = _build_reverse_rel_atom(target_schema, join_key, "exact", value)
-                if atom_reason is not None:
-                    return None, None, atom_reason
-                _record_edges(required_joins, edges)
-                return wf, None, None
+                return _finalize_joined_atom(
+                    edges,
+                    has_mv,
+                    "exact",
+                    lambda jk: _build_reverse_rel_atom(target_schema, jk, "exact", value),
+                )
         return None, None, "has_joins_or_relations"
 
     # Fast check for base field + lookup (e.g. score__gt=10 or fk__isnull=True when part1 is not a field on fk)
@@ -2479,9 +2550,9 @@ def _build_atom_filter(
             wf, reason = _build_field_filter(spec, part0, part1, None)
             return wf, None, reason
 
-    # General multi-hop path resolution (supports 1..N hops across forward FKs, reverse O2Os, reverse FKs):
+    # General multi-hop path resolution (supports 1..N hops across forward FKs, reverse O2Os, reverse FKs, M2Ms):
     # Priority 1: parts[:-1] is a join path and parts[-1] is a concrete field on the final model (exact).
-    edges1, target_schema1, join_key1, _, reason1 = resolve_join_path(
+    edges1, target_schema1, join_key1, has_mv1, reason1 = resolve_join_path(
         schema, parts[:-1], allow_multi_valued=allow_mv, for_select_related=False
     )
     if (
@@ -2490,16 +2561,16 @@ def _build_atom_filter(
         and target_schema1 is not None
         and join_key1 is not None
         and parts[-1] in target_schema1.fields_by_lookup_name
-        and _check_multi_valued_allowed(edges1, under_negation, existing_multi_valued_joins)
     ):
         target_spec = target_schema1.fields_by_lookup_name[parts[-1]]
-        wf, reason = _build_field_filter(target_spec, parts[-1], "exact", join_key1)
-        if reason is not None:
-            return None, None, reason
-        _record_edges(required_joins, edges1)
-        return wf, None, None
+        return _finalize_joined_atom(
+            edges1,
+            has_mv1,
+            "exact",
+            lambda jk: _build_field_filter(target_spec, parts[-1], "exact", jk),
+        )
 
-    # Priority 2: parts[:-1] is a join path ending in a reverse relation + lookup (e.g. profile__isnull=True, books__in=[...])
+    # Priority 2: parts[:-1] is a join path ending in a reverse/M2M relation + lookup (e.g. profile__isnull=True, books__in=[...])
     if (
         not is_expr_rhs
         and not is_subq_rhs
@@ -2509,19 +2580,21 @@ def _build_atom_filter(
         and join_key1 is not None
         and parts[-1] in ("isnull", "exact", "in")
         and parts[-1] not in target_schema1.fields_by_lookup_name
-        and _check_multi_valued_allowed(edges1, under_negation, existing_multi_valued_joins)
     ):
-        # Ensure parts[-1] is not a reverse relation on target_schema1 either
-        if parts[-1] not in get_reverse_rels_by_query_name(target_schema1):
-            wf, atom_reason = _build_reverse_rel_atom(target_schema1, join_key1, parts[-1], value)
-            if atom_reason is not None:
-                return None, None, atom_reason
-            _record_edges(required_joins, edges1)
-            return wf, None, None
+        if (
+            parts[-1] not in get_reverse_rels_by_query_name(target_schema1)
+            and parts[-1] not in get_m2m_rels_by_query_name(target_schema1)
+        ):
+            return _finalize_joined_atom(
+                edges1,
+                has_mv1,
+                parts[-1],
+                lambda jk: _build_reverse_rel_atom(target_schema1, jk, parts[-1], value),
+            )
 
     # Priority 3: parts[:-2] is a join path, parts[-2] is a concrete field, parts[-1] is a lookup
     if len(parts) >= 3:
-        edges2, target_schema2, join_key2, _, reason2 = resolve_join_path(
+        edges2, target_schema2, join_key2, has_mv2, reason2 = resolve_join_path(
             schema, parts[:-2], allow_multi_valued=allow_mv, for_select_related=False
         )
         if (
@@ -2529,7 +2602,6 @@ def _build_atom_filter(
             and edges2 is not None
             and target_schema2 is not None
             and join_key2 is not None
-            and _check_multi_valued_allowed(edges2, under_negation, existing_multi_valued_joins)
         ):
             target_field_name = parts[-2]
             lookup_name = parts[-1]
@@ -2538,15 +2610,16 @@ def _build_atom_filter(
                 if target_spec.is_foreign_key and target_field_name == target_spec.name:
                     if _field_name_exists_on_related(target_spec, lookup_name):
                         return None, None, "has_joins_or_relations"
-                wf, reason = _build_field_filter(target_spec, target_field_name, lookup_name, join_key2)
-                if reason is not None:
-                    return None, None, reason
-                _record_edges(required_joins, edges2)
-                return wf, None, None
+                return _finalize_joined_atom(
+                    edges2,
+                    has_mv2,
+                    lookup_name,
+                    lambda jk: _build_field_filter(target_spec, target_field_name, lookup_name, jk),
+                )
 
-    # Priority 4: entire `parts` is a multi-hop reverse relation exact filter (e.g. author__profile=p)
+    # Priority 4: entire `parts` is a multi-hop reverse/M2M relation exact filter (e.g. author__profile=p)
     if not is_expr_rhs and not is_subq_rhs:
-        edges3, target_schema3, join_key3, _, reason3 = resolve_join_path(
+        edges3, target_schema3, join_key3, has_mv3, reason3 = resolve_join_path(
             schema, parts, allow_multi_valued=allow_mv, for_select_related=False
         )
         if (
@@ -2554,13 +2627,13 @@ def _build_atom_filter(
             and edges3 is not None
             and target_schema3 is not None
             and join_key3 is not None
-            and _check_multi_valued_allowed(edges3, under_negation, existing_multi_valued_joins)
         ):
-            wf, atom_reason = _build_reverse_rel_atom(target_schema3, join_key3, "exact", value)
-            if atom_reason is not None:
-                return None, None, atom_reason
-            _record_edges(required_joins, edges3)
-            return wf, None, None
+            return _finalize_joined_atom(
+                edges3,
+                has_mv3,
+                "exact",
+                lambda jk: _build_reverse_rel_atom(target_schema3, jk, "exact", value),
+            )
 
     return None, None, "has_joins_or_relations"
 
@@ -2583,6 +2656,8 @@ def _build_q_filter(
     under_negation: bool,
     existing_multi_valued_joins: frozenset[str],
     outer_ctx: OuterRefContext | None = None,
+    negated_mv_roots: set[str] | None = None,
+    allow_antijoin: bool = True,
 ) -> tuple[NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, "has_annotations_or_expressions", False
@@ -2603,6 +2678,8 @@ def _build_q_filter(
                 child_negated,
                 existing_multi_valued_joins,
                 outer_ctx,
+                negated_mv_roots,
+                allow_antijoin,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -2648,6 +2725,8 @@ def _build_q_filter(
                 child_negated,
                 existing_multi_valued_joins,
                 outer_ctx,
+                negated_mv_roots,
+                allow_antijoin,
             )
             if reason is not None:
                 return None, None, reason, False
@@ -2691,6 +2770,7 @@ def build_native_filter(
     under_negation: bool = False,
     existing_multi_valued_joins: frozenset[str] = frozenset(),
     outer_ctx: OuterRefContext | None = None,
+    allow_antijoin: bool = True,
 ) -> tuple[
     NativeFilter | None,
     NativeFilter | None,
@@ -2702,6 +2782,7 @@ def build_native_filter(
     where_parts: list[NativeFilter] = []
     having_parts: list[NativeFilter] = []
     required_joins: dict[str, JoinEdge] = {}
+    negated_mv_roots: set[str] = set()
 
     for arg in args:
         if isinstance(arg, Q):
@@ -2713,6 +2794,8 @@ def build_native_filter(
                 under_negation,
                 existing_multi_valued_joins,
                 outer_ctx,
+                negated_mv_roots,
+                allow_antijoin,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -2760,6 +2843,8 @@ def build_native_filter(
             under_negation,
             existing_multi_valued_joins,
             outer_ctx,
+            negated_mv_roots,
+            allow_antijoin,
         )
         if reason is not None:
             return None, None, {}, reason, False
@@ -2767,6 +2852,9 @@ def build_native_filter(
             where_parts.append(w_atom)
         if h_atom is not None:
             having_parts.append(h_atom)
+
+    if negated_mv_roots and any(k in required_joins for k in negated_mv_roots):
+        return None, None, {}, "has_joins_or_relations", False
 
     if not where_parts and not having_parts:
         return None, None, {}, None, True
@@ -3058,9 +3146,10 @@ def build_native_select_fields(
             and target_schema_rev is not None
             and join_key_rev is not None
         ):
-            _record_edges(required_joins, edges_rev)
+            trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_rev, target_schema_rev)
+            _record_edges(required_joins, trimmed_edges)
             out_keys.append(item)
-            out_items.append(("col", (join_key_rev, target_schema_rev.pk_column)))
+            out_items.append(("col", (eff_jk, eff_col)))
             continue
 
         return None, None, {}, "has_joins_or_relations"

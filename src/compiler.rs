@@ -1214,7 +1214,7 @@ fn resolve_joins(joins: &[JoinSpec], simplified_filter: &FilterNode) -> Vec<(Joi
     resolve_join_kinds(joins, simplified_filter)
 }
 
-fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
+pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
     match slice.limit() {
         Some(limit) => {
             out.push_str(" LIMIT ");
@@ -1512,6 +1512,159 @@ pub fn compile_select_with_options(
     }
 }
 
+pub fn compile_subquery_for_combinator(
+    subq: &SubqueryPlan,
+    dialect: Dialect,
+    exists_mode: bool,
+) -> CompiledQuery {
+    let simplified_where = subq.filter.clone().simplify();
+    let simplified_having = subq.having.clone().simplify();
+    if subq.force_empty
+        || subq.slice.is_empty()
+        || matches!(simplified_where, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+    {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+
+    let resolved_joins = resolve_joins(&subq.joins, &simplified_where);
+    let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
+    let mut params = Vec::new();
+
+    if exists_mode {
+        sql.push_str("SELECT 1 AS \"a\"");
+    } else {
+        sql.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
+        for (index, item) in subq.select_items.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let col_alias = format!("col{}", index + 1);
+            match item {
+                SelectItem::Col(col_ref) => {
+                    push_col_ref(&mut sql, &subq.schema.table, &resolved_joins, col_ref);
+                    sql.push_str(" AS ");
+                    quote_identifier(&mut sql, &col_alias);
+                }
+                SelectItem::Expr { expr, .. } => {
+                    render_scalar_expr_ctx(
+                        &mut sql,
+                        &mut params,
+                        dialect,
+                        &subq.schema,
+                        &subq.schema.table,
+                        &resolved_joins,
+                        None,
+                        expr,
+                    );
+                    sql.push_str(" AS ");
+                    quote_identifier(&mut sql, &col_alias);
+                }
+                SelectItem::Agg(agg) => {
+                    render_agg_expr(
+                        &mut sql,
+                        &mut params,
+                        dialect,
+                        &subq.schema,
+                        &resolved_joins,
+                        agg,
+                    );
+                    sql.push_str(" AS ");
+                    quote_identifier(&mut sql, &col_alias);
+                }
+            }
+        }
+    }
+
+    push_from_and_joins(&mut sql, &subq.schema.table, &resolved_joins);
+
+    if !matches!(simplified_where, FilterNode::AlwaysTrue) {
+        let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
+        sql.push_str(" WHERE ");
+        render_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            &subq.schema,
+            &resolved_joins,
+            &compiled,
+        );
+    }
+
+    if !subq.group_by.is_empty() {
+        sql.push_str(" GROUP BY ");
+        for (idx, cref) in subq.group_by.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_col_ref(&mut sql, &subq.schema.table, &resolved_joins, cref);
+        }
+    }
+
+    if !matches!(simplified_having, FilterNode::AlwaysTrue) {
+        let compiled_having =
+            compile_filter(&subq.schema, &resolved_joins, false, &simplified_having);
+        sql.push_str(" HAVING ");
+        render_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            &subq.schema,
+            &resolved_joins,
+            &compiled_having,
+        );
+    }
+
+    if !subq.order_by.is_empty() && (!exists_mode || subq.slice.is_sliced()) {
+        let remapped: Vec<OrderTerm> = subq
+            .order_by
+            .iter()
+            .map(|term| match &term.target {
+                OrderTarget::Alias(alias) if !exists_mode => {
+                    let mapped = subq.select_items.iter().enumerate().find_map(|(idx, item)| {
+                        let item_alias = match item {
+                            SelectItem::Expr { alias: a, .. } => Some(a.as_str()),
+                            SelectItem::Agg(agg) => Some(agg.alias.as_str()),
+                            SelectItem::Col(_) => None,
+                        };
+                        if item_alias == Some(alias.as_str()) {
+                            Some(format!("col{}", idx + 1))
+                        } else {
+                            None
+                        }
+                    });
+                    OrderTerm {
+                        target: OrderTarget::Alias(mapped.unwrap_or_else(|| alias.clone())),
+                        descending: term.descending,
+                    }
+                }
+                _ => term.clone(),
+            })
+            .collect();
+        push_order_by(
+            &mut sql,
+            &mut params,
+            dialect,
+            &subq.schema,
+            &resolved_joins,
+            &remapped,
+            subq.reversed,
+        );
+    }
+
+    push_limit_offset(&mut sql, dialect, subq.slice);
+
+    CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    }
+}
+
 pub fn compile_aggregate(
     schema: &TableSchema,
     joins: &[JoinSpec],
@@ -1629,25 +1782,38 @@ pub fn compile_count_with_options(
             alias: "__c".to_string(),
             expr: ScalarExpr::Lit(SqlParam::Int(1)),
         }];
-        let inner_items = if !distinct_on.is_empty()
+        let pruned_items: Vec<SelectItem>;
+        let eff_items: &[SelectItem] = if !distinct_on.is_empty()
             && !order_by
                 .iter()
                 .any(|t| matches!(t.target, OrderTarget::Alias(_)))
         {
             &dummy_select[..]
+        } else if !distinct && distinct_on.is_empty() && !group_by.is_empty() && !slice.is_sliced() {
+            pruned_items = vec![SelectItem::Col(group_by[0].clone())];
+            &pruned_items
         } else {
             select_items
+        };
+        let eff_order: &[OrderTerm] = if !slice.is_sliced() && distinct_on.is_empty() {
+            &[]
+        } else {
+            order_by
         };
         let inner = compile_select_with_options(
             schema,
             joins,
             dialect,
-            inner_items,
+            eff_items,
             &simplified,
             group_by,
             &simplified_having,
-            order_by,
-            reversed,
+            eff_order,
+            if !slice.is_sliced() && distinct_on.is_empty() {
+                false
+            } else {
+                reversed
+            },
             distinct,
             distinct_on,
             slice,
@@ -1836,6 +2002,7 @@ pub fn compile_insert_sql(
     columns: &[String],
     row_count: usize,
     returning_col: Option<&str>,
+    ignore_conflicts: bool,
 ) -> String {
     if row_count == 0 {
         return String::new();
@@ -1870,6 +2037,9 @@ pub fn compile_insert_sql(
             sql.push_str(&row_pattern);
         }
     }
+    if ignore_conflicts {
+        sql.push_str(" ON CONFLICT DO NOTHING");
+    }
     if let Some(ret_col) = returning_col {
         sql.push_str(" RETURNING ");
         push_qualified_col(&mut sql, table, ret_col);
@@ -1882,6 +2052,7 @@ pub fn compile_pg_unnest_insert_sql(
     columns: &[String],
     pg_types: &[String],
     returning_col: Option<&str>,
+    ignore_conflicts: bool,
 ) -> String {
     let mut sql = String::with_capacity(96 + columns.len() * 32);
     sql.push_str("INSERT INTO ");
@@ -1903,6 +2074,9 @@ pub fn compile_pg_unnest_insert_sql(
         sql.push_str("[]");
     }
     sql.push(')');
+    if ignore_conflicts {
+        sql.push_str(" ON CONFLICT DO NOTHING");
+    }
     if let Some(ret_col) = returning_col {
         sql.push_str(" RETURNING ");
         push_qualified_col(&mut sql, table, ret_col);
@@ -2229,10 +2403,23 @@ mod tests {
             &["name".to_string(), "score".to_string()],
             1,
             Some("id"),
+            false,
         );
         assert_eq!(
             single,
             "INSERT INTO \"items\" (\"name\", \"score\") VALUES (%s, %s) RETURNING \"items\".\"id\""
+        );
+
+        let ignore_ins = compile_insert_sql(
+            "book_topics",
+            &["book_id".to_string(), "topic_id".to_string()],
+            2,
+            None,
+            true,
+        );
+        assert_eq!(
+            ignore_ins,
+            "INSERT INTO \"book_topics\" (\"book_id\", \"topic_id\") VALUES (%s, %s), (%s, %s) ON CONFLICT DO NOTHING"
         );
 
         let unnest = compile_pg_unnest_insert_sql(
@@ -2240,6 +2427,7 @@ mod tests {
             &["name".to_string(), "score".to_string()],
             &["varchar(100)".to_string(), "integer".to_string()],
             Some("id"),
+            false,
         );
         assert_eq!(
             unnest,

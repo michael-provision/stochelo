@@ -1,0 +1,766 @@
+use crate::compiler::{
+    compile_subquery_for_combinator, push_limit_offset, quote_identifier, CompiledQuery,
+};
+use crate::ir::{Dialect, SliceSpec, SqlParam, SubqueryPlan};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombinatorOp {
+    Union,
+    UnionAll,
+    Intersection,
+    Difference,
+}
+
+impl CombinatorOp {
+    pub fn from_name(op: &str, all: bool) -> Option<Self> {
+        match (op, all) {
+            ("union", false) => Some(Self::Union),
+            ("union", true) => Some(Self::UnionAll),
+            ("intersection", false) => Some(Self::Intersection),
+            ("difference", false) => Some(Self::Difference),
+            _ => None,
+        }
+    }
+
+    pub fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::Union => "UNION",
+            Self::UnionAll => "UNION ALL",
+            Self::Intersection => "INTERSECT",
+            Self::Difference => "EXCEPT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CombinatorBranch {
+    Leaf(Box<SubqueryPlan>),
+    Compound(Box<CombinatorPlan>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombinatorOrderTerm {
+    pub col_index: usize,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombinatorPlan {
+    pub op: CombinatorOp,
+    pub branches: Vec<CombinatorBranch>,
+    pub order_by: Vec<CombinatorOrderTerm>,
+    pub reversed: bool,
+    pub slice: SliceSpec,
+    pub force_empty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombinatorCompileError {
+    LimitInCompoundSubquery,
+    OrderByInCompoundSubquery,
+}
+
+impl CombinatorCompileError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LimitInCompoundSubquery => "limit_in_compound_subquery",
+            Self::OrderByInCompoundSubquery => "order_by_in_compound_subquery",
+        }
+    }
+}
+
+impl CombinatorPlan {
+    pub fn visit_subqueries_mut(&mut self, f: &mut impl FnMut(&mut SubqueryPlan)) {
+        for branch in &mut self.branches {
+            match branch {
+                CombinatorBranch::Leaf(subq) => f(subq),
+                CombinatorBranch::Compound(sub_plan) => sub_plan.visit_subqueries_mut(f),
+            }
+        }
+    }
+
+    pub fn has_order_or_slice(&self) -> bool {
+        !self.order_by.is_empty() || self.slice.is_sliced()
+    }
+}
+
+pub fn validate_combinator_dialect(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+) -> Result<(), CombinatorCompileError> {
+    if dialect == Dialect::Postgres {
+        return Ok(());
+    }
+    for branch in &plan.branches {
+        match branch {
+            CombinatorBranch::Leaf(subq) => {
+                if subq.slice.is_sliced() {
+                    return Err(CombinatorCompileError::LimitInCompoundSubquery);
+                }
+                if !subq.order_by.is_empty() {
+                    return Err(CombinatorCompileError::OrderByInCompoundSubquery);
+                }
+            }
+            CombinatorBranch::Compound(sub_plan) => {
+                if sub_plan.slice.is_sliced() {
+                    return Err(CombinatorCompileError::LimitInCompoundSubquery);
+                }
+                if !sub_plan.order_by.is_empty() {
+                    return Err(CombinatorCompileError::OrderByInCompoundSubquery);
+                }
+                validate_combinator_dialect(sub_plan, dialect)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_combinator_order_by(out: &mut String, terms: &[CombinatorOrderTerm], reversed: bool) {
+    if terms.is_empty() {
+        return;
+    }
+    out.push_str(" ORDER BY ");
+    for (idx, term) in terms.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let col_alias = format!("col{}", term.col_index + 1);
+        quote_identifier(out, &col_alias);
+        let desc = term.descending ^ reversed;
+        out.push_str(if desc { " DESC" } else { " ASC" });
+    }
+}
+
+struct CompiledPart {
+    sql: String,
+    params: Vec<SqlParam>,
+    is_compound: bool,
+    has_order_or_slice: bool,
+}
+
+fn compile_combinator_internal(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+    exists_union_mode: bool,
+) -> Result<CompiledQuery, CombinatorCompileError> {
+    if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
+        return Ok(CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        });
+    }
+
+    validate_combinator_dialect(plan, dialect)?;
+
+    let mut parts: Vec<CompiledPart> = Vec::with_capacity(plan.branches.len());
+
+    for (idx, branch) in plan.branches.iter().enumerate() {
+        let (compiled, is_compound, has_order_or_slice) = match branch {
+            CombinatorBranch::Leaf(subq) => {
+                let c = compile_subquery_for_combinator(subq, dialect, exists_union_mode);
+                let has_os = !subq.order_by.is_empty() || subq.slice.is_sliced();
+                (c, false, has_os)
+            }
+            CombinatorBranch::Compound(sub_plan) => {
+                let c = compile_combinator_internal(sub_plan, dialect, false)?;
+                let has_os = sub_plan.has_order_or_slice();
+                (c, true, has_os)
+            }
+        };
+
+        if compiled.empty_result_set {
+            match plan.op {
+                CombinatorOp::Union | CombinatorOp::UnionAll => continue,
+                CombinatorOp::Intersection => {
+                    return Ok(CompiledQuery {
+                        empty_result_set: true,
+                        sql: String::new(),
+                        params: Vec::new(),
+                    });
+                }
+                CombinatorOp::Difference => {
+                    if idx == 0 {
+                        return Ok(CompiledQuery {
+                            empty_result_set: true,
+                            sql: String::new(),
+                            params: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        parts.push(CompiledPart {
+            sql: compiled.sql,
+            params: compiled.params,
+            is_compound,
+            has_order_or_slice,
+        });
+    }
+
+    if parts.is_empty() {
+        return Ok(CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        });
+    }
+
+    let mut sql = String::with_capacity(256 * parts.len());
+    let mut params: Vec<SqlParam> = Vec::new();
+
+    if parts.len() == 1 {
+        let part = parts.into_iter().next().unwrap();
+        let needs_subquery_wrap =
+            (part.has_order_or_slice || part.is_compound) && plan.has_order_or_slice();
+        if needs_subquery_wrap {
+            sql.push_str("SELECT * FROM (");
+            sql.push_str(&part.sql);
+            sql.push_str(") subquery");
+        } else {
+            sql.push_str(&part.sql);
+        }
+        params.extend(part.params);
+    } else {
+        let keyword = plan.op.sql_keyword();
+        for (idx, part) in parts.into_iter().enumerate() {
+            if idx > 0 {
+                sql.push(' ');
+                sql.push_str(keyword);
+                sql.push(' ');
+            }
+            match dialect {
+                Dialect::Sqlite => {
+                    if part.is_compound {
+                        sql.push_str("SELECT * FROM (");
+                        sql.push_str(&part.sql);
+                        sql.push(')');
+                    } else {
+                        sql.push_str(&part.sql);
+                    }
+                }
+                Dialect::Postgres => {
+                    sql.push('(');
+                    sql.push_str(&part.sql);
+                    sql.push(')');
+                }
+            }
+            params.extend(part.params);
+        }
+    }
+
+    if !exists_union_mode {
+        push_combinator_order_by(&mut sql, &plan.order_by, plan.reversed);
+    }
+    push_limit_offset(&mut sql, dialect, plan.slice);
+
+    Ok(CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    })
+}
+
+pub fn compile_combinator_select(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+) -> Result<CompiledQuery, CombinatorCompileError> {
+    compile_combinator_internal(plan, dialect, false)
+}
+
+pub fn compile_combinator_count(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+) -> Result<CompiledQuery, CombinatorCompileError> {
+    if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
+        return Ok(CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        });
+    }
+
+    let mut inner_plan = plan.clone();
+    if !inner_plan.slice.is_sliced() {
+        inner_plan.order_by.clear();
+        inner_plan.reversed = false;
+    }
+    let inner = compile_combinator_internal(&inner_plan, dialect, false)?;
+    if inner.empty_result_set {
+        return Ok(inner);
+    }
+    Ok(CompiledQuery {
+        empty_result_set: false,
+        sql: format!("SELECT COUNT(*) FROM ({}) subquery", inner.sql),
+        params: inner.params,
+    })
+}
+
+pub fn compile_combinator_exists(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+) -> Result<CompiledQuery, CombinatorCompileError> {
+    if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
+        return Ok(CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        });
+    }
+
+    let all_leaves = plan
+        .branches
+        .iter()
+        .all(|b| matches!(b, CombinatorBranch::Leaf(_)));
+
+    if matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll)
+        && !plan.slice.is_sliced()
+        && all_leaves
+    {
+        let mut exists_plan = plan.clone();
+        exists_plan.order_by.clear();
+        exists_plan.reversed = false;
+        exists_plan.slice = SliceSpec {
+            start: 0,
+            stop: Some(1),
+        };
+        return compile_combinator_internal(&exists_plan, dialect, true);
+    }
+
+    let mut exists_plan = plan.clone();
+    if exists_plan.slice.is_sliced() {
+        exists_plan.slice = exists_plan.slice.compose(SliceSpec {
+            start: 0,
+            stop: Some(1),
+        });
+    } else {
+        exists_plan.order_by.clear();
+        exists_plan.reversed = false;
+        exists_plan.slice = SliceSpec {
+            start: 0,
+            stop: Some(1),
+        };
+    }
+    compile_combinator_internal(&exists_plan, dialect, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::compile_select;
+    use crate::ir::{
+        ColRef, ExprCmpOp, FilterNode, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr,
+        SelectItem, TableSchema,
+    };
+    use std::collections::HashMap;
+
+    fn number_schema() -> TableSchema {
+        let mut nullable_by_col = HashMap::new();
+        nullable_by_col.insert("id".to_string(), false);
+        nullable_by_col.insert("num".to_string(), false);
+        TableSchema {
+            table: "numbers".to_string(),
+            nullable_by_col,
+            default_columns: vec!["id".to_string(), "num".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        }
+    }
+
+    fn make_leaf(filter: FilterNode, order_by: Vec<OrderTerm>, slice: SliceSpec) -> CombinatorBranch {
+        let schema = number_schema();
+        CombinatorBranch::Leaf(Box::new(SubqueryPlan {
+            select_items: vec![
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::base("num")),
+            ],
+            schema,
+            joins: vec![],
+            filter,
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by,
+            reversed: false,
+            distinct: false,
+            slice,
+            force_empty: false,
+        }))
+    }
+
+    #[test]
+    fn sqlite_vs_postgres_parenthesization_and_set_ops() {
+        let b1 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Lte(SqlParam::Int(2)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+        let b2 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Gte(SqlParam::Int(8)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+
+        let plan = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![b1.clone(), b2.clone()],
+            order_by: vec![CombinatorOrderTerm {
+                col_index: 1,
+                descending: true,
+            }],
+            reversed: false,
+            slice: SliceSpec {
+                start: 1,
+                stop: Some(4),
+            },
+            force_empty: false,
+        };
+
+        let sq = compile_combinator_select(&plan, Dialect::Sqlite).unwrap();
+        assert!(!sq.empty_result_set);
+        assert_eq!(
+            sq.sql,
+            "SELECT \"numbers\".\"id\" AS \"col1\", \"numbers\".\"num\" AS \"col2\" FROM \"numbers\" WHERE \"numbers\".\"num\" <= %s UNION SELECT \"numbers\".\"id\" AS \"col1\", \"numbers\".\"num\" AS \"col2\" FROM \"numbers\" WHERE \"numbers\".\"num\" >= %s ORDER BY \"col2\" DESC LIMIT 3 OFFSET 1"
+        );
+        assert_eq!(sq.params, vec![SqlParam::Int(2), SqlParam::Int(8)]);
+
+        let pg = compile_combinator_select(&plan, Dialect::Postgres).unwrap();
+        assert_eq!(
+            pg.sql,
+            "(SELECT \"numbers\".\"id\" AS \"col1\", \"numbers\".\"num\" AS \"col2\" FROM \"numbers\" WHERE \"numbers\".\"num\" <= %s) UNION (SELECT \"numbers\".\"id\" AS \"col1\", \"numbers\".\"num\" AS \"col2\" FROM \"numbers\" WHERE \"numbers\".\"num\" >= %s) ORDER BY \"col2\" DESC LIMIT 3 OFFSET 1"
+        );
+
+        let mut union_all = plan.clone();
+        union_all.op = CombinatorOp::UnionAll;
+        assert!(compile_combinator_select(&union_all, Dialect::Sqlite)
+            .unwrap()
+            .sql
+            .contains(" UNION ALL "));
+
+        let mut inter = plan.clone();
+        inter.op = CombinatorOp::Intersection;
+        assert!(compile_combinator_select(&inter, Dialect::Postgres)
+            .unwrap()
+            .sql
+            .contains(") INTERSECT ("));
+
+        let mut diff = plan;
+        diff.op = CombinatorOp::Difference;
+        assert!(compile_combinator_select(&diff, Dialect::Sqlite)
+            .unwrap()
+            .sql
+            .contains(" EXCEPT "));
+    }
+
+    #[test]
+    fn sqlite_rejects_subquery_order_and_slice_while_postgres_allows() {
+        let ord_branch = make_leaf(
+            FilterNode::AlwaysTrue,
+            vec![OrderTerm {
+                target: OrderTarget::Col(ColRef::base("num")),
+                descending: false,
+            }],
+            SliceSpec::default(),
+        );
+        let sliced_branch = make_leaf(
+            FilterNode::AlwaysTrue,
+            vec![],
+            SliceSpec {
+                start: 0,
+                stop: Some(2),
+            },
+        );
+        let plain_branch = make_leaf(FilterNode::AlwaysTrue, vec![], SliceSpec::default());
+
+        let plan_ord = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![ord_branch, plain_branch.clone()],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        assert_eq!(
+            compile_combinator_select(&plan_ord, Dialect::Sqlite),
+            Err(CombinatorCompileError::OrderByInCompoundSubquery)
+        );
+        let pg_ord = compile_combinator_select(&plan_ord, Dialect::Postgres).unwrap();
+        assert!(pg_ord.sql.starts_with("(SELECT "));
+        assert!(pg_ord.sql.contains("ORDER BY \"numbers\".\"num\" ASC) UNION ("));
+
+        let plan_slice = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![sliced_branch, plain_branch],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec {
+                start: 0,
+                stop: Some(3),
+            },
+            force_empty: false,
+        };
+        assert_eq!(
+            compile_combinator_select(&plan_slice, Dialect::Sqlite),
+            Err(CombinatorCompileError::LimitInCompoundSubquery)
+        );
+        let pg_slice = compile_combinator_select(&plan_slice, Dialect::Postgres).unwrap();
+        assert!(pg_slice.sql.contains("LIMIT 2) UNION ("));
+        assert!(pg_slice.sql.ends_with(") LIMIT 3"));
+    }
+
+    #[test]
+    fn nested_compound_wrapping_and_empty_short_circuits() {
+        let b1 = make_leaf(FilterNode::AlwaysTrue, vec![], SliceSpec::default());
+        let b2 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Gt(SqlParam::Int(1)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+        let empty = make_leaf(FilterNode::AlwaysFalse, vec![], SliceSpec::default());
+
+        let inner_inter = CombinatorPlan {
+            op: CombinatorOp::Intersection,
+            branches: vec![b1.clone(), b2.clone()],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let outer_diff = CombinatorPlan {
+            op: CombinatorOp::Difference,
+            branches: vec![b1.clone(), CombinatorBranch::Compound(Box::new(inner_inter))],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let sq = compile_combinator_select(&outer_diff, Dialect::Sqlite).unwrap();
+        assert!(sq.sql.contains(" EXCEPT SELECT * FROM (SELECT "));
+
+        let pg = compile_combinator_select(&outer_diff, Dialect::Postgres).unwrap();
+        assert!(pg.sql.contains(") EXCEPT ((SELECT "));
+
+        // Empty intersection -> static empty short-circuit
+        let inter_empty = CombinatorPlan {
+            op: CombinatorOp::Intersection,
+            branches: vec![b1.clone(), empty.clone()],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        assert!(compile_combinator_select(&inter_empty, Dialect::Sqlite)
+            .unwrap()
+            .empty_result_set);
+
+        // Empty first branch in EXCEPT -> static empty short-circuit
+        let diff_empty_first = CombinatorPlan {
+            op: CombinatorOp::Difference,
+            branches: vec![empty.clone(), b1.clone()],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        assert!(compile_combinator_select(&diff_empty_first, Dialect::Postgres)
+            .unwrap()
+            .empty_result_set);
+
+        // Empty second branch in EXCEPT -> elided, keeps first branch
+        let diff_empty_second = CombinatorPlan {
+            op: CombinatorOp::Difference,
+            branches: vec![b1, empty],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let diff_res = compile_combinator_select(&diff_empty_second, Dialect::Sqlite).unwrap();
+        assert!(!diff_res.empty_result_set);
+        assert!(!diff_res.sql.contains("EXCEPT"));
+    }
+
+    #[test]
+    fn combinator_count_and_exists_sql() {
+        let b1 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Gte(SqlParam::Int(5)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+        let b2 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Lte(SqlParam::Int(5)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+
+        let union_plan = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![b1.clone(), b2.clone()],
+            order_by: vec![CombinatorOrderTerm {
+                col_index: 1,
+                descending: true,
+            }],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let cnt = compile_combinator_count(&union_plan, Dialect::Sqlite).unwrap();
+        assert!(cnt.sql.starts_with("SELECT COUNT(*) FROM (SELECT "));
+        assert!(!cnt.sql.contains("ORDER BY"));
+
+        let ex_union = compile_combinator_exists(&union_plan, Dialect::Sqlite).unwrap();
+        assert!(!ex_union.sql.contains("\"id\""));
+        assert_eq!(ex_union.sql.matches("LIMIT 1").count(), 1);
+        assert!(ex_union.sql.starts_with("SELECT 1 AS \"a\" FROM "));
+
+        let inter_plan = CombinatorPlan {
+            op: CombinatorOp::Intersection,
+            branches: vec![b1, b2],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let ex_inter = compile_combinator_exists(&inter_plan, Dialect::Postgres).unwrap();
+        assert!(ex_inter.sql.contains("\"id\" AS \"col1\""));
+        assert!(ex_inter.sql.contains(") INTERSECT ("));
+        assert!(ex_inter.sql.ends_with(" LIMIT 1"));
+    }
+
+    #[test]
+    fn antijoin_not_exists_and_m2m_two_hop_compilation() {
+        let mut parent_nulls = HashMap::new();
+        parent_nulls.insert("id".to_string(), false);
+        parent_nulls.insert("name".to_string(), false);
+        let parent_schema = TableSchema {
+            table: "parent".to_string(),
+            nullable_by_col: parent_nulls,
+            default_columns: vec!["id".to_string(), "name".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        let mut child_nulls = HashMap::new();
+        child_nulls.insert("id".to_string(), false);
+        child_nulls.insert("parent_id".to_string(), true);
+        child_nulls.insert("score".to_string(), true);
+        let child_schema = TableSchema {
+            table: "child".to_string(),
+            nullable_by_col: child_nulls,
+            default_columns: vec!["id".to_string(), "parent_id".to_string(), "score".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        // Anti-join NOT EXISTS for Parent.objects.exclude(children__score=5)
+        let corr_subq = SubqueryPlan {
+            schema: child_schema,
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::And(
+                Box::new(FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(ColRef::base("parent_id")),
+                    op: ExprCmpOp::Eq,
+                    rhs: Some(ScalarExpr::OuterCol(ColRef::base("id"))),
+                }),
+                Box::new(FilterNode::Atom {
+                    col_ref: ColRef::base("score"),
+                    lookup: Lookup::Exact(SqlParam::Int(5)),
+                }),
+            ),
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let anti = compile_select(
+            &parent_schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::Not(Box::new(FilterNode::Exists(Box::new(corr_subq)))),
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            anti.sql,
+            "SELECT \"parent\".\"id\" FROM \"parent\" WHERE NOT (EXISTS(SELECT 1 AS \"a\" FROM \"child\" AS \"u0\" WHERE (\"u0\".\"parent_id\" = \"parent\".\"id\" AND \"u0\".\"score\" = %s) LIMIT 1))"
+        );
+        assert_eq!(anti.params, vec![SqlParam::Int(5)]);
+
+        // M2M 2-hop join: parent -> through -> topic with strict filter promotes both to INNER JOIN
+        let mut th_nulls = HashMap::new();
+        th_nulls.insert("parent_id".to_string(), false);
+        th_nulls.insert("topic_id".to_string(), false);
+        let mut tp_nulls = HashMap::new();
+        tp_nulls.insert("id".to_string(), false);
+        tp_nulls.insert("slug".to_string(), false);
+        let m2m_joins = vec![
+            JoinSpec {
+                fk_name: "topics__through".to_string(),
+                parent_join_key: None,
+                fk_col: "id".to_string(),
+                target_table: "parent_topics".to_string(),
+                target_alias: "j1".to_string(),
+                target_pk_col: "parent_id".to_string(),
+                fk_nullable: true,
+                target_nullable_by_col: th_nulls,
+            },
+            JoinSpec {
+                fk_name: "topics".to_string(),
+                parent_join_key: Some("topics__through".to_string()),
+                fk_col: "topic_id".to_string(),
+                target_table: "topic".to_string(),
+                target_alias: "j2".to_string(),
+                target_pk_col: "id".to_string(),
+                fk_nullable: true,
+                target_nullable_by_col: tp_nulls,
+            },
+        ];
+        let m2m_res = compile_select(
+            &parent_schema,
+            &m2m_joins,
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::Atom {
+                col_ref: ColRef::joined("topics", "slug"),
+                lookup: Lookup::Exact(SqlParam::Str("rust".to_string())),
+            },
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(m2m_res.sql.contains(
+            "INNER JOIN \"parent_topics\" AS \"j1\" ON (\"parent\".\"id\" = \"j1\".\"parent_id\") INNER JOIN \"topic\" AS \"j2\" ON (\"j1\".\"topic_id\" = \"j2\".\"id\")"
+        ));
+    }
+}

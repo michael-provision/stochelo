@@ -15,6 +15,8 @@ import Stochelo.RichTypes
 import Stochelo.RichTypesProofs
 import Stochelo.Upserts
 import Stochelo.UpsertsProofs
+import Stochelo.RelationsCombinators
+import Stochelo.RelationsCombinatorsProofs
 import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec

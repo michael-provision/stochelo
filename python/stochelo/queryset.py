@@ -59,6 +59,9 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("update_or_create", QuerySet.update_or_create)
             patch._ORIG_METHODS.setdefault("update", QuerySet.update)
             patch._ORIG_METHODS.setdefault("delete", QuerySet.delete)
+            patch._ORIG_METHODS.setdefault("union", QuerySet.union)
+            patch._ORIG_METHODS.setdefault("intersection", QuerySet.intersection)
+            patch._ORIG_METHODS.setdefault("difference", QuerySet.difference)
             patch._patched_init(self, model=model, query=query, using=using, hints=hints)
 
     @property
@@ -209,6 +212,15 @@ class StocheloQuerySet(QuerySet):
 
     def delete(self):
         return patch._patched_delete(self)
+
+    def union(self, *other_qs, all: bool = False):
+        return patch._patched_union(self, *other_qs, all=all)
+
+    def intersection(self, *other_qs):
+        return patch._patched_intersection(self, *other_qs)
+
+    def difference(self, *other_qs):
+        return patch._patched_difference(self, *other_qs)
 
 
 class StocheloManager(BaseManager.from_queryset(StocheloQuerySet)):

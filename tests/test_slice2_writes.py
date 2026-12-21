@@ -247,13 +247,14 @@ def test_native_delete_fast_path_and_cascade_signal_fallbacks():
         with pytest.raises(TypeError, match="Cannot call delete\\(\\) after \\.values"):
             LeafWidget.objects.values("name").delete()
 
-        # ParentOwner HAS reverse CASCADE FK from LeafWidget -> MUST fallback and cascade!
+        # ParentOwner HAS reverse CASCADE FK from LeafWidget -> runs native cascade delete in Slice 10!
         stochelo.reset_telemetry()
         del_total, del_map = ParentOwner.objects.filter(pk=owner.pk).delete()
         assert del_total == 2
         assert del_map == {"contenttypes.LeafWidget": 1, "contenttypes.ParentOwner": 1}
         assert LeafWidget.objects.count() == 0
-        assert stochelo.get_telemetry().fallback_reasons.get("has_cascade_or_private_relations") == 1
+        assert stochelo.get_telemetry().native_executions == 2
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_write_fallbacks_for_custom_save_and_signals():

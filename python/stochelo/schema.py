@@ -110,6 +110,7 @@ class ReverseRelSpec:
 
 @dataclass(frozen=True)
 class M2MRelSpec:
+    query_name: str
     accessor_name: str
     cache_name: str
     reverse_query_name: str | None
@@ -117,6 +118,7 @@ class M2MRelSpec:
     source_attname: str
     target_model: type[models.Model]
     target_pk_col: str
+    through_model: type[models.Model]
     through_table: str
     through_from_col: str
     through_to_col: str
@@ -180,6 +182,7 @@ _REL_CACHE: WeakKeyDictionary[
         int,
         dict[str, ReverseRelSpec],
         dict[str, ReverseRelSpec],
+        dict[str, M2MRelSpec],
         dict[str, M2MRelSpec],
     ],
 ] = WeakKeyDictionary()
@@ -300,7 +303,13 @@ def _field_supports_native_insert(field: models.Field) -> bool:
 
 def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     meta = model._meta
-    if meta.abstract or meta.proxy or meta.parents:
+    if meta.abstract:
+        return None
+    if meta.proxy:
+        concrete = meta.concrete_model
+        if concrete is None or concrete._meta.abstract or concrete._meta.parents:
+            return None
+    elif meta.parents:
         return None
     pk = meta.pk
     if pk is None or getattr(meta, "is_composite_pk", False) or getattr(pk, "column", None) is None:
@@ -436,7 +445,12 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
 
 def _get_relation_maps(
     schema: ModelNativeSchema,
-) -> tuple[dict[str, ReverseRelSpec], dict[str, ReverseRelSpec], dict[str, M2MRelSpec]]:
+) -> tuple[
+    dict[str, ReverseRelSpec],
+    dict[str, ReverseRelSpec],
+    dict[str, M2MRelSpec],
+    dict[str, M2MRelSpec],
+]:
     model = schema.model
     meta = model._meta
     rel_objs = meta.related_objects
@@ -445,11 +459,12 @@ def _get_relation_maps(
     m2m_id = id(m2m_fields)
     cached = _REL_CACHE.get(model)
     if cached is not None and cached[0] == rel_id and cached[1] == m2m_id:
-        return cached[2], cached[3], cached[4]
+        return cached[2], cached[3], cached[4], cached[5]
 
     by_query_name: dict[str, ReverseRelSpec] = {}
     by_accessor: dict[str, ReverseRelSpec] = {}
     m2m_by_accessor: dict[str, M2MRelSpec] = {}
+    m2m_by_query_name: dict[str, M2MRelSpec] = {}
 
     for rel in rel_objs:
         if isinstance(rel, ManyToOneRel):
@@ -490,35 +505,51 @@ def _get_relation_maps(
             through = getattr(rel, "through", None)
             if through is None or not through._meta.auto_created:
                 continue
+            if rel.hidden:
+                continue
             accessor = rel.get_accessor_name()
             if not accessor or accessor.endswith("+"):
                 continue
+            qname = rel.name
             related_model = rel.related_model
             if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
-                continue
-            target_pk = related_model._meta.pk
-            if target_pk is None or getattr(target_pk, "column", None) is None:
                 continue
             try:
                 from_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
                 to_field = through._meta.get_field(m2m_field.m2m_field_name())
             except Exception:
                 continue
-            if getattr(from_field, "column", None) is None or getattr(to_field, "column", None) is None:
+            from_target = getattr(from_field, "target_field", None)
+            to_target = getattr(to_field, "target_field", None)
+            if (
+                getattr(from_field, "column", None) is None
+                or getattr(to_field, "column", None) is None
+                or getattr(from_field, "null", False)
+                or getattr(to_field, "null", False)
+                or from_target is None
+                or to_target is None
+                or getattr(from_target, "column", None) is None
+                or getattr(to_target, "column", None) is None
+            ):
                 continue
-            m2m_by_accessor[accessor] = M2MRelSpec(
+            spec = M2MRelSpec(
+                query_name=qname or accessor,
                 accessor_name=accessor,
                 cache_name=rel.cache_name,
                 reverse_query_name=m2m_field.name,
-                source_col=schema.pk_column,
-                source_attname=schema.pk_spec.attname,
+                source_col=from_target.column,
+                source_attname=from_target.attname,
                 target_model=related_model,
-                target_pk_col=target_pk.column,
+                target_pk_col=to_target.column,
+                through_model=through,
                 through_table=through._meta.db_table,
                 through_from_col=from_field.column,
                 through_to_col=to_field.column,
                 is_reverse=True,
             )
+            m2m_by_accessor[accessor] = spec
+            if qname and not qname.endswith("+"):
+                m2m_by_query_name[qname] = spec
 
     for m2m_field in m2m_fields:
         remote = getattr(m2m_field, "remote_field", None)
@@ -528,35 +559,54 @@ def _get_relation_maps(
         related_model = m2m_field.related_model
         if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
             continue
-        target_pk = related_model._meta.pk
-        if target_pk is None or getattr(target_pk, "column", None) is None:
-            continue
         try:
             from_field = through._meta.get_field(m2m_field.m2m_field_name())
             to_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
         except Exception:
             continue
-        if getattr(from_field, "column", None) is None or getattr(to_field, "column", None) is None:
+        from_target = getattr(from_field, "target_field", None)
+        to_target = getattr(to_field, "target_field", None)
+        if (
+            getattr(from_field, "column", None) is None
+            or getattr(to_field, "column", None) is None
+            or getattr(from_field, "null", False)
+            or getattr(to_field, "null", False)
+            or from_target is None
+            or to_target is None
+            or getattr(from_target, "column", None) is None
+            or getattr(to_target, "column", None) is None
+        ):
             continue
         rev_qname = m2m_field.related_query_name()
         if not rev_qname or rev_qname.endswith("+"):
             rev_qname = None
-        m2m_by_accessor[m2m_field.name] = M2MRelSpec(
+        spec = M2MRelSpec(
+            query_name=m2m_field.name,
             accessor_name=m2m_field.name,
             cache_name=m2m_field.name,
             reverse_query_name=rev_qname,
-            source_col=schema.pk_column,
-            source_attname=schema.pk_spec.attname,
+            source_col=from_target.column,
+            source_attname=from_target.attname,
             target_model=related_model,
-            target_pk_col=target_pk.column,
+            target_pk_col=to_target.column,
+            through_model=through,
             through_table=through._meta.db_table,
             through_from_col=from_field.column,
             through_to_col=to_field.column,
             is_reverse=False,
         )
+        m2m_by_accessor[m2m_field.name] = spec
+        m2m_by_query_name[m2m_field.name] = spec
 
-    _REL_CACHE[model] = (rel_id, m2m_id, by_query_name, by_accessor, m2m_by_accessor)
-    return by_query_name, by_accessor, m2m_by_accessor
+    _REL_CACHE[model] = (
+        rel_id,
+        m2m_id,
+        by_query_name,
+        by_accessor,
+        m2m_by_accessor,
+        m2m_by_query_name,
+    )
+    return by_query_name, by_accessor, m2m_by_accessor, m2m_by_query_name
 
 
 def get_reverse_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, ReverseRelSpec]:
@@ -569,6 +619,10 @@ def get_reverse_rels_by_accessor(schema: ModelNativeSchema) -> dict[str, Reverse
 
 def get_m2m_rels_by_accessor(schema: ModelNativeSchema) -> dict[str, M2MRelSpec]:
     return _get_relation_maps(schema)[2]
+
+
+def get_m2m_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, M2MRelSpec]:
+    return _get_relation_maps(schema)[3]
 
 
 def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
