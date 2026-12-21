@@ -7,7 +7,8 @@ from weakref import WeakKeyDictionary
 from django.db import IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
-from django.db.models.expressions import DatabaseDefault
+from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
+from django.db.models.fields.json import JSONExact
 from django.db.models.query import MAX_GET_RESULTS, PROHIBITED_FILTER_KWARGS, QuerySet
 from django.db.models.signals import post_save, pre_save
 from django.db.models.utils import resolve_callables
@@ -29,10 +30,14 @@ from stochelo._native import (
 )
 from stochelo.bridge import (
     DeferredDbPrep,
+    _is_valid_json_value,
+    _lookup_class_is_standard,
+    _prep_scalar_value,
     _prep_write_scalar,
     apply_row_converters,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
+    prepare_related_fields_for_bulk,
     resolve_db_params,
 )
 from stochelo.schema import (
@@ -371,20 +376,24 @@ def native_bulk_update(
 
     model_cls = qs.model
     objs_list = list(objs_tuple)
-    any_fk = any(spec.is_foreign_key for spec in field_specs)
-    has_private_rels = bool(opts.private_fields)
-
     for obj in objs_list:
         if type(obj) is not model_cls:
             return _fallback("unsupported_filter_or_value")
-        if (any_fk or has_private_rels) and obj._state.fields_cache:
-            obj._prepare_related_fields_for_save(operation_name="bulk_update", fields=field_objs)
 
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor")
+
+    prepare_related_fields_for_bulk(
+        objs_list,
+        schema,
+        "bulk_update",
+        db_alias,
+        field_specs=field_specs,
+        field_objs=field_objs,
+    )
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     effective_batch = max(min(batch_size, max_batch_size) if batch_size else max_batch_size, 1)
@@ -527,6 +536,10 @@ def native_bulk_create_with_conflicts(
     for obj in objs_list:
         if type(obj) is not model_cls:
             return _fallback("unsupported_filter_or_value")
+
+    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
+
+    for obj in objs_list:
         if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
         if auto_fields:
@@ -545,8 +558,8 @@ def native_bulk_create_with_conflicts(
     if objs_without_pk and not schema.insert_columns_without_pk:
         return _fallback("unsupported_write_option")
 
-    has_json_field = any(s.is_json for s in schema.concrete_fields)
-    use_pg_unnest = conn.vendor == "postgresql" and not has_json_field
+    has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
+    use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     params_with_pk = None
     if objs_with_pk:
@@ -557,7 +570,7 @@ def native_bulk_create_with_conflicts(
                 objs_with_pk,
                 schema.insert_attnames_with_pk,
                 list(schema.insert_type_tags_with_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
             params_with_pk = prepare_bulk_create_rich_params(
@@ -565,7 +578,7 @@ def native_bulk_create_with_conflicts(
                 schema.insert_fields_with_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_with_pk is None:
             return _fallback("unsupported_filter_or_value")
@@ -579,7 +592,7 @@ def native_bulk_create_with_conflicts(
                 objs_without_pk,
                 schema.insert_attnames_without_pk,
                 list(schema.insert_type_tags_without_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
             params_without_pk = prepare_bulk_create_rich_params(
@@ -587,7 +600,7 @@ def native_bulk_create_with_conflicts(
                 schema.insert_fields_without_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_without_pk is None:
             return _fallback("unsupported_filter_or_value")
@@ -744,6 +757,21 @@ def _prepare_exact_lookup_kwargs(
             return False, None, None
         seen_cols.add(spec.column)
 
+        if spec.is_json:
+            if spec.field.get_lookup("exact") is not JSONExact:
+                return False, None, None
+            if isinstance(val, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+                return False, None, None
+            target = spec.field.target_field if spec.is_foreign_key else spec.field
+            if target.encoder is None and not _is_valid_json_value(val):
+                return False, None, None
+            terms.append((spec.column, False))
+            params.append(DeferredDbPrep(target, val, "exact", for_save=False))
+            continue
+
+        if not _lookup_class_is_standard(spec.field, "exact"):
+            return False, None, None
+
         if spec.is_foreign_key and key == spec.name:
             if val is None:
                 terms.append((spec.column, True))
@@ -754,7 +782,7 @@ def _prepare_exact_lookup_kwargs(
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
                 return False, None, None
-            ok, prepped, _ = _prep_write_scalar(spec, pk_val)
+            ok, prepped = _prep_scalar_value(spec, pk_val, "exact")
             if not ok:
                 return False, None, None
             terms.append((spec.column, False))
@@ -765,7 +793,7 @@ def _prepare_exact_lookup_kwargs(
             terms.append((spec.column, True))
             continue
 
-        ok, prepped, _ = _prep_write_scalar(spec, val)
+        ok, prepped = _prep_scalar_value(spec, val, "exact")
         if not ok:
             return False, None, None
         terms.append((spec.column, False))
@@ -1486,6 +1514,8 @@ def native_model_save(
                     if row is None:
                         raise RuntimeError("INSERT RETURNING did not return generated primary key")
                     instance.__dict__[pk_attname] = row[0]
+                elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
+                    instance.__dict__[pk_attname] = ins_params[schema.pk_index]
 
         instance._state.db = db_alias
         instance._state.adding = False

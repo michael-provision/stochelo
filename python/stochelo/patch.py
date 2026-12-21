@@ -56,6 +56,7 @@ from stochelo.bridge import (
     coerce_output_value,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
+    prepare_related_fields_for_bulk,
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
@@ -2806,6 +2807,10 @@ def _patched_bulk_create(
             return _ORIG_METHODS["bulk_create"](
                 self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
             )
+
+    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
+
+    for obj in objs_list:
         if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
         if auto_fields:
@@ -2827,8 +2832,8 @@ def _patched_bulk_create(
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
 
-    has_json_field = any(s.is_json for s in schema.concrete_fields)
-    use_pg_unnest = conn.vendor == "postgresql" and not has_json_field
+    has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
+    use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     def _pg_cast_types(specs) -> list[str]:
         types: list[str] = []
@@ -2846,7 +2851,7 @@ def _patched_bulk_create(
                 objs_with_pk,
                 schema.insert_attnames_with_pk,
                 list(schema.insert_type_tags_with_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
             params_with_pk = prepare_bulk_create_rich_params(
@@ -2854,7 +2859,7 @@ def _patched_bulk_create(
                 schema.insert_fields_with_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_with_pk is None:
             record_fallback_execution("unsupported_filter_or_value")
@@ -2871,7 +2876,7 @@ def _patched_bulk_create(
                 objs_without_pk,
                 schema.insert_attnames_without_pk,
                 list(schema.insert_type_tags_without_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
             params_without_pk = prepare_bulk_create_rich_params(
@@ -2879,7 +2884,7 @@ def _patched_bulk_create(
                 schema.insert_fields_without_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_without_pk is None:
             record_fallback_execution("unsupported_filter_or_value")

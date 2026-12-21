@@ -32,3 +32,5 @@ import Stochelo.AutoNowCoercion
 import Stochelo.AutoNowCoercionProofs
 import Stochelo.CustomModelSignals
 import Stochelo.CustomModelSignalsProofs
+import Stochelo.RichWritesBulk
+import Stochelo.RichWritesBulkProofs
