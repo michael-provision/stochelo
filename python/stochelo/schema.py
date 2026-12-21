@@ -12,8 +12,9 @@ from django.conf import settings
 from django.db import models
 from django.db.models import lookups as django_lookups
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
-from django.db.models.expressions import BaseExpression, Combinable
+from django.db.models.expressions import BaseExpression, Combinable, Value
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
+from django.db.models.functions import Now
 from django.db.models.signals import (
     post_delete,
     post_init,
@@ -90,6 +91,7 @@ class FieldSpec:
     is_binary: bool = False
     is_ip: bool = False
     is_duration: bool = False
+    is_file: bool = False
     is_rich: bool = False
     int_min: int | None = None
     int_max: int | None = None
@@ -99,6 +101,7 @@ class FieldSpec:
     has_const_db_default: bool = False
     const_db_default: Any = None
     const_db_default_mutable: bool = False
+    has_now_db_default: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,8 @@ class ModelNativeSchema:
     auto_now_or_add_fields: tuple[FieldSpec, ...] = ()
     const_db_default_fields: tuple[FieldSpec, ...] = ()
     const_db_default_field_objs: frozenset[Any] = frozenset()
+    now_db_default_fields: tuple[FieldSpec, ...] = ()
+    now_db_default_field_objs: frozenset[Any] = frozenset()
     all_fields_with_pk_fast: bool = False
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
@@ -290,17 +295,39 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     db_def = getattr(field, "db_default", models.NOT_PROVIDED)
     if db_def is models.NOT_PROVIDED:
         return False, None, False
-    if field.primary_key or isinstance(field, models.ForeignKey):
+    if field.primary_key:
+        return False, None, False
+    if type(db_def) is Value and db_def.value is None:
+        db_def = None
+    if db_def is None:
+        if isinstance(field, models.FileField):
+            return False, None, False
+        return (bool(field.null), None, False)
+    if isinstance(field, models.ForeignKey):
         return False, None, False
     if isinstance(db_def, (BaseExpression, Combinable)):
-        return False, None, False
-    if db_def is None:
-        return (bool(field.null), None, False)
+        if type(db_def) is Value:
+            ctor = getattr(db_def, "_constructor_args", None)
+            has_explicit_of = (
+                isinstance(ctor, tuple)
+                and len(ctor) == 2
+                and isinstance(ctor[1], dict)
+                and ctor[1].get("output_field") is not None
+            )
+            if has_explicit_of:
+                return False, None, False
+            db_def = db_def.value
+        else:
+            return False, None, False
     if isinstance(field, models.BooleanField):
         return (type(db_def) is bool, db_def, False)
     if isinstance(field, FAST_INT_FIELD_TYPES):
         return (type(db_def) is int, db_def, False)
     if isinstance(field, FAST_STR_FIELD_TYPES):
+        if isinstance(db_def, str):
+            return (True, str(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.FileField):
         if isinstance(db_def, str):
             return (True, str(db_def), False)
         return (False, None, False)
@@ -352,6 +379,19 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     return (False, None, False)
 
 
+def _has_now_db_default(field: models.Field) -> bool:
+    if field.primary_key or isinstance(field, models.ForeignKey):
+        return False
+    if getattr(field, "auto_now", False) or getattr(field, "auto_now_add", False):
+        return False
+    if not _is_standard_field_class(field):
+        return False
+    if not isinstance(field, (models.DateTimeField, models.DateField)):
+        return False
+    db_def = getattr(field, "db_default", models.NOT_PROVIDED)
+    return type(db_def) is Now
+
+
 def compute_auto_now_value(spec: FieldSpec) -> Any:
     if spec.is_datetime:
         return timezone.now()
@@ -383,6 +423,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_binary = isinstance(target, models.BinaryField) and std
     is_ip = isinstance(target, models.GenericIPAddressField) and std
     is_duration = isinstance(target, models.DurationField) and std
+    is_file = type(target) in (models.FileField, models.ImageField)
     is_rich = (
         is_decimal
         or is_date
@@ -393,11 +434,13 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         or is_binary
         or is_ip
         or is_duration
+        or is_file
     )
     int_min, int_max = _int_field_safe_bounds(target) if is_fast_int else (None, None)
     auto_now = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now", False))
     auto_now_add = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now_add", False))
     has_const_db_default, const_db_default, const_db_default_mutable = _extract_const_db_default(field)
+    has_now_db_default = _has_now_db_default(field)
     if is_fast_int:
         fast_type_tag = 1
     elif is_fast_str:
@@ -429,6 +472,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_binary=is_binary,
         is_ip=is_ip,
         is_duration=is_duration,
+        is_file=is_file,
         is_rich=is_rich,
         int_min=int_min,
         int_max=int_max,
@@ -438,6 +482,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         has_const_db_default=has_const_db_default,
         const_db_default=const_db_default,
         const_db_default_mutable=const_db_default_mutable,
+        has_now_db_default=has_now_db_default,
     )
 
 
@@ -655,9 +700,13 @@ def _field_supports_native_insert(field: models.Field) -> bool:
         return False
     if getattr(field, "db_default", models.NOT_PROVIDED) is not models.NOT_PROVIDED:
         ok_const, _, _ = _extract_const_db_default(field)
-        if not ok_const:
+        if not ok_const and not _has_now_db_default(field):
             return False
     if isinstance(field, models.FileField):
+        if type(field) is models.FileField:
+            return True
+        if type(field) is models.ImageField:
+            return not field.width_field and not field.height_field
         return False
     if type(field).pre_save is models.Field.pre_save:
         return _is_standard_field_class(field)
@@ -792,6 +841,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     auto_now_or_add_fields = tuple(spec for spec in specs if spec.auto_now or spec.auto_now_add)
     const_db_default_fields = tuple(spec for spec in specs if spec.has_const_db_default)
     const_db_default_field_objs = frozenset(spec.field for spec in const_db_default_fields)
+    now_db_default_fields = tuple(spec for spec in specs if spec.has_now_db_default)
+    now_db_default_field_objs = frozenset(spec.field for spec in now_db_default_fields)
     all_fields_with_pk_fast = all(spec.fast_type_tag != 0 for spec in insert_fields_with_pk)
     all_fields_without_pk_fast = all(spec.fast_type_tag != 0 for spec in insert_fields_without_pk)
     all_fields_with_pk_rich_ok = all(
@@ -848,6 +899,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         auto_now_or_add_fields=auto_now_or_add_fields,
         const_db_default_fields=const_db_default_fields,
         const_db_default_field_objs=const_db_default_field_objs,
+        now_db_default_fields=now_db_default_fields,
+        now_db_default_field_objs=now_db_default_field_objs,
         all_fields_with_pk_fast=all_fields_with_pk_fast,
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
@@ -1115,7 +1168,7 @@ def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
         return False, "custom_save_or_init"
     opts = concrete._meta
     if opts.db_returning_fields:
-        allowed = schema.const_db_default_field_objs
+        allowed = schema.const_db_default_field_objs | schema.now_db_default_field_objs
         for f in opts.db_returning_fields:
             if f != opts.pk and f not in allowed:
                 return False, "custom_field_presave_or_default"
@@ -1129,7 +1182,7 @@ def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]
         return False, "custom_field_presave_or_default"
     opts = schema.model._meta
     if opts.db_returning_fields:
-        allowed = schema.const_db_default_field_objs
+        allowed = schema.const_db_default_field_objs | schema.now_db_default_field_objs
         for f in opts.db_returning_fields:
             if f != opts.pk and f not in allowed:
                 return False, "custom_field_presave_or_default"

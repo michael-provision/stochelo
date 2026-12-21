@@ -26,6 +26,7 @@ from django.db.models.expressions import (
     Subquery,
     When,
 )
+from django.db.models.fields.files import FieldFile
 from django.db.models.fields.json import JSONExact
 from django.db.models.functions import Coalesce, Concat, ConcatPair, Length, Lower, NullIf, Upper
 from django.db.models.query import FlatValuesListIterable, QuerySet
@@ -371,7 +372,7 @@ def _field_value_kind(spec: FieldSpec) -> str:
         return "int"
     if spec.is_fast_float:
         return "float"
-    if spec.is_fast_str:
+    if spec.is_fast_str or spec.is_file:
         return "str"
     if spec.is_boolean:
         return "bool"
@@ -654,6 +655,15 @@ def _prep_scalar_value(
     if spec.is_duration:
         if isinstance(value, datetime.timedelta):
             return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_file:
+        if type(value) is str:
+            return True, value
+        if isinstance(value, str):
+            return True, str(value)
+        if isinstance(value, FieldFile):
+            return True, value.name or ""
         return False, None
 
     return False, None
@@ -2613,12 +2623,14 @@ def _build_lookup_atom(
         return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
-        if not spec.is_fast_str:
+        if not (spec.is_fast_str or spec.is_file):
             return None, "has_unsupported_lookup"
         if type(value) is str:
             val_str = value
         elif isinstance(value, str):
             val_str = str(value)
+        elif spec.is_file and isinstance(value, FieldFile):
+            val_str = value.name or ""
         elif isinstance(value, uuid.UUID) or type(value) is int:
             val_str = str(value)
         else:
@@ -3991,11 +4003,18 @@ def apply_row_coercions(
     return converted
 
 
-def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
+def _prep_write_scalar(
+    spec: FieldSpec,
+    value: Any,
+    *,
+    for_queryset_update: bool = False,
+) -> tuple[bool, Any, Any]:
     """Returns (ok, db_param, py_val) for native create/update writes."""
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None, None
     if value is None:
+        if spec.is_file and not for_queryset_update:
+            return True, "", None
         return True, None, None
     if spec.is_fast_int:
         if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
@@ -4080,6 +4099,18 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
     if spec.is_duration:
         if isinstance(value, datetime.timedelta):
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_file:
+        if type(value) is str:
+            return True, value, value
+        if isinstance(value, str):
+            return True, str(value), str(value)
+        if isinstance(value, FieldFile):
+            if value.name is None and getattr(value, "_file", None) is not None:
+                return False, None, None
+            if getattr(value, "_committed", False) is not True:
+                return False, None, None
+            return True, value.name or "", value
         return False, None, None
     return False, None, None
 
@@ -4229,39 +4260,59 @@ def prepare_bulk_create_rich_params(
 def prepare_create_payload(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
-) -> tuple[bool, tuple[Any, ...] | None, tuple[Any, ...] | None, dict[str, Any] | None, bool, str | None]:
+) -> tuple[
+    bool,
+    tuple[Any, ...] | None,
+    tuple[Any, ...] | None,
+    dict[str, Any] | None,
+    bool,
+    tuple[tuple[int, FieldSpec], ...],
+    str | None,
+]:
     provided_py_by_attname: dict[str, Any] = {}
     provided_db_by_attname: dict[str, Any] = {}
+    explicit_now_default_attnames: set[str] = set()
     fields_cache: dict[str, Any] = {}
 
     for key, val in kwargs.items():
+        if isinstance(val, DatabaseDefault):
+            spec = schema.fields_by_lookup_name.get(key)
+            if spec is None or spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
+            if spec.has_now_db_default:
+                explicit_now_default_attnames.add(spec.attname)
+                continue
+            if spec.has_const_db_default:
+                val = resolve_const_db_default(spec)
+            else:
+                return False, None, None, None, False, (), "custom_field_presave_or_default"
         if isinstance(val, (BaseExpression, Combinable, QuerySet)):
-            return False, None, None, None, False, "has_annotations_or_expressions"
+            return False, None, None, None, False, (), "has_annotations_or_expressions"
         spec = schema.fields_by_lookup_name.get(key)
         if spec is None:
-            return False, None, None, None, False, "unsupported_filter_or_value"
-        if spec.attname in provided_py_by_attname:
-            return False, None, None, None, False, "unsupported_filter_or_value"
+            return False, None, None, None, False, (), "unsupported_filter_or_value"
+        if spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
+            return False, None, None, None, False, (), "unsupported_filter_or_value"
 
         if spec.is_foreign_key and key == spec.name:
             if val is None:
                 if not spec.nullable:
-                    return False, None, None, None, False, "unsupported_filter_or_value"
+                    return False, None, None, None, False, (), "unsupported_filter_or_value"
                 provided_py_by_attname[spec.attname] = None
                 provided_db_by_attname[spec.attname] = None
                 fields_cache[spec.name] = None
                 continue
             fk = spec.field
             if not isinstance(val, fk.related_model):
-                return False, None, None, None, False, "unsupported_filter_or_value"
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
             if val.pk is None:
-                return False, None, None, None, False, "unsupported_filter_or_value"
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
-                return False, None, None, None, False, "unsupported_filter_or_value"
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
             ok, db_p, py_v = _prep_write_scalar(spec, pk_val)
             if not ok:
-                return False, None, None, None, False, "unsupported_filter_or_value"
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
             provided_py_by_attname[spec.attname] = py_v
             provided_db_by_attname[spec.attname] = db_p
             fields_cache[spec.name] = val
@@ -4269,7 +4320,7 @@ def prepare_create_payload(
 
         ok, db_p, py_v = _prep_write_scalar(spec, val)
         if not ok:
-            return False, None, None, None, False, "unsupported_filter_or_value"
+            return False, None, None, None, False, (), "unsupported_filter_or_value"
         provided_py_by_attname[spec.attname] = py_v
         provided_db_by_attname[spec.attname] = db_p
 
@@ -4282,7 +4333,7 @@ def prepare_create_payload(
         gen_pk = schema.pk_spec.field.get_default()
         ok_pk, pk_db, pk_py = _prep_write_scalar(schema.pk_spec, gen_pk)
         if not ok_pk:
-            return False, None, None, None, False, "custom_field_presave_or_default"
+            return False, None, None, None, False, (), "custom_field_presave_or_default"
         provided_py_by_attname[pk_attname] = pk_py
         provided_db_by_attname[pk_attname] = pk_db
 
@@ -4292,13 +4343,18 @@ def prepare_create_payload(
     insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
     db_params: list[Any] = []
     all_values: list[Any] = []
+    omitted_now_entries: list[tuple[int, FieldSpec]] = []
 
-    for spec in schema.concrete_fields:
+    for col_idx, spec in enumerate(schema.concrete_fields):
         if spec.auto_now or spec.auto_now_add:
             auto_val = compute_auto_now_value(spec)
             ok, db_val, py_val = _prep_write_scalar(spec, auto_val)
             if not ok:
-                return False, None, None, None, False, "custom_field_presave_or_default"
+                return False, None, None, None, False, (), "custom_field_presave_or_default"
+        elif spec.attname in explicit_now_default_attnames:
+            omitted_now_entries.append((col_idx, spec))
+            all_values.append(None)
+            continue
         elif spec.attname in provided_py_by_attname:
             py_val = provided_py_by_attname[spec.attname]
             db_val = provided_db_by_attname[spec.attname]
@@ -4308,13 +4364,17 @@ def prepare_create_payload(
         else:
             def_val = spec.field.get_default()
             if isinstance(def_val, DatabaseDefault):
+                if spec.has_now_db_default:
+                    omitted_now_entries.append((col_idx, spec))
+                    all_values.append(None)
+                    continue
                 if not spec.has_const_db_default:
-                    return False, None, None, None, False, "custom_field_presave_or_default"
+                    return False, None, None, None, False, (), "custom_field_presave_or_default"
                 def_val = resolve_const_db_default(spec)
-            if def_val is not None:
+            if def_val is not None or spec.is_file:
                 ok, db_val, py_val = _prep_write_scalar(spec, def_val)
                 if not ok:
-                    return False, None, None, None, False, "custom_field_presave_or_default"
+                    return False, None, None, None, False, (), "custom_field_presave_or_default"
             else:
                 py_val = None
                 db_val = None
@@ -4322,10 +4382,10 @@ def prepare_create_payload(
         if include_pk or spec.attname != pk_attname:
             db_params.append(db_val)
 
-    if len(db_params) != len(insert_fields):
-        return False, None, None, None, False, "unsupported_filter_or_value"
+    if len(db_params) != len(insert_fields) - len(omitted_now_entries):
+        return False, None, None, None, False, (), "unsupported_filter_or_value"
 
-    return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, None
+    return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_now_entries), None
 
 
 def prepare_update_assignments(
@@ -4385,7 +4445,7 @@ def prepare_update_assignments(
             assignments.append((spec.column, prepped))
             continue
 
-        ok, prepped, _ = _prep_write_scalar(spec, val)
+        ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
         if not ok:
             return None, "unsupported_filter_or_value"
         assignments.append((spec.column, prepped))
@@ -4444,7 +4504,7 @@ def prepare_internal_update_assignments(
         if isinstance(val, models.Model):
             return None, "unsupported_filter_or_value"
 
-        ok, prepped, _ = _prep_write_scalar(spec, val)
+        ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
         if not ok:
             return None, "unsupported_filter_or_value"
         assignments.append((spec.column, prepped))
