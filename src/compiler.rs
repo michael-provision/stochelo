@@ -507,6 +507,7 @@ fn render_subquery_body(
                 Some(outer_ctx),
                 subq_counter,
                 &subq.order_by,
+                None,
                 subq.reversed,
             );
             subq.slice.compose(SliceSpec {
@@ -531,6 +532,7 @@ fn render_subquery_body(
             Some(outer_ctx),
             subq_counter,
             &subq.order_by,
+            Some(&subq.select_items),
             subq.reversed,
         );
         push_limit_offset(out, dialect, subq.slice);
@@ -1555,6 +1557,7 @@ fn push_order_by_ctx(
     outer_ctx: Option<OuterCtx<'_>>,
     subq_counter: &mut usize,
     order_by: &[OrderTerm],
+    select_items: Option<&[SelectItem]>,
     reversed: bool,
 ) {
     if order_by.is_empty() {
@@ -1567,17 +1570,28 @@ fn push_order_by_ctx(
         }
         match &term.target {
             OrderTarget::Col(cref) => push_col_ref(out, base_qualifier, joins, cref),
-            OrderTarget::Expr(expr) => render_scalar_expr_ctx(
-                out,
-                params,
-                dialect,
-                schema,
-                base_qualifier,
-                joins,
-                outer_ctx,
-                subq_counter,
-                expr,
-            ),
+            OrderTarget::Expr(expr) => {
+                if let Some(pos) = select_items.and_then(|items| {
+                    items.iter().position(|si| match si {
+                        SelectItem::Expr { expr: sel_expr, .. } => sel_expr == expr,
+                        _ => false,
+                    })
+                }) {
+                    out.push_str(&(pos + 1).to_string());
+                } else {
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                }
+            }
             OrderTarget::Alias(alias) => quote_identifier(out, alias),
             OrderTarget::Agg(agg) => render_agg_expr_ctx(
                 out,
@@ -1617,6 +1631,7 @@ fn push_order_by(
         None,
         subq_counter,
         order_by,
+        None,
         reversed,
     );
 }
@@ -3957,5 +3972,65 @@ mod tests {
             true,
         );
         assert!(empty_elided.empty_result_set);
+    }
+
+    #[test]
+    fn correlated_subquery_order_by_selected_expr_uses_ordinal() {
+        let schema = sample_schema();
+        let raise_expr = ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::OuterCol {
+                col_ref: ColRef::base("score"),
+                depth: 1,
+            }),
+            right: Box::new(ScalarExpr::Col(ColRef::base("score"))),
+        };
+        let subq = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Expr {
+                alias: "combined_score".to_string(),
+                expr: raise_expr.clone(),
+            }],
+            filter: FilterNode::AlwaysTrue,
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![OrderTerm {
+                target: OrderTarget::Expr(raise_expr),
+                descending: true,
+            }],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec {
+                start: 0,
+                stop: Some(1),
+            },
+            force_empty: false,
+        };
+        let outer_select = vec![
+            SelectItem::Col(ColRef::base("id")),
+            SelectItem::Expr {
+                alias: "max_combined".to_string(),
+                expr: ScalarExpr::Subquery(Box::new(subq)),
+            },
+        ];
+        let compiled = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &outer_select,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            compiled.sql,
+            "SELECT \"items\".\"id\", (SELECT (\"items\".\"score\" + \"u0\".\"score\") AS \"combined_score\" FROM \"items\" AS \"u0\" ORDER BY 1 DESC LIMIT 1) AS \"max_combined\" FROM \"items\""
+        );
     }
 }

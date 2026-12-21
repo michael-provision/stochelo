@@ -103,6 +103,17 @@ jobs:
             tests/test_slice8_upserts_instance_writes.py \
             tests/test_slice9_m2m_antijoin_combinators.py \
             tests/test_slice10_windows_funcs_cascade.py \
+            tests/test_slice12_coverage_ext.py \
+            tests/test_slice13_wire_v2_backends_async.py \
+            tests/test_auto_now_db_default_coercion.py \
+            tests/test_pr1_wire_rich_types.py \
+            tests/test_pr2_relfilters_delete.py \
+            tests/test_pr3_subqueries_cast_replace.py \
+            tests/test_pr4_custom_models_signals.py \
+            tests/test_pr5_rich_writes_bulk.py \
+            tests/test_pr6_subquery_using_agg_values.py \
+            tests/test_pr7_expr_wrapped_aggs.py \
+            tests/test_pr8_db_default_now_filefield.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -183,7 +194,7 @@ jobs:
       - name: Build PyO3 extension via maturin
         run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
-      - name: Run live PostgreSQL 18 pytest suites and Slice 11 direct wire driver tests
+      - name: Run live PostgreSQL 18 pytest suites and direct wire driver tests
         run: |
           for suite in \
             tests/test_postgres_equivalence.py \
@@ -191,7 +202,14 @@ jobs:
             tests/test_slice8_postgres.py \
             tests/test_slice9_postgres.py \
             tests/test_slice10_postgres.py \
-            tests/test_slice11_direct_wire_driver.py
+            tests/test_slice11_direct_wire_driver.py \
+            tests/test_slice12_postgres.py \
+            tests/test_slice13_wire_v2_backends_async.py \
+            tests/test_pr1_wire_rich_types.py \
+            tests/test_pr6_subquery_using_agg_values.py \
+            tests/test_pr7_expr_wrapped_aggs.py \
+            tests/test_pr8_db_default_now_filefield.py \
+            tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
             .venv/bin/pytest -q "$suite"

@@ -216,7 +216,7 @@ print("STRANGLER_PG_REPORT_JSON:" + json.dumps(result))
             f"Django PostgreSQL test runner failed to emit report (rc={proc.returncode})"
         )
     stderr_lines = proc.stderr.splitlines()
-    report["stderr_tail"] = "\n".join(stderr_lines[-80:])
+    report["stderr_tail"] = "\n".join(stderr_lines[-200:])
     ran_line = next((ln for ln in reversed(stderr_lines) if ln.startswith("Ran ")), "")
     report["ran_summary"] = ran_line
     return report

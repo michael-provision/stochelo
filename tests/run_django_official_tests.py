@@ -100,7 +100,7 @@ print("STRANGLER_REPORT_JSON:" + json.dumps(result))
         print(proc.stdout)
         print(proc.stderr, file=sys.stderr)
         raise SystemExit(f"Django test runner failed to emit report (rc={proc.returncode})")
-    report["stderr_tail"] = "\n".join(proc.stderr.splitlines()[-30:])
+    report["stderr_tail"] = "\n".join(proc.stderr.splitlines()[-200:])
     ran_line = next((ln for ln in reversed(proc.stderr.splitlines()) if ln.startswith("Ran ")), "")
     report["ran_summary"] = ran_line
     return report
