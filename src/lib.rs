@@ -1,5 +1,6 @@
 pub mod combinators;
 pub mod compiler;
+pub mod coverage_ext;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
@@ -25,6 +26,10 @@ mod py_bindings {
         compile_aggregate, compile_count_with_options, compile_delete, compile_exists_with_options,
         compile_insert_sql, compile_pg_unnest_insert_sql, compile_select_with_options,
         compile_update, CompiledQuery,
+    };
+    use crate::coverage_ext::{
+        visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
+        CoverageExtFilter, DatePart, DateSourceKind, JsonLookupOp,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
@@ -178,6 +183,13 @@ mod py_bindings {
             ScalarExpr::ExtFunc(func) => {
                 visit_ext_func_mut(func, &mut |e| rebase_opaque_scalar(e, offset));
             }
+            ScalarExpr::CoverageExt(ext) => {
+                visit_coverage_ext_expr_mut(
+                    ext,
+                    &mut |e| rebase_opaque_scalar(e, offset),
+                    &mut |f| rebase_opaque_node(f, offset),
+                );
+            }
         }
     }
 
@@ -237,6 +249,14 @@ mod py_bindings {
             }
             FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
                 rebase_opaque_subquery(subq, offset);
+            }
+            FilterNode::CoverageExt(ext) => {
+                visit_coverage_ext_filter_mut(
+                    ext,
+                    &mut |e| rebase_opaque_scalar(e, offset),
+                    &mut |a| rebase_opaque_agg(a, offset),
+                    &mut |p| rebase_opaque_param(p, offset),
+                );
             }
             FilterNode::And(l, r) | FilterNode::Or(l, r) => {
                 rebase_opaque_node(l, offset);
@@ -780,6 +800,51 @@ mod py_bindings {
                 opaque_values: e_c.opaque_values,
             }
         }
+
+        #[staticmethod]
+        fn date_extract(
+            py: Python<'_>,
+            part: &str,
+            source_kind: &str,
+            expr: &Self,
+        ) -> PyResult<Self> {
+            let p = DatePart::from_name(part)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported date part: {part}")))?;
+            let sk = DateSourceKind::from_name(source_kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported date source kind: {source_kind}"))
+            })?;
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateExtract {
+                    part: p,
+                    source_kind: sk,
+                    expr: Box::new(cloned.expr),
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn trunc_date(py: Python<'_>, expr: &Self) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncDate {
+                    expr: Box::new(cloned.expr),
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn bool_filter(py: Python<'_>, flt: &NativeFilter) -> Self {
+            let cloned = flt.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::BoolFilter(Box::new(
+                    cloned.node,
+                )))),
+                opaque_values: cloned.opaque_values,
+            }
+        }
     }
 
     #[pyclass]
@@ -947,6 +1012,8 @@ mod py_bindings {
                 "istartswith" => Lookup::IStartsWith(value.extract::<String>()?),
                 "endswith" => Lookup::EndsWith(value.extract::<String>()?),
                 "iendswith" => Lookup::IEndsWith(value.extract::<String>()?),
+                "regex" => Lookup::Regex(value.extract::<String>()?),
+                "iregex" => Lookup::IRegex(value.extract::<String>()?),
                 other => {
                     return Err(PyValueError::new_err(format!(
                         "unsupported lookup: {other}"
@@ -1076,6 +1143,187 @@ mod py_bindings {
                 node: FilterNode::Not(Box::new(cloned.node)),
                 opaque_values: cloned.opaque_values,
             }
+        }
+
+        #[staticmethod]
+        fn expr_in_list(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            values: Vec<Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let mut l = lhs.clone_with_py(py);
+            let mut params = Vec::with_capacity(values.len());
+            for v in values {
+                params.push(py_to_sql_param(&v, &mut l.opaque_values)?);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprInList {
+                    lhs: l.expr,
+                    values: params,
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn expr_range(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            lo: &Bound<'_, PyAny>,
+            hi: &Bound<'_, PyAny>,
+        ) -> PyResult<Self> {
+            let mut l = lhs.clone_with_py(py);
+            let lo_p = py_to_sql_param(lo, &mut l.opaque_values)?;
+            let hi_p = py_to_sql_param(hi, &mut l.opaque_values)?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprRange {
+                    lhs: l.expr,
+                    lo: lo_p,
+                    hi: hi_p,
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, json_str, is_datatype_val, pg_val, join_key=None))]
+        fn json_exact(
+            col: String,
+            path: Vec<String>,
+            json_str: String,
+            is_datatype_val: bool,
+            pg_val: &Bound<'_, PyAny>,
+            join_key: Option<String>,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let pg_param = py_to_sql_param(pg_val, &mut opaque_values)?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::Exact {
+                        json_str,
+                        is_datatype_val,
+                        pg_param,
+                    },
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, op, sqlite_val, pg_val, join_key=None))]
+        fn json_cmp(
+            col: String,
+            path: Vec<String>,
+            op: &str,
+            sqlite_val: &Bound<'_, PyAny>,
+            pg_val: &Bound<'_, PyAny>,
+            join_key: Option<String>,
+        ) -> PyResult<Self> {
+            let cmp = parse_cmp_op(op)?;
+            let mut opaque_values = Vec::new();
+            let sqlite_param = py_to_sql_param(sqlite_val, &mut opaque_values)?;
+            let pg_param = py_to_sql_param(pg_val, &mut opaque_values)?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::Cmp {
+                        op: cmp,
+                        sqlite_param,
+                        pg_param,
+                    },
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, sqlite_items, pg_vals, join_key=None))]
+        fn json_in_list(
+            col: String,
+            path: Vec<String>,
+            sqlite_items: Vec<(String, bool)>,
+            pg_vals: Vec<Bound<'_, PyAny>>,
+            join_key: Option<String>,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let mut pg_params = Vec::with_capacity(pg_vals.len());
+            for v in pg_vals {
+                pg_params.push(py_to_sql_param(&v, &mut opaque_values)?);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::InList {
+                        sqlite_items,
+                        pg_params,
+                    },
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, is_null, join_key=None))]
+        fn json_isnull(
+            col: String,
+            path: Vec<String>,
+            is_null: bool,
+            join_key: Option<String>,
+        ) -> Self {
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::IsNull(is_null),
+                })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, key, join_key=None))]
+        fn json_has_key(
+            col: String,
+            path: Vec<String>,
+            key: String,
+            join_key: Option<String>,
+        ) -> Self {
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::HasKey { key },
+                })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (agg, op, rhs=None))]
+        fn decimal_agg_cmp(
+            py: Python<'_>,
+            agg: &NativeAgg,
+            op: &str,
+            rhs: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let cmp = parse_cmp_op(op)?;
+            let mut a = agg.clone_with_py(py);
+            let r_param = match rhs {
+                Some(v) => Some(py_to_sql_param(v, &mut a.opaque_values)?),
+                None => None,
+            };
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::DecimalAggCmp {
+                    agg: a.spec,
+                    op: cmp,
+                    rhs: r_param,
+                })),
+                opaque_values: a.opaque_values,
+            })
         }
     }
 

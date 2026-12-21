@@ -246,7 +246,7 @@ def native_bulk_update(
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
         schema = get_native_schema(qs.model)
-    if schema is None:
+    if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
     if (
@@ -399,7 +399,7 @@ def native_bulk_create_with_conflicts(
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
         schema = get_native_schema(qs.model)
-    if schema is None:
+    if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
     ok_bulk, reason = can_native_bulk_create(schema)
@@ -741,8 +741,12 @@ def native_get_or_create(
         with suppress_nested_fallback_telemetry():
             return orig_get_or_create(qs, defaults=defaults, **kwargs)
 
-    if plan is None or schema is None or getattr(qs, "_query", None) is not None:
-        return _fallback(getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+    if plan is None or schema is None or schema.is_mti or getattr(qs, "_query", None) is not None:
+        return _fallback(
+            "model_inheritance_or_proxy"
+            if schema is not None and schema.is_mti
+            else (getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+        )
 
     if (
         getattr(qs, "_native_ops", ())
@@ -840,8 +844,12 @@ def native_update_or_create(
                 qs, defaults=defaults, create_defaults=create_defaults, **kwargs
             )
 
-    if plan is None or schema is None or getattr(qs, "_query", None) is not None:
-        return _fallback(getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+    if plan is None or schema is None or schema.is_mti or getattr(qs, "_query", None) is not None:
+        return _fallback(
+            "model_inheritance_or_proxy"
+            if schema is not None and schema.is_mti
+            else (getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+        )
 
     if (
         getattr(qs, "_native_ops", ())
@@ -1003,7 +1011,7 @@ def native_model_save(
         return _fallback("custom_save_or_init")
 
     schema = get_native_schema(cls)
-    if schema is None:
+    if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
     if not schema.standard_insert_fields:
@@ -1181,7 +1189,7 @@ def native_model_refresh_from_db(
         return _fallback("custom_save_or_init")
 
     schema = get_native_schema(cls)
-    if schema is None:
+    if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
     if not can_hydrate_model_natively(schema):

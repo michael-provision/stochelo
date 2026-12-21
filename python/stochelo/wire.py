@@ -26,6 +26,7 @@ from stochelo._native import (
     wire_exec_values_list,
     wire_rewrite_sql,
 )
+from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
 from stochelo.schema import JoinEdge, ModelNativeSchema
 
 COERCE_NONE = 0
@@ -376,6 +377,14 @@ def try_execute_wire_select(
         _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
 
+    if schema.is_mti:
+        _WIRE_TELEMETRY.record_fallback("mti_model")
+        return False, None
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, None
+
     if iterable_cls not in (
         ModelIterable,
         ValuesIterable,
@@ -521,6 +530,10 @@ def try_execute_wire_count(
         _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
 
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, 0
+
     result = wire_exec_count(vendor, target, sql_str, params)
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -540,6 +553,10 @@ def try_execute_wire_exists(
     vendor, target, reason = _resolve_wire_target(conn)
     if reason is not None or vendor is None or target is None:
         _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, False
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, False
 
     result = wire_exec_exists(vendor, target, sql_str, params)
@@ -562,6 +579,10 @@ def try_execute_wire_aggregate(
     vendor, target, reason = _resolve_wire_target(conn)
     if reason is not None or vendor is None or target is None:
         _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, None
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
 
     is_sqlite = vendor == "sqlite"

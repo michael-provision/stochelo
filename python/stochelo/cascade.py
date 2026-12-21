@@ -146,7 +146,7 @@ def _build_static_cascade_graph(
     root_schema: ModelNativeSchema,
 ) -> tuple[CascadeGraphPlan | None, str | None]:
     root_model = root_schema.model
-    if not _pk_is_simple_scalar(root_schema):
+    if root_schema.is_mti or not _pk_is_simple_scalar(root_schema):
         return None, "has_cascade_or_private_relations"
 
     schemas_by_model: dict[type[models.Model], ModelNativeSchema] = {root_model: root_schema}
@@ -182,7 +182,7 @@ def _build_static_cascade_graph(
 
             child_model = rel.related_model
             child_schema = get_native_schema(child_model)
-            if child_schema is None or not _pk_is_simple_scalar(child_schema):
+            if child_schema is None or child_schema.is_mti or not _pk_is_simple_scalar(child_schema):
                 return None, "has_cascade_or_private_relations"
             if not _has_standard_base_manager(child_model):
                 return None, "has_cascade_or_private_relations"

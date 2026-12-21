@@ -59,6 +59,7 @@ from stochelo.bridge import (
     resolve_join_path,
 )
 from stochelo.cascade import try_native_cascade_delete
+from stochelo.coverage_ext import make_initial_plan, native_queryset_iterator
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
     apply_combinator_getitem,
@@ -167,9 +168,9 @@ def _init_native_qs_shell(
     qs._native_ops = ops
     qs._native_schema = schema
     qs._native_select_keys = schema.attnames
-    qs._native_select_refs = tuple((None, col) for col in schema.columns)
-    qs._native_select_items = tuple(("col", (None, col)) for col in schema.columns)
-    qs._native_joins = {}
+    qs._native_select_refs = schema.select_refs
+    qs._native_select_items = tuple(("col", ref) for ref in schema.select_refs)
+    qs._native_joins = {e.join_key: e for e in schema.parent_joins}
     qs._native_multi_valued_joins = frozenset()
     qs._native_select_related = ()
     qs._native_annotations = {}
@@ -295,7 +296,7 @@ def _attach_joins_to_plan(
                 edge.target_schema.table,
                 edge.right_col,
                 edge.nullable,
-                [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                 edge.parent_join_key,
             )
     return next_plan, merged, frozenset(mv_set)
@@ -400,13 +401,14 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._fields = None
             self._defer_next_filter = False
             self._deferred_filter = None
-            self._native_plan = NativeQueryPlan(schema.native_schema)
+            init_plan, init_joins = make_initial_plan(schema)
+            self._native_plan = init_plan
             self._native_ops = ()
             self._native_schema = schema
             self._native_select_keys = schema.attnames
-            self._native_select_refs = tuple((None, col) for col in schema.columns)
-            self._native_select_items = tuple(("col", (None, col)) for col in schema.columns)
-            self._native_joins = {}
+            self._native_select_refs = schema.select_refs
+            self._native_select_items = tuple(("col", ref) for ref in schema.select_refs)
+            self._native_joins = init_joins
             self._native_multi_valued_joins = frozenset()
             self._native_select_related = ()
             self._native_annotations = {}
@@ -755,8 +757,8 @@ def _apply_native_annotate(
             clone = self._chain()
             _materialize_django_query(clone, "has_annotations_or_expressions")
             return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
-        base_group_cols = [(None, col) for col in schema.columns]
-        model_items: list[tuple[str, Any]] = [("col", (None, col)) for col in schema.columns]
+        base_group_cols = list(schema.select_refs)
+        model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
             if ann.selected and ann.agg is not None:
                 model_items.append(("agg", ann.agg))
@@ -936,22 +938,29 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
         return clone
 
     if not fields:
-        non_null_fks = [fk for fk in schema.forward_fks_by_name.values() if not fk.nullable]
+        non_null_fks = [
+            fk
+            for fk in schema.forward_fks_by_name.values()
+            if not fk.nullable and not fk.is_parent_link
+        ]
         new_joins: dict[str, JoinEdge] = {}
         selected_names: list[str] = []
         for fk in non_null_fks:
             target_schema = get_native_schema(fk.target_model)
-            if target_schema is None:
+            if target_schema is None or target_schema.is_mti:
                 clone = self._chain()
                 _materialize_django_query(clone, "model_inheritance_or_proxy")
                 return _ORIG_METHODS["select_related"](clone, *fields)
-            if any(not sub_fk.nullable for sub_fk in target_schema.forward_fks_by_name.values()):
+            if any(
+                not sub_fk.nullable and not sub_fk.is_parent_link
+                for sub_fk in target_schema.forward_fks_by_name.values()
+            ):
                 clone = self._chain()
                 _materialize_django_query(clone, "has_joins_or_relations")
                 return _ORIG_METHODS["select_related"](clone, *fields)
             new_joins[fk.fk_name] = JoinEdge(
                 join_key=fk.fk_name,
-                parent_join_key=None,
+                parent_join_key=fk.parent_join_key,
                 left_col=fk.fk_col,
                 target_schema=target_schema,
                 right_col=fk.target_join_col,
@@ -1252,9 +1261,7 @@ def _patched_values_list(
     if flat and not fields:
         schema = self._native_schema
         keys = (schema.concrete_fields[0].attname,)
-        select_items: tuple[tuple[str, Any], ...] = (
-            ("col", (None, schema.concrete_fields[0].column)),
-        )
+        select_items: tuple[tuple[str, Any], ...] = (("col", schema.select_refs[0]),)
         required_joins: dict[str, JoinEdge] = {}
         reason = None
     else:
@@ -1352,7 +1359,7 @@ def _resolve_items_converters(
         if kind == "col":
             join_key, col = payload
             target_schema = schema if join_key is None else joins_by_key[join_key].target_schema
-            spec = target_schema.fields_by_column[col]
+            spec = target_schema.local_fields_by_column[col]
             if is_sqlite and spec.is_boolean and type(spec.field).__module__.startswith("django.db.models.fields"):
                 bool_mask.append(True)
                 continue
@@ -1441,6 +1448,8 @@ def _resolve_deferred_projection(
             schema.concrete_fields,
             {jk: joins_by_key[jk].target_schema.concrete_fields for jk in select_related_keys},
         )
+    if schema.is_mti:
+        return False, None, None
 
     sr_set = set(select_related_keys)
     base_names: set[str] = set()
@@ -1658,7 +1667,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
         assert base_specs is not None and rel_specs_by_key is not None
         if selected_annotations or select_related_keys or is_deferred_active:
             model_items: list[tuple[str, Any]] = [
-                ("col", (None, spec.column)) for spec in base_specs
+                ("col", (spec.parent_join_key, spec.column)) for spec in base_specs
             ]
             ann_names_list: list[str] = []
             for alias, ann in selected_annotations.items():
@@ -1689,7 +1698,9 @@ def _patched_fetch_all(self: QuerySet) -> None:
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
             if extra_group_cols:
-                full_group = [(None, spec.column) for spec in base_specs] + extra_group_cols
+                full_group = [
+                    (spec.parent_join_key, spec.column) for spec in base_specs
+                ] + extra_group_cols
                 exec_plan = exec_plan.with_group_by(full_group)
         else:
             exec_items = ()
@@ -1819,6 +1830,14 @@ def _patched_fetch_all(self: QuerySet) -> None:
     record_native_execution(empty_short_circuit=False)
     if self._prefetch_related_lookups and not self._prefetch_done:
         self._prefetch_related_objects()
+
+
+def _patched_iterator(self: QuerySet, chunk_size=None):
+    import sys
+
+    return native_queryset_iterator(
+        self, chunk_size, _ORIG_METHODS["iterator"], sys.modules[__name__]
+    )
 
 
 def _patched_count(self: QuerySet) -> int:
@@ -2567,13 +2586,16 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         raise TypeError("Cannot update a query once a slice has been taken.")
 
     if (
-        plan.has_joins()
+        schema.is_mti
+        or plan.has_joins()
         or plan.has_group_by()
         or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_has_outer_ref", False)
     ):
         record_fallback_execution(
-            "has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions"
+            "model_inheritance_or_proxy"
+            if schema.is_mti
+            else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
         )
         return _ORIG_METHODS["update"](self, **kwargs)
 
@@ -2628,13 +2650,16 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
     if (
-        plan.has_joins()
+        schema.is_mti
+        or plan.has_joins()
         or plan.has_group_by()
         or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_has_outer_ref", False)
     ):
         record_fallback_execution(
-            "has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions"
+            "model_inheritance_or_proxy"
+            if schema.is_mti
+            else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
         )
         return _ORIG_METHODS["delete"](self)
 
@@ -2877,6 +2902,7 @@ def install() -> None:
         "__getitem__": _patched_getitem,
         "_fetch_all": _patched_fetch_all,
         "_prefetch_related_objects": _patched_prefetch_related_objects,
+        "iterator": _patched_iterator,
         "count": _patched_count,
         "exists": _patched_exists,
         "contains": _patched_contains,

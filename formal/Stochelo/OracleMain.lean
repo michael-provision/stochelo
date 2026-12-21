@@ -22,6 +22,8 @@ import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec
 import Stochelo.WireExecProofs
+import Stochelo.CoverageExt
+import Stochelo.CoverageExtProofs
 
 open Lean (Json)
 open Stochelo
@@ -1117,11 +1119,198 @@ private def evalRelComb (j : Json) : Except String Json := do
     ]
   | other => throw s!"unknown rel_comb subop: {other}"
 
+private partial def parseJsonVal : Json → Except String JsonVal
+  | .null => .ok .jNull
+  | .bool b => .ok (.jBool b)
+  | .str s => .ok (.jStr s)
+  | .num n =>
+    if n.exponent == 0 then .ok (.jInt n.mantissa)
+    else .error s!"non-integer JSON num not supported: {n}"
+  | .arr xs => do
+    let parsed ← xs.toList.mapM parseJsonVal
+    return .jArr parsed
+  | .obj kvs => do
+    let mut entries : List (String × JsonVal) := []
+    for (k, v) in kvs.toList do
+      entries := entries ++ [(k, ← parseJsonVal v)]
+    return .jObj entries
+
+private def parseJsonStep (j : Json) : Except String JsonStep := do
+  match j with
+  | .str s => return .key s
+  | .num n =>
+    if n.exponent == 0 && n.mantissa ≥ 0 then
+      return .idx n.mantissa.toNat
+    else
+      throw s!"invalid json index step: {j}"
+  | _ => throw s!"invalid json step: {j}"
+
+private def parseOptDateTimeVal (j : Json) : Except String (Option DateTimeVal) := do
+  match j with
+  | .null => return none
+  | _ =>
+    let year ← j.getObjValAs? Int "year"
+    let month ← j.getObjValAs? Nat "month"
+    let day ← j.getObjValAs? Nat "day"
+    let hour ← j.getObjValAs? Nat "hour"
+    let minute ← j.getObjValAs? Nat "minute"
+    let second ← j.getObjValAs? Nat "second"
+    return some { year, month, day, hour, minute, second }
+
+private def evalCoverageExt (j : Json) : Except String Json := do
+  let subop ← j.getObjValAs? String "subop"
+  match subop with
+  | "datetime" =>
+    let rowsArr ← (← j.getObjVal? "rows").getArr?
+    let mut outRows : List Json := []
+    for r in rowsArr.toList do
+      let dtOpt ← parseOptDateTimeVal r
+      let yJson : Json := match extractYear dtOpt with | none => .null | some y => Json.num y
+      let mJson : Json := match extractMonth dtOpt with | none => .null | some m => Json.num m
+      let dJson : Json := match extractDay dtOpt with | none => .null | some d => Json.num d
+      let hJson : Json := match extractHour dtOpt with | none => .null | some h => Json.num h
+      let miJson : Json := match extractMinute dtOpt with | none => .null | some mi => Json.num mi
+      let sJson : Json := match extractSecond dtOpt with | none => .null | some s => Json.num s
+      let tdJson : Json := match truncDate dtOpt with
+        | none => .null
+        | some d => Json.mkObj [("year", Json.num d.year), ("month", Json.num d.month), ("day", Json.num d.day)]
+      outRows := outRows ++ [Json.mkObj [
+        ("year", yJson),
+        ("month", mJson),
+        ("day", dJson),
+        ("hour", hJson),
+        ("minute", miJson),
+        ("second", sJson),
+        ("trunc_date", tdJson)
+      ]]
+    return Json.mkObj [("rows", Json.arr outRows.toArray)]
+  | "json_path" =>
+    let pathArr ← (← j.getObjVal? "path").getArr?
+    let steps ← pathArr.toList.mapM parseJsonStep
+    let p1Arr ← (← j.getObjVal? "path_prefix").getArr?
+    let p1 ← p1Arr.toList.mapM parseJsonStep
+    let p2Arr ← (← j.getObjVal? "path_suffix").getArr?
+    let p2 ← p2Arr.toList.mapM parseJsonStep
+    let hasKeyName ← j.getObjValAs? String "has_key"
+    let targetVal ← parseJsonVal (← j.getObjVal? "target")
+    let docsArr ← (← j.getObjVal? "docs").getArr?
+    let mut exactIds : List Json := []
+    let mut isNullIds : List Json := []
+    let mut hasKeyIds : List Json := []
+    let mut assocOk : Bool := true
+    for item in docsArr.toList do
+      let idVal ← item.getObjValAs? Int "id"
+      let docRaw ← item.getObjVal? "doc"
+      let colOpt : Option JsonVal ← match docRaw with
+        | .null => pure none
+        | other => pure (some (← parseJsonVal other))
+      if evalJsonPathExact steps targetVal colOpt then
+        exactIds := exactIds ++ [Json.num idVal]
+      if evalJsonPathIsNull steps colOpt then
+        isNullIds := isNullIds ++ [Json.num idVal]
+      match colOpt with
+      | some v =>
+        if evalJsonHasKey hasKeyName v then
+          hasKeyIds := hasKeyIds ++ [Json.num idVal]
+        let lhs := evalJsonPath (p1 ++ p2) v
+        let rhs := (evalJsonPath p1 v).bind (evalJsonPath p2)
+        let same := match lhs, rhs with
+          | none, none => true
+          | some a, some b => jsonValEq a b
+          | _, _ => false
+        if !same then
+          assocOk := false
+      | none => pure ()
+    return Json.mkObj [
+      ("exact_ids", Json.arr exactIds.toArray),
+      ("isnull_ids", Json.arr isNullIds.toArray),
+      ("has_key_ids", Json.arr hasKeyIds.toArray),
+      ("assoc_ok", Json.bool assocOk)
+    ]
+  | "mti_join" =>
+    let parentsArr ← (← j.getObjVal? "parents").getArr?
+    let childrenArr ← (← j.getObjVal? "children").getArr?
+    let mut parents : List MtiParentRow := []
+    for p in parentsArr.toList do
+      let pk ← p.getObjValAs? Nat "pk"
+      let vals ← parseRow (← p.getObjVal? "vals")
+      parents := parents ++ [{ pk, parentVals := vals }]
+    let mut children : List MtiChildRow := []
+    for c in childrenArr.toList do
+      let ptr ← c.getObjValAs? Nat "parent_ptr"
+      let vals ← parseRow (← c.getObjVal? "vals")
+      children := children ++ [{ parentPtr := ptr, childVals := vals }]
+    let joined := mtiInnerJoin parents children
+    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+    let merged := joined.map mtiMergedRow
+    let kept := merged.filter (fun entries => evalFilterDjango filterNode (lookupRow entries))
+    let projected := kept.map (fun entries =>
+      Json.arr (selectCols.map (fun col => valToJson (lookupRow entries col))).toArray)
+    return Json.mkObj [
+      ("joined_count", Json.num joined.length),
+      ("child_count", Json.num children.length),
+      ("rows", Json.arr projected.toArray),
+      ("count", Json.num kept.length)
+    ]
+  | "chunk_stream" =>
+    let k ← j.getObjValAs? Nat "chunk_size"
+    let itemsArr ← (← j.getObjVal? "items").getArr?
+    let items ← itemsArr.toList.mapM jsonToVal
+    let chunks := iterChunkList k items
+    let flat := chunks.flatten
+    return Json.mkObj [
+      ("chunk_count", Json.num chunks.length),
+      ("chunk_sizes", Json.arr (chunks.map (fun c => Json.num c.length)).toArray),
+      ("flattened", Json.arr (flat.map valToJson).toArray),
+      ("equiv", Json.bool (flat == items))
+    ]
+  | "expr_wrapper_q" =>
+    let table ← j.getObjValAs? String "table"
+    let colsJson ← (← j.getObjVal? "columns").getArr?
+    let columns ← colsJson.toList.mapM parseColumn
+    let schema : TableSchema := { table, columns }
+    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let rowsJson ← (← j.getObjVal? "rows").getArr?
+    let rows ← rowsJson.toList.mapM parseRow
+    let mut flags : List Json := []
+    let mut strictFlags : List Json := []
+    let mut negFlags : List Json := []
+    for entries in rows do
+      let row := lookupRow entries
+      let rawOpt := evalBoolWrapper schema filterNode row
+      let strictOpt := evalBoolWrapperStrict schema filterNode row
+      let negOpt := evalBoolWrapper schema (.not filterNode) row
+      flags := flags ++ [match rawOpt with | none => .null | some b => .bool b]
+      strictFlags := strictFlags ++ [match strictOpt with | none => .null | some b => .bool b]
+      negFlags := negFlags ++ [match negOpt with | none => .null | some b => .bool b]
+    return Json.mkObj [
+      ("flags", Json.arr flags.toArray),
+      ("strict_flags", Json.arr strictFlags.toArray),
+      ("neg_flags", Json.arr negFlags.toArray)
+    ]
+  | "route" =>
+    let req : Slice12RouteRequest := {
+      supportedVendor := ← j.getObjValAs? Bool "supported_vendor",
+      validSchemaOrLinearMti := ← j.getObjValAs? Bool "valid_schema_or_linear_mti",
+      readOnlyIfMti := ← j.getObjValAs? Bool "read_only_if_mti",
+      dateTimeTzSafe := ← j.getObjValAs? Bool "datetime_tz_safe",
+      supportedLookupOrExpr := ← j.getObjValAs? Bool "supported_lookup_or_expr",
+      positiveChunkSizeIfIterator := ← j.getObjValAs? Bool "positive_chunk_size_if_iterator",
+      prefetchHasChunkSizeIfIterator := ← j.getObjValAs? Bool "prefetch_has_chunk_size_if_iterator",
+      standardModelHydration := ← j.getObjValAs? Bool "standard_model_hydration"
+    }
+    let isNative := routeSlice12 req == .native
+    return Json.mkObj [("native", Json.bool isNative)]
+  | other => throw s!"unknown coverage_ext subop: {other}"
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
     | .ok s => s
     | .error _ => "select"
+  if op == "coverage_ext" then
+    return ← evalCoverageExt j
   if op == "join_select" then
     return ← evalJoinSelect j
   if op == "expr_agg" then
