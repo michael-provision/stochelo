@@ -740,7 +740,7 @@ def _replay_inner_ops_with_outer(
     has_expr_order = False
 
     for op_kind, payload in getattr(inner_qs, "_native_ops", ()):
-        if op_kind == "filter":
+        if op_kind in ("filter", "filter_sticky"):
             negate, f_args, f_kwargs = payload
             wf, hf, req_joins, reason, is_empty = build_native_filter(
                 inner_schema,
@@ -947,6 +947,15 @@ def build_native_subquery_plan(
         inner_qs = subq_or_qs
     else:
         return None, None, True, "has_annotations_or_expressions"
+
+    if (
+        getattr(inner_qs, "_deferred_filter", None) is not None
+        and getattr(inner_qs, "_query", None) is None
+        and getattr(inner_qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = inner_qs._deferred_filter
+        inner_qs._deferred_filter = None
+        inner_qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
 
     if getattr(inner_qs, "_query", None) is not None:
         return None, None, True, "direct_query_access"
@@ -3716,4 +3725,65 @@ def prepare_update_assignments(
             return None, "unsupported_filter_or_value"
         assignments.append((spec.column, prepped))
 
+    return assignments, None
+
+
+def prepare_internal_update_assignments(
+    schema: ModelNativeSchema,
+    values: Any,
+) -> tuple[list[tuple[str, Any]] | None, str | None]:
+    assignments: list[tuple[str, Any]] = []
+    seen_columns: set[str] = set()
+
+    for field, model, val in values:
+        if getattr(field, "generated", False):
+            continue
+        if model is not None:
+            return None, "model_inheritance_or_proxy"
+        col = getattr(field, "column", None)
+        if col is None or col in seen_columns:
+            return None, "unsupported_filter_or_value"
+        spec = schema.local_fields_by_column.get(col)
+        if spec is None or spec.field is not field:
+            return None, "unsupported_filter_or_value"
+        seen_columns.add(col)
+
+        if isinstance(val, QuerySet):
+            return None, "has_annotations_or_expressions"
+
+        if isinstance(val, (BaseExpression, Combinable)):
+            lhs_kind = _field_value_kind(spec)
+            if lhs_kind == "other":
+                return None, "has_annotations_or_expressions"
+            expr_joins: dict[str, JoinEdge] = {}
+            expr_meta, reason = build_native_scalar_expr(
+                schema, val, {}, expr_joins, allow_multi_valued=False
+            )
+            if reason is not None or expr_meta is None or expr_meta.contains_window:
+                return None, reason or "has_annotations_or_expressions"
+            if expr_joins:
+                return None, "has_joins_or_relations"
+            if expr_meta.value_kind != "null":
+                if lhs_kind == "int" and expr_meta.value_kind != "int":
+                    return None, "has_annotations_or_expressions"
+                if lhs_kind == "float" and expr_meta.value_kind not in NUMERIC_KINDS:
+                    return None, "has_annotations_or_expressions"
+                if (
+                    lhs_kind in ("str", "bool", "decimal", "date", "datetime", "time", "uuid")
+                    and expr_meta.value_kind != lhs_kind
+                ):
+                    return None, "has_annotations_or_expressions"
+            assignments.append((spec.column, expr_meta.native_expr))
+            continue
+
+        if isinstance(val, models.Model):
+            return None, "unsupported_filter_or_value"
+
+        ok, prepped, _ = _prep_write_scalar(spec, val)
+        if not ok:
+            return None, "unsupported_filter_or_value"
+        assignments.append((spec.column, prepped))
+
+    if not assignments:
+        return None, "unsupported_filter_or_value"
     return assignments, None

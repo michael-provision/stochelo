@@ -30,3 +30,5 @@ import Stochelo.CoverageExt
 import Stochelo.CoverageExtProofs
 import Stochelo.AutoNowCoercion
 import Stochelo.AutoNowCoercionProofs
+import Stochelo.RelFiltersDelete
+import Stochelo.RelFiltersDeleteProofs

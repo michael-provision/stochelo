@@ -214,7 +214,9 @@ class ModelNativeSchema:
     ] = field(default_factory=dict)
 
 
-_SCHEMA_BY_ID: dict[int, tuple[weakref.ref[type[models.Model]], ModelNativeSchema | None]] = {}
+_SCHEMA_BY_ID: dict[
+    int, tuple[weakref.ref[type[models.Model]], ModelNativeSchema | None, tuple[Any, ...]]
+] = {}
 _SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
     WeakKeyDictionary()
 )
@@ -626,9 +628,13 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     mid = id(model)
     entry = _SCHEMA_BY_ID.get(mid)
     if entry is not None and entry[0]() is model:
-        return entry[1]
+        cur_ord = model._meta.ordering
+        if (not cur_ord and not entry[2]) or (cur_ord and tuple(cur_ord) == entry[2]):
+            return entry[1]
     if not isinstance(model, type) or not issubclass(model, models.Model):
         return None
+    cur_ord = model._meta.ordering
+    ord_snap = tuple(cur_ord) if cur_ord else ()
     schema = _build_model_schema(model)
 
     def _evict(ref: weakref.ref[type[models.Model]], key: int = mid) -> None:
@@ -636,7 +642,7 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
         if cur is not None and cur[0] is ref:
             _SCHEMA_BY_ID.pop(key, None)
 
-    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema)
+    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema, ord_snap)
     _SCHEMA_CACHE[model] = schema
     return schema
 
