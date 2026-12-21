@@ -423,6 +423,7 @@ def build_slice10_scalar_expr(
     required_joins: dict[str, Any],
     allow_multi_valued: bool = False,
     outer_ctx: Any = None,
+    allow_aggregates: bool = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 
@@ -454,10 +455,13 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or inner_meta is None:
             return None, reason or "has_annotations_or_expressions"
         hw, he, hb = _merge_win_flags(inner_meta)
+        if hw and inner_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.cast(inner_meta.native_expr, sqlite_type, pg_type),
@@ -468,6 +472,8 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=inner_meta.contains_agg,
+                ungrouped_col_refs=inner_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -498,6 +504,7 @@ def build_slice10_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                allow_aggregates=allow_aggregates,
             )
             if reason is not None or sub_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -519,10 +526,17 @@ def build_slice10_scalar_expr(
             res_kind = next(iter(non_null_kinds))
         if res_kind == "decimal":
             return None, "has_annotations_or_expressions"
-        res_nullable = any(p.nullable for p in parsed)
+        has_agg = any(p.contains_agg for p in parsed)
         hw, he, hb = _merge_win_flags(*parsed)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        res_nullable = any(p.nullable for p in parsed)
         ctor = NativeExpr.greatest if expr_type is Greatest else NativeExpr.least
-        out_coerce = explicit_kind or (res_kind if res_kind in bridge.RICH_VALUE_KINDS else None)
+        out_coerce = explicit_kind or (
+            res_kind
+            if res_kind in bridge.RICH_VALUE_KINDS
+            else (res_kind if (has_agg and res_kind in bridge.NUMERIC_KINDS) else None)
+        )
         return (
             bridge.ScalarExprMeta(
                 native_expr=ctor([p.native_expr for p in parsed]),
@@ -533,6 +547,8 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=tuple(r for p in parsed for r in p.ungrouped_col_refs),
             ),
             None,
         )
@@ -555,24 +571,37 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
-        if arg_meta.value_kind not in bridge.NUMERIC_KINDS:
+        if arg_meta.value_kind not in bridge.NUMERIC_KINDS and arg_meta.value_kind != "decimal":
             return None, "has_annotations_or_expressions"
         explicit_out = bridge._get_explicit_output_field(expr)
-        coerce_kind = None
         res_kind = arg_meta.value_kind
+        coerce_kind: str | None = (
+            "decimal"
+            if res_kind == "decimal"
+            else (res_kind if arg_meta.contains_agg else None)
+        )
         if explicit_out is not None:
             ek = bridge._output_field_value_kind(explicit_out)
-            if ek not in bridge.NUMERIC_KINDS:
+            if res_kind == "decimal":
+                if ek != "decimal":
+                    return None, "has_annotations_or_expressions"
+            elif ek not in bridge.NUMERIC_KINDS:
                 return None, "has_annotations_or_expressions"
             res_kind = ek
             coerce_kind = ek
         hw, he, hb = _merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        abs_expr = NativeExpr.ext_unary("abs", arg_meta.native_expr)
+        if res_kind == "decimal":
+            abs_expr = NativeExpr.cast_numeric(abs_expr)
         return (
             bridge.ScalarExprMeta(
-                native_expr=NativeExpr.ext_unary("abs", arg_meta.native_expr),
+                native_expr=abs_expr,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=arg_meta.nullable,
@@ -580,6 +609,8 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -605,11 +636,14 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None or arg_meta.value_kind != "str":
             return None, reason or "has_annotations_or_expressions"
         fn_name = "trim" if expr_type is Trim else ("ltrim" if expr_type is LTrim else "rtrim")
         hw, he, hb = _merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.ext_unary(fn_name, arg_meta.native_expr),
@@ -619,6 +653,8 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -644,6 +680,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if s_reason is not None or s_meta is None or s_meta.value_kind != "str":
             return None, s_reason or "has_annotations_or_expressions"
@@ -655,10 +692,14 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if l_reason is not None or l_meta is None or l_meta.value_kind != "int":
             return None, l_reason or "has_annotations_or_expressions"
+        has_agg = s_meta.contains_agg or l_meta.contains_agg
         hw, he, hb = _merge_win_flags(s_meta, l_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.left_right(
@@ -670,6 +711,8 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=s_meta.ungrouped_col_refs + l_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -695,6 +738,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if s_reason is not None or s_meta is None or s_meta.value_kind != "str":
             return None, s_reason or "has_annotations_or_expressions"
@@ -706,6 +750,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if p_reason is not None or p_meta is None or p_meta.value_kind != "int":
             return None, p_reason or "has_annotations_or_expressions"
@@ -719,10 +764,18 @@ def build_slice10_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                allow_aggregates=allow_aggregates,
             )
             if l_reason is not None or l_meta is None or l_meta.value_kind != "int":
                 return None, l_reason or "has_annotations_or_expressions"
+        has_agg = (
+            s_meta.contains_agg
+            or p_meta.contains_agg
+            or (l_meta is not None and l_meta.contains_agg)
+        )
         hw, he, hb = _merge_win_flags(s_meta, p_meta, l_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.substr(
@@ -736,6 +789,12 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=(
+                    s_meta.ungrouped_col_refs
+                    + p_meta.ungrouped_col_refs
+                    + (l_meta.ungrouped_col_refs if l_meta is not None else ())
+                ),
             ),
             None,
         )
@@ -761,6 +820,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if e_reason is not None or e_meta is None or e_meta.value_kind not in ("str", "null"):
             return None, e_reason or "has_annotations_or_expressions"
@@ -772,6 +832,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if t_reason is not None or t_meta is None or t_meta.value_kind not in ("str", "null"):
             return None, t_reason or "has_annotations_or_expressions"
@@ -783,6 +844,7 @@ def build_slice10_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if r_reason is not None or r_meta is None or r_meta.value_kind not in ("str", "null"):
             return None, r_reason or "has_annotations_or_expressions"
@@ -793,7 +855,10 @@ def build_slice10_scalar_expr(
             and r_meta.value_kind == "null"
         ):
             return None, "has_annotations_or_expressions"
+        has_agg = e_meta.contains_agg or t_meta.contains_agg or r_meta.contains_agg
         hw, he, hb = _merge_win_flags(e_meta, t_meta, r_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.replace(
@@ -805,6 +870,12 @@ def build_slice10_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=(
+                    e_meta.ungrouped_col_refs
+                    + t_meta.ungrouped_col_refs
+                    + r_meta.ungrouped_col_refs
+                ),
             ),
             None,
         )

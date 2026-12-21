@@ -193,6 +193,8 @@ class ScalarExprMeta:
     has_frame_exclusion: bool = False
     has_bounded_value_range: bool = False
     is_literal: bool = False
+    contains_agg: bool = False
+    ungrouped_col_refs: tuple[tuple[str | None, str], ...] = ()
 
 
 @dataclass
@@ -290,6 +292,69 @@ class AggMeta:
     empty_default: Any
     nullable: bool
     value_kind: str
+
+
+@dataclass(frozen=True)
+class AggregateItemMeta:
+    alias: str
+    kind: str
+    native_agg: NativeAgg | None
+    native_expr: NativeExpr | None
+    coerce_kind: str
+    empty_default: Any
+    nullable: bool
+    value_kind: str
+    elidable: bool = True
+
+
+def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
+    agg_expr = NativeExpr.from_agg(agg_meta.native_agg)
+    if agg_meta.value_kind == "decimal":
+        agg_expr = NativeExpr.cast_numeric(agg_expr)
+    if agg_meta.coerce_kind == "count":
+        agg_coerce: str | None = "int"
+    elif agg_meta.coerce_kind == "avg_float":
+        agg_coerce = "float"
+    elif agg_meta.coerce_kind == "sum_int":
+        agg_coerce = "int"
+    elif agg_meta.coerce_kind == "sum_float":
+        agg_coerce = "float"
+    elif agg_meta.coerce_kind == "bool_sqlite":
+        agg_coerce = "bool"
+    elif agg_meta.coerce_kind in RICH_VALUE_KINDS:
+        agg_coerce = agg_meta.coerce_kind
+    else:
+        agg_coerce = None
+    return ScalarExprMeta(
+        native_expr=agg_expr,
+        value_kind=agg_meta.value_kind,
+        is_col=False,
+        nullable=agg_meta.nullable,
+        coerce_kind=agg_coerce,
+        contains_agg=True,
+    )
+
+
+def expr_empty_result_set_value(expr: Any) -> Any:
+    et = type(expr)
+    if et is Count:
+        return 0
+    if et in (Sum, Min, Max, Avg):
+        raw_def = getattr(expr, "default", None)
+        if raw_def is None:
+            return None
+        if type(raw_def) is Value:
+            return raw_def.value
+        return raw_def
+    if et is Value:
+        return expr.value
+    if et is Coalesce:
+        for sub in getattr(expr, "source_expressions", ()):
+            res = expr_empty_result_set_value(sub)
+            if res is NotImplemented or res is not None:
+                return res
+        return None
+    return NotImplemented
 
 
 @dataclass(frozen=True)
@@ -854,7 +919,11 @@ def _replay_inner_ops_with_outer(
                     plan = plan.with_having(hf, negate)
         elif op_kind == "order_by":
             selected_agg_aliases = (
-                frozenset(payload_i.alias for kind_i, payload_i in select_items if kind_i == "agg")
+                frozenset(
+                    payload_i.alias if kind_i == "agg" else payload_i[0]
+                    for kind_i, payload_i in select_items
+                    if kind_i == "agg" or (kind_i == "expr" and payload_i[1].contains_agg)
+                )
                 if has_values
                 else frozenset(a for a, m in annotations.items() if m.is_agg)
             )
@@ -972,12 +1041,16 @@ def _replay_inner_ops_with_outer(
                         req_joins,
                         allow_multi_valued=False,
                         outer_ctx=outer_ctx,
+                        allow_aggregates=True,
                     )
                     if reason is not None or sc_m is None or sc_m.value_kind == "null":
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
+                    is_expr_agg = sc_m.contains_agg
                     annotations[alias] = AnnotationMeta(
-                        alias=alias, is_agg=False, scalar=sc_m, selected=is_selected
+                        alias=alias, is_agg=is_expr_agg, scalar=sc_m, selected=is_selected
                     )
+                    if is_expr_agg:
+                        added_agg = True
             has_agg = has_agg or added_agg
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)
             if has_values:
@@ -1000,9 +1073,15 @@ def _replay_inner_ops_with_outer(
                     group_cols: list[tuple[str | None, str]] = []
                     for k_i, p_i in items_list:
                         if k_i == "col":
-                            group_cols.append(p_i)
+                            if p_i not in group_cols:
+                                group_cols.append(p_i)
                         elif k_i == "expr":
-                            return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                            _, expr_meta = p_i
+                            if not expr_meta.contains_agg:
+                                return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                            for u_ref in expr_meta.ungrouped_col_refs:
+                                if u_ref not in group_cols:
+                                    group_cols.append(u_ref)
                     if not group_cols:
                         return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     plan = plan.with_group_by(group_cols)
@@ -1014,9 +1093,17 @@ def _replay_inner_ops_with_outer(
                     return None, None, {}, False, False, False, "has_annotations_or_expressions"
                 base_group = list(inner_schema.select_refs)
                 m_items: list[tuple[str, Any]] = [("col", ref) for ref in inner_schema.select_refs]
-                for ann in annotations.values():
-                    if ann.selected and ann.agg is not None:
+                for a_alias, ann in annotations.items():
+                    if ann.is_agg and ann.scalar is not None:
+                        for u_ref in ann.scalar.ungrouped_col_refs:
+                            if u_ref not in base_group:
+                                base_group.append(u_ref)
+                    if not ann.selected:
+                        continue
+                    if ann.agg is not None:
                         m_items.append(("agg", ann.agg))
+                    elif ann.scalar is not None and ann.is_agg:
+                        m_items.append(("expr", (a_alias, ann.scalar)))
                 plan = plan.with_group_by(base_group).with_select_items(
                     _select_items_to_rust(tuple(m_items))
                 )
@@ -1205,8 +1292,25 @@ def build_native_scalar_expr(
     allow_other_col: bool = False,
     allow_multi_valued: bool = False,
     outer_ctx: OuterRefContext | None = None,
+    allow_aggregates: bool = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     expr_type = type(expr)
+
+    if expr_type in SUPPORTED_AGG_TYPES:
+        if not allow_aggregates:
+            return None, "has_annotations_or_expressions"
+        agg_meta, reason = build_native_agg(
+            schema,
+            "_agg",
+            expr,
+            annotations,
+            required_joins,
+            allow_multi_valued=True,
+            outer_ctx=outer_ctx,
+        )
+        if reason is not None or agg_meta is None:
+            return None, reason or "has_annotations_or_expressions"
+        return _agg_meta_to_scalar_meta(agg_meta), None
 
     if expr_type is OuterRef:
         unwrapped = _unwrap_outer_ref(expr)
@@ -1287,7 +1391,15 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         if name in annotations:
             ann = annotations[name]
-            if ann.is_agg or ann.scalar is None:
+            if ann.is_agg:
+                if not allow_aggregates:
+                    return None, "has_annotations_or_expressions"
+                if ann.agg is not None:
+                    return _agg_meta_to_scalar_meta(ann.agg), None
+                if ann.scalar is not None:
+                    return ann.scalar, None
+                return None, "has_annotations_or_expressions"
+            if ann.scalar is None:
                 return None, "has_annotations_or_expressions"
             if ann.scalar.value_kind == "other" and not allow_other_col:
                 return None, "has_annotations_or_expressions"
@@ -1316,6 +1428,7 @@ def build_native_scalar_expr(
                             is_col=True,
                             nullable=eff_nullable,
                             col_ref=(join_key, target_spec.column),
+                            ungrouped_col_refs=((join_key, target_spec.column),),
                         ),
                         None,
                     )
@@ -1344,6 +1457,7 @@ def build_native_scalar_expr(
                         is_col=True,
                         nullable=True,
                         col_ref=(eff_jk, eff_col),
+                        ungrouped_col_refs=((eff_jk, eff_col),),
                     ),
                     None,
                 )
@@ -1361,6 +1475,7 @@ def build_native_scalar_expr(
                     is_col=True,
                     nullable=spec.nullable,
                     col_ref=(spec.parent_join_key, spec.column),
+                    ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                 ),
                 None,
             )
@@ -1385,6 +1500,7 @@ def build_native_scalar_expr(
                         is_col=True,
                         nullable=True,
                         col_ref=(eff_jk, eff_col),
+                        ungrouped_col_refs=((eff_jk, eff_col),),
                     ),
                     None,
                 )
@@ -1425,6 +1541,34 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is int and I64_MIN <= val <= I64_MAX:
+            if explicit_kind == "decimal":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.cast_numeric(
+                            NativeExpr.lit(
+                                DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(val), "lit")
+                            )
+                        ),
+                        value_kind="decimal",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="decimal",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "float":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(float(val)),
+                        value_kind="float",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="float",
+                        is_literal=True,
+                    ),
+                    None,
+                )
             if explicit_kind is not None and explicit_kind != "int":
                 return None, "has_annotations_or_expressions"
             return (
@@ -1464,6 +1608,8 @@ def build_native_scalar_expr(
                 None,
             )
         if isinstance(val, Decimal) and val.is_finite():
+            if explicit_kind is not None and explicit_kind != "decimal":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.cast_numeric(
@@ -1541,6 +1687,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or left_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1552,27 +1699,48 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or right_meta is None:
             return None, reason or "has_annotations_or_expressions"
-        if left_meta.value_kind not in NUMERIC_KINDS or right_meta.value_kind not in NUMERIC_KINDS:
-            return None, "has_annotations_or_expressions"
-        res_kind = (
-            "float"
-            if (left_meta.value_kind == "float" or right_meta.value_kind == "float")
-            else "int"
-        )
-        res_nullable = (op == "/") or left_meta.nullable or right_meta.nullable
+        has_agg = left_meta.contains_agg or right_meta.contains_agg
         hw, he, hb = _merge_win_flags(left_meta, right_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        if left_meta.value_kind == "decimal" or right_meta.value_kind == "decimal":
+            if (
+                left_meta.value_kind not in ("decimal", "int")
+                or right_meta.value_kind not in ("decimal", "int")
+            ):
+                return None, "has_annotations_or_expressions"
+            res_kind = "decimal"
+            out_coerce: str | None = "decimal"
+            comb_expr = NativeExpr.cast_numeric(
+                NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
+            )
+        elif left_meta.value_kind in NUMERIC_KINDS and right_meta.value_kind in NUMERIC_KINDS:
+            res_kind = (
+                "float"
+                if (left_meta.value_kind == "float" or right_meta.value_kind == "float")
+                else "int"
+            )
+            out_coerce = res_kind if has_agg else None
+            comb_expr = NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
+        else:
+            return None, "has_annotations_or_expressions"
+        res_nullable = (op == "/") or left_meta.nullable or right_meta.nullable
         return (
             ScalarExprMeta(
-                native_expr=NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr),
+                native_expr=comb_expr,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
+                coerce_kind=out_coerce,
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=left_meta.ungrouped_col_refs + right_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -1599,6 +1767,7 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                allow_aggregates=allow_aggregates,
             )
             if reason is not None or sub_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -1611,6 +1780,12 @@ def build_native_scalar_expr(
                 if explicit_kind in NUMERIC_KINDS:
                     if not non_null_kinds.issubset(NUMERIC_KINDS):
                         return None, "has_annotations_or_expressions"
+                elif explicit_kind == "decimal":
+                    if not (
+                        non_null_kinds.issubset({"decimal", "int"})
+                        and "decimal" in non_null_kinds
+                    ):
+                        return None, "has_annotations_or_expressions"
                 elif non_null_kinds != {explicit_kind}:
                     return None, "has_annotations_or_expressions"
             res_kind = explicit_kind
@@ -1618,12 +1793,19 @@ def build_native_scalar_expr(
             if len(non_null_kinds) != 1:
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
+        has_agg = any(p.contains_agg for p in parsed)
+        hw, he, hb = _merge_win_flags(*parsed)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         res_nullable = all(p.nullable for p in parsed)
-        out_coerce = explicit_kind or (res_kind if res_kind in RICH_VALUE_KINDS else None)
+        out_coerce = explicit_kind or (
+            res_kind
+            if res_kind in RICH_VALUE_KINDS
+            else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+        )
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
             coal_expr = NativeExpr.cast_numeric(coal_expr)
-        hw, he, hb = _merge_win_flags(*parsed)
         return (
             ScalarExprMeta(
                 native_expr=coal_expr,
@@ -1634,6 +1816,8 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=tuple(r for p in parsed for r in p.ungrouped_col_refs),
             ),
             None,
         )
@@ -1660,6 +1844,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1667,6 +1852,8 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         func_name = "lower" if expr_type is Lower else ("upper" if expr_type is Upper else "length")
         hw, he, hb = _merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.func(func_name, arg_meta.native_expr),
@@ -1676,6 +1863,8 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -1698,6 +1887,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or a_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1709,6 +1899,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or b_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -1716,8 +1907,16 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         if b_meta.value_kind != "null" and b_meta.value_kind != a_meta.value_kind:
             return None, "has_annotations_or_expressions"
+        has_agg = a_meta.contains_agg or b_meta.contains_agg
+        hw, he, hb = _merge_win_flags(a_meta, b_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         explicit_out = _get_explicit_output_field(expr)
-        coerce_kind: str | None = a_meta.value_kind if a_meta.value_kind in RICH_VALUE_KINDS else None
+        coerce_kind: str | None = (
+            a_meta.value_kind
+            if a_meta.value_kind in RICH_VALUE_KINDS
+            else (a_meta.value_kind if (has_agg and a_meta.value_kind in NUMERIC_KINDS) else None)
+        )
         if explicit_out is not None:
             ek = _output_field_value_kind(explicit_out)
             if ek != a_meta.value_kind:
@@ -1726,7 +1925,6 @@ def build_native_scalar_expr(
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
-        hw, he, hb = _merge_win_flags(a_meta, b_meta)
         return (
             ScalarExprMeta(
                 native_expr=ni_expr,
@@ -1737,6 +1935,8 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=a_meta.ungrouped_col_refs + b_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -1764,6 +1964,7 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
+                allow_aggregates=allow_aggregates,
             )
             if reason is not None or arg_meta is None:
                 return None, reason or "has_annotations_or_expressions"
@@ -1774,7 +1975,10 @@ def build_native_scalar_expr(
             parsed_concat.append(arg_meta)
         if not has_str and explicit_out is None:
             return None, "has_annotations_or_expressions"
+        has_agg = any(m.contains_agg for m in parsed_concat)
         hw, he, hb = _merge_win_flags(*parsed_concat)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.concat([m.native_expr for m in parsed_concat]),
@@ -1784,6 +1988,8 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=tuple(r for m in parsed_concat for r in m.ungrouped_col_refs),
             ),
             None,
         )
@@ -1823,6 +2029,7 @@ def build_native_scalar_expr(
                 allow_other_col=False,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                allow_aggregates=allow_aggregates,
             )
             if then_reason is not None or then_meta is None:
                 return None, then_reason or "has_annotations_or_expressions"
@@ -1837,6 +2044,7 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if def_reason is not None or default_meta is None:
             return None, def_reason or "has_annotations_or_expressions"
@@ -1850,6 +2058,12 @@ def build_native_scalar_expr(
                 if explicit_kind in NUMERIC_KINDS:
                     if not non_null_kinds.issubset(NUMERIC_KINDS):
                         return None, "has_annotations_or_expressions"
+                elif explicit_kind == "decimal":
+                    if not (
+                        non_null_kinds.issubset({"decimal", "int"})
+                        and "decimal" in non_null_kinds
+                    ):
+                        return None, "has_annotations_or_expressions"
                 elif non_null_kinds != {explicit_kind}:
                     return None, "has_annotations_or_expressions"
             res_kind = explicit_kind
@@ -1857,15 +2071,22 @@ def build_native_scalar_expr(
             if len(non_null_kinds) != 1:
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
+        has_agg = any(m.contains_agg for m in all_metas)
+        hw, he, hb = _merge_win_flags(*all_metas)
+        if has_agg and (hw or parsed_branches):
+            return None, "has_annotations_or_expressions"
         res_nullable = default_meta.nullable or any(m.nullable for _, m in parsed_branches)
-        out_coerce = explicit_kind or (res_kind if res_kind in RICH_VALUE_KINDS else None)
+        out_coerce = explicit_kind or (
+            res_kind
+            if res_kind in RICH_VALUE_KINDS
+            else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+        )
         case_expr = NativeExpr.case_when(
             [(wf, m.native_expr) for wf, m in parsed_branches],
             default_meta.native_expr,
         )
         if res_kind == "decimal":
             case_expr = NativeExpr.cast_numeric(case_expr)
-        hw, he, hb = _merge_win_flags(*all_metas)
         return (
             ScalarExprMeta(
                 native_expr=case_expr,
@@ -1876,6 +2097,8 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=tuple(r for m in all_metas for r in m.ungrouped_col_refs),
             ),
             None,
         )
@@ -1904,16 +2127,24 @@ def build_native_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or inner_meta is None:
             return None, reason or "has_annotations_or_expressions"
         if inner_meta.value_kind != "null" and inner_meta.value_kind != out_kind:
-            if not (out_kind in NUMERIC_KINDS and inner_meta.value_kind in NUMERIC_KINDS):
+            if not (out_kind in NUMERIC_KINDS and inner_meta.value_kind in NUMERIC_KINDS) and not (
+                out_kind == "decimal" and inner_meta.value_kind == "int"
+            ):
                 return None, "has_annotations_or_expressions"
         hw, he, hb = _merge_win_flags(inner_meta)
+        if hw and inner_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        wrapped_expr = inner_meta.native_expr
+        if out_kind == "decimal" and inner_meta.value_kind != "decimal":
+            wrapped_expr = NativeExpr.cast_numeric(wrapped_expr)
         return (
             ScalarExprMeta(
-                native_expr=inner_meta.native_expr,
+                native_expr=wrapped_expr,
                 value_kind=out_kind,
                 is_col=False,
                 nullable=inner_meta.nullable,
@@ -1922,6 +2153,8 @@ def build_native_scalar_expr(
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
                 is_literal=inner_meta.is_literal,
+                contains_agg=inner_meta.contains_agg,
+                ungrouped_col_refs=inner_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -2011,6 +2244,7 @@ def build_native_scalar_expr(
             required_joins,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
 
     if is_slice12_expr(expr):
@@ -2022,6 +2256,7 @@ def build_native_scalar_expr(
             required_joins,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            allow_aggregates=allow_aggregates,
         )
 
     return None, "has_annotations_or_expressions"
@@ -2631,13 +2866,18 @@ def _build_annotation_filter(
     if ann.scalar is not None:
         if ann.scalar.contains_window:
             return None, None, "has_annotations_or_expressions"
+        is_having = ann.is_agg
+
+        def _route(flt: NativeFilter) -> tuple[NativeFilter | None, NativeFilter | None, str | None]:
+            return (None, flt, None) if is_having else (flt, None, None)
+
         if lookup_name == "isnull":
             if type(value) is not bool:
                 return None, None, "has_unsupported_lookup"
             op = "isnull_true" if value else "isnull_false"
-            return NativeFilter.expr_cmp(ann.scalar.native_expr, op, None), None, None
+            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, op, None))
         if lookup_name == "exact" and value is None:
-            return NativeFilter.expr_cmp(ann.scalar.native_expr, "isnull_true", None), None, None
+            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, "isnull_true", None))
         if lookup_name == "in":
             if isinstance(value, (QuerySet, Subquery)):
                 sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
@@ -2657,9 +2897,11 @@ def _build_annotation_filter(
                     return None, None, "has_annotations_or_expressions"
                 if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
                     return None, None, "has_annotations_or_expressions"
-                return NativeFilter.expr_in_subquery(ann.scalar.native_expr, sub_plan), None, None
+                return _route(NativeFilter.expr_in_subquery(ann.scalar.native_expr, sub_plan))
             if not isinstance(value, (list, tuple, set, frozenset, dict, KeysView, ValuesView)):
                 return None, None, "has_unsupported_lookup"
+            if is_having and ann.scalar.value_kind == "decimal":
+                return None, None, "has_annotations_or_expressions"
             if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
                 return None, None, "has_annotations_or_expressions"
             prepped_items: list[Any] = []
@@ -2671,10 +2913,12 @@ def _build_annotation_filter(
                 if not ok:
                     return None, None, "has_annotations_or_expressions"
                 prepped_items.append(prepped)
-            return NativeFilter.expr_in_list(ann.scalar.native_expr, prepped_items), None, None
+            return _route(NativeFilter.expr_in_list(ann.scalar.native_expr, prepped_items))
         if lookup_name == "range":
             if not isinstance(value, (list, tuple)) or len(value) != 2:
                 return None, None, "has_unsupported_lookup"
+            if is_having and ann.scalar.value_kind == "decimal":
+                return None, None, "has_annotations_or_expressions"
             if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
                 return None, None, "has_annotations_or_expressions"
             lo_raw, hi_raw = value
@@ -2684,7 +2928,7 @@ def _build_annotation_filter(
             ok_hi, hi = _prep_kind_value(ann.scalar.value_kind, hi_raw)
             if not (ok_lo and ok_hi):
                 return None, None, "has_annotations_or_expressions"
-            return NativeFilter.expr_range(ann.scalar.native_expr, lo, hi), None, None
+            return _route(NativeFilter.expr_range(ann.scalar.native_expr, lo, hi))
         if lookup_name not in EXPR_CMP_LOOKUPS:
             return None, None, "has_annotations_or_expressions"
         if isinstance(value, (BaseExpression, Combinable)):
@@ -2697,6 +2941,7 @@ def _build_annotation_filter(
                 required_joins,
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
+                allow_aggregates=is_having,
             )
             if reason is not None or rhs_meta is None or rhs_meta.value_kind == "null" or rhs_meta.contains_window:
                 return None, None, reason or "has_annotations_or_expressions"
@@ -2707,11 +2952,7 @@ def _build_annotation_filter(
                 or (((not rhs_meta.is_col) or outer_ctx is not None) and rhs_meta.nullable)
             ):
                 return None, None, "has_annotations_or_expressions"
-            return (
-                NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_meta.native_expr),
-                None,
-                None,
-            )
+            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_meta.native_expr))
         if value is None:
             return None, None, "has_annotations_or_expressions"
         if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
@@ -2722,11 +2963,7 @@ def _build_annotation_filter(
         rhs_lit = NativeExpr.lit(prepped)
         if ann.scalar.value_kind == "decimal":
             rhs_lit = NativeExpr.cast_numeric(rhs_lit)
-        return (
-            NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_lit),
-            None,
-            None,
-        )
+        return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_lit))
 
     return None, None, "has_annotations_or_expressions"
 
@@ -3427,6 +3664,8 @@ def build_native_order_by(
                     items.append(("alias", inner.name, desc))
                 elif agg_ann.agg is not None:
                     items.append(("agg", agg_ann.agg.native_agg, desc))
+                elif agg_ann.scalar is not None:
+                    items.append(("expr", agg_ann.scalar.native_expr, desc))
                 else:
                     return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True
@@ -3456,6 +3695,8 @@ def build_native_order_by(
                     items.append(("alias", item.name, False))
                 elif agg_ann.agg is not None:
                     items.append(("agg", agg_ann.agg.native_agg, False))
+                elif agg_ann.scalar is not None:
+                    items.append(("expr", agg_ann.scalar.native_expr, False))
                 else:
                     return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True
@@ -3511,6 +3752,8 @@ def build_native_order_by(
                     items.append(("alias", raw, descending))
                 elif ann.agg is not None:
                     items.append(("agg", ann.agg.native_agg, descending))
+                elif ann.scalar is not None:
+                    items.append(("expr", ann.scalar.native_expr, descending))
                 else:
                     return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True

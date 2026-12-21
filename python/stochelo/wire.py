@@ -497,12 +497,16 @@ def _map_agg_coercion(coerce_kind: str, value_kind: str, conn: Any) -> int | Non
     is_sqlite = conn.vendor == "sqlite"
     if coerce_kind == "count":
         return COERCE_COUNT
-    if coerce_kind == "avg_float":
+    if coerce_kind in ("avg_float", "sum_float", "float"):
         return COERCE_FLOAT
-    if coerce_kind == "sum_int":
+    if coerce_kind in ("sum_int", "int"):
         return COERCE_INT
-    if coerce_kind == "sum_float":
-        return COERCE_FLOAT
+    if coerce_kind == "str":
+        return COERCE_STR
+    if coerce_kind == "bool":
+        return COERCE_BOOL
+    if coerce_kind == "bool_cast":
+        return None if is_sqlite else COERCE_NONE
     if coerce_kind == "bool_sqlite":
         return COERCE_BOOL if is_sqlite else COERCE_NONE
     if coerce_kind == "decimal":

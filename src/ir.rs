@@ -172,6 +172,8 @@ pub enum ScalarExpr {
     Window(Box<crate::windows::WindowSpec>),
     ExtFunc(Box<crate::windows::ExtFuncExpr>),
     CoverageExt(Box<crate::coverage_ext::CoverageExtExpr>),
+    Agg(Box<AggSpec>),
+    Neg(Box<ScalarExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,12 +309,37 @@ impl ScalarExpr {
             Self::Window(w) => w.subquery_depth(),
             Self::ExtFunc(f) => f.subquery_depth(),
             Self::CoverageExt(c) => c.subquery_depth(),
+            Self::Agg(agg) => agg.subquery_depth(),
+            Self::Neg(inner) => inner.subquery_depth(),
             Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) => 0,
         }
     }
 
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
+    }
+
+    pub fn contains_agg(&self) -> bool {
+        match self {
+            Self::Agg(_) => true,
+            Self::Neg(inner) | Self::UnaryFunc { arg: inner, .. } | Self::CastNumeric(inner) => {
+                inner.contains_agg()
+            }
+            Self::BinOp { left, right, .. } => left.contains_agg() || right.contains_agg(),
+            Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_agg),
+            Self::NullIf { a, b } => a.contains_agg() || b.contains_agg(),
+            Self::Case { branches, default } => {
+                default.contains_agg() || branches.iter().any(|(_, res)| res.contains_agg())
+            }
+            Self::ExtFunc(f) => f.contains_agg(),
+            Self::CoverageExt(c) => c.contains_agg(),
+            Self::Subquery(_)
+            | Self::Exists(_)
+            | Self::Window(_)
+            | Self::Col(_)
+            | Self::OuterCol { .. }
+            | Self::Lit(_) => false,
+        }
     }
 }
 

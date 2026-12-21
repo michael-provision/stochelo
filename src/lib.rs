@@ -24,9 +24,9 @@ mod py_bindings {
         CombinatorPlan,
     };
     use crate::compiler::{
-        compile_aggregate, compile_count_with_options, compile_delete, compile_exists_with_options,
-        compile_insert_sql, compile_pg_unnest_insert_sql, compile_select_with_options,
-        compile_update, CompiledQuery,
+        compile_aggregate, compile_aggregate_items, compile_count_with_options, compile_delete,
+        compile_exists_with_options, compile_insert_sql, compile_pg_unnest_insert_sql,
+        compile_select_with_options, compile_update, CompiledQuery,
     };
     use crate::coverage_ext::{
         visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
@@ -191,6 +191,8 @@ mod py_bindings {
                     &mut |f| rebase_opaque_node(f, offset),
                 );
             }
+            ScalarExpr::Agg(agg) => rebase_opaque_agg(agg, offset),
+            ScalarExpr::Neg(inner) => rebase_opaque_scalar(inner, offset),
         }
     }
 
@@ -850,6 +852,24 @@ mod py_bindings {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::BoolFilter(Box::new(
                     cloned.node,
                 )))),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn from_agg(py: Python<'_>, agg: &NativeAgg) -> Self {
+            let cloned = agg.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::Agg(Box::new(cloned.spec)),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn neg(py: Python<'_>, inner: &Self) -> Self {
+            let cloned = inner.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::Neg(Box::new(cloned.expr)),
                 opaque_values: cloned.opaque_values,
             }
         }
@@ -1844,6 +1864,64 @@ mod py_bindings {
                 &specs,
                 &self.filter,
                 self.force_empty,
+            );
+            compiled_to_py(py, compiled, &opaque)
+        }
+
+        #[pyo3(signature = (vendor, items, elide_empty=true))]
+        fn compile_aggregate_items<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+            items: Vec<(String, Bound<'_, PyAny>)>,
+            elide_empty: bool,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let mut opaque = self
+                .opaque_values
+                .iter()
+                .map(|v| v.clone_ref(py))
+                .collect::<Vec<_>>();
+            let mut parsed = Vec::with_capacity(items.len());
+            for (kind, payload) in items {
+                match kind.as_str() {
+                    "agg" => {
+                        let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                        let mut cloned = agg_ref.clone_with_py(py);
+                        let offset = opaque.len();
+                        rebase_opaque_agg(&mut cloned.spec, offset);
+                        opaque.extend(cloned.opaque_values);
+                        parsed.push(SelectItem::Agg(cloned.spec));
+                    }
+                    "expr" => {
+                        let tup = payload.cast::<PyTuple>()?;
+                        let alias: String = tup.get_item(0)?.extract()?;
+                        let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
+                        let mut cloned = expr_ref.clone_with_py(py);
+                        let offset = opaque.len();
+                        rebase_opaque_scalar(&mut cloned.expr, offset);
+                        opaque.extend(cloned.opaque_values);
+                        parsed.push(SelectItem::Expr {
+                            alias,
+                            expr: cloned.expr,
+                        });
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported aggregate item kind: {other}"
+                        )))
+                    }
+                }
+            }
+            let compiled = compile_aggregate_items(
+                &self.schema,
+                &self.joins,
+                dialect,
+                &parsed,
+                &self.filter,
+                self.force_empty,
+                elide_empty,
             );
             compiled_to_py(py, compiled, &opaque)
         }
