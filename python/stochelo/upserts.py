@@ -30,6 +30,7 @@ from stochelo.bridge import (
     _prep_write_scalar,
     apply_row_converters,
     prepare_create_payload,
+    resolve_db_params,
 )
 from stochelo.schema import (
     FieldSpec,
@@ -689,7 +690,7 @@ def _execute_native_insert(
     returning_pk = (not include_pk) and schema.pk_is_auto
 
     with conn.cursor() as cursor:
-        cursor.execute(sql_str, db_params)
+        cursor.execute(sql_str, resolve_db_params(db_params, conn))
         if returning_pk:
             row = cursor.fetchone()
             if row is None:
@@ -776,8 +777,9 @@ def native_get_or_create(
         schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, False
     )
 
+    resolved_filter_params = resolve_db_params(filter_params, conn)
     with conn.cursor() as cursor:
-        cursor.execute(sql_sel, filter_params)
+        cursor.execute(sql_sel, resolved_filter_params)
         rows = cursor.fetchall()
 
     if len(rows) == 1:
@@ -805,7 +807,7 @@ def native_get_or_create(
             return instance, True
     except IntegrityError:
         with conn.cursor() as cursor:
-            cursor.execute(sql_sel, filter_params)
+            cursor.execute(sql_sel, resolved_filter_params)
             retry_rows = cursor.fetchall()
         if len(retry_rows) == 1:
             hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
@@ -887,9 +889,10 @@ def native_update_or_create(
         schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, use_for_update
     )
 
+    resolved_filter_params = resolve_db_params(filter_params, conn)
     with transaction.atomic(using=db_alias):
         with conn.cursor() as cursor:
-            cursor.execute(sql_sel, filter_params)
+            cursor.execute(sql_sel, resolved_filter_params)
             rows = cursor.fetchall()
 
         obj = None
@@ -916,7 +919,7 @@ def native_update_or_create(
                     return instance, True
             except IntegrityError:
                 with conn.cursor() as cursor:
-                    cursor.execute(sql_sel, filter_params)
+                    cursor.execute(sql_sel, resolved_filter_params)
                     retry_rows = cursor.fetchall()
                 if len(retry_rows) == 1:
                     obj = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)[0]
@@ -1289,7 +1292,7 @@ def native_model_refresh_from_db(
             bool_mask = list(bool_mask_t)
 
     with conn.cursor() as cursor:
-        cursor.execute(sql_str, (prepped_pk,))
+        cursor.execute(sql_str, resolve_db_params((prepped_pk,), conn))
         rows = cursor.fetchall()
 
     if not rows:
