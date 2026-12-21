@@ -48,6 +48,26 @@ from stochelo.bridge import (
     prepare_update_assignments,
     resolve_join_path,
 )
+from stochelo.combinators import (
+    COMBINATOR_ATTRS,
+    apply_combinator_getitem,
+    apply_combinator_none,
+    apply_combinator_order_by,
+    apply_combinator_reverse,
+    apply_combinator_values,
+    apply_combinator_values_list,
+    check_not_supported_on_combinator,
+    clear_combinator_attrs,
+    clone_combinator_queryset,
+    combine_querysets,
+    execute_combinator_count,
+    execute_combinator_exists,
+    execute_combinator_fetch,
+    execute_combinator_first,
+    execute_combinator_get,
+    execute_combinator_last,
+    materialize_combinator_query,
+)
 from stochelo.prefetch import run_native_prefetch_related
 from stochelo.schema import (
     JoinEdge,
@@ -131,6 +151,7 @@ def _init_native_qs_shell(
     qs._native_has_outer_ref = False
     qs._native_order_explicit = order_explicit
     qs._native_fallback_reason = None
+    clear_combinator_attrs(qs)
     return qs
 
 
@@ -140,6 +161,9 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
         if getattr(qs, "_native_fallback_reason", None) is None:
             qs._native_fallback_reason = reason
         return qs._query
+
+    if getattr(qs, "_native_combinator_plan", None) is not None:
+        return materialize_combinator_query(qs, reason)
 
     django_query = sql.Query(qs.model)
     qs._query = django_query
@@ -263,6 +287,7 @@ def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: t
     clone._native_has_outer_ref = getattr(qs, "_native_has_outer_ref", False)
     clone._native_order_explicit = qs._native_order_explicit
     clone._native_fallback_reason = None
+    clear_combinator_attrs(clone)
     return clone
 
 
@@ -325,6 +350,7 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._native_has_outer_ref = False
             self._native_order_explicit = False
             self._native_fallback_reason = None
+            clear_combinator_attrs(self)
             return
 
     _ORIG_METHODS["__init__"](self, model=model, query=query, using=using, hints=hints)
@@ -342,6 +368,7 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
     self._native_has_expr_order = False
     self._native_has_outer_ref = False
     self._native_order_explicit = False
+    clear_combinator_attrs(self)
     self._native_fallback_reason = (
         "model_inheritance_or_proxy" if query is None and model is not None else "direct_query_access"
     )
@@ -356,11 +383,15 @@ def _patched_query_get(self: QuerySet) -> sql.Query:
 def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
     self._native_plan = None
     self._native_ops = ()
+    clear_combinator_attrs(self)
     self._native_fallback_reason = "direct_query_access"
     _ORIG_METHODS["query"].fset(self, value)
 
 
 def _patched_clone(self: QuerySet) -> QuerySet:
+    comb_plan = getattr(self, "_native_combinator_plan", None)
+    if comb_plan is not None:
+        return clone_combinator_queryset(self, comb_plan.clone_plan(), self._native_combinator_ops)
     plan = getattr(self, "_native_plan", None)
     if plan is not None and not self._deferred_filter:
         return _clone_native_queryset(self, plan.clone_plan(), self._native_ops)
@@ -379,11 +410,15 @@ def _patched_clone(self: QuerySet) -> QuerySet:
     clone._native_has_expr_order = False
     clone._native_has_outer_ref = False
     clone._native_order_explicit = False
+    clear_combinator_attrs(clone)
     clone._native_fallback_reason = getattr(self, "_native_fallback_reason", "direct_query_access")
     return clone
 
 
 def _patched_ordered_get(self: QuerySet) -> bool:
+    comb_plan = getattr(self, "_native_combinator_plan", None)
+    if comb_plan is not None:
+        return comb_plan.is_ordered()
     plan = getattr(self, "_native_plan", None)
     schema = getattr(self, "_native_schema", None)
     if plan is not None and schema is not None:
@@ -395,15 +430,27 @@ def _patched_ordered_get(self: QuerySet) -> bool:
 
 
 def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
+    check_not_supported_on_combinator(self, "filter")
     plan = getattr(self, "_native_plan", None)
-    if plan is not None and not self._defer_next_filter and not self._deferred_filter:
+    if (
+        plan is not None
+        and not self._defer_next_filter
+        and not self._deferred_filter
+        and not self._sticky_filter
+    ):
         return _apply_native_filter(self, False, args, kwargs)
     return _ORIG_METHODS["filter"](self, *args, **kwargs)
 
 
 def _patched_exclude(self: QuerySet, *args, **kwargs) -> QuerySet:
+    check_not_supported_on_combinator(self, "exclude")
     plan = getattr(self, "_native_plan", None)
-    if plan is not None and not self._defer_next_filter and not self._deferred_filter:
+    if (
+        plan is not None
+        and not self._defer_next_filter
+        and not self._deferred_filter
+        and not self._sticky_filter
+    ):
         return _apply_native_filter(self, True, args, kwargs)
     return _ORIG_METHODS["exclude"](self, *args, **kwargs)
 
@@ -461,7 +508,16 @@ def _apply_native_filter(
     return clone
 
 
+def _patched_filter_or_exclude_inplace(
+    self: QuerySet, negate: bool, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    if self._query is None:
+        _materialize_django_query(self, "direct_query_access")
+    _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+
+
 def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
+    check_not_supported_on_combinator(self, "annotate")
     plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -695,6 +751,10 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
 
 
 def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_order_by(
+            self, field_names, _ORIG_METHODS["order_by"], _materialize_django_query
+        )
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["order_by"](self, *field_names)
@@ -740,6 +800,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
+    check_not_supported_on_combinator(self, "select_related")
     if self._fields is not None:
         raise TypeError("Cannot call select_related() after .values() or .values_list()")
 
@@ -833,6 +894,8 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
 
 
 def _patched_reverse(self: QuerySet) -> QuerySet:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_reverse(self)
     plan = getattr(self, "_native_plan", None)
     schema = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -857,6 +920,7 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
 
 
 def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
+    check_not_supported_on_combinator(self, "distinct")
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["distinct"](self, *field_names)
@@ -875,6 +939,8 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _patched_none(self: QuerySet) -> QuerySet:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_none(self)
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["none"](self)
@@ -884,6 +950,10 @@ def _patched_none(self: QuerySet) -> QuerySet:
 
 
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_values(
+            self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
+        )
     plan = getattr(self, "_native_plan", None)
     if plan is None or expressions or getattr(self, "_native_has_agg_annotations", False):
         if plan is not None:
@@ -935,6 +1005,11 @@ def _patched_values_list(
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) > 1:
         raise TypeError("'flat' is not valid when values_list is called with more than one field.")
+
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_values_list(
+            self, fields, flat, named, _ORIG_METHODS["values_list"], _materialize_django_query
+        )
 
     plan = getattr(self, "_native_plan", None)
     if plan is None or named or getattr(self, "_native_has_agg_annotations", False):
@@ -1000,6 +1075,9 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
 
     if self._result_cache is not None:
         return self._result_cache[k]
+
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return apply_combinator_getitem(self, k)
 
     plan = getattr(self, "_native_plan", None)
     if plan is None:
@@ -1071,6 +1149,7 @@ def _resolve_items_converters(
 
 
 def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
+    check_not_supported_on_combinator(self, "prefetch_related")
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["prefetch_related"](self, *lookups)
@@ -1108,6 +1187,16 @@ def _patched_fetch_all(self: QuerySet) -> None:
     if self._result_cache is not None:
         if self._prefetch_related_lookups and not self._prefetch_done:
             self._prefetch_related_objects()
+        return
+
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        execute_combinator_fetch(
+            self,
+            _ORIG_METHODS["_fetch_all"],
+            _resolve_items_converters,
+            apply_row_converters,
+            apply_row_coercions,
+        )
         return
 
     ok, reason, conn = _can_execute_plan(self)
@@ -1291,6 +1380,9 @@ def _patched_count(self: QuerySet) -> int:
     if self._result_cache is not None:
         return len(self._result_cache)
 
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return execute_combinator_count(self, _ORIG_METHODS["count"])
+
     ok, reason, conn = _can_execute_plan(self)
     if not ok:
         record_fallback_execution(reason or "direct_query_access")
@@ -1320,6 +1412,9 @@ def _patched_exists(self: QuerySet) -> bool:
     if self._result_cache is not None:
         return bool(self._result_cache)
 
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return execute_combinator_exists(self, _ORIG_METHODS["exists"])
+
     ok, reason, conn = _can_execute_plan(self)
     if not ok:
         record_fallback_execution(reason or "direct_query_access")
@@ -1346,6 +1441,8 @@ def _patched_exists(self: QuerySet) -> bool:
 
 
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return execute_combinator_get(self, args, kwargs)
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["get"](self, *args, **kwargs)
@@ -1376,6 +1473,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
 
 
 def _patched_first(self: QuerySet) -> Any:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return execute_combinator_first(self)
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["first"](self)
@@ -1388,6 +1487,8 @@ def _patched_first(self: QuerySet) -> Any:
 
 
 def _patched_last(self: QuerySet) -> Any:
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        return execute_combinator_last(self)
     plan = getattr(self, "_native_plan", None)
     if plan is None:
         return _ORIG_METHODS["last"](self)
@@ -1472,7 +1573,7 @@ def _patched_bulk_create(
     if batch_size is not None and batch_size <= 0:
         raise ValueError("Batch size must be a positive integer.")
 
-    if ignore_conflicts or update_conflicts or update_fields is not None or unique_fields is not None:
+    if update_conflicts or update_fields is not None or unique_fields is not None:
         record_fallback_execution("unsupported_write_option")
         return _ORIG_METHODS["bulk_create"](
             self,
@@ -1489,12 +1590,16 @@ def _patched_bulk_create(
         schema = get_native_schema(self.model)
     if schema is None:
         record_fallback_execution("model_inheritance_or_proxy")
-        return _ORIG_METHODS["bulk_create"](self, objs, batch_size=batch_size)
+        return _ORIG_METHODS["bulk_create"](
+            self, objs, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+        )
 
     ok_bulk, reason = can_native_bulk_create(schema)
     if not ok_bulk:
         record_fallback_execution(reason or "custom_field_presave_or_default")
-        return _ORIG_METHODS["bulk_create"](self, objs, batch_size=batch_size)
+        return _ORIG_METHODS["bulk_create"](
+            self, objs, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+        )
 
     if not objs:
         return objs
@@ -1506,9 +1611,15 @@ def _patched_bulk_create(
     self._for_write = True
     db_alias = self.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS or not conn.features.can_return_rows_from_bulk_insert:
+    if (
+        conn.vendor not in SUPPORTED_VENDORS
+        or not conn.features.can_return_rows_from_bulk_insert
+        or (ignore_conflicts and not conn.features.supports_ignore_conflicts)
+    ):
         record_fallback_execution("unsupported_vendor")
-        return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+        return _ORIG_METHODS["bulk_create"](
+            self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+        )
 
     model_cls = self.model
     pk_attname = schema.pk_spec.attname
@@ -1518,7 +1629,9 @@ def _patched_bulk_create(
     for obj in objs_list:
         if type(obj) is not model_cls:
             record_fallback_execution("unsupported_filter_or_value")
-            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+            return _ORIG_METHODS["bulk_create"](
+                self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+            )
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -1526,7 +1639,9 @@ def _patched_bulk_create(
 
     if objs_without_pk and not schema.insert_columns_without_pk:
         record_fallback_execution("unsupported_write_option")
-        return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+        return _ORIG_METHODS["bulk_create"](
+            self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+        )
 
     use_pg_unnest = conn.vendor == "postgresql"
 
@@ -1552,7 +1667,9 @@ def _patched_bulk_create(
         )
         if params_with_pk is None:
             record_fallback_execution("unsupported_filter_or_value")
-            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+            return _ORIG_METHODS["bulk_create"](
+                self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+            )
 
     params_without_pk = None
     if objs_without_pk:
@@ -1569,7 +1686,9 @@ def _patched_bulk_create(
         )
         if params_without_pk is None:
             record_fallback_execution("unsupported_filter_or_value")
-            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+            return _ORIG_METHODS["bulk_create"](
+                self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+            )
 
     step_with_pk = 1
     if objs_with_pk:
@@ -1610,6 +1729,7 @@ def _patched_bulk_create(
                     cols,
                     _pg_cast_types(schema.insert_fields_with_pk),
                     None,
+                    ignore_conflicts,
                 )
                 if columnar_with
                 else None
@@ -1626,7 +1746,9 @@ def _patched_bulk_create(
                         )
                         cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_insert(schema.table, cols, chunk_len, None)
+                        sql_str = compile_insert(
+                            schema.table, cols, chunk_len, None, ignore_conflicts
+                        )
                         chunk_params = params_with_pk[start * col_count : end * col_count]
                         cursor.execute(sql_str, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
@@ -1635,12 +1757,14 @@ def _patched_bulk_create(
             cols = list(schema.insert_columns_without_pk)
             col_count = len(cols)
             columnar_without = use_pg_unnest and len(objs_without_pk) > 1
+            ret_col = None if ignore_conflicts else schema.pk_column
             unnest_sql = (
                 compile_pg_unnest_insert(
                     schema.table,
                     cols,
                     _pg_cast_types(schema.insert_fields_without_pk),
-                    schema.pk_column,
+                    ret_col,
+                    ignore_conflicts,
                 )
                 if columnar_without
                 else None
@@ -1658,17 +1782,22 @@ def _patched_bulk_create(
                         )
                         cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_insert(schema.table, cols, chunk_len, schema.pk_column)
+                        sql_str = compile_insert(
+                            schema.table, cols, chunk_len, ret_col, ignore_conflicts
+                        )
                         chunk_params = params_without_pk[start * col_count : end * col_count]
                         cursor.execute(sql_str, chunk_params)
-                    returned_rows.extend(cursor.fetchall())
-            finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+                    if not ignore_conflicts:
+                        returned_rows.extend(cursor.fetchall())
+            if not ignore_conflicts:
+                finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
 
     record_native_execution(empty_short_circuit=False)
     return objs_list
 
 
 def _patched_update(self: QuerySet, **kwargs) -> int:
+    check_not_supported_on_combinator(self, "update")
     plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -1723,6 +1852,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
 
 def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
+    check_not_supported_on_combinator(self, "delete")
     plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -1775,6 +1905,24 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
 
 
+def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
+    return combine_querysets(
+        self, "union", other_qs, all, _ORIG_METHODS["union"], _materialize_django_query
+    )
+
+
+def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
+    return combine_querysets(
+        self, "intersection", other_qs, False, _ORIG_METHODS["intersection"], _materialize_django_query
+    )
+
+
+def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
+    return combine_querysets(
+        self, "difference", other_qs, False, _ORIG_METHODS["difference"], _materialize_django_query
+    )
+
+
 _NATIVE_ATTRS = frozenset(
     {
         "_native_plan",
@@ -1793,6 +1941,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_order_explicit",
         "_native_fallback_reason",
     }
+    | COMBINATOR_ATTRS
 )
 
 
@@ -1806,7 +1955,10 @@ def _patched_getstate(self: QuerySet) -> dict[str, Any]:
 
 
 def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
-    if getattr(self, "_query", None) is None and getattr(self, "_native_plan", None) is not None:
+    if getattr(self, "_query", None) is None and (
+        getattr(self, "_native_plan", None) is not None
+        or getattr(self, "_native_combinator_plan", None) is not None
+    ):
         _materialize_django_query(self, "direct_query_access")
     obj = self.__class__.__new__(self.__class__)
     memo[id(self)] = obj
@@ -1831,6 +1983,7 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
     obj._native_has_expr_order = False
     obj._native_has_outer_ref = False
     obj._native_order_explicit = False
+    clear_combinator_attrs(obj)
     obj._native_fallback_reason = "direct_query_access"
     return obj
 
@@ -1931,6 +2084,7 @@ def install() -> None:
         "ordered": property(_patched_ordered_get),
         "filter": _patched_filter,
         "exclude": _patched_exclude,
+        "_filter_or_exclude_inplace": _patched_filter_or_exclude_inplace,
         "annotate": _patched_annotate,
         "aggregate": _patched_aggregate,
         "order_by": _patched_order_by,
@@ -1953,6 +2107,9 @@ def install() -> None:
         "bulk_create": _patched_bulk_create,
         "update": _patched_update,
         "delete": _patched_delete,
+        "union": _patched_union,
+        "intersection": _patched_intersection,
+        "difference": _patched_difference,
     }
 
     for name, replacement in targets.items():

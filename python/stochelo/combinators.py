@@ -1,0 +1,888 @@
+from typing import Any, Callable
+
+from django.db import DatabaseError, NotSupportedError, connections
+from django.db.models import F
+from django.db.models.base import ModelState
+from django.db.models.expressions import OrderBy
+from django.db.models.query import (
+    EmptyQuerySet,
+    FlatValuesListIterable,
+    MAX_GET_RESULTS,
+    ModelIterable,
+    QuerySet,
+    ValuesIterable,
+    ValuesListIterable,
+)
+
+from stochelo._native import (
+    NativeCombinatorPlan,
+    NativeExpr,
+    NativeFilter,
+    NativeQueryPlan,
+    hydrate_models,
+    hydrate_values,
+    hydrate_values_list,
+)
+from stochelo.schema import (
+    JoinEdge,
+    ModelNativeSchema,
+    can_hydrate_model_natively,
+    get_m2m_rels_by_query_name,
+    get_native_schema,
+    resolve_colref_converters,
+)
+from stochelo.telemetry import record_fallback_execution, record_native_execution
+
+SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
+
+COMBINATOR_ATTRS = frozenset(
+    {
+        "_native_combinator_plan",
+        "_native_combinator_op",
+        "_native_combinator_all",
+        "_native_combinator_branches",
+        "_native_combinator_ops",
+    }
+)
+
+
+def resolve_m2m_hop_edges(
+    cur_schema: ModelNativeSchema,
+    seg: str,
+    cur_key: str | None,
+    *,
+    allow_multi_valued: bool,
+    for_select_related: bool,
+) -> tuple[list[JoinEdge] | None, ModelNativeSchema | None, str | None, str | None]:
+    """Resolve an auto-created ManyToMany relation segment into 2-hop join edges
+    (`base -> through -> target`). Returns `(None, None, None, None)` if `seg` is not an M2M."""
+    m2m = get_m2m_rels_by_query_name(cur_schema).get(seg)
+    if m2m is None:
+        return None, None, None, None
+    if for_select_related or not allow_multi_valued:
+        return None, None, None, "has_joins_or_relations"
+    through_schema = get_native_schema(m2m.through_model)
+    target_schema = get_native_schema(m2m.target_model)
+    if through_schema is None or target_schema is None:
+        return None, None, None, "model_inheritance_or_proxy"
+
+    next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+    through_key = f"{next_key}__through"
+    edge_through = JoinEdge(
+        join_key=through_key,
+        parent_join_key=cur_key,
+        left_col=m2m.source_col,
+        target_schema=through_schema,
+        right_col=m2m.through_from_col,
+        nullable=True,
+        is_multi_valued=True,
+        cache_name=through_key,
+        reverse_cache_name=None,
+    )
+    edge_target = JoinEdge(
+        join_key=next_key,
+        parent_join_key=through_key,
+        left_col=m2m.through_to_col,
+        target_schema=target_schema,
+        right_col=m2m.target_pk_col,
+        nullable=True,
+        is_multi_valued=False,
+        cache_name=m2m.cache_name,
+        reverse_cache_name=None,
+    )
+    return [edge_through, edge_target], target_schema, next_key, None
+
+
+def build_antijoin_exists_filter(
+    outer_schema: ModelNativeSchema,
+    edges: list[JoinEdge],
+    lookup_name: str,
+    value: Any,
+    leaf_filter_builder: Callable[[str | None], tuple[NativeFilter | None, str | None]],
+    negated_mv_roots: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    """Compile a negated multi-valued relation predicate into a correlated `EXISTS(...)`
+    subquery (matching Django's `split_exclude` for both positive and NULL/IS NULL lookups)."""
+    if not edges or not edges[0].is_multi_valued:
+        return None, "has_joins_or_relations"
+
+    matches_null = (lookup_name == "isnull" and value is True) or (
+        lookup_name == "exact" and value is None
+    )
+
+    if not matches_null:
+        first_edge = edges[0]
+        sub_plan = NativeQueryPlan(first_edge.target_schema.native_schema)
+        corr = NativeFilter.expr_cmp(
+            NativeExpr.col(first_edge.right_col, None),
+            "exact",
+            NativeExpr.outer_col(first_edge.left_col, None),
+        )
+        if len(edges) == 1:
+            leaf_filter, reason = leaf_filter_builder(None)
+            if reason is not None or leaf_filter is None:
+                return None, reason or "has_unsupported_lookup"
+        else:
+            for idx, edge in enumerate(edges[1:]):
+                p_key = None if idx == 0 else edge.parent_join_key
+                sub_plan = sub_plan.with_join(
+                    edge.join_key,
+                    edge.left_col,
+                    edge.target_schema.table,
+                    edge.right_col,
+                    edge.nullable,
+                    [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                    p_key,
+                )
+            leaf_filter, reason = leaf_filter_builder(edges[-1].join_key)
+            if reason is not None or leaf_filter is None:
+                return None, reason or "has_unsupported_lookup"
+        sub_plan = sub_plan.with_filter(NativeFilter.combine_and(corr, leaf_filter), False)
+    else:
+        sub_plan = NativeQueryPlan(outer_schema.native_schema)
+        for edge in edges:
+            sub_plan = sub_plan.with_join(
+                edge.join_key,
+                edge.left_col,
+                edge.target_schema.table,
+                edge.right_col,
+                edge.nullable,
+                [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                edge.parent_join_key,
+            )
+        corr = NativeFilter.expr_cmp(
+            NativeExpr.col(outer_schema.pk_column, None),
+            "exact",
+            NativeExpr.outer_col(outer_schema.pk_column, None),
+        )
+        leaf_filter, reason = leaf_filter_builder(edges[-1].join_key)
+        if reason is not None or leaf_filter is None:
+            return None, reason or "has_unsupported_lookup"
+        sub_plan = sub_plan.with_filter(NativeFilter.combine_and(corr, leaf_filter), False)
+
+    if negated_mv_roots is not None:
+        negated_mv_roots.add(edges[0].join_key)
+    return NativeFilter.exists(sub_plan), None
+
+
+def _is_force_empty_qs(qs: QuerySet) -> bool:
+    comb = getattr(qs, "_native_combinator_plan", None)
+    if comb is not None:
+        return comb.is_force_empty()
+    plan = getattr(qs, "_native_plan", None)
+    if plan is not None:
+        return plan.is_force_empty()
+    if getattr(qs, "_query", None) is not None:
+        return qs._query.is_empty()
+    return isinstance(qs, EmptyQuerySet)
+
+
+def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | None:
+    comb = getattr(qs, "_native_combinator_plan", None)
+    if comb is not None:
+        return comb
+    return getattr(qs, "_native_plan", None)
+
+
+def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
+    if not isinstance(qs, QuerySet):
+        return False
+    if getattr(qs, "_query", None) is not None:
+        return False
+    if getattr(qs, "_native_has_outer_ref", False):
+        return False
+    if getattr(qs, "_prefetch_related_lookups", ()):
+        return False
+    if getattr(qs, "_deferred_filter", None) is not None or getattr(qs, "_defer_next_filter", False):
+        return False
+
+    comb = getattr(qs, "_native_combinator_plan", None)
+    if comb is not None:
+        return True
+
+    plan = getattr(qs, "_native_plan", None)
+    schema = getattr(qs, "_native_schema", None)
+    if plan is None or schema is None:
+        return False
+    if getattr(qs, "_native_select_related", ()):
+        return False
+    if qs._iterable_class is ModelIterable and getattr(qs, "_native_annotations", None):
+        return False
+    if (
+        schema.has_unsupported_default_ordering
+        and not getattr(qs, "_native_order_explicit", False)
+        and not plan.has_group_by()
+    ):
+        return False
+    return True
+
+
+def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) -> bool:
+    p_iter = primary._iterable_class
+    if p_iter not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
+        return False
+    p_fields = primary._fields
+    p_items = getattr(primary, "_native_select_items", ())
+    p_concrete = primary.model._meta.concrete_model
+    p_db = primary._db
+
+    for other in others:
+        if other._db != p_db:
+            return False
+        if p_iter is ModelIterable:
+            if other._iterable_class is not ModelIterable or other._fields is not None:
+                return False
+            if other.model._meta.concrete_model is not p_concrete:
+                return False
+        else:
+            if other._fields is None:
+                return False
+            o_items = getattr(other, "_native_select_items", ())
+            if len(o_items) != len(p_items):
+                return False
+            if other.model._meta.concrete_model is not p_concrete:
+                # Cross-model values/values_list: require standard fast column/expr types without custom converters
+                p_schema = primary._native_schema
+                o_schema = other._native_schema
+                if p_schema is None or o_schema is None:
+                    return False
+                p_joins = getattr(primary, "_native_joins", {})
+                o_joins = getattr(other, "_native_joins", {})
+                for p_it, o_it in zip(p_items, o_items):
+                    if p_it[0] == "col":
+                        jk, col = p_it[1]
+                        sp = (p_schema if jk is None else p_joins[jk].target_schema).fields_by_column[col]
+                        if sp.fast_type_tag == 0:
+                            return False
+                    if o_it[0] == "col":
+                        jk, col = o_it[1]
+                        sp = (o_schema if jk is None else o_joins[jk].target_schema).fields_by_column[col]
+                        if sp.fast_type_tag == 0:
+                            return False
+    return True
+
+
+def _init_combinator_queryset(
+    primary: QuerySet,
+    comb_op: str,
+    comb_all: bool,
+    comb_plan: NativeCombinatorPlan,
+    branches: tuple[QuerySet, ...],
+    ops: tuple[Any, ...] = (),
+) -> QuerySet:
+    qs = primary.__class__.__new__(primary.__class__)
+    qs.model = primary.model
+    qs._db = primary._db
+    qs._hints = primary._hints
+    qs._query = None
+    qs._result_cache = None
+    qs._sticky_filter = False
+    qs._for_write = primary._for_write
+    qs._prefetch_related_lookups = ()
+    qs._prefetch_done = False
+    qs._known_related_objects = {}
+    qs._iterable_class = primary._iterable_class
+    qs._fields = primary._fields
+    qs._defer_next_filter = False
+    qs._deferred_filter = None
+    qs._native_plan = None
+    qs._native_ops = ()
+    qs._native_schema = primary._native_schema
+    qs._native_select_keys = primary._native_select_keys
+    qs._native_select_refs = primary._native_select_refs
+    qs._native_select_items = primary._native_select_items
+    qs._native_joins = dict(getattr(primary, "_native_joins", {}))
+    qs._native_multi_valued_joins = frozenset()
+    qs._native_select_related = ()
+    qs._native_annotations = {}
+    qs._native_has_agg_annotations = False
+    qs._native_has_expr_order = False
+    qs._native_has_outer_ref = False
+    qs._native_order_explicit = False
+    qs._native_fallback_reason = None
+    qs._native_combinator_plan = comb_plan
+    qs._native_combinator_op = comb_op
+    qs._native_combinator_all = comb_all
+    qs._native_combinator_branches = branches
+    qs._native_combinator_ops = ops
+    return qs
+
+
+def clone_combinator_queryset(
+    qs: QuerySet,
+    next_plan: NativeCombinatorPlan,
+    next_ops: tuple[Any, ...],
+) -> QuerySet:
+    return _init_combinator_queryset(
+        qs,
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        next_plan,
+        qs._native_combinator_branches,
+        next_ops,
+    )
+
+
+def clear_combinator_attrs(qs: QuerySet) -> None:
+    qs._native_combinator_plan = None
+    qs._native_combinator_op = None
+    qs._native_combinator_all = False
+    qs._native_combinator_branches = ()
+    qs._native_combinator_ops = ()
+
+
+def check_not_supported_on_combinator(qs: QuerySet, operation_name: str) -> None:
+    comb_op = getattr(qs, "_native_combinator_op", None)
+    if comb_op is not None:
+        raise NotSupportedError(
+            "Calling QuerySet.%s() after %s() is not supported."
+            % (operation_name, comb_op)
+        )
+
+
+def materialize_combinator_query(qs: QuerySet, reason: str) -> Any:
+    branches: tuple[QuerySet, ...] = qs._native_combinator_branches
+    comb_op: str = qs._native_combinator_op
+    comb_all: bool = qs._native_combinator_all
+    ops: tuple[Any, ...] = qs._native_combinator_ops
+
+    clear_combinator_attrs(qs)
+    qs._native_plan = None
+    qs._native_ops = ()
+    qs._native_fallback_reason = reason
+
+    primary_query = branches[0].query.clone()
+    primary_query.clear_ordering(force=True)
+    primary_query.clear_limits()
+    primary_query.combined_queries = tuple(b.query.clone() for b in branches)
+    primary_query.combinator = comb_op
+    primary_query.combinator_all = comb_all
+
+    for op_kind, payload in ops:
+        if op_kind == "order_by":
+            primary_query.clear_ordering(force=True, clear_default=True)
+            if payload:
+                primary_query.add_ordering(*payload)
+        elif op_kind == "reverse":
+            primary_query.standard_ordering = not primary_query.standard_ordering
+        elif op_kind == "slice":
+            start, stop = payload
+            primary_query.set_limits(start, stop)
+        elif op_kind == "empty":
+            primary_query.set_empty()
+        elif op_kind == "values":
+            primary_query.set_values(payload)
+
+    qs._query = primary_query
+    if qs._result_cache is not None:
+        primary_query.get_initial_alias()
+    return primary_query
+
+
+def _raise_combinator_compile_error(err_code: str) -> None:
+    if err_code == "limit_in_compound_subquery":
+        raise DatabaseError(
+            "LIMIT/OFFSET not allowed in subqueries of compound statements."
+        )
+    if err_code == "order_by_in_compound_subquery":
+        raise DatabaseError(
+            "ORDER BY not allowed in subqueries of compound statements."
+        )
+    raise DatabaseError(err_code)
+
+
+def combine_querysets(
+    primary: QuerySet,
+    combinator: str,
+    other_qs: tuple[Any, ...],
+    all: bool,
+    orig_fn: Any,
+    materialize_fn: Callable[[QuerySet, str], Any],
+) -> QuerySet:
+    if combinator == "union":
+        if _is_force_empty_qs(primary):
+            non_empty = [q for q in other_qs if isinstance(q, QuerySet) and not _is_force_empty_qs(q)]
+            if len(non_empty) == len([q for q in other_qs if not _is_force_empty_qs(q)]):
+                if not non_empty:
+                    return primary
+                if len(non_empty) == 1:
+                    return non_empty[0]
+                return combine_querysets(
+                    non_empty[0], "union", tuple(non_empty[1:]), all, orig_fn, materialize_fn
+                )
+        elif not other_qs:
+            return primary
+    elif combinator == "intersection":
+        if _is_force_empty_qs(primary):
+            return primary
+        for other in other_qs:
+            if isinstance(other, QuerySet) and _is_force_empty_qs(other):
+                return other
+    elif combinator == "difference":
+        if _is_force_empty_qs(primary):
+            return primary
+
+    if not all_native_combinator(primary, other_qs):
+        if getattr(primary, "_native_plan", None) is not None or getattr(
+            primary, "_native_combinator_plan", None
+        ) is not None:
+            materialize_fn(primary, "has_joins_or_relations")
+        if combinator == "union":
+            return orig_fn(primary, *other_qs, all=all)
+        return orig_fn(primary, *other_qs)
+
+    cloned_branches = tuple(q._chain() for q in (primary, *other_qs))
+    branch_plans = [_get_branch_plan(b) for b in cloned_branches]
+    comb_plan = NativeCombinatorPlan.make(combinator, all if combinator == "union" else False, branch_plans)
+    return _init_combinator_queryset(
+        primary,
+        combinator,
+        all if combinator == "union" else False,
+        comb_plan,
+        cloned_branches,
+        (),
+    )
+
+
+def all_native_combinator(primary: QuerySet, other_qs: tuple[Any, ...]) -> bool:
+    if not _is_native_combinator_eligible_branch(primary):
+        return False
+    for other in other_qs:
+        if not _is_native_combinator_eligible_branch(other):
+            return False
+    return _branches_are_compatible(primary, other_qs)
+
+
+def _resolve_combinator_order_index(
+    qs: QuerySet,
+    raw_name: str,
+) -> int | None:
+    schema: ModelNativeSchema = qs._native_schema
+    if qs._fields is None:
+        fk_spec = schema.forward_fks_by_name.get(raw_name)
+        if fk_spec is not None:
+            t_schema = get_native_schema(fk_spec.target_model)
+            if t_schema is None or t_schema.default_ordering or t_schema.has_unsupported_default_ordering:
+                return None
+            col = fk_spec.fk_col
+        else:
+            spec = schema.fields_by_lookup_name.get(raw_name)
+            if spec is None:
+                return None
+            col = spec.column
+        try:
+            return schema.columns.index(col)
+        except ValueError:
+            return None
+
+    keys: tuple[str, ...] = qs._native_select_keys or ()
+    if raw_name in keys:
+        return keys.index(raw_name)
+    if raw_name == "pk":
+        for cand in (schema.pk_spec.name, schema.pk_spec.attname):
+            if cand in keys:
+                return keys.index(cand)
+    spec = schema.fields_by_lookup_name.get(raw_name)
+    if spec is not None:
+        for cand in (spec.name, spec.attname):
+            if cand in keys:
+                return keys.index(cand)
+    return None
+
+
+def apply_combinator_order_by(
+    qs: QuerySet,
+    field_names: tuple[Any, ...],
+    orig_order_by: Any,
+    materialize_fn: Callable[[QuerySet, str], Any],
+) -> QuerySet:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if comb_plan.is_sliced():
+        raise TypeError("Cannot reorder a query once a slice has been taken.")
+
+    terms: list[tuple[int, bool]] = []
+    for item in field_names:
+        if isinstance(item, OrderBy):
+            if item.nulls_first is not None or item.nulls_last is not None:
+                clone = qs._chain()
+                materialize_fn(clone, "has_annotations_or_expressions")
+                return orig_order_by(clone, *field_names)
+            if type(item.expression) is not F or not isinstance(item.expression.name, str):
+                clone = qs._chain()
+                materialize_fn(clone, "has_annotations_or_expressions")
+                return orig_order_by(clone, *field_names)
+            raw = item.expression.name
+            desc = bool(item.descending)
+        elif type(item) is F:
+            if not isinstance(item.name, str):
+                clone = qs._chain()
+                materialize_fn(clone, "has_annotations_or_expressions")
+                return orig_order_by(clone, *field_names)
+            raw = item.name
+            desc = False
+        elif isinstance(item, str) and item != "?":
+            desc = item.startswith("-")
+            raw = item[1:] if desc else item
+            if raw.startswith("+"):
+                raw = raw[1:]
+        else:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_order_by(clone, *field_names)
+
+        idx = _resolve_combinator_order_index(qs, raw)
+        if idx is None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_order_by(clone, *field_names)
+        terms.append((idx, desc))
+
+    next_plan = comb_plan.with_order_by(terms)
+    next_ops = qs._native_combinator_ops + (("order_by", field_names),)
+    return clone_combinator_queryset(qs, next_plan, next_ops)
+
+
+def _reapply_combinator_ordering(
+    projected_qs: QuerySet,
+    orig_ops: tuple[Any, ...],
+) -> QuerySet | None:
+    last_order: tuple[Any, ...] | None = None
+    rev_count = 0
+    for op_kind, payload in orig_ops:
+        if op_kind == "order_by":
+            last_order = payload
+            rev_count = 0
+        elif op_kind == "reverse":
+            rev_count += 1
+    if last_order is None:
+        return projected_qs
+    terms: list[tuple[int, bool]] = []
+    for item in last_order:
+        if isinstance(item, OrderBy):
+            if item.nulls_first is not None or item.nulls_last is not None:
+                return None
+            if type(item.expression) is not F or not isinstance(item.expression.name, str):
+                return None
+            raw, desc = item.expression.name, bool(item.descending)
+        elif type(item) is F:
+            if not isinstance(item.name, str):
+                return None
+            raw, desc = item.name, False
+        elif isinstance(item, str) and item != "?":
+            desc = item.startswith("-")
+            raw = item[1:] if desc else item
+            if raw.startswith("+"):
+                raw = raw[1:]
+        else:
+            return None
+        idx = _resolve_combinator_order_index(projected_qs, raw)
+        if idx is None:
+            return None
+        terms.append((idx, desc))
+    next_plan = projected_qs._native_combinator_plan.with_order_by(terms)
+    if rev_count % 2 == 1:
+        next_plan = next_plan.with_reversed()
+    return clone_combinator_queryset(projected_qs, next_plan, projected_qs._native_combinator_ops)
+
+
+def apply_combinator_values(
+    qs: QuerySet,
+    fields: tuple[Any, ...],
+    expressions: dict[str, Any],
+    orig_values: Any,
+    materialize_fn: Callable[[QuerySet, str], Any],
+) -> QuerySet:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if expressions or comb_plan.is_sliced():
+        clone = qs._chain()
+        materialize_fn(clone, "has_annotations_or_expressions")
+        return orig_values(clone, *fields, **expressions)
+
+    branches: tuple[QuerySet, ...] = qs._native_combinator_branches
+    projected: list[QuerySet] = []
+    for br in branches:
+        if getattr(br, "_native_combinator_plan", None) is not None or br._fields is not None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values(clone, *fields, **expressions)
+        p_br = br.values(*fields)
+        if getattr(p_br, "_native_plan", None) is None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values(clone, *fields, **expressions)
+        projected.append(p_br)
+
+    next_plan = NativeCombinatorPlan.make(
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        [b._native_plan for b in projected],
+    )
+    if comb_plan.is_force_empty():
+        next_plan = next_plan.with_empty()
+    res = _init_combinator_queryset(
+        projected[0],
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        next_plan,
+        tuple(projected),
+        qs._native_combinator_ops + (("values", fields),),
+    )
+    if comb_plan.is_ordered():
+        reordered = _reapply_combinator_ordering(res, qs._native_combinator_ops)
+        if reordered is None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values(clone, *fields, **expressions)
+        res = reordered
+    return res
+
+
+def apply_combinator_values_list(
+    qs: QuerySet,
+    fields: tuple[Any, ...],
+    flat: bool,
+    named: bool,
+    orig_values_list: Any,
+    materialize_fn: Callable[[QuerySet, str], Any],
+) -> QuerySet:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if named or comb_plan.is_sliced():
+        clone = qs._chain()
+        materialize_fn(clone, "has_unsupported_lookup" if named else "has_annotations_or_expressions")
+        return orig_values_list(clone, *fields, flat=flat, named=named)
+
+    branches: tuple[QuerySet, ...] = qs._native_combinator_branches
+    projected: list[QuerySet] = []
+    for br in branches:
+        if getattr(br, "_native_combinator_plan", None) is not None or br._fields is not None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values_list(clone, *fields, flat=flat, named=named)
+        p_br = br.values_list(*fields, flat=flat)
+        if getattr(p_br, "_native_plan", None) is None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values_list(clone, *fields, flat=flat, named=named)
+        projected.append(p_br)
+
+    next_plan = NativeCombinatorPlan.make(
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        [b._native_plan for b in projected],
+    )
+    if comb_plan.is_force_empty():
+        next_plan = next_plan.with_empty()
+    res = _init_combinator_queryset(
+        projected[0],
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        next_plan,
+        tuple(projected),
+        qs._native_combinator_ops + (("values", fields),),
+    )
+    if comb_plan.is_ordered():
+        reordered = _reapply_combinator_ordering(res, qs._native_combinator_ops)
+        if reordered is None:
+            clone = qs._chain()
+            materialize_fn(clone, "has_annotations_or_expressions")
+            return orig_values_list(clone, *fields, flat=flat, named=named)
+        res = reordered
+    return res
+
+
+def apply_combinator_reverse(qs: QuerySet) -> QuerySet:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if comb_plan.is_sliced():
+        raise TypeError("Cannot reverse a query once a slice has been taken.")
+    next_plan = comb_plan.with_reversed()
+    next_ops = qs._native_combinator_ops + (("reverse", None),)
+    return clone_combinator_queryset(qs, next_plan, next_ops)
+
+
+def apply_combinator_none(qs: QuerySet) -> QuerySet:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    next_plan = comb_plan.with_empty()
+    next_ops = qs._native_combinator_ops + (("empty", None),)
+    return clone_combinator_queryset(qs, next_plan, next_ops)
+
+
+def apply_combinator_getitem(qs: QuerySet, k: int | slice) -> Any:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if isinstance(k, slice):
+        start = int(k.start) if k.start is not None else None
+        stop = int(k.stop) if k.stop is not None else None
+        next_plan = comb_plan.with_slice(start, stop)
+        next_ops = qs._native_combinator_ops + (("slice", (start, stop)),)
+        cloned = clone_combinator_queryset(qs, next_plan, next_ops)
+        return list(cloned)[:: k.step] if k.step else cloned
+
+    next_plan = comb_plan.with_slice(k, k + 1)
+    next_ops = qs._native_combinator_ops + (("slice", (k, k + 1)),)
+    cloned = clone_combinator_queryset(qs, next_plan, next_ops)
+    cloned._fetch_all()
+    return cloned._result_cache[0]
+
+
+def execute_combinator_get(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    comb_op: str = qs._native_combinator_op
+    if args or kwargs:
+        raise NotSupportedError(
+            "Calling QuerySet.get(...) with filters after %s() is not supported." % comb_op
+        )
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    clone = qs._chain()
+    if not comb_plan.is_sliced():
+        clone = clone.order_by()
+        clone = clone[:MAX_GET_RESULTS]
+        limit: int | None = MAX_GET_RESULTS
+    else:
+        limit = None
+
+    num = len(clone)
+    if num == 1:
+        return clone._result_cache[0]
+    if not num:
+        raise qs.model.DoesNotExist(
+            f"{qs.model._meta.object_name} matching query does not exist."
+        )
+    returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+    raise qs.model.MultipleObjectsReturned(
+        f"get() returned more than one {qs.model._meta.object_name} -- "
+        f"it returned {returned_desc}!"
+    )
+
+
+def execute_combinator_first(qs: QuerySet) -> Any:
+    queryset = qs if qs.ordered else qs.order_by("pk")
+    for obj in queryset[:1]:
+        return obj
+    return None
+
+
+def execute_combinator_last(qs: QuerySet) -> Any:
+    queryset = qs.reverse() if qs.ordered else qs.order_by("-pk")
+    for obj in queryset[:1]:
+        return obj
+    return None
+
+
+def execute_combinator_fetch(
+    qs: QuerySet,
+    orig_fetch_all: Any,
+    resolve_items_converters_fn: Any,
+    apply_row_converters_fn: Any,
+    apply_row_coercions_fn: Any,
+) -> None:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    conn = connections[qs.db]
+    iterable_cls = qs._iterable_class
+
+    if schema is None or conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor" if schema is not None else "model_inheritance_or_proxy")
+        orig_fetch_all(qs)
+        return
+
+    if iterable_cls is ModelIterable and not can_hydrate_model_natively(schema):
+        record_fallback_execution("has_custom_init_or_signals")
+        orig_fetch_all(qs)
+        return
+    if iterable_cls not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
+        record_fallback_execution("has_custom_init_or_signals")
+        orig_fetch_all(qs)
+        return
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_select(conn.vendor)
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        qs._result_cache = []
+        return
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, params)
+        rows = cursor.fetchall()
+
+    is_sqlite = conn.vendor == "sqlite"
+    joins_by_key = getattr(qs, "_native_joins", {})
+    if iterable_cls is ModelIterable:
+        bool_mask_t, converters = resolve_colref_converters(
+            schema, qs._native_select_refs, joins_by_key, conn
+        )
+        bool_mask = list(bool_mask_t)
+        coercions: list[tuple[int, str]] = []
+    else:
+        bool_mask, converters, coercions = resolve_items_converters_fn(
+            schema, qs._native_select_items, joins_by_key, conn
+        )
+
+    if converters:
+        rows = apply_row_converters_fn(rows, converters, conn)
+    if coercions:
+        rows = apply_row_coercions_fn(rows, coercions, is_sqlite)
+
+    if iterable_cls is ModelIterable:
+        qs._result_cache = hydrate_models(
+            qs.model,
+            ModelState,
+            qs.db,
+            schema.attnames,
+            bool_mask,
+            rows,
+        )
+    elif iterable_cls is ValuesIterable:
+        qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)
+    elif iterable_cls is FlatValuesListIterable:
+        qs._result_cache = hydrate_values_list(bool_mask, True, rows)
+    else:
+        qs._result_cache = hydrate_values_list(bool_mask, False, rows)
+
+    record_native_execution(empty_short_circuit=False)
+
+
+def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    conn = connections[qs.db]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor")
+        return orig_count(qs)
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_count(conn.vendor)
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, params)
+        row = cursor.fetchone()
+
+    record_native_execution(empty_short_circuit=False)
+    return int(row[0]) if row else 0
+
+
+def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    conn = connections[qs.db]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor")
+        return orig_exists(qs)
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists(conn.vendor)
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return False
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, params)
+        row = cursor.fetchone()
+
+    record_native_execution(empty_short_circuit=False)
+    return row is not None

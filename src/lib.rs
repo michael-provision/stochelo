@@ -1,3 +1,4 @@
+pub mod combinators;
 pub mod compiler;
 pub mod hydrate;
 pub mod ir;
@@ -12,6 +13,11 @@ mod py_bindings {
     use pyo3::prelude::*;
     use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyTuple};
 
+    use crate::combinators::{
+        compile_combinator_count, compile_combinator_exists, compile_combinator_select,
+        CombinatorBranch, CombinatorCompileError, CombinatorOp, CombinatorOrderTerm,
+        CombinatorPlan,
+    };
     use crate::compiler::{
         compile_aggregate, compile_count, compile_delete, compile_exists, compile_insert_sql,
         compile_pg_unnest_insert_sql, compile_select, compile_update, CompiledQuery,
@@ -853,6 +859,10 @@ mod py_bindings {
             self.slice.is_sliced()
         }
 
+        fn is_force_empty(&self) -> bool {
+            self.force_empty
+        }
+
         fn is_ordered(&self) -> bool {
             self.force_empty || !self.effective_ordering().is_empty()
         }
@@ -1263,26 +1273,201 @@ mod py_bindings {
         }
     }
 
+    #[pyclass]
+    pub struct NativeCombinatorPlan {
+        plan: CombinatorPlan,
+        opaque_values: Vec<Py<PyAny>>,
+    }
+
+    impl NativeCombinatorPlan {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                plan: self.plan.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            }
+        }
+
+        fn compile_result_to_py<'py>(
+            py: Python<'py>,
+            res: Result<CompiledQuery, CombinatorCompileError>,
+            opaque_values: &[Py<PyAny>],
+        ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
+            match res {
+                Ok(compiled) => {
+                    let (empty, sql, params) = compiled_to_py(py, compiled, opaque_values)?;
+                    Ok((None, empty, sql, params))
+                }
+                Err(err) => Ok((Some(err.code()), false, String::new(), PyTuple::empty(py))),
+            }
+        }
+    }
+
+    #[pymethods]
+    impl NativeCombinatorPlan {
+        #[staticmethod]
+        #[pyo3(signature = (op, all, branches))]
+        fn make(
+            py: Python<'_>,
+            op: &str,
+            all: bool,
+            branches: Vec<Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let comb_op = CombinatorOp::from_name(op, all)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported combinator: {op} (all={all})")))?;
+            let mut opaque_values: Vec<Py<PyAny>> = Vec::new();
+            let mut parsed_branches: Vec<CombinatorBranch> = Vec::with_capacity(branches.len());
+
+            for br in branches {
+                if let Ok(leaf_ref) = br.extract::<PyRef<'_, NativeQueryPlan>>() {
+                    let (mut subq, sub_opaque) = leaf_ref.to_subquery_plan(py);
+                    let offset = opaque_values.len();
+                    rebase_opaque_subquery(&mut subq, offset);
+                    opaque_values.extend(sub_opaque);
+                    parsed_branches.push(CombinatorBranch::Leaf(Box::new(subq)));
+                } else if let Ok(comp_ref) = br.extract::<PyRef<'_, NativeCombinatorPlan>>() {
+                    let mut cloned = comp_ref.clone_with_py(py);
+                    let offset = opaque_values.len();
+                    cloned
+                        .plan
+                        .visit_subqueries_mut(&mut |s| rebase_opaque_subquery(s, offset));
+                    opaque_values.extend(cloned.opaque_values);
+                    parsed_branches.push(CombinatorBranch::Compound(Box::new(cloned.plan)));
+                } else {
+                    return Err(PyValueError::new_err(
+                        "combinator branch must be NativeQueryPlan or NativeCombinatorPlan",
+                    ));
+                }
+            }
+
+            Ok(Self {
+                plan: CombinatorPlan {
+                    op: comb_op,
+                    branches: parsed_branches,
+                    order_by: Vec::new(),
+                    reversed: false,
+                    slice: SliceSpec::default(),
+                    force_empty: false,
+                },
+                opaque_values,
+            })
+        }
+
+        fn clone_plan(&self, py: Python<'_>) -> Self {
+            self.clone_with_py(py)
+        }
+
+        fn is_sliced(&self) -> bool {
+            self.plan.slice.is_sliced()
+        }
+
+        fn is_ordered(&self) -> bool {
+            self.plan.force_empty || !self.plan.order_by.is_empty()
+        }
+
+        fn is_force_empty(&self) -> bool {
+            self.plan.force_empty
+        }
+
+        fn with_empty(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.plan.force_empty = true;
+            next
+        }
+
+        fn with_order_by(&self, py: Python<'_>, terms: Vec<(usize, bool)>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.plan.order_by = terms
+                .into_iter()
+                .map(|(col_index, descending)| CombinatorOrderTerm {
+                    col_index,
+                    descending,
+                })
+                .collect();
+            next.plan.reversed = false;
+            next
+        }
+
+        fn with_reversed(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.plan.reversed = !next.plan.reversed;
+            next
+        }
+
+        fn with_slice(&self, py: Python<'_>, start: Option<usize>, stop: Option<usize>) -> Self {
+            let mut next = self.clone_with_py(py);
+            let inner = SliceSpec {
+                start: start.unwrap_or(0),
+                stop,
+            };
+            next.plan.slice = next.plan.slice.compose(inner);
+            next
+        }
+
+        fn compile_select<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            Self::compile_result_to_py(
+                py,
+                compile_combinator_select(&self.plan, dialect),
+                &self.opaque_values,
+            )
+        }
+
+        fn compile_count<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            Self::compile_result_to_py(
+                py,
+                compile_combinator_count(&self.plan, dialect),
+                &self.opaque_values,
+            )
+        }
+
+        fn compile_exists<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            Self::compile_result_to_py(
+                py,
+                compile_combinator_exists(&self.plan, dialect),
+                &self.opaque_values,
+            )
+        }
+    }
+
     #[pyfunction]
-    #[pyo3(signature = (table, columns, row_count, returning_col=None))]
+    #[pyo3(signature = (table, columns, row_count, returning_col=None, ignore_conflicts=false))]
     fn compile_insert(
         table: &str,
         columns: Vec<String>,
         row_count: usize,
         returning_col: Option<&str>,
+        ignore_conflicts: bool,
     ) -> String {
-        compile_insert_sql(table, &columns, row_count, returning_col)
+        compile_insert_sql(table, &columns, row_count, returning_col, ignore_conflicts)
     }
 
     #[pyfunction]
-    #[pyo3(signature = (table, columns, pg_types, returning_col=None))]
+    #[pyo3(signature = (table, columns, pg_types, returning_col=None, ignore_conflicts=false))]
     fn compile_pg_unnest_insert(
         table: &str,
         columns: Vec<String>,
         pg_types: Vec<String>,
         returning_col: Option<&str>,
+        ignore_conflicts: bool,
     ) -> String {
-        compile_pg_unnest_insert_sql(table, &columns, &pg_types, returning_col)
+        compile_pg_unnest_insert_sql(table, &columns, &pg_types, returning_col, ignore_conflicts)
     }
 
     #[pyfunction]
@@ -1322,6 +1507,7 @@ mod py_bindings {
         m.add_class::<NativeAgg>()?;
         m.add_class::<NativeFilter>()?;
         m.add_class::<NativeQueryPlan>()?;
+        m.add_class::<NativeCombinatorPlan>()?;
         m.add_function(wrap_pyfunction!(compile_insert, m)?)?;
         m.add_function(wrap_pyfunction!(compile_pg_unnest_insert, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;

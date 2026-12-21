@@ -344,8 +344,9 @@ def test_reverse_fk_filters_model_aggregates_and_multivalued_fallbacks():
     assert snap.native_executions == 5
     assert snap.fallback_executions == 0
 
-    # Sound multi-valued fallbacks:
+    # Multi-valued semantics:
     # 1) exclude(novels__published=False): Ada has BOTH published=True AND published=False, so MUST be excluded!
+    #    Now compiled natively via correlated anti-join NOT EXISTS in Slice 9!
     stock_excl = list(Writer.objects.exclude(novels__published=False).values_list("name", flat=True))
     # 2) Chained filter().filter() over same reverse FK uses TWO joins (Ada has N1(100,pub) + N2(250,!pub))
     stock_chained = list(
@@ -378,7 +379,8 @@ def test_reverse_fk_filters_model_aggregates_and_multivalued_fallbacks():
     assert nat_excl == stock_excl == ["Benoit", "Clara"]
     assert nat_chained == stock_chained == ["Ada"]
     assert nat_ann_flt == stock_ann_flt
-    assert snap.fallback_executions == 3
+    assert snap.native_executions == 1  # exclude(novels__published=False) is native via NOT EXISTS in Slice 9
+    assert snap.fallback_executions == 2
 
 
 def test_native_prefetch_related_reverse_fk_forward_fk_o2o_m2m_and_custom_prefetch():
