@@ -197,6 +197,11 @@ class ScalarExprMeta:
     is_literal: bool = False
     contains_agg: bool = False
     ungrouped_col_refs: tuple[tuple[str | None, str], ...] = ()
+    col_target_nullable: bool = False
+
+
+def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
+    return rhs_meta.is_col and rhs_meta.col_ref is not None and rhs_meta.col_target_nullable
 
 
 @dataclass
@@ -1535,6 +1540,15 @@ def build_native_scalar_expr(
                         return None, "has_annotations_or_expressions"
                     _record_edges(required_joins, edges)
                     eff_nullable = any(e.nullable for e in edges) or target_spec.nullable
+                    last_edge = edges[-1]
+                    parent_schema = schema if len(edges) == 1 else edges[-2].target_schema
+                    is_trimmed_fk = (
+                        last_edge.cache_name in parent_schema.forward_fks_by_name
+                        and target_spec.column == last_edge.right_col
+                    )
+                    col_target_nullable = (
+                        last_edge.nullable if is_trimmed_fk else target_spec.nullable
+                    )
                     return (
                         ScalarExprMeta(
                             native_expr=NativeExpr.col(target_spec.column, join_key),
@@ -1543,6 +1557,7 @@ def build_native_scalar_expr(
                             nullable=eff_nullable,
                             col_ref=(join_key, target_spec.column),
                             ungrouped_col_refs=((join_key, target_spec.column),),
+                            col_target_nullable=col_target_nullable,
                         ),
                         None,
                     )
@@ -1590,6 +1605,7 @@ def build_native_scalar_expr(
                     nullable=spec.nullable,
                     col_ref=(spec.parent_join_key, spec.column),
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
+                    col_target_nullable=spec.nullable,
                 ),
                 None,
             )
@@ -2908,10 +2924,17 @@ def _build_col_vs_expr_filter(
         return None, "has_annotations_or_expressions"
     if not _kinds_comparable(lhs_kind, rhs_meta.value_kind):
         return None, "has_annotations_or_expressions"
-    if under_negation and ((not rhs_meta.is_col) or outer_ctx is not None) and rhs_meta.nullable:
-        return None, "has_annotations_or_expressions"
     lhs_expr = NativeExpr.col(spec.column, join_key)
-    return NativeFilter.expr_cmp(lhs_expr, lookup_name, rhs_meta.native_expr), None
+    return (
+        NativeFilter.expr_cmp(
+            lhs_expr,
+            lookup_name,
+            rhs_meta.native_expr,
+            guard_lhs_null=True,
+            guard_rhs_null=_rhs_needs_null_guard(rhs_meta),
+        ),
+        None,
+    )
 
 
 def _build_col_in_subquery_filter(
@@ -3056,9 +3079,25 @@ def _build_annotation_filter(
             if type(value) is not bool:
                 return None, None, "has_unsupported_lookup"
             op = "isnull_true" if value else "isnull_false"
-            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, op, None))
+            return _route(
+                NativeFilter.expr_cmp(
+                    ann.scalar.native_expr,
+                    op,
+                    None,
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                )
+            )
         if lookup_name == "exact" and value is None:
-            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, "isnull_true", None))
+            return _route(
+                NativeFilter.expr_cmp(
+                    ann.scalar.native_expr,
+                    "isnull_true",
+                    None,
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                )
+            )
         if lookup_name == "in":
             if isinstance(value, (QuerySet, Subquery)):
                 sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
@@ -3077,14 +3116,16 @@ def _build_annotation_filter(
                     return None, None, "has_annotations_or_expressions"
                 if under_negation and sub_nullable:
                     return None, None, "has_annotations_or_expressions"
-                if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
-                    return None, None, "has_annotations_or_expressions"
-                return _route(NativeFilter.expr_in_subquery(ann.scalar.native_expr, sub_plan))
+                return _route(
+                    NativeFilter.expr_in_subquery(
+                        ann.scalar.native_expr,
+                        sub_plan,
+                        guard_lhs_null=False,
+                    )
+                )
             if not isinstance(value, (list, tuple, set, frozenset, dict, KeysView, ValuesView)):
                 return None, None, "has_unsupported_lookup"
             if is_having and ann.scalar.value_kind == "decimal":
-                return None, None, "has_annotations_or_expressions"
-            if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
                 return None, None, "has_annotations_or_expressions"
             prepped_items: list[Any] = []
             for item in value:
@@ -3095,13 +3136,17 @@ def _build_annotation_filter(
                 if not ok:
                     return None, None, "has_annotations_or_expressions"
                 prepped_items.append(prepped)
-            return _route(NativeFilter.expr_in_list(ann.scalar.native_expr, prepped_items))
+            return _route(
+                NativeFilter.expr_in_list(
+                    ann.scalar.native_expr,
+                    prepped_items,
+                    guard_lhs_null=False,
+                )
+            )
         if lookup_name == "range":
             if not isinstance(value, (list, tuple)) or len(value) != 2:
                 return None, None, "has_unsupported_lookup"
             if is_having and ann.scalar.value_kind == "decimal":
-                return None, None, "has_annotations_or_expressions"
-            if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
                 return None, None, "has_annotations_or_expressions"
             lo_raw, hi_raw = value
             if lo_raw is None or hi_raw is None:
@@ -3110,7 +3155,14 @@ def _build_annotation_filter(
             ok_hi, hi = _prep_kind_value(ann.scalar.value_kind, hi_raw)
             if not (ok_lo and ok_hi):
                 return None, None, "has_annotations_or_expressions"
-            return _route(NativeFilter.expr_range(ann.scalar.native_expr, lo, hi))
+            return _route(
+                NativeFilter.expr_range(
+                    ann.scalar.native_expr,
+                    lo,
+                    hi,
+                    guard_lhs_null=False,
+                )
+            )
         if lookup_name in TEXT_LOOKUPS:
             if (
                 not is_having
@@ -3149,15 +3201,16 @@ def _build_annotation_filter(
                 return None, None, reason or "has_annotations_or_expressions"
             if not _kinds_comparable(ann.scalar.value_kind, rhs_meta.value_kind):
                 return None, None, "has_annotations_or_expressions"
-            if under_negation and (
-                ((not ann.scalar.is_col) and ann.scalar.nullable)
-                or (((not rhs_meta.is_col) or outer_ctx is not None) and rhs_meta.nullable)
-            ):
-                return None, None, "has_annotations_or_expressions"
-            return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_meta.native_expr))
+            return _route(
+                NativeFilter.expr_cmp(
+                    ann.scalar.native_expr,
+                    lookup_name,
+                    rhs_meta.native_expr,
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                )
+            )
         if value is None:
-            return None, None, "has_annotations_or_expressions"
-        if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
             return None, None, "has_annotations_or_expressions"
         ok, prepped = _prep_kind_value(ann.scalar.value_kind, value)
         if not ok:
@@ -3165,7 +3218,15 @@ def _build_annotation_filter(
         rhs_lit = NativeExpr.lit(prepped)
         if ann.scalar.value_kind == "decimal":
             rhs_lit = NativeExpr.cast_numeric(rhs_lit)
-        return _route(NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_lit))
+        return _route(
+            NativeFilter.expr_cmp(
+                ann.scalar.native_expr,
+                lookup_name,
+                rhs_lit,
+                guard_lhs_null=False,
+                guard_rhs_null=False,
+            )
+        )
 
     return None, None, "has_annotations_or_expressions"
 

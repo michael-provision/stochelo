@@ -485,9 +485,16 @@ def build_datetime_transform_filter(
             return None, "has_annotations_or_expressions"
         if not bridge._kinds_comparable(val_kind, rhs_meta.value_kind):
             return None, "has_annotations_or_expressions"
-        if under_negation and ((not rhs_meta.is_col) or outer_ctx is not None) and rhs_meta.nullable:
-            return None, "has_annotations_or_expressions"
-        return NativeFilter.expr_cmp(lhs_expr, lookup_name, rhs_meta.native_expr), None
+        return (
+            NativeFilter.expr_cmp(
+                lhs_expr,
+                lookup_name,
+                rhs_meta.native_expr,
+                guard_lhs_null=True,
+                guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+            ),
+            None,
+        )
 
     if lookup_name in bridge.EXPR_CMP_LOOKUPS:
         if value is None:

@@ -287,7 +287,7 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
             subquery_window_flags(subq)
         }
-        FilterNode::ExprInSubquery { lhs, subq } => {
+        FilterNode::ExprInSubquery { lhs, subq, .. } => {
             merge_flags(scalar_window_flags(lhs), subquery_window_flags(subq))
         }
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {

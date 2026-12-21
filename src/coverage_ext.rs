@@ -109,11 +109,13 @@ pub enum CoverageExtFilter {
     ExprInList {
         lhs: ScalarExpr,
         values: Vec<SqlParam>,
+        guard_lhs_null: bool,
     },
     ExprRange {
         lhs: ScalarExpr,
         lo: SqlParam,
         hi: SqlParam,
+        guard_lhs_null: bool,
     },
     JsonLookup {
         col_ref: ColRef,
@@ -218,7 +220,7 @@ fn scalar_direct_col_join_key(expr: &ScalarExpr) -> Option<&str> {
 
 pub fn coverage_ext_filter_join_strict(flt: &CoverageExtFilter, fk_name: &str) -> bool {
     match flt {
-        CoverageExtFilter::ExprInList { lhs, values } => {
+        CoverageExtFilter::ExprInList { lhs, values, .. } => {
             values.iter().any(|v| !v.is_null())
                 && scalar_direct_col_join_key(lhs) == Some(fk_name)
         }
@@ -234,7 +236,11 @@ pub fn coverage_ext_filter_join_strict(flt: &CoverageExtFilter, fk_name: &str) -
 
 pub fn simplify_coverage_ext_filter(flt: CoverageExtFilter) -> FilterNode {
     match flt {
-        CoverageExtFilter::ExprInList { lhs, values } => {
+        CoverageExtFilter::ExprInList {
+            lhs,
+            values,
+            guard_lhs_null,
+        } => {
             let non_nulls: Vec<SqlParam> = values.into_iter().filter(|v| !v.is_null()).collect();
             if non_nulls.is_empty() {
                 FilterNode::AlwaysFalse
@@ -242,6 +248,7 @@ pub fn simplify_coverage_ext_filter(flt: CoverageExtFilter) -> FilterNode {
                 FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprInList {
                     lhs,
                     values: non_nulls,
+                    guard_lhs_null,
                 }))
             }
         }
@@ -278,7 +285,11 @@ pub fn compile_coverage_ext_filter(
     flt: &CoverageExtFilter,
 ) -> SqlExpr {
     match flt {
-        CoverageExtFilter::ExprInList { lhs, values } => {
+        CoverageExtFilter::ExprInList {
+            lhs,
+            values,
+            guard_lhs_null,
+        } => {
             let non_nulls: Vec<SqlParam> = values.iter().filter(|v| !v.is_null()).cloned().collect();
             if non_nulls.is_empty() {
                 return SqlExpr::ConstFalse;
@@ -287,19 +298,24 @@ pub fn compile_coverage_ext_filter(
                 lhs: lhs.clone(),
                 values: non_nulls,
             }));
-            if under_negation && scalar_expr_can_be_null(schema, joins, lhs) {
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
                 SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
             } else {
                 base
             }
         }
-        CoverageExtFilter::ExprRange { lhs, lo, hi } => {
+        CoverageExtFilter::ExprRange {
+            lhs,
+            lo,
+            hi,
+            guard_lhs_null,
+        } => {
             let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::ExprRange {
                 lhs: lhs.clone(),
                 lo: lo.clone(),
                 hi: hi.clone(),
             }));
-            if under_negation && scalar_expr_can_be_null(schema, joins, lhs) {
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
                 SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
             } else {
                 base
@@ -830,13 +846,13 @@ pub fn visit_coverage_ext_filter_mut(
     on_param: &mut impl FnMut(&mut SqlParam),
 ) {
     match flt {
-        CoverageExtFilter::ExprInList { lhs, values } => {
+        CoverageExtFilter::ExprInList { lhs, values, .. } => {
             on_scalar(lhs);
             for v in values {
                 on_param(v);
             }
         }
-        CoverageExtFilter::ExprRange { lhs, lo, hi } => {
+        CoverageExtFilter::ExprRange { lhs, lo, hi, .. } => {
             on_scalar(lhs);
             on_param(lo);
             on_param(hi);
@@ -1266,6 +1282,7 @@ mod tests {
                 expr: Box::new(ScalarExpr::Col(ColRef::base("d"))),
             })),
             values: vec![],
+            guard_lhs_null: true,
         }));
         let compiled = compile_count(
             &schema,

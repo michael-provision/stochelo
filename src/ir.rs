@@ -267,6 +267,8 @@ pub enum FilterNode {
         lhs: ScalarExpr,
         op: ExprCmpOp,
         rhs: Option<ScalarExpr>,
+        guard_lhs_null: bool,
+        guard_rhs_null: bool,
     },
     AggCmp {
         agg: AggSpec,
@@ -281,6 +283,7 @@ pub enum FilterNode {
     ExprInSubquery {
         lhs: ScalarExpr,
         subq: Box<SubqueryPlan>,
+        guard_lhs_null: bool,
     },
     CoverageExt(Box<crate::coverage_ext::CoverageExtFilter>),
     And(Box<FilterNode>, Box<FilterNode>),
@@ -365,7 +368,7 @@ impl FilterNode {
     pub fn subquery_depth(&self) -> usize {
         match self {
             Self::Exists(subq) | Self::InSubquery { subq, .. } => 1 + subq.subquery_depth(),
-            Self::ExprInSubquery { lhs, subq } => {
+            Self::ExprInSubquery { lhs, subq, .. } => {
                 lhs.subquery_depth().max(1 + subq.subquery_depth())
             }
             Self::ExprCmp { lhs, rhs, .. } => lhs
@@ -390,7 +393,19 @@ impl FilterNode {
                 ..
             } if !vals.iter().any(|v| !v.is_null()) => Self::AlwaysFalse,
             Self::Atom { col_ref, lookup } => Self::Atom { col_ref, lookup },
-            Self::ExprCmp { lhs, op, rhs } => Self::ExprCmp { lhs, op, rhs },
+            Self::ExprCmp {
+                lhs,
+                op,
+                rhs,
+                guard_lhs_null,
+                guard_rhs_null,
+            } => Self::ExprCmp {
+                lhs,
+                op,
+                rhs,
+                guard_lhs_null,
+                guard_rhs_null,
+            },
             Self::AggCmp { agg, op, rhs } => Self::AggCmp { agg, op, rhs },
             Self::Exists(subq) => {
                 if subq.is_statically_empty() {
@@ -406,11 +421,19 @@ impl FilterNode {
                     Self::InSubquery { col_ref, subq }
                 }
             }
-            Self::ExprInSubquery { lhs, subq } => {
+            Self::ExprInSubquery {
+                lhs,
+                subq,
+                guard_lhs_null,
+            } => {
                 if subq.is_statically_empty() {
                     Self::AlwaysFalse
                 } else {
-                    Self::ExprInSubquery { lhs, subq }
+                    Self::ExprInSubquery {
+                        lhs,
+                        subq,
+                        guard_lhs_null,
+                    }
                 }
             }
             Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),

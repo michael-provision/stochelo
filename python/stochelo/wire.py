@@ -829,7 +829,7 @@ def try_execute_wire_select(
         _WIRE_TELEMETRY.record_fallback("mti_model")
         return False, None
 
-    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
         _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
 
@@ -1320,7 +1320,7 @@ def try_execute_wire_count(
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, 0
 
-    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
         _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, 0
 
@@ -1364,7 +1364,7 @@ def try_execute_wire_exists(
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, False
 
-    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
         _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, False
 
@@ -1409,7 +1409,7 @@ def try_execute_wire_aggregate(
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, None
 
-    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
         _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
 
@@ -1463,9 +1463,6 @@ def try_execute_wire_write(
     returning_single: bool = False,
 ) -> tuple[bool, tuple[int, Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or not getattr(conn, "_stochelo_is_unified_backend", False):
-        return False, None
-    if conn.vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
-        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
     session, reason = _resolve_unified_session(conn)
     if reason is not None or session is None:

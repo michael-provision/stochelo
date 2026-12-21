@@ -227,7 +227,13 @@ pub fn compile_filter(
                 base
             }
         }
-        FilterNode::ExprCmp { lhs, op, rhs } => match op {
+        FilterNode::ExprCmp {
+            lhs,
+            op,
+            rhs,
+            guard_lhs_null,
+            guard_rhs_null,
+        } => match op {
             ExprCmpOp::IsNull(true) => SqlExpr::ScalarIsNull(lhs.clone()),
             ExprCmpOp::IsNull(false) => SqlExpr::ScalarIsNotNull(lhs.clone()),
             _ => {
@@ -237,13 +243,14 @@ pub fn compile_filter(
                     rhs: rhs.clone(),
                 };
                 if under_negation {
-                    if scalar_expr_can_be_null(schema, joins, lhs) {
+                    if *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
                         expr = SqlExpr::And(
                             Box::new(expr),
                             Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
                         );
                     }
-                    if let Some(r) = rhs
+                    if *guard_rhs_null
+                        && let Some(r) = rhs
                         && scalar_expr_can_be_null(schema, joins, r)
                     {
                         expr = SqlExpr::And(
@@ -291,12 +298,16 @@ pub fn compile_filter(
                 base
             }
         }
-        FilterNode::ExprInSubquery { lhs, subq } => {
+        FilterNode::ExprInSubquery {
+            lhs,
+            subq,
+            guard_lhs_null,
+        } => {
             let base = SqlExpr::ExprInSubquery {
                 lhs: lhs.clone(),
                 subq: subq.clone(),
             };
-            if under_negation && scalar_expr_can_be_null(schema, joins, lhs) {
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
                 SqlExpr::And(
                     Box::new(base),
                     Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
@@ -2961,6 +2972,8 @@ mod tests {
             lhs: ScalarExpr::Col(ColRef::base("score")),
             op: ExprCmpOp::Eq,
             rhs: Some(ScalarExpr::Col(ColRef::base("bonus"))),
+            guard_lhs_null: true,
+            guard_rhs_null: true,
         }));
         let r1 = compile_select(
             &schema,
@@ -2989,6 +3002,8 @@ mod tests {
             lhs: coalesce_nonnull,
             op: ExprCmpOp::Eq,
             rhs: Some(ScalarExpr::Lit(SqlParam::Int(10))),
+            guard_lhs_null: true,
+            guard_rhs_null: true,
         }));
         let r2 = compile_select(
             &schema,
@@ -3195,6 +3210,8 @@ mod tests {
                     col_ref: ColRef::base("id"),
                     depth: 1,
                 }),
+                guard_lhs_null: true,
+                guard_rhs_null: false,
             },
             group_by: vec![],
             having: FilterNode::AlwaysTrue,
@@ -3484,6 +3501,8 @@ mod tests {
                         col_ref: ColRef::base("id"),
                         depth: 1,
                     }),
+                    guard_lhs_null: true,
+                    guard_rhs_null: false,
                 }),
                 Box::new(FilterNode::And(
                     Box::new(FilterNode::ExprCmp {
@@ -3493,6 +3512,8 @@ mod tests {
                             col_ref: ColRef::joined("author", "name"),
                             depth: 1,
                         }),
+                        guard_lhs_null: true,
+                        guard_rhs_null: false,
                     }),
                     Box::new(FilterNode::ExprCmp {
                         lhs: ScalarExpr::Col(ColRef::base("tag")),
@@ -3501,6 +3522,8 @@ mod tests {
                             col_ref: ColRef::joined("author", "country"),
                             depth: 2,
                         }),
+                        guard_lhs_null: true,
+                        guard_rhs_null: false,
                     }),
                 )),
             ),
@@ -3525,6 +3548,8 @@ mod tests {
                         col_ref: ColRef::base("id"),
                         depth: 1,
                     }),
+                    guard_lhs_null: true,
+                    guard_rhs_null: false,
                 }),
                 Box::new(FilterNode::Exists(Box::new(level3))),
             ),
@@ -3624,6 +3649,8 @@ mod tests {
                 lhs: ScalarExpr::Col(ColRef::base("name")),
                 op: ExprCmpOp::Eq,
                 rhs: Some(rep_cast_outer),
+                guard_lhs_null: true,
+                guard_rhs_null: false,
             },
             group_by: vec![],
             having: FilterNode::AlwaysTrue,
@@ -3748,6 +3775,7 @@ mod tests {
                 slice: SliceSpec::default(),
                 force_empty: false,
             }),
+            guard_lhs_null: true,
         }));
         let neg_in = compile_select(
             &schema,
@@ -3841,6 +3869,8 @@ mod tests {
             lhs: coal_neg_sum.clone(),
             op: ExprCmpOp::Eq,
             rhs: Some(ScalarExpr::Lit(SqlParam::Int(0))),
+            guard_lhs_null: true,
+            guard_rhs_null: true,
         }));
         let grp_pg = compile_select(
             &schema,
@@ -3888,6 +3918,8 @@ mod tests {
             lhs: neg_unary.clone(),
             op: ExprCmpOp::Eq,
             rhs: Some(ScalarExpr::Lit(SqlParam::Int(-5))),
+            guard_lhs_null: true,
+            guard_rhs_null: true,
         }));
         let grp_sq = compile_select(
             &schema,
@@ -4032,5 +4064,234 @@ mod tests {
             compiled.sql,
             "SELECT \"items\".\"id\", (SELECT (\"items\".\"score\" + \"u0\".\"score\") AS \"combined_score\" FROM \"items\" AS \"u0\" ORDER BY 1 DESC LIMIT 1) AS \"max_combined\" FROM \"items\""
         );
+    }
+
+    #[test]
+    fn negated_expr_cmp_and_annotation_null_guard_policies() {
+        use crate::coverage_ext::CoverageExtFilter;
+
+        let schema = sample_schema();
+        let subq_plan = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("score"))],
+            filter: FilterNode::ExprCmp {
+                lhs: ScalarExpr::Col(ColRef::base("author_id")),
+                op: ExprCmpOp::Eq,
+                rhs: Some(ScalarExpr::OuterCol {
+                    col_ref: ColRef::base("id"),
+                    depth: 1,
+                }),
+                guard_lhs_null: true,
+                guard_rhs_null: false,
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec {
+                start: 0,
+                stop: Some(1),
+            },
+            force_empty: false,
+        };
+        let subq_expr = ScalarExpr::Subquery(Box::new(subq_plan.clone()));
+
+        // Annotation filter (~Q(subq_ann=1)) omits IS NOT NULL on LHS and RHS
+        let ann_subq_excl = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: subq_expr.clone(),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(1))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        }));
+        let r_ann = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &ann_subq_excl,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(!r_ann.sql.contains("IS NOT NULL"));
+        assert!(r_ann.sql.ends_with("WHERE NOT ((SELECT \"u0\".\"score\" FROM \"items\" AS \"u0\" WHERE \"u0\".\"author_id\" = \"items\".\"id\" LIMIT 1) = %s)"));
+
+        // Annotation over nullable column (annotate(x=F("score")).exclude(x=1)) also omits IS NOT NULL
+        let ann_col_excl = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("score")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(1))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        }));
+        let r_ann_col = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &ann_col_excl,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            r_ann_col.sql,
+            "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT (\"items\".\"score\" = %s)"
+        );
+
+        // Column vs non-column expression (exclude(score=Subquery(...))) guards ONLY LHS
+        let col_vs_subq_excl = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("score")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(subq_expr.clone()),
+            guard_lhs_null: true,
+            guard_rhs_null: false,
+        }));
+        let r_col_subq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &col_vs_subq_excl,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(r_col_subq.sql.contains("\"items\".\"score\" IS NOT NULL"));
+        assert!(!r_col_subq.sql.contains("LIMIT 1) IS NOT NULL"));
+
+        // Negated annotation IN list, RANGE, and IN subquery omit IS NOT NULL when guard_lhs_null=false
+        let ann_in_list = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
+            CoverageExtFilter::ExprInList {
+                lhs: subq_expr.clone(),
+                values: vec![SqlParam::Int(1), SqlParam::Int(2)],
+                guard_lhs_null: false,
+            },
+        ))));
+        let r_in_list = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &ann_in_list,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(!r_in_list.sql.contains("IS NOT NULL"));
+        assert!(r_in_list.sql.contains("IN (%s, %s)"));
+
+        let ann_range = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
+            CoverageExtFilter::ExprRange {
+                lhs: subq_expr.clone(),
+                lo: SqlParam::Int(1),
+                hi: SqlParam::Int(5),
+                guard_lhs_null: false,
+            },
+        ))));
+        let r_range = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &ann_range,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(!r_range.sql.contains("IS NOT NULL"));
+        assert!(r_range.sql.contains("BETWEEN %s AND %s"));
+
+        let ann_in_subq = FilterNode::Not(Box::new(FilterNode::ExprInSubquery {
+            lhs: subq_expr.clone(),
+            subq: Box::new(SubqueryPlan {
+                schema: schema.clone(),
+                joins: vec![],
+                select_items: vec![SelectItem::Col(ColRef::base("id"))],
+                filter: FilterNode::AlwaysTrue,
+                group_by: vec![],
+                having: FilterNode::AlwaysTrue,
+                order_by: vec![],
+                reversed: false,
+                distinct: false,
+                slice: SliceSpec::default(),
+                force_empty: false,
+            }),
+            guard_lhs_null: false,
+        }));
+        let r_in_subq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &ann_in_subq,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(!r_in_subq.sql.contains("IS NOT NULL"));
+        assert!(r_in_subq.sql.contains("IN (SELECT \"u1\".\"id\" FROM \"items\" AS \"u1\")"));
+
+        // Compound Count(distinct=True, filter=~Q(score__isnull=False, subq_ann=1))
+        let compound_filter = FilterNode::Not(Box::new(FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("score"),
+                lookup: Lookup::IsNull(false),
+            }),
+            Box::new(FilterNode::ExprCmp {
+                lhs: subq_expr,
+                op: ExprCmpOp::Eq,
+                rhs: Some(ScalarExpr::Lit(SqlParam::Int(1))),
+                guard_lhs_null: false,
+                guard_rhs_null: false,
+            }),
+        )));
+        let filtered_cnt = AggSpec {
+            alias: "c".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::base("id")),
+                distinct: true,
+            },
+            default_val: None,
+            filter: Some(Box::new(compound_filter)),
+        };
+        let r_agg = compile_aggregate(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[filtered_cnt],
+            &FilterNode::AlwaysTrue,
+            false,
+        );
+        assert!(r_agg.sql.contains(
+            "COUNT(DISTINCT \"items\".\"id\") FILTER (WHERE NOT ((\"items\".\"score\" IS NOT NULL AND (SELECT \"u0\".\"score\" FROM \"items\" AS \"u0\" WHERE \"u0\".\"author_id\" = \"items\".\"id\" LIMIT 1) = %s)))"
+        ));
     }
 }
