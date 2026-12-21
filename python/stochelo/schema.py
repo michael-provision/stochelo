@@ -64,6 +64,7 @@ FAST_STR_FIELD_TYPES = (
     models.SlugField,
     models.EmailField,
     models.URLField,
+    models.FilePathField,
 )
 
 
@@ -86,6 +87,9 @@ class FieldSpec:
     is_time: bool = False
     is_uuid: bool = False
     is_json: bool = False
+    is_binary: bool = False
+    is_ip: bool = False
+    is_duration: bool = False
     is_rich: bool = False
     int_min: int | None = None
     int_max: int | None = None
@@ -250,15 +254,33 @@ def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None
     return None, None
 
 
-def _is_valid_const_json(value: Any) -> bool:
+def _is_valid_const_json(value: Any, _seen: set[int] | None = None) -> bool:
     if value is None or type(value) in (bool, int, str):
         return True
     if type(value) is float:
         return math.isfinite(value)
-    if type(value) is list:
-        return all(_is_valid_const_json(item) for item in value)
+    if type(value) in (list, tuple):
+        if _seen is None:
+            _seen = set()
+        vid = id(value)
+        if vid in _seen:
+            return False
+        _seen.add(vid)
+        try:
+            return all(_is_valid_const_json(item, _seen) for item in value)
+        finally:
+            _seen.remove(vid)
     if type(value) is dict:
-        return all(type(k) is str and _is_valid_const_json(v) for k, v in value.items())
+        if _seen is None:
+            _seen = set()
+        vid = id(value)
+        if vid in _seen:
+            return False
+        _seen.add(vid)
+        try:
+            return all(type(k) is str and _is_valid_const_json(v, _seen) for k, v in value.items())
+        finally:
+            _seen.remove(vid)
     return False
 
 
@@ -311,7 +333,19 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
         return (False, None, False)
     if isinstance(field, models.JSONField):
         if _is_valid_const_json(db_def):
-            return (True, db_def, isinstance(db_def, (dict, list)))
+            return (True, db_def, isinstance(db_def, (dict, list, tuple)))
+        return (False, None, False)
+    if isinstance(field, models.BinaryField):
+        if isinstance(db_def, (bytes, bytearray, memoryview)):
+            return (True, bytes(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.GenericIPAddressField):
+        if isinstance(db_def, str):
+            return (True, str(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.DurationField):
+        if isinstance(db_def, datetime.timedelta):
+            return (True, db_def, False)
         return (False, None, False)
     return (False, None, False)
 
@@ -344,7 +378,20 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_time = isinstance(target, models.TimeField) and std
     is_uuid = isinstance(target, models.UUIDField) and std
     is_json = isinstance(target, models.JSONField) and std
-    is_rich = is_decimal or is_date or is_datetime or is_time or is_uuid or is_json
+    is_binary = isinstance(target, models.BinaryField) and std
+    is_ip = isinstance(target, models.GenericIPAddressField) and std
+    is_duration = isinstance(target, models.DurationField) and std
+    is_rich = (
+        is_decimal
+        or is_date
+        or is_datetime
+        or is_time
+        or is_uuid
+        or is_json
+        or is_binary
+        or is_ip
+        or is_duration
+    )
     int_min, int_max = _int_field_safe_bounds(target) if is_fast_int else (None, None)
     auto_now = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now", False))
     auto_now_add = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now_add", False))
@@ -377,6 +424,9 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_time=is_time,
         is_uuid=is_uuid,
         is_json=is_json,
+        is_binary=is_binary,
+        is_ip=is_ip,
+        is_duration=is_duration,
         is_rich=is_rich,
         int_min=int_min,
         int_max=int_max,
