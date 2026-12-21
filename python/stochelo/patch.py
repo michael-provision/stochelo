@@ -1905,27 +1905,26 @@ def _execute_native_fetch(
             for jk in select_related_keys
         )
 
-    if use_rust_hydrate:
-        wire_ok, wire_result = try_execute_wire_select(
-            self,
-            conn,
-            schema,
-            iterable_cls,
-            sql_str,
-            params,
-            exec_items,
-            joins_by_key,
-            ann_aliases,
-            rel_offsets,
-        )
-        if wire_ok:
-            if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
-                _apply_known_related_objects(self, wire_result)
-            self._result_cache = wire_result
-            record_native_execution(empty_short_circuit=False)
-            if self._prefetch_related_lookups and not self._prefetch_done:
-                self._prefetch_related_objects()
-            return
+    wire_ok, wire_result = try_execute_wire_select(
+        self,
+        conn,
+        schema,
+        iterable_cls,
+        sql_str,
+        params,
+        exec_items,
+        joins_by_key,
+        ann_aliases,
+        rel_offsets,
+    )
+    if wire_ok:
+        if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
+            _apply_known_related_objects(self, wire_result)
+        self._result_cache = wire_result
+        record_native_execution(empty_short_circuit=False)
+        if self._prefetch_related_lookups and not self._prefetch_done:
+            self._prefetch_related_objects()
+        return
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

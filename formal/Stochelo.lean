@@ -38,3 +38,5 @@ import Stochelo.RelFiltersDelete
 import Stochelo.RelFiltersDeleteProofs
 import Stochelo.SubqueryCastReplace
 import Stochelo.SubqueryCastReplaceProofs
+import Stochelo.WireRichTypes
+import Stochelo.WireRichTypesProofs

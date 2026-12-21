@@ -30,6 +30,7 @@ from stochelo.telemetry import record_native_execution
 from stochelo.wire import (
     _get_model_wire_meta,
     _resolve_wire_items_coercions,
+    _resolve_wire_params,
     is_direct_driver_enabled,
     record_external_wire_execution,
     resolve_pg_dsn,
@@ -300,6 +301,12 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         record_external_wire_execution()
         return True, []
 
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, None
+    params = resolved_params
+
     loop = asyncio.get_running_loop()
     executor = _get_async_executor()
 
@@ -451,8 +458,8 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, 0
 
-    dsn, _conn, reason = _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None:
+    dsn, conn, reason = _resolve_async_pg_target(qs)
+    if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
 
@@ -462,6 +469,12 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return True, 0
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, 0
+    params = resolved_params
 
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(
@@ -511,8 +524,8 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
 
-    dsn, _conn, reason = _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None:
+    dsn, conn, reason = _resolve_async_pg_target(qs)
+    if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
 
@@ -522,6 +535,12 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return True, False
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, False
+    params = resolved_params
 
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(
