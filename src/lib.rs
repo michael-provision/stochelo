@@ -5,6 +5,7 @@ pub mod ir;
 pub mod router;
 pub mod windows;
 pub mod wire_exec;
+pub mod wire_v2;
 pub mod writes_ext;
 
 #[cfg(feature = "python")]
@@ -1922,6 +1923,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(wire_exec_count, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_exists, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_aggregate, m)?)?;
+        crate::wire_v2::register_wire_v2(m)?;
         Ok(())
     }
 }

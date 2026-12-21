@@ -22,6 +22,8 @@ import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec
 import Stochelo.WireExecProofs
+import Stochelo.WireV2
+import Stochelo.WireV2Proofs
 
 open Lean (Json)
 open Stochelo
@@ -1026,6 +1028,123 @@ private def evalWireExec (j : Json) : Except String Json := do
     ("direct_wire_ids", Json.arr (wireIds.map valToJson).toArray)
   ]
 
+private def parseUnifiedTxOp (j : Json) : Except String UnifiedTxOp := do
+  let kind ← j.getObjValAs? String "op"
+  let mkRow (n : Int) : Row := fun col => if col == "id" then .int n else .null
+  match kind with
+  | "begin" => return .beginTx
+  | "write" =>
+    let ids ← ((← j.getObjVal? "ids").getArr?).bind (·.toList.mapM (·.getInt?))
+    return .write (ids.map mkRow)
+  | "savepoint" =>
+    let sid ← j.getObjValAs? String "sid"
+    return .savepoint sid
+  | "rollback_to_savepoint" =>
+    let sid ← j.getObjValAs? String "sid"
+    return .rollbackToSavepoint sid
+  | "release_savepoint" =>
+    let sid ← j.getObjValAs? String "sid"
+    return .releaseSavepoint sid
+  | "commit" => return .commit
+  | "rollback" => return .rollback
+  | other => throw s!"unknown unified tx op: {other}"
+
+private def evalWireV2 (j : Json) : Except String Json := do
+  let reqJson ← j.getObjVal? "route_request"
+  let routeReq : Slice13WireV2RouteRequest := {
+    directDriverEnabled := ← reqJson.getObjValAs? Bool "direct_driver_enabled"
+    supportedVendor := ← reqJson.getObjValAs? Bool "supported_vendor"
+    isUnifiedRustBackend := ← reqJson.getObjValAs? Bool "is_unified_rust_backend"
+    notInAtomicBlock := ← reqJson.getObjValAs? Bool "not_in_atomic_block"
+    autocommitEnabled := ← reqJson.getObjValAs? Bool "autocommit_enabled"
+    notMemorySqlite := ← reqJson.getObjValAs? Bool "not_memory_sqlite"
+    notDebugCursor := ← reqJson.getObjValAs? Bool "not_debug_cursor"
+    notQueriesLogged := ← reqJson.getObjValAs? Bool "not_queries_logged"
+    noExecuteWrappers := ← reqJson.getObjValAs? Bool "no_execute_wrappers"
+    primitiveColumnsOnly := ← reqJson.getObjValAs? Bool "primitive_columns_only"
+    noCustomConverters := ← reqJson.getObjValAs? Bool "no_custom_converters"
+    supportedParamsOnly := ← reqJson.getObjValAs? Bool "supported_params_only"
+  }
+  let routeStr := match routeSlice13WireV2 routeReq with
+    | .directWire => "direct_wire"
+    | .dbapiNative => "dbapi_native"
+
+  let asyncReqJson ← j.getObjVal? "async_route_request"
+  let asyncRouteReq : AsyncPgWireRouteRequest := {
+    directDriverEnabled := ← asyncReqJson.getObjValAs? Bool "direct_driver_enabled"
+    isPostgres := ← asyncReqJson.getObjValAs? Bool "is_postgres"
+    notInAtomicBlock := ← asyncReqJson.getObjValAs? Bool "not_in_atomic_block"
+    autocommitEnabled := ← asyncReqJson.getObjValAs? Bool "autocommit_enabled"
+    notDebugCursor := ← asyncReqJson.getObjValAs? Bool "not_debug_cursor"
+    notQueriesLogged := ← asyncReqJson.getObjValAs? Bool "not_queries_logged"
+    noExecuteWrappers := ← asyncReqJson.getObjValAs? Bool "no_execute_wrappers"
+    primitiveColumnsOnly := ← asyncReqJson.getObjValAs? Bool "primitive_columns_only"
+    noCustomConverters := ← asyncReqJson.getObjValAs? Bool "no_custom_converters"
+    supportedParamsOnly := ← asyncReqJson.getObjValAs? Bool "supported_params_only"
+  }
+  let asyncRouteStr := match routeAsyncPgWire asyncRouteReq with
+    | .directWire => "direct_wire"
+    | .dbapiNative => "dbapi_native"
+
+  let mkRow (n : Int) : Row := fun col => if col == "id" then .int n else .null
+  let txJson ← j.getObjVal? "tx_trace"
+  let initIds ← ((← txJson.getObjVal? "initial_ids").getArr?).bind (·.toList.mapM (·.getInt?))
+  let opsJson ← (← txJson.getObjVal? "ops").getArr?
+  let ops ← opsJson.toList.mapM parseUnifiedTxOp
+  let initSt : UnifiedSessionState := {
+    committed := initIds.map mkRow
+    active := initIds.map mkRow
+    inTransaction := false
+    savepoints := []
+  }
+  let finalSt := runUnifiedTxOps initSt ops
+  let committedOut := finalSt.committed.map (fun r => valToJson (r "id"))
+  let djangoOut := (observeUnifiedDjango finalSt).map (fun r => valToJson (r "id"))
+  let wireOut := (observeUnifiedWire finalSt).map (fun r => valToJson (r "id"))
+  let spNames := finalSt.savepoints.map (fun p => Json.str p.1)
+
+  let specsJson ← (← j.getObjVal? "specs").getArr?
+  let specs ← specsJson.toList.mapM parseWireColSpec
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rows ← rowsJson.toList.mapM (fun rj => do
+    let arr ← rj.getArr?
+    arr.toList.mapM jsonToWireVal)
+  let asyncHyd := asyncWireHydrateRows specs rows
+  let syncHyd := directWireHydrateRows specs rows
+  let dbapiHyd := dbapiHydrateRows specs rows
+
+  let snapIds ← ((← j.getObjVal? "concurrent_snapshot_ids").getArr?).bind
+    (·.toList.mapM (·.getInt?))
+  let snapRows := snapIds.map mkRow
+  let qEven : ReadOnlyQuery := fun rs =>
+    rs.filterMap (fun r =>
+      match r "id" with
+      | .int n => if n % 2 == 0 then some (.int n) else none
+      | _ => none)
+  let qGt : ReadOnlyQuery := fun rs =>
+    rs.filterMap (fun r =>
+      match r "id" with
+      | .int n => if n > 2 then some (.int n) else none
+      | _ => none)
+  let fwd := execPairForward snapRows qEven qGt
+  let rev := execPairReversed snapRows qEven qGt
+  let pairAgree := fwd.1 == rev.1
+
+  return Json.mkObj [
+    ("route_decision", Json.str routeStr),
+    ("async_route_decision", Json.str asyncRouteStr),
+    ("committed_ids", Json.arr committedOut.toArray),
+    ("django_ids", Json.arr djangoOut.toArray),
+    ("wire_ids", Json.arr wireOut.toArray),
+    ("visibility_agree", Json.bool (djangoOut == wireOut)),
+    ("in_transaction", Json.bool finalSt.inTransaction),
+    ("savepoints", Json.arr spNames.toArray),
+    ("async_sync_agree", Json.bool (asyncHyd == syncHyd && asyncHyd == dbapiHyd)),
+    ("concurrent_order_independent", Json.bool pairAgree),
+    ("concurrent_even_count", Json.num fwd.1.1.length),
+    ("concurrent_gt_count", Json.num fwd.1.2.length)
+  ]
+
 private def parseTuple (j : Json) : Except String RowTuple := do
   let arr ← j.getArr?
   arr.toList.mapM jsonToVal
@@ -1142,6 +1261,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalWinCascade j
   if op == "wire_exec" then
     return ← evalWireExec j
+  if op == "wire_v2" then
+    return ← evalWireV2 j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

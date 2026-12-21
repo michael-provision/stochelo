@@ -21,3 +21,5 @@ import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec
 import Stochelo.WireExecProofs
+import Stochelo.WireV2
+import Stochelo.WireV2Proofs

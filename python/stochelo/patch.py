@@ -103,11 +103,19 @@ from stochelo.upserts import (
     native_update_or_create,
     suppress_nested_fallback_telemetry,
 )
+from stochelo.async_wire import (
+    patched_acount_impl,
+    patched_aexists_impl,
+    patched_afirst_impl,
+    patched_aget_impl,
+    patched_alast_impl,
+)
 from stochelo.wire import (
     try_execute_wire_aggregate,
     try_execute_wire_count,
     try_execute_wire_exists,
     try_execute_wire_select,
+    try_execute_wire_write,
 )
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
@@ -2217,17 +2225,31 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     returning_pk = (not include_pk) and schema.pk_is_auto
 
     with transaction.mark_for_rollback_on_error(using=db_alias):
-        with conn.cursor() as cursor:
-            cursor.execute(sql_str, resolve_db_params(db_params, conn))
+        wire_ok, wire_res = try_execute_wire_write(
+            conn, sql_str, db_params, returning_single=returning_pk
+        )
+        if wire_ok and wire_res is not None:
             if returning_pk:
-                row = cursor.fetchone()
-                if row is None:
+                _, ret_val = wire_res
+                if ret_val is None:
                     raise RuntimeError("INSERT RETURNING did not return generated primary key")
                 values_list = list(all_values)
-                values_list[schema.pk_index] = row[0]
+                values_list[schema.pk_index] = ret_val
                 final_values = tuple(values_list)
             else:
                 final_values = all_values
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(db_params, conn))
+                if returning_pk:
+                    row = cursor.fetchone()
+                    if row is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    values_list = list(all_values)
+                    values_list[schema.pk_index] = row[0]
+                    final_values = tuple(values_list)
+                else:
+                    final_values = all_values
 
     instance = hydrate_single_model(
         self.model,
@@ -2601,9 +2623,13 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         return 0
 
     with transaction.mark_for_rollback_on_error(using=db_alias):
-        with conn.cursor() as cursor:
-            cursor.execute(sql_str, resolve_db_params(params, conn))
-            rows_affected = cursor.rowcount
+        wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+        if wire_ok and wire_res is not None:
+            rows_affected = wire_res[0]
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(params, conn))
+                rows_affected = cursor.rowcount
 
     self._result_cache = None
     record_native_execution(empty_short_circuit=False)
@@ -2663,9 +2689,13 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         return 0, {}
 
     with transaction.atomic(using=db_alias, savepoint=False):
-        with conn.cursor() as cursor:
-            cursor.execute(sql_str, resolve_db_params(params, conn))
-            deleted = cursor.rowcount
+        wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+        if wire_ok and wire_res is not None:
+            deleted = wire_res[0]
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(params, conn))
+                deleted = cursor.rowcount
 
     self._result_cache = None
     record_native_execution(empty_short_circuit=False)
@@ -2844,6 +2874,26 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
     return replacement
 
 
+async def _patched_aget(self: QuerySet, *args, **kwargs) -> Any:
+    return await patched_aget_impl(self, _ORIG_METHODS["aget"], *args, **kwargs)
+
+
+async def _patched_acount(self: QuerySet) -> int:
+    return await patched_acount_impl(self, _ORIG_METHODS["acount"])
+
+
+async def _patched_aexists(self: QuerySet) -> bool:
+    return await patched_aexists_impl(self, _ORIG_METHODS["aexists"])
+
+
+async def _patched_afirst(self: QuerySet) -> Any:
+    return await patched_afirst_impl(self, _ORIG_METHODS["afirst"])
+
+
+async def _patched_alast(self: QuerySet) -> Any:
+    return await patched_alast_impl(self, _ORIG_METHODS["alast"])
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED:
@@ -2896,6 +2946,11 @@ def install() -> None:
         "union": _patched_union,
         "intersection": _patched_intersection,
         "difference": _patched_difference,
+        "aget": _patched_aget,
+        "acount": _patched_acount,
+        "aexists": _patched_aexists,
+        "afirst": _patched_afirst,
+        "alast": _patched_alast,
     }
 
     for name, replacement in targets.items():
