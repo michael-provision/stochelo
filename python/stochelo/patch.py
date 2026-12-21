@@ -165,6 +165,16 @@ def _is_safe_native_alias(alias: Any) -> bool:
     return isinstance(alias, str) and bool(alias) and alias.isascii() and alias.isidentifier()
 
 
+def _has_deferred_outer_annotations(qs: QuerySet) -> bool:
+    return bool(getattr(qs, "_native_has_outer_ref", False)) and any(
+        op[0] in ("annotate", "alias") for op in getattr(qs, "_native_ops", ())
+    )
+
+
+def _expr_contains_aggregate(expr: Any) -> bool:
+    return type(expr) in SUPPORTED_AGG_TYPES or bool(getattr(expr, "contains_aggregate", False))
+
+
 def _to_rust_select_items(
     items: tuple[tuple[str, Any], ...],
 ) -> list[tuple[str, Any]]:
@@ -567,7 +577,7 @@ def _apply_native_filter(
         existing_multi_valued_joins=existing_mv,
     )
     if reason is not None:
-        if reason == "has_outer_ref":
+        if reason == "has_outer_ref" or _has_deferred_outer_annotations(qs):
             next_ops = qs._native_ops + (("filter", (negate, args, kwargs)),)
             clone = _clone_native_queryset(qs, plan.clone_plan(), next_ops)
             clone._native_has_outer_ref = True
@@ -595,41 +605,47 @@ def _apply_native_filter(
 
 
 def _apply_native_annotate(
-    self: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any], *, select: bool
-) -> QuerySet:
+    self: QuerySet,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    select: bool,
+    fallback_to_django: bool = True,
+) -> QuerySet | None:
     orig_name = "annotate" if select else "alias"
     check_not_supported_on_combinator(self, orig_name)
     plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
+        if not fallback_to_django:
+            return None
         return _ORIG_METHODS[orig_name](self, *args, **kwargs)
+
+    def _fallback(reason: str) -> QuerySet | None:
+        if not fallback_to_django:
+            return None
+        clone = self._chain()
+        _materialize_django_query(clone, reason)
+        return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
 
     if not args and not kwargs:
         return _clone_native_queryset(self, plan.clone_plan(), self._native_ops)
 
     if plan.is_sliced():
-        clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+        return _fallback("has_annotations_or_expressions")
 
     for val in (*args, *kwargs.values()):
         if not isinstance(val, (BaseExpression, Combinable)):
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+            return _fallback("has_annotations_or_expressions")
 
     incoming: dict[str, Any] = {}
     for arg in args:
         try:
             alias = arg.default_alias
         except (AttributeError, TypeError):
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+            return _fallback("has_annotations_or_expressions")
         if alias in kwargs or alias in incoming:
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+            return _fallback("has_annotations_or_expressions")
         incoming[alias] = arg
     incoming.update(kwargs)
 
@@ -645,9 +661,7 @@ def _apply_native_annotate(
 
     for alias in incoming:
         if alias in conflict_names or not _is_safe_native_alias(alias):
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+            return _fallback("has_annotations_or_expressions")
 
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
     required_joins: dict[str, JoinEdge] = {}
@@ -679,14 +693,12 @@ def _apply_native_annotate(
                 schema, alias, expr, merged_annotations, required_joins, allow_multi_valued=True
             )
             if reason is not None or agg_meta is None:
-                if reason == "has_outer_ref":
+                if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
                     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     return clone
-                clone = self._chain()
-                _materialize_django_query(clone, reason or "has_annotations_or_expressions")
-                return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+                return _fallback(reason or "has_annotations_or_expressions")
             merged_annotations[alias] = AnnotationMeta(
                 alias=alias, is_agg=True, agg=agg_meta, selected=select
             )
@@ -696,14 +708,12 @@ def _apply_native_annotate(
                 schema, expr, merged_annotations, required_joins, allow_multi_valued=False
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
-                if reason == "has_outer_ref":
+                if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
                     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     return clone
-                clone = self._chain()
-                _materialize_django_query(clone, reason or "has_annotations_or_expressions")
-                return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+                return _fallback(reason or "has_annotations_or_expressions")
             merged_annotations[alias] = AnnotationMeta(
                 alias=alias, is_agg=False, scalar=scalar_meta, selected=select
             )
@@ -742,13 +752,9 @@ def _apply_native_annotate(
                 if kind == "col":
                     group_cols.append(payload)
                 elif kind == "expr":
-                    clone = self._chain()
-                    _materialize_django_query(clone, "has_annotations_or_expressions")
-                    return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+                    return _fallback("has_annotations_or_expressions")
             if not group_cols:
-                clone = self._chain()
-                _materialize_django_query(clone, "has_annotations_or_expressions")
-                return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+                return _fallback("has_annotations_or_expressions")
             next_plan = next_plan.with_group_by(group_cols)
 
         new_select_keys = tuple(keys_list)
@@ -756,9 +762,7 @@ def _apply_native_annotate(
         next_plan = next_plan.with_select_items(_to_rust_select_items(new_select_items))
     elif next_has_agg:
         if any(ann.selected and not ann.is_agg for ann in merged_annotations.values()):
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS[orig_name](clone, *args, **kwargs)
+            return _fallback("has_annotations_or_expressions")
         base_group_cols = list(schema.select_refs)
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
@@ -960,6 +964,12 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         self._native_schema, field_names, annotations, selected_agg_aliases
     )
     if reason is not None or order_items is None:
+        if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
+            next_ops = self._native_ops + (("order_by", field_names),)
+            clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
+            clone._native_has_outer_ref = True
+            clone._native_order_explicit = True
+            return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_annotations_or_expressions")
         return _ORIG_METHODS["order_by"](clone, *field_names)
@@ -1254,25 +1264,54 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
     plan = getattr(self, "_native_plan", None)
-    if plan is None or expressions or getattr(self, "_native_has_agg_annotations", False):
+    if plan is None or getattr(self, "_native_has_agg_annotations", False):
         if plan is not None:
             clone = self._chain()
             _materialize_django_query(clone, "has_annotations_or_expressions")
             return _ORIG_METHODS["values"](clone, *fields, **expressions)
         return _ORIG_METHODS["values"](self, *fields, **expressions)
 
-    annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
+    target_qs = self
+    eff_fields = fields
+    if expressions:
+        if any(_expr_contains_aggregate(e) for e in expressions.values()):
+            clone = self._chain()
+            _materialize_django_query(clone, "has_annotations_or_expressions")
+            return _ORIG_METHODS["values"](clone, *fields, **expressions)
+        annotated = _apply_native_annotate(
+            self, (), expressions, select=True, fallback_to_django=False
+        )
+        if annotated is None or getattr(annotated, "_native_plan", None) is None:
+            clone = self._chain()
+            _materialize_django_query(clone, "has_annotations_or_expressions")
+            return _ORIG_METHODS["values"](clone, *fields, **expressions)
+        target_qs = annotated
+        eff_fields = fields + tuple(expressions)
+
+    plan = target_qs._native_plan
+    annotations: dict[str, AnnotationMeta] = getattr(target_qs, "_native_annotations", {})
     keys, select_items, required_joins, reason = build_native_select_fields(
-        self._native_schema, fields, annotations
+        target_qs._native_schema, eff_fields, annotations
     )
     if reason is not None or keys is None or select_items is None:
+        if _has_deferred_outer_annotations(target_qs) and eff_fields and all(
+            isinstance(f, str) for f in eff_fields
+        ):
+            next_ops = target_qs._native_ops + (("values", eff_fields),)
+            clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
+            clone._fields = eff_fields
+            clone._iterable_class = ValuesIterable
+            clone._native_select_keys = eff_fields
+            clone._native_select_related = ()
+            clone._native_has_outer_ref = True
+            return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
-    existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
+    existing_mv: frozenset[str] = getattr(target_qs, "_native_multi_valued_joins", frozenset())
     plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, self._native_joins, required_joins, existing_mv
+        plan, target_qs._native_joins, required_joins, existing_mv
     )
     all_cols = all(kind == "col" for kind, _ in select_items)
     if all_cols:
@@ -1281,8 +1320,8 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     else:
         col_refs = tuple(payload for kind, payload in select_items if kind == "col")
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
-    next_ops = self._native_ops + (("values", fields),)
-    clone = _clone_native_queryset(self, next_plan, next_ops)
+    next_ops = target_qs._native_ops + (("values", eff_fields),)
+    clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     clone._fields = keys
     clone._iterable_class = ValuesIterable
     clone._native_select_keys = keys
@@ -1318,16 +1357,59 @@ def _patched_values_list(
             return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
         return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
 
-    annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
-    if flat and not fields:
-        schema = self._native_schema
+    target_qs = self
+    eff_fields = fields
+    if any(hasattr(f, "resolve_expression") for f in fields):
+        if any(
+            _expr_contains_aggregate(f) for f in fields if hasattr(f, "resolve_expression")
+        ):
+            clone = self._chain()
+            _materialize_django_query(clone, "has_annotations_or_expressions")
+            return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
+        field_names = {f: False for f in fields if not hasattr(f, "resolve_expression")}
+        extracted_fields: list[str] = []
+        expressions: dict[str, Any] = {}
+        counter = 1
+        for f_item in fields:
+            f_name = f_item
+            expr_item = None
+            if hasattr(f_item, "resolve_expression"):
+                f_name = getattr(f_item, "default_alias", f_item.__class__.__name__.lower())
+                expr_item = f_item
+                seen = True
+            else:
+                seen = field_names[f_name]
+                if seen:
+                    expr_item = F(f_name)
+            if seen:
+                prefix = f_name
+                while (f_name := f"{prefix}{counter}") in field_names:
+                    counter += 1
+            if expr_item is not None:
+                expressions[f_name] = expr_item
+            field_names[f_name] = True
+            extracted_fields.append(f_name)
+        annotated = _apply_native_annotate(
+            self, (), expressions, select=True, fallback_to_django=False
+        )
+        if annotated is None or getattr(annotated, "_native_plan", None) is None:
+            clone = self._chain()
+            _materialize_django_query(clone, "has_annotations_or_expressions")
+            return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
+        target_qs = annotated
+        eff_fields = tuple(extracted_fields)
+
+    plan = target_qs._native_plan
+    annotations: dict[str, AnnotationMeta] = getattr(target_qs, "_native_annotations", {})
+    if flat and not eff_fields:
+        schema = target_qs._native_schema
         keys = (schema.concrete_fields[0].attname,)
         select_items: tuple[tuple[str, Any], ...] = (("col", schema.select_refs[0]),)
         required_joins: dict[str, JoinEdge] = {}
         reason = None
     else:
         keys, select_items, required_joins, reason = build_native_select_fields(
-            self._native_schema, fields, annotations
+            target_qs._native_schema, eff_fields, annotations
         )
 
     if named and (reason is None and keys is not None):
@@ -1339,13 +1421,40 @@ def _patched_values_list(
             return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     if reason is not None or keys is None or select_items is None:
+        if (
+            _has_deferred_outer_annotations(target_qs)
+            and eff_fields
+            and all(isinstance(f, str) for f in eff_fields)
+            and not (
+                named
+                and (
+                    len(set(eff_fields)) != len(eff_fields)
+                    or any(
+                        (not k.isidentifier()) or keyword.iskeyword(k) or k.startswith("_")
+                        for k in eff_fields
+                    )
+                )
+            )
+        ):
+            next_ops = target_qs._native_ops + (("values", eff_fields),)
+            clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
+            clone._fields = eff_fields
+            clone._iterable_class = (
+                NamedValuesListIterable
+                if named
+                else (FlatValuesListIterable if flat else ValuesListIterable)
+            )
+            clone._native_select_keys = eff_fields
+            clone._native_select_related = ()
+            clone._native_has_outer_ref = True
+            return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
-    existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
+    existing_mv: frozenset[str] = getattr(target_qs, "_native_multi_valued_joins", frozenset())
     plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, self._native_joins, required_joins, existing_mv
+        plan, target_qs._native_joins, required_joins, existing_mv
     )
     all_cols = all(kind == "col" for kind, _ in select_items)
     if all_cols:
@@ -1354,8 +1463,8 @@ def _patched_values_list(
     else:
         col_refs = tuple(payload for kind, payload in select_items if kind == "col")
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
-    next_ops = self._native_ops + (("values", fields),)
-    clone = _clone_native_queryset(self, next_plan, next_ops)
+    next_ops = target_qs._native_ops + (("values", eff_fields),)
+    clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     clone._fields = keys
     clone._iterable_class = (
         NamedValuesListIterable

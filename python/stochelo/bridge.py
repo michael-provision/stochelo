@@ -156,6 +156,18 @@ class OuterRefContext:
     schema: ModelNativeSchema
     annotations: dict[str, "AnnotationMeta"]
     required_joins: dict[str, JoinEdge]
+    parent: "OuterRefContext | None" = None
+
+
+def _unwrap_outer_ref(expr: OuterRef) -> tuple[int, str] | None:
+    depth = 1
+    cur: Any = expr.name
+    while type(cur) is OuterRef:
+        depth += 1
+        cur = cur.name
+    if isinstance(cur, str) and cur:
+        return depth, cur
+    return None
 
 
 _INT_OUTPUT_FIELD_TYPES = (
@@ -169,7 +181,13 @@ _INT_OUTPUT_FIELD_TYPES = (
     models.BigAutoField,
     models.SmallAutoField,
 )
-_STR_OUTPUT_FIELD_TYPES = (models.CharField, models.TextField)
+_STR_OUTPUT_FIELD_TYPES = (
+    models.CharField,
+    models.TextField,
+    models.SlugField,
+    models.EmailField,
+    models.URLField,
+)
 _FLOAT_OUTPUT_FIELD_TYPES = (models.FloatField,)
 _BOOL_OUTPUT_FIELD_TYPES = (models.BooleanField,)
 
@@ -283,6 +301,14 @@ def _prep_kind_value(kind: str, value: Any) -> tuple[bool, Any]:
     if kind == "int":
         if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
             iv = value if type(value) is int else int(value)
+            if I64_MIN <= iv <= I64_MAX:
+                return True, iv
+            return False, None
+        if isinstance(value, str) and len(value) <= 64:
+            try:
+                iv = int(value)
+            except ValueError:
+                return False, None
             if I64_MIN <= iv <= I64_MAX:
                 return True, iv
             return False, None
@@ -432,14 +458,22 @@ def _prep_scalar_value(
             value = pk_val
 
     if spec.is_fast_int:
-        if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
-            iv = value if type(value) is int else int(value)
-            if I64_MIN <= iv <= I64_MAX:
-                if spec.int_min is not None and iv < spec.int_min:
-                    return False, None
-                if spec.int_max is not None and iv > spec.int_max:
-                    return False, None
-                return True, iv
+        iv: int | None = None
+        if type(value) is int:
+            iv = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            iv = int(value)
+        elif isinstance(value, str) and len(value) <= 64:
+            try:
+                iv = int(value)
+            except ValueError:
+                return False, None
+        if iv is not None and I64_MIN <= iv <= I64_MAX:
+            if spec.int_min is not None and iv < spec.int_min:
+                return False, None
+            if spec.int_max is not None and iv > spec.int_max:
+                return False, None
+            return True, iv
         return False, None
 
     if spec.is_fast_str:
@@ -837,6 +871,24 @@ def _replay_inner_ops_with_outer(
             for alias, a_expr in incoming.items():
                 if not isinstance(alias, str) or not alias.isascii() or not alias.isidentifier():
                     return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                if (
+                    is_selected
+                    and type(a_expr) is F
+                    and a_expr.name == alias
+                    and alias in annotations
+                    and not annotations[alias].selected
+                ):
+                    existing_ann = annotations[alias]
+                    annotations[alias] = AnnotationMeta(
+                        alias=alias,
+                        is_agg=existing_ann.is_agg,
+                        scalar=existing_ann.scalar,
+                        agg=existing_ann.agg,
+                        selected=True,
+                    )
+                    if existing_ann.is_agg:
+                        added_agg = True
+                    continue
                 if type(a_expr) in SUPPORTED_AGG_TYPES:
                     agg_m, reason = build_native_agg(
                         inner_schema,
@@ -909,6 +961,16 @@ def _replay_inner_ops_with_outer(
                 plan = plan.with_group_by(base_group).with_select_items(
                     _select_items_to_rust(tuple(m_items))
                 )
+        elif op_kind in ("only", "defer"):
+            if op_kind == "defer" and payload == (None,):
+                continue
+            for field_name in payload:
+                if not isinstance(field_name, str):
+                    return None, None, {}, False, False, False, "has_unsupported_lookup"
+                if field_name != "pk" and field_name not in inner_schema.fields_by_lookup_name:
+                    return None, None, {}, False, False, False, "has_unsupported_lookup"
+        elif op_kind == "select_related":
+            continue
         else:
             return None, None, {}, False, False, False, "has_annotations_or_expressions"
 
@@ -925,9 +987,6 @@ def build_native_subquery_plan(
     for_in: bool,
     outer_ctx: OuterRefContext | None = None,
 ) -> tuple[NativeQueryPlan | None, str | None, bool, str | None]:
-    if outer_ctx is not None:
-        return None, None, True, "has_annotations_or_expressions"
-
     explicit_out: Any = None
     if isinstance(subq_or_qs, Subquery):
         if type(subq_or_qs) not in (Subquery, Exists):
@@ -964,6 +1023,7 @@ def build_native_subquery_plan(
             schema=outer_schema,
             annotations=outer_annotations,
             required_joins=local_outer_joins,
+            parent=outer_ctx,
         )
         (
             inner_plan,
@@ -985,8 +1045,8 @@ def build_native_subquery_plan(
         order_explicit = bool(getattr(inner_qs, "_native_order_explicit", False))
         has_expr_order = bool(getattr(inner_qs, "_native_has_expr_order", False))
 
-    if inner_plan.has_subquery():
-        return None, None, True, "has_annotations_or_expressions"
+    if inner_plan.subquery_depth() > sys.getrecursionlimit() // 16:
+        raise RecursionError("Maximum recursion depth exceeded: too many subqueries.")
 
     if inner_plan.has_distinct_on():
         return None, None, True, "distinct_on_fields"
@@ -1073,19 +1133,25 @@ def build_native_scalar_expr(
     expr_type = type(expr)
 
     if expr_type is OuterRef:
-        ref_name = expr.name
-        if not isinstance(ref_name, str) or not ref_name:
-            return None, "has_nested_outer_ref"
-        if outer_ctx is None:
+        unwrapped = _unwrap_outer_ref(expr)
+        if unwrapped is None:
+            return None, "has_annotations_or_expressions"
+        depth, ref_name = unwrapped
+        target_ctx = outer_ctx
+        for _ in range(depth - 1):
+            if target_ctx is None:
+                break
+            target_ctx = target_ctx.parent
+        if target_ctx is None:
             return None, "has_outer_ref"
-        if ref_name in outer_ctx.annotations:
-            ann = outer_ctx.annotations[ref_name]
+        if ref_name in target_ctx.annotations:
+            ann = target_ctx.annotations[ref_name]
             if ann.is_agg or ann.scalar is None or ann.scalar.col_ref is None or ann.scalar.contains_window:
                 return None, "has_annotations_or_expressions"
             outer_jk, outer_col = ann.scalar.col_ref
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.outer_col(outer_col, outer_jk),
+                    native_expr=NativeExpr.outer_col(outer_col, outer_jk, depth),
                     value_kind=ann.scalar.value_kind,
                     is_col=True,
                     nullable=ann.scalar.nullable,
@@ -1095,7 +1161,7 @@ def build_native_scalar_expr(
         if "__" in ref_name:
             parts = ref_name.split("__")
             edges, target_schema, join_key, _, reason = resolve_join_path(
-                outer_ctx.schema,
+                target_ctx.schema,
                 parts[:-1],
                 allow_multi_valued=False,
                 for_select_related=False,
@@ -1111,11 +1177,11 @@ def build_native_scalar_expr(
                     kind = _field_value_kind(target_spec)
                     if kind == "other" and not allow_other_col:
                         return None, "has_annotations_or_expressions"
-                    _record_edges(outer_ctx.required_joins, edges)
+                    _record_edges(target_ctx.required_joins, edges)
                     eff_nullable = any(e.nullable for e in edges) or target_spec.nullable
                     return (
                         ScalarExprMeta(
-                            native_expr=NativeExpr.outer_col(target_spec.column, join_key),
+                            native_expr=NativeExpr.outer_col(target_spec.column, join_key, depth),
                             value_kind=kind,
                             is_col=True,
                             nullable=eff_nullable,
@@ -1123,14 +1189,14 @@ def build_native_scalar_expr(
                         None,
                     )
             return None, reason or "has_joins_or_relations"
-        spec = outer_ctx.schema.fields_by_lookup_name.get(ref_name)
+        spec = target_ctx.schema.fields_by_lookup_name.get(ref_name)
         if spec is not None:
             kind = _field_value_kind(spec)
             if kind == "other" and not allow_other_col:
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.outer_col(spec.column, spec.parent_join_key),
+                    native_expr=NativeExpr.outer_col(spec.column, spec.parent_join_key, depth),
                     value_kind=kind,
                     is_col=True,
                     nullable=spec.nullable,
@@ -2395,6 +2461,44 @@ def _build_col_in_subquery_filter(
     return NativeFilter.in_subquery(spec.column, sub_plan, join_key), None
 
 
+def _build_reverse_rel_in_subquery(
+    schema: ModelNativeSchema,
+    target_schema: ModelNativeSchema,
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, AnnotationMeta],
+    required_joins: dict[str, JoinEdge],
+    under_negation: bool,
+    outer_ctx: OuterRefContext | None = None,
+) -> tuple[NativeFilter | None, str | None]:
+    if (
+        isinstance(value, QuerySet)
+        and value._fields is None
+        and not issubclass(value.model, target_schema.model)
+    ):
+        return None, "has_joins_or_relations"
+    pk_spec = target_schema.pk_spec
+    lhs_kind = _field_value_kind(pk_spec)
+    if lhs_kind == "other":
+        return None, "has_annotations_or_expressions"
+    sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
+        value,
+        schema,
+        annotations,
+        required_joins,
+        for_exists=False,
+        for_in=True,
+        outer_ctx=outer_ctx,
+    )
+    if reason is not None or sub_plan is None or sub_kind is None:
+        return None, reason or "has_annotations_or_expressions"
+    if not _kinds_comparable(lhs_kind, sub_kind):
+        return None, "has_annotations_or_expressions"
+    if under_negation and sub_nullable:
+        return None, "has_annotations_or_expressions"
+    return NativeFilter.in_subquery(pk_spec.column, sub_plan, join_key), None
+
+
 def _build_annotation_filter(
     schema: ModelNativeSchema,
     ann: AnnotationMeta,
@@ -2441,6 +2545,53 @@ def _build_annotation_filter(
             return NativeFilter.expr_cmp(ann.scalar.native_expr, op, None), None, None
         if lookup_name == "exact" and value is None:
             return NativeFilter.expr_cmp(ann.scalar.native_expr, "isnull_true", None), None, None
+        if lookup_name == "in":
+            if isinstance(value, (QuerySet, Subquery)):
+                sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
+                    value,
+                    schema,
+                    annotations,
+                    required_joins,
+                    for_exists=False,
+                    for_in=True,
+                    outer_ctx=outer_ctx,
+                )
+                if reason is not None or sub_plan is None or sub_kind is None:
+                    return None, None, reason or "has_annotations_or_expressions"
+                if not _kinds_comparable(ann.scalar.value_kind, sub_kind):
+                    return None, None, "has_annotations_or_expressions"
+                if under_negation and sub_nullable:
+                    return None, None, "has_annotations_or_expressions"
+                if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
+                    return None, None, "has_annotations_or_expressions"
+                return NativeFilter.expr_in_subquery(ann.scalar.native_expr, sub_plan), None, None
+            if not isinstance(value, (list, tuple, set, frozenset, dict, KeysView, ValuesView)):
+                return None, None, "has_unsupported_lookup"
+            if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
+                return None, None, "has_annotations_or_expressions"
+            prepped_items: list[Any] = []
+            for item in value:
+                if item is None:
+                    prepped_items.append(None)
+                    continue
+                ok, prepped = _prep_kind_value(ann.scalar.value_kind, item)
+                if not ok:
+                    return None, None, "has_annotations_or_expressions"
+                prepped_items.append(prepped)
+            return NativeFilter.expr_in_list(ann.scalar.native_expr, prepped_items), None, None
+        if lookup_name == "range":
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                return None, None, "has_unsupported_lookup"
+            if under_negation and (not ann.scalar.is_col) and ann.scalar.nullable:
+                return None, None, "has_annotations_or_expressions"
+            lo_raw, hi_raw = value
+            if lo_raw is None or hi_raw is None:
+                return None, None, "has_unsupported_lookup"
+            ok_lo, lo = _prep_kind_value(ann.scalar.value_kind, lo_raw)
+            ok_hi, hi = _prep_kind_value(ann.scalar.value_kind, hi_raw)
+            if not (ok_lo and ok_hi):
+                return None, None, "has_annotations_or_expressions"
+            return NativeFilter.expr_range(ann.scalar.native_expr, lo, hi), None, None
         if lookup_name not in EXPR_CMP_LOOKUPS:
             return None, None, "has_annotations_or_expressions"
         if isinstance(value, (BaseExpression, Combinable)):
@@ -2525,12 +2676,16 @@ def _build_atom_filter(
         )
 
     is_expr_rhs = isinstance(value, (BaseExpression, Combinable))
+    is_plain_qs_in = (
+        isinstance(value, QuerySet)
+        and not getattr(value, "_native_has_outer_ref", False)
+        and parts[-1] == "in"
+    )
     can_antijoin = (
         allow_antijoin
         and under_negation
-        and outer_ctx is None
         and not is_expr_rhs
-        and not is_subq_rhs
+        and (not is_subq_rhs or is_plain_qs_in)
     )
     allow_mv = (not under_negation) or can_antijoin
 
@@ -2630,8 +2785,8 @@ def _build_atom_filter(
         if spec is not None:
             wf, reason = _build_field_filter(spec, parts[0], "exact", spec.parent_join_key)
             return wf, None, reason
-        # Check reverse O2O, reverse FK, or M2M exact match (e.g. filter(profile=p) / filter(books=b) / exclude(topics=t))
-        if not is_expr_rhs and not is_subq_rhs:
+        # Check reverse O2O, reverse FK, or M2M exact match (e.g. filter(profile=p) / filter(books=b) / filter(books=Subquery(...)))
+        if not isinstance(value, QuerySet):
             edges, target_schema, join_key, has_mv, reason = resolve_join_path(
                 schema, parts, allow_multi_valued=allow_mv, for_select_related=False
             )
@@ -2641,6 +2796,23 @@ def _build_atom_filter(
                 and target_schema is not None
                 and join_key is not None
             ):
+                if is_expr_rhs:
+                    return _finalize_joined_atom(
+                        edges,
+                        has_mv,
+                        "exact",
+                        lambda jk: _build_col_vs_expr_filter(
+                            schema,
+                            target_schema.pk_spec,
+                            "exact",
+                            value,
+                            jk,
+                            annotations,
+                            required_joins,
+                            under_negation,
+                            outer_ctx,
+                        ),
+                    )
                 return _finalize_joined_atom(
                     edges,
                     has_mv,
@@ -2738,11 +2910,9 @@ def _build_atom_filter(
             lambda jk: _build_field_filter(target_spec, parts[-1], "exact", jk),
         )
 
-    # Priority 2: parts[:-1] is a join path ending in a reverse/M2M relation + lookup (e.g. profile__isnull=True, books__in=[...])
+    # Priority 2: parts[:-1] is a join path ending in a reverse/M2M relation + lookup (e.g. profile__isnull=True, books__in=[...], books__in=qs)
     if (
-        not is_expr_rhs
-        and not is_subq_rhs
-        and reason1 is None
+        reason1 is None
         and edges1 is not None
         and target_schema1 is not None
         and join_key1 is not None
@@ -2753,12 +2923,47 @@ def _build_atom_filter(
             parts[-1] not in get_reverse_rels_by_query_name(target_schema1)
             and parts[-1] not in get_m2m_rels_by_query_name(target_schema1)
         ):
-            return _finalize_joined_atom(
-                edges1,
-                has_mv1,
-                parts[-1],
-                lambda jk: _build_reverse_rel_atom(target_schema1, jk, parts[-1], value),
-            )
+            if parts[-1] == "in" and is_subq_rhs:
+                sub_under_neg = False if (has_mv1 and under_negation) else under_negation
+                return _finalize_joined_atom(
+                    edges1,
+                    has_mv1,
+                    "in",
+                    lambda jk: _build_reverse_rel_in_subquery(
+                        schema,
+                        target_schema1,
+                        value,
+                        jk,
+                        annotations,
+                        required_joins,
+                        sub_under_neg,
+                        outer_ctx,
+                    ),
+                )
+            if parts[-1] == "exact" and is_expr_rhs and not isinstance(value, QuerySet):
+                return _finalize_joined_atom(
+                    edges1,
+                    has_mv1,
+                    "exact",
+                    lambda jk: _build_col_vs_expr_filter(
+                        schema,
+                        target_schema1.pk_spec,
+                        "exact",
+                        value,
+                        jk,
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                    ),
+                )
+            if not is_expr_rhs and not is_subq_rhs:
+                return _finalize_joined_atom(
+                    edges1,
+                    has_mv1,
+                    parts[-1],
+                    lambda jk: _build_reverse_rel_atom(target_schema1, jk, parts[-1], value),
+                )
 
     # Priority 3: parts[:-2] is a join path, parts[-2] is a concrete field, parts[-1] is a lookup
     if len(parts) >= 3:
@@ -2833,8 +3038,8 @@ def _build_atom_filter(
                         ),
                     )
 
-    # Priority 4: entire `parts` is a multi-hop reverse/M2M relation exact filter (e.g. author__profile=p)
-    if not is_expr_rhs and not is_subq_rhs:
+    # Priority 4: entire `parts` is a multi-hop reverse/M2M relation exact filter (e.g. author__profile=p / author__books=Subquery(...))
+    if not isinstance(value, QuerySet):
         edges3, target_schema3, join_key3, has_mv3, reason3 = resolve_join_path(
             schema, parts, allow_multi_valued=allow_mv, for_select_related=False
         )
@@ -2844,6 +3049,23 @@ def _build_atom_filter(
             and target_schema3 is not None
             and join_key3 is not None
         ):
+            if is_expr_rhs:
+                return _finalize_joined_atom(
+                    edges3,
+                    has_mv3,
+                    "exact",
+                    lambda jk: _build_col_vs_expr_filter(
+                        schema,
+                        target_schema3.pk_spec,
+                        "exact",
+                        value,
+                        jk,
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                    ),
+                )
             return _finalize_joined_atom(
                 edges3,
                 has_mv3,

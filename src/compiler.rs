@@ -44,6 +44,10 @@ pub enum SqlExpr {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    ExprInSubquery {
+        lhs: ScalarExpr,
+        subq: Box<SubqueryPlan>,
+    },
     CoverageExt(Box<crate::coverage_ext::CoverageExtSqlExpr>),
     And(Box<SqlExpr>, Box<SqlExpr>),
     Or(Box<SqlExpr>, Box<SqlExpr>),
@@ -123,7 +127,7 @@ pub fn scalar_expr_can_be_null(
 ) -> bool {
     match expr {
         ScalarExpr::Col(cref) => col_ref_effective_nullable(schema, joins, cref),
-        ScalarExpr::OuterCol(_) => true,
+        ScalarExpr::OuterCol { .. } => true,
         ScalarExpr::Lit(param) => param.is_null(),
         ScalarExpr::BinOp { op, left, right } => {
             matches!(op, ArithOp::Div)
@@ -281,6 +285,20 @@ pub fn compile_filter(
                 base
             }
         }
+        FilterNode::ExprInSubquery { lhs, subq } => {
+            let base = SqlExpr::ExprInSubquery {
+                lhs: lhs.clone(),
+                subq: subq.clone(),
+            };
+            if under_negation && scalar_expr_can_be_null(schema, joins, lhs) {
+                SqlExpr::And(
+                    Box::new(base),
+                    Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
+                )
+            } else {
+                base
+            }
+        }
         FilterNode::CoverageExt(ext) => {
             crate::coverage_ext::compile_coverage_ext_filter(schema, joins, under_negation, ext)
         }
@@ -300,7 +318,14 @@ pub fn compile_filter(
     }
 }
 
-pub(crate) type OuterCtx<'a> = (&'a str, &'a [(JoinSpec, JoinKind)]);
+#[derive(Clone, Copy)]
+pub(crate) struct OuterScope<'a> {
+    pub base_qualifier: &'a str,
+    pub joins: &'a [(JoinSpec, JoinKind)],
+    pub parent: Option<&'a OuterScope<'a>>,
+}
+
+pub(crate) type OuterCtx<'a> = &'a OuterScope<'a>;
 
 fn alias_subquery_joins(joins: &[(JoinSpec, JoinKind)], prefix: &str) -> Vec<(JoinSpec, JoinKind)> {
     joins
@@ -360,13 +385,16 @@ fn render_subquery_body(
     dialect: Dialect,
     subq: &SubqueryPlan,
     outer_ctx: OuterCtx<'_>,
+    subq_counter: &mut usize,
     exists_mode: bool,
 ) {
-    let sub_alias = "u0";
+    let subq_id = *subq_counter;
+    *subq_counter += 1;
+    let sub_alias = format!("u{subq_id}");
     let simplified_where = subq.filter.clone().simplify();
     let simplified_having = subq.having.clone().simplify();
     let resolved_raw = resolve_joins(&subq.joins, &simplified_where);
-    let resolved_joins = alias_subquery_joins(&resolved_raw, sub_alias);
+    let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
 
     if exists_mode {
         out.push_str("SELECT 1 AS \"a\"");
@@ -378,7 +406,7 @@ fn render_subquery_body(
             }
             match item {
                 SelectItem::Col(col_ref) => {
-                    push_col_ref(out, sub_alias, &resolved_joins, col_ref);
+                    push_col_ref(out, &sub_alias, &resolved_joins, col_ref);
                 }
                 SelectItem::Expr { alias, expr } => {
                     render_scalar_expr_ctx(
@@ -386,9 +414,10 @@ fn render_subquery_body(
                         params,
                         dialect,
                         &subq.schema,
-                        sub_alias,
+                        &sub_alias,
                         &resolved_joins,
                         Some(outer_ctx),
+                        subq_counter,
                         expr,
                     );
                     out.push_str(" AS ");
@@ -400,9 +429,10 @@ fn render_subquery_body(
                         params,
                         dialect,
                         &subq.schema,
-                        sub_alias,
+                        &sub_alias,
                         &resolved_joins,
                         Some(outer_ctx),
+                        subq_counter,
                         agg,
                     );
                     out.push_str(" AS ");
@@ -412,7 +442,7 @@ fn render_subquery_body(
         }
     }
 
-    push_from_and_joins_aliased(out, &subq.schema.table, Some(sub_alias), &resolved_joins);
+    push_from_and_joins_aliased(out, &subq.schema.table, Some(&sub_alias), &resolved_joins);
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
@@ -422,16 +452,17 @@ fn render_subquery_body(
             params,
             dialect,
             &subq.schema,
-            sub_alias,
+            &sub_alias,
             &resolved_joins,
             Some(outer_ctx),
+            subq_counter,
             &compiled,
         );
     }
 
     push_group_by_with_order_cols(
         out,
-        sub_alias,
+        &sub_alias,
         &resolved_joins,
         &subq.group_by,
         if !exists_mode || subq.slice.is_sliced() {
@@ -450,9 +481,10 @@ fn render_subquery_body(
             params,
             dialect,
             &subq.schema,
-            sub_alias,
+            &sub_alias,
             &resolved_joins,
             Some(outer_ctx),
+            subq_counter,
             &compiled_having,
         );
     }
@@ -464,9 +496,10 @@ fn render_subquery_body(
                 params,
                 dialect,
                 &subq.schema,
-                sub_alias,
+                &sub_alias,
                 &resolved_joins,
                 Some(outer_ctx),
+                subq_counter,
                 &subq.order_by,
                 subq.reversed,
             );
@@ -487,9 +520,10 @@ fn render_subquery_body(
             params,
             dialect,
             &subq.schema,
-            sub_alias,
+            &sub_alias,
             &resolved_joins,
             Some(outer_ctx),
+            subq_counter,
             &subq.order_by,
             subq.reversed,
         );
@@ -506,14 +540,26 @@ pub(crate) fn render_scalar_expr_ctx(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     expr: &ScalarExpr,
 ) {
     match expr {
         ScalarExpr::Col(cref) => push_col_ref(out, base_qualifier, joins, cref),
-        ScalarExpr::OuterCol(cref) => match outer_ctx {
-            Some((outer_base, outer_joins)) => push_col_ref(out, outer_base, outer_joins, cref),
-            None => push_col_ref(out, base_qualifier, joins, cref),
-        },
+        ScalarExpr::OuterCol { col_ref, depth } => {
+            let mut cur = outer_ctx;
+            let hops = depth.saturating_sub(1);
+            for _ in 0..hops {
+                if let Some(scope) = cur {
+                    cur = scope.parent;
+                } else {
+                    break;
+                }
+            }
+            match cur {
+                Some(scope) => push_col_ref(out, scope.base_qualifier, scope.joins, col_ref),
+                None => push_col_ref(out, base_qualifier, joins, col_ref),
+            }
+        }
         ScalarExpr::Lit(SqlParam::Null) => out.push_str("NULL"),
         ScalarExpr::Lit(param) => {
             out.push_str("%s");
@@ -529,6 +575,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 left,
             );
             out.push_str(match op {
@@ -545,6 +592,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 right,
             );
             out.push(')');
@@ -563,6 +611,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     arg,
                 );
             }
@@ -582,6 +631,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 arg,
             );
             out.push(')');
@@ -596,6 +646,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 a,
             );
             out.push_str(", ");
@@ -607,6 +658,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 b,
             );
             out.push(')');
@@ -631,6 +683,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     arg,
                 );
                 out.push_str(", %s)");
@@ -648,6 +701,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     default,
                 );
                 return;
@@ -665,6 +719,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     &compiled,
                 );
                 out.push_str(" THEN ");
@@ -676,6 +731,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     then_expr,
                 );
             }
@@ -688,6 +744,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 default,
             );
             out.push_str(" END");
@@ -696,8 +753,21 @@ pub(crate) fn render_scalar_expr_ctx(
             if subq.is_statically_empty() {
                 out.push_str("NULL");
             } else {
+                let next_outer = OuterScope {
+                    base_qualifier,
+                    joins,
+                    parent: outer_ctx,
+                };
                 out.push('(');
-                render_subquery_body(out, params, dialect, subq, (base_qualifier, joins), false);
+                render_subquery_body(
+                    out,
+                    params,
+                    dialect,
+                    subq,
+                    &next_outer,
+                    subq_counter,
+                    false,
+                );
                 out.push(')');
             }
         }
@@ -705,8 +775,21 @@ pub(crate) fn render_scalar_expr_ctx(
             if subq.is_statically_empty() {
                 out.push_str("(1 = 0)");
             } else {
+                let next_outer = OuterScope {
+                    base_qualifier,
+                    joins,
+                    parent: outer_ctx,
+                };
                 out.push_str("EXISTS(");
-                render_subquery_body(out, params, dialect, subq, (base_qualifier, joins), true);
+                render_subquery_body(
+                    out,
+                    params,
+                    dialect,
+                    subq,
+                    &next_outer,
+                    subq_counter,
+                    true,
+                );
                 out.push(')');
             }
         }
@@ -721,6 +804,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     inner,
                 );
                 out.push_str(" AS NUMERIC)");
@@ -734,6 +818,7 @@ pub(crate) fn render_scalar_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     inner,
                 );
             }
@@ -747,6 +832,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 spec,
             );
         }
@@ -759,6 +845,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 func,
             );
         }
@@ -771,6 +858,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 ext,
             );
         }
@@ -786,6 +874,7 @@ pub(crate) fn render_agg_expr_ctx(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     agg: &AggSpec,
 ) {
     let has_default = agg.default_val.is_some();
@@ -804,6 +893,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -818,6 +908,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -832,6 +923,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -846,6 +938,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -860,6 +953,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -878,6 +972,7 @@ pub(crate) fn render_agg_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 &compiled,
             );
             out.push(')');
@@ -901,9 +996,20 @@ fn render_agg_expr(
     dialect: Dialect,
     schema: &TableSchema,
     joins: &[(JoinSpec, JoinKind)],
+    subq_counter: &mut usize,
     agg: &AggSpec,
 ) {
-    render_agg_expr_ctx(out, params, dialect, schema, &schema.table, joins, None, agg);
+    render_agg_expr_ctx(
+        out,
+        params,
+        dialect,
+        schema,
+        &schema.table,
+        joins,
+        None,
+        subq_counter,
+        agg,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -958,6 +1064,7 @@ pub(crate) fn render_expr_ctx(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     expr: &SqlExpr,
 ) {
     match expr {
@@ -1068,6 +1175,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 lhs,
             );
             push_cmp_op(out, *op);
@@ -1080,6 +1188,7 @@ pub(crate) fn render_expr_ctx(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     r,
                 );
             }
@@ -1093,6 +1202,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 e,
             );
             out.push_str(" IS NULL");
@@ -1106,6 +1216,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 e,
             );
             out.push_str(" IS NOT NULL");
@@ -1119,6 +1230,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 agg,
             );
             push_cmp_op(out, *op);
@@ -1135,8 +1247,21 @@ pub(crate) fn render_expr_ctx(
             if subq.is_statically_empty() {
                 out.push_str("1 = 0");
             } else {
+                let next_outer = OuterScope {
+                    base_qualifier,
+                    joins,
+                    parent: outer_ctx,
+                };
                 out.push_str("EXISTS(");
-                render_subquery_body(out, params, dialect, subq, (base_qualifier, joins), true);
+                render_subquery_body(
+                    out,
+                    params,
+                    dialect,
+                    subq,
+                    &next_outer,
+                    subq_counter,
+                    true,
+                );
                 out.push(')');
             }
         }
@@ -1144,9 +1269,55 @@ pub(crate) fn render_expr_ctx(
             if subq.is_statically_empty() {
                 out.push_str("1 = 0");
             } else {
+                let next_outer = OuterScope {
+                    base_qualifier,
+                    joins,
+                    parent: outer_ctx,
+                };
                 push_col_ref(out, base_qualifier, joins, col_ref);
                 out.push_str(" IN (");
-                render_subquery_body(out, params, dialect, subq, (base_qualifier, joins), false);
+                render_subquery_body(
+                    out,
+                    params,
+                    dialect,
+                    subq,
+                    &next_outer,
+                    subq_counter,
+                    false,
+                );
+                out.push(')');
+            }
+        }
+        SqlExpr::ExprInSubquery { lhs, subq } => {
+            if subq.is_statically_empty() {
+                out.push_str("1 = 0");
+            } else {
+                let next_outer = OuterScope {
+                    base_qualifier,
+                    joins,
+                    parent: outer_ctx,
+                };
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    lhs,
+                );
+                out.push_str(" IN (");
+                render_subquery_body(
+                    out,
+                    params,
+                    dialect,
+                    subq,
+                    &next_outer,
+                    subq_counter,
+                    false,
+                );
                 out.push(')');
             }
         }
@@ -1159,6 +1330,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 ext,
             );
         }
@@ -1172,6 +1344,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 left,
             );
             out.push_str(" AND ");
@@ -1183,6 +1356,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 right,
             );
             out.push(')');
@@ -1197,6 +1371,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 left,
             );
             out.push_str(" OR ");
@@ -1208,6 +1383,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 right,
             );
             out.push(')');
@@ -1222,6 +1398,7 @@ pub(crate) fn render_expr_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 inner,
             );
             out.push(')');
@@ -1239,7 +1416,18 @@ pub fn render_expr(
     joins: &[(JoinSpec, JoinKind)],
     expr: &SqlExpr,
 ) {
-    render_expr_ctx(out, params, dialect, schema, &schema.table, joins, None, expr);
+    let mut subq_counter = 0usize;
+    render_expr_ctx(
+        out,
+        params,
+        dialect,
+        schema,
+        &schema.table,
+        joins,
+        None,
+        &mut subq_counter,
+        expr,
+    );
 }
 
 fn push_from_and_joins(out: &mut String, base_table: &str, joins: &[(JoinSpec, JoinKind)]) {
@@ -1331,6 +1519,7 @@ fn push_order_by_ctx(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     order_by: &[OrderTerm],
     reversed: bool,
 ) {
@@ -1352,6 +1541,7 @@ fn push_order_by_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             ),
             OrderTarget::Alias(alias) => quote_identifier(out, alias),
@@ -1363,6 +1553,7 @@ fn push_order_by_ctx(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 agg,
             ),
         }
@@ -1371,12 +1562,14 @@ fn push_order_by_ctx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_order_by(
     out: &mut String,
     params: &mut Vec<SqlParam>,
     dialect: Dialect,
     schema: &TableSchema,
     joins: &[(JoinSpec, JoinKind)],
+    subq_counter: &mut usize,
     order_by: &[OrderTerm],
     reversed: bool,
 ) {
@@ -1388,6 +1581,7 @@ fn push_order_by(
         &schema.table,
         joins,
         None,
+        subq_counter,
         order_by,
         reversed,
     );
@@ -1504,6 +1698,7 @@ pub fn compile_select_with_options(
     let resolved_joins = resolve_joins(joins, &simplified_where);
     let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
     let mut params = Vec::new();
+    let mut subq_counter = 0usize;
 
     if !distinct_on.is_empty() && dialect == Dialect::Postgres {
         sql.push_str("SELECT DISTINCT ON (");
@@ -1534,13 +1729,22 @@ pub fn compile_select_with_options(
                     &schema.table,
                     &resolved_joins,
                     None,
+                    &mut subq_counter,
                     expr,
                 );
                 sql.push_str(" AS ");
                 quote_identifier(&mut sql, alias);
             }
             SelectItem::Agg(agg) => {
-                render_agg_expr(&mut sql, &mut params, dialect, schema, &resolved_joins, agg);
+                render_agg_expr(
+                    &mut sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    &resolved_joins,
+                    &mut subq_counter,
+                    agg,
+                );
                 sql.push_str(" AS ");
                 quote_identifier(&mut sql, &agg.alias);
             }
@@ -1551,12 +1755,15 @@ pub fn compile_select_with_options(
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified_where);
         sql.push_str(" WHERE ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled,
         );
     }
@@ -1566,12 +1773,15 @@ pub fn compile_select_with_options(
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
         sql.push_str(" HAVING ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled_having,
         );
     }
@@ -1582,6 +1792,7 @@ pub fn compile_select_with_options(
         dialect,
         schema,
         &resolved_joins,
+        &mut subq_counter,
         order_by,
         reversed,
     );
@@ -1617,6 +1828,7 @@ pub fn compile_subquery_for_combinator(
     let resolved_joins = resolve_joins(&subq.joins, &simplified_where);
     let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
     let mut params = Vec::new();
+    let mut subq_counter = 0usize;
 
     if exists_mode {
         sql.push_str("SELECT 1 AS \"a\"");
@@ -1642,6 +1854,7 @@ pub fn compile_subquery_for_combinator(
                         &subq.schema.table,
                         &resolved_joins,
                         None,
+                        &mut subq_counter,
                         expr,
                     );
                     sql.push_str(" AS ");
@@ -1654,6 +1867,7 @@ pub fn compile_subquery_for_combinator(
                         dialect,
                         &subq.schema,
                         &resolved_joins,
+                        &mut subq_counter,
                         agg,
                     );
                     sql.push_str(" AS ");
@@ -1668,12 +1882,15 @@ pub fn compile_subquery_for_combinator(
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
         sql.push_str(" WHERE ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             &subq.schema,
+            &subq.schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled,
         );
     }
@@ -1694,12 +1911,15 @@ pub fn compile_subquery_for_combinator(
         let compiled_having =
             compile_filter(&subq.schema, &resolved_joins, false, &simplified_having);
         sql.push_str(" HAVING ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             &subq.schema,
+            &subq.schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled_having,
         );
     }
@@ -1736,6 +1956,7 @@ pub fn compile_subquery_for_combinator(
             dialect,
             &subq.schema,
             &resolved_joins,
+            &mut subq_counter,
             &remapped,
             subq.reversed,
         );
@@ -1770,12 +1991,21 @@ pub fn compile_aggregate(
     let resolved_joins = resolve_joins(joins, &simplified);
     let mut sql = String::with_capacity(192 + aggs.len() * 48);
     let mut params = Vec::new();
+    let mut subq_counter = 0usize;
     sql.push_str("SELECT ");
     for (idx, agg) in aggs.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        render_agg_expr(&mut sql, &mut params, dialect, schema, &resolved_joins, agg);
+        render_agg_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &resolved_joins,
+            &mut subq_counter,
+            agg,
+        );
         sql.push_str(" AS ");
         quote_identifier(&mut sql, &agg.alias);
     }
@@ -1783,12 +2013,15 @@ pub fn compile_aggregate(
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled,
         );
     }
@@ -2011,6 +2244,7 @@ pub fn compile_exists_with_options(
     let resolved_joins = resolve_joins(joins, &simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
+    let mut subq_counter = 0usize;
     if !distinct_on.is_empty() && dialect == Dialect::Postgres {
         sql.push_str("SELECT DISTINCT ON (");
         for (idx, cref) in distinct_on.iter().enumerate() {
@@ -2028,12 +2262,15 @@ pub fn compile_exists_with_options(
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled,
         );
     }
@@ -2049,12 +2286,15 @@ pub fn compile_exists_with_options(
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
         sql.push_str(" HAVING ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled_having,
         );
     }
@@ -2066,6 +2306,7 @@ pub fn compile_exists_with_options(
             dialect,
             schema,
             &resolved_joins,
+            &mut subq_counter,
             order_by,
             reversed,
         );
@@ -2185,6 +2426,7 @@ pub fn compile_update(
 
     let mut sql = String::with_capacity(192);
     let mut params = Vec::with_capacity(assignments.len() + 4);
+    let mut subq_counter = 0usize;
     sql.push_str("UPDATE ");
     quote_identifier(&mut sql, &schema.table);
     sql.push_str(" SET ");
@@ -2208,6 +2450,7 @@ pub fn compile_update(
                     &schema.table,
                     &[],
                     None,
+                    &mut subq_counter,
                     expr,
                 );
             }
@@ -2217,7 +2460,17 @@ pub fn compile_update(
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &[], false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(&mut sql, &mut params, dialect, schema, &[], &compiled);
+        render_expr_ctx(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &schema.table,
+            &[],
+            None,
+            &mut subq_counter,
+            &compiled,
+        );
     }
 
     CompiledQuery {
@@ -2839,7 +3092,10 @@ mod tests {
             filter: FilterNode::ExprCmp {
                 lhs: ScalarExpr::Col(ColRef::base("author_id")),
                 op: ExprCmpOp::Eq,
-                rhs: Some(ScalarExpr::OuterCol(ColRef::base("id"))),
+                rhs: Some(ScalarExpr::OuterCol {
+                    col_ref: ColRef::base("id"),
+                    depth: 1,
+                }),
             },
             group_by: vec![],
             having: FilterNode::AlwaysTrue,
@@ -2884,7 +3140,7 @@ mod tests {
         assert!(res.sql.contains("CASE WHEN \"items\".\"score\" > %s THEN %s ELSE %s END AS \"tier\""));
         assert!(res.sql.contains("(COALESCE(UPPER(\"items\".\"name\"), %s) || COALESCE(%s, %s)) AS \"loud\""));
         assert!(res.sql.contains("(SELECT \"u0\".\"name\" FROM \"items\" AS \"u0\" WHERE \"u0\".\"author_id\" = \"items\".\"id\" LIMIT 1) AS \"top_child\""));
-        assert!(res.sql.contains("WHERE EXISTS(SELECT 1 AS \"a\" FROM \"items\" AS \"u0\" WHERE \"u0\".\"author_id\" = \"items\".\"id\" LIMIT 1)"));
+        assert!(res.sql.contains("WHERE EXISTS(SELECT 1 AS \"a\" FROM \"items\" AS \"u1\" WHERE \"u1\".\"author_id\" = \"items\".\"id\" LIMIT 1)"));
 
         // Empty Exists short-circuits entire outer query!
         let empty_subq = SubqueryPlan {
@@ -3109,5 +3365,307 @@ mod tests {
             alias_ord.sql,
             "SELECT \"items\".\"tag\" FROM \"items\" GROUP BY \"items\".\"tag\" ORDER BY COUNT(\"items\".\"id\") DESC"
         );
+    }
+
+    #[test]
+    fn nested_subqueries_allocate_globally_unique_aliases_and_resolve_multilevel_outer_refs() {
+        let schema = sample_schema();
+        let outer_joins = vec![author_join(true)];
+        let mid_joins = vec![author_join(true)];
+
+        let level3 = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::And(
+                Box::new(FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(ColRef::base("author_id")),
+                    op: ExprCmpOp::Eq,
+                    rhs: Some(ScalarExpr::OuterCol {
+                        col_ref: ColRef::base("id"),
+                        depth: 1,
+                    }),
+                }),
+                Box::new(FilterNode::And(
+                    Box::new(FilterNode::ExprCmp {
+                        lhs: ScalarExpr::Col(ColRef::base("name")),
+                        op: ExprCmpOp::Eq,
+                        rhs: Some(ScalarExpr::OuterCol {
+                            col_ref: ColRef::joined("author", "name"),
+                            depth: 1,
+                        }),
+                    }),
+                    Box::new(FilterNode::ExprCmp {
+                        lhs: ScalarExpr::Col(ColRef::base("tag")),
+                        op: ExprCmpOp::Eq,
+                        rhs: Some(ScalarExpr::OuterCol {
+                            col_ref: ColRef::joined("author", "country"),
+                            depth: 2,
+                        }),
+                    }),
+                )),
+            ),
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let level2 = SubqueryPlan {
+            schema: schema.clone(),
+            joins: mid_joins,
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::And(
+                Box::new(FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(ColRef::base("author_id")),
+                    op: ExprCmpOp::Eq,
+                    rhs: Some(ScalarExpr::OuterCol {
+                        col_ref: ColRef::base("id"),
+                        depth: 1,
+                    }),
+                }),
+                Box::new(FilterNode::Exists(Box::new(level3))),
+            ),
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let sibling_in = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::InSubquery {
+                col_ref: ColRef::base("author_id"),
+                subq: Box::new(SubqueryPlan {
+                    schema: schema.clone(),
+                    joins: vec![],
+                    select_items: vec![SelectItem::Col(ColRef::base("id"))],
+                    filter: FilterNode::AlwaysTrue,
+                    group_by: vec![],
+                    having: FilterNode::AlwaysTrue,
+                    order_by: vec![],
+                    reversed: false,
+                    distinct: false,
+                    slice: SliceSpec::default(),
+                    force_empty: false,
+                }),
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let combined = FilterNode::Or(
+            Box::new(FilterNode::Exists(Box::new(level2))),
+            Box::new(FilterNode::InSubquery {
+                col_ref: ColRef::base("id"),
+                subq: Box::new(sibling_in),
+            }),
+        );
+
+        let compiled = compile_select(
+            &schema,
+            &outer_joins,
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &combined,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(compiled.sql.contains("FROM \"items\" AS \"u0\""));
+        assert!(compiled.sql.contains("AS \"u0_j1\""));
+        assert!(compiled.sql.contains("FROM \"items\" AS \"u1\""));
+        assert!(compiled.sql.contains("\"u1\".\"author_id\" = \"u0\".\"id\""));
+        assert!(compiled.sql.contains("\"u1\".\"name\" = \"u0_j1\".\"name\""));
+        assert!(compiled.sql.contains("\"u1\".\"tag\" = \"j1\".\"country\""));
+        assert!(compiled.sql.contains("FROM \"items\" AS \"u2\""));
+        assert!(compiled.sql.contains("FROM \"items\" AS \"u3\""));
+    }
+
+    #[test]
+    fn cast_date_datetime_time_uuid_decimal_and_replace_with_outer_ref_and_expr_in_subquery() {
+        use crate::windows::ExtFuncExpr;
+
+        let schema = sample_schema();
+        let rep_cast_outer = ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Replace {
+            expr: Box::new(ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                expr: Box::new(ScalarExpr::OuterCol {
+                    col_ref: ColRef::base("id"),
+                    depth: 1,
+                }),
+                sqlite_type: "text".to_string(),
+                pg_type: "text".to_string(),
+            }))),
+            text: Box::new(ScalarExpr::Lit(SqlParam::Str("-".to_string()))),
+            replacement: Box::new(ScalarExpr::Lit(SqlParam::Str(String::new()))),
+        }));
+
+        let subq = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::ExprCmp {
+                lhs: ScalarExpr::Col(ColRef::base("name")),
+                op: ExprCmpOp::Eq,
+                rhs: Some(rep_cast_outer),
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let items = vec![
+            SelectItem::Expr {
+                alias: "d".to_string(),
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("name"))),
+                    sqlite_type: "date".to_string(),
+                    pg_type: "date".to_string(),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "dt".to_string(),
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("name"))),
+                    sqlite_type: "datetime".to_string(),
+                    pg_type: "timestamp with time zone".to_string(),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "tm".to_string(),
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("name"))),
+                    sqlite_type: "time".to_string(),
+                    pg_type: "time".to_string(),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "uid".to_string(),
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("name"))),
+                    sqlite_type: "char(32)".to_string(),
+                    pg_type: "uuid".to_string(),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "dec".to_string(),
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+                    sqlite_type: "decimal".to_string(),
+                    pg_type: "numeric(10, 2)".to_string(),
+                })),
+            },
+        ];
+
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &FilterNode::Exists(Box::new(subq.clone())),
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq.sql.contains("date(\"items\".\"name\") AS \"d\""));
+        assert!(sq.sql.contains("strftime(%s, \"items\".\"name\") AS \"dt\""));
+        assert!(sq.sql.contains("strftime(%s, \"items\".\"name\") AS \"tm\""));
+        assert!(sq.sql.contains("CAST(\"items\".\"name\" AS char(32)) AS \"uid\""));
+        assert!(sq.sql.contains("CAST(\"items\".\"base\" AS decimal) AS \"dec\""));
+        assert!(sq.sql.contains("REPLACE(CAST(\"items\".\"id\" AS text), %s, %s)"));
+        assert_eq!(
+            sq.params,
+            vec![
+                SqlParam::Str("%Y-%m-%d %H:%M:%f".to_string()),
+                SqlParam::Str("%H:%M:%f".to_string()),
+                SqlParam::Str("-".to_string()),
+                SqlParam::Str(String::new()),
+            ]
+        );
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &FilterNode::Exists(Box::new(subq)),
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg.sql.contains("(\"items\".\"name\")::date AS \"d\""));
+        assert!(pg.sql.contains("(\"items\".\"name\")::timestamp with time zone AS \"dt\""));
+        assert!(pg.sql.contains("(\"items\".\"name\")::time AS \"tm\""));
+        assert!(pg.sql.contains("(\"items\".\"name\")::uuid AS \"uid\""));
+        assert!(pg.sql.contains("(\"items\".\"base\")::numeric(10, 2) AS \"dec\""));
+        assert!(pg.sql.contains("REPLACE((\"items\".\"id\")::text, %s, %s)"));
+
+        // Negated ExprInSubquery on nullable expression adds IS NOT NULL guard
+        let expr_in = FilterNode::Not(Box::new(FilterNode::ExprInSubquery {
+            lhs: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Replace {
+                expr: Box::new(ScalarExpr::Col(ColRef::base("tag"))),
+                text: Box::new(ScalarExpr::Lit(SqlParam::Str("-".to_string()))),
+                replacement: Box::new(ScalarExpr::Lit(SqlParam::Str(String::new()))),
+            })),
+            subq: Box::new(SubqueryPlan {
+                schema: schema.clone(),
+                joins: vec![],
+                select_items: vec![SelectItem::Col(ColRef::base("name"))],
+                filter: FilterNode::AlwaysTrue,
+                group_by: vec![],
+                having: FilterNode::AlwaysTrue,
+                order_by: vec![],
+                reversed: false,
+                distinct: false,
+                slice: SliceSpec::default(),
+                force_empty: false,
+            }),
+        }));
+        let neg_in = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &expr_in,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(neg_in.sql.contains(
+            "WHERE NOT ((REPLACE(\"items\".\"tag\", %s, %s) IN (SELECT \"u0\".\"name\" FROM \"items\" AS \"u0\") AND REPLACE(\"items\".\"tag\", %s, %s) IS NOT NULL))"
+        ));
     }
 }
