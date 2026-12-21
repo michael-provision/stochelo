@@ -83,6 +83,12 @@ from stochelo.upserts import (
     native_update_or_create,
     suppress_nested_fallback_telemetry,
 )
+from stochelo.wire import (
+    try_execute_wire_aggregate,
+    try_execute_wire_count,
+    try_execute_wire_exists,
+    try_execute_wire_select,
+)
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 
@@ -793,6 +799,11 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         return {m.alias: m.empty_default for m in agg_metas}
+
+    wire_ok, wire_result = try_execute_wire_aggregate(conn, sql_str, params, agg_metas)
+    if wire_ok and wire_result is not None:
+        record_native_execution(empty_short_circuit=False)
+        return wire_result
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -1618,6 +1629,25 @@ def _patched_fetch_all(self: QuerySet) -> None:
             self._prefetch_related_objects()
         return
 
+    wire_ok, wire_result = try_execute_wire_select(
+        self,
+        conn,
+        schema,
+        iterable_cls,
+        sql_str,
+        params,
+        exec_items,
+        joins_by_key,
+        ann_aliases,
+        rel_offsets,
+    )
+    if wire_ok:
+        self._result_cache = wire_result
+        record_native_execution(empty_short_circuit=False)
+        if self._prefetch_related_lookups and not self._prefetch_done:
+            self._prefetch_related_objects()
+        return
+
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         rows = cursor.fetchall()
@@ -1740,6 +1770,11 @@ def _patched_count(self: QuerySet) -> int:
         record_native_execution(empty_short_circuit=True)
         return 0
 
+    wire_ok, wire_count = try_execute_wire_count(conn, sql_str, params)
+    if wire_ok:
+        record_native_execution(empty_short_circuit=False)
+        return wire_count
+
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         row = cursor.fetchone()
@@ -1794,6 +1829,11 @@ def _patched_exists(self: QuerySet) -> bool:
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         return False
+
+    wire_ok, wire_exists = try_execute_wire_exists(conn, sql_str, params)
+    if wire_ok:
+        record_native_execution(empty_short_circuit=False)
+        return wire_exists
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

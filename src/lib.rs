@@ -3,6 +3,7 @@ pub mod hydrate;
 pub mod ir;
 pub mod router;
 pub mod windows;
+pub mod wire_exec;
 pub mod writes_ext;
 
 #[cfg(feature = "python")]
@@ -34,6 +35,11 @@ mod py_bindings {
         plan_window_flags, visit_ext_func_mut, visit_window_mut, ExtFuncExpr,
         WindowFrameExclusion, WindowFrameKind, WindowFrameSpec, WindowFunc, WindowOrderTerm,
         WindowSpec,
+    };
+    use crate::wire_exec::py_wire::{
+        wire_close_connections, wire_exec_aggregate, wire_exec_count, wire_exec_exists,
+        wire_exec_models, wire_exec_models_with_relations, wire_exec_values,
+        wire_exec_values_list, wire_rewrite_sql,
     };
 
     fn py_to_sql_param(
@@ -1721,6 +1727,15 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
         crate::writes_ext::register_writes_ext(m)?;
+        m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_close_connections, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_models, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_models_with_relations, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_values, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_count, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_exists, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_aggregate, m)?)?;
         Ok(())
     }
 }

@@ -17,3 +17,5 @@ import Stochelo.Upserts
 import Stochelo.UpsertsProofs
 import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
+import Stochelo.WireExec
+import Stochelo.WireExecProofs
