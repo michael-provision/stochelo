@@ -10,7 +10,7 @@ use std::time::Duration;
 use postgres::types::private::BytesMut;
 use postgres::types::ToSql;
 #[cfg(feature = "python")]
-use postgres::types::{to_sql_checked, FromSql, IsNull, Type};
+use postgres::types::{to_sql_checked, IsNull, Type};
 #[cfg(feature = "python")]
 use postgres::{
     Client as SyncPgClient, Config as SyncPgConfig, NoTls as SyncPgNoTls, SimpleQueryMessage,
@@ -28,6 +28,10 @@ use tokio_postgres::{
     Statement as AsyncPgStatement,
 };
 
+#[cfg(any(feature = "python", test))]
+use crate::wire_exec::encode_pg_numeric_str;
+#[cfg(feature = "python")]
+use crate::wire_exec::PgRawBytes;
 use crate::wire_exec::{bind_pg_params, rewrite_django_sql, WireDialect, WireError, WireParam};
 
 const MAX_CACHED_STMTS: usize = 512;
@@ -103,151 +107,6 @@ pub(crate) fn is_rollback_to_savepoint(sql: &str) -> bool {
         (iter.next(), iter.next()),
         (Some(a), Some(b)) if a.eq_ignore_ascii_case("ROLLBACK") && b.eq_ignore_ascii_case("TO")
     )
-}
-
-#[cfg(any(feature = "python", test))]
-pub(crate) fn encode_pg_numeric_str(s: &str, out: &mut BytesMut) -> Result<(), String> {
-    let trimmed = s.trim();
-    if trimmed.eq_ignore_ascii_case("nan") {
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&0i16.to_be_bytes());
-        out.extend_from_slice(&0xC000u16.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        return Ok(());
-    }
-    if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&0i16.to_be_bytes());
-        out.extend_from_slice(&0xD000u16.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        return Ok(());
-    }
-    if trimmed.eq_ignore_ascii_case("-infinity") {
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&0i16.to_be_bytes());
-        out.extend_from_slice(&0xF000u16.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        return Ok(());
-    }
-
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, trimmed)
-    };
-
-    let (mantissa_str, exp10): (&str, i32) = if let Some(pos) = rest.find(['e', 'E']) {
-        let e_val = rest[pos + 1..]
-            .parse::<i32>()
-            .map_err(|_| format!("invalid decimal exponent: {s}"))?;
-        (&rest[..pos], e_val)
-    } else {
-        (rest, 0)
-    };
-
-    let (int_raw, frac_raw) = match mantissa_str.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (mantissa_str, ""),
-    };
-    if !int_raw.bytes().all(|b| b.is_ascii_digit())
-        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("invalid decimal literal: {s}"));
-    }
-
-    let mut all_digits = String::with_capacity(int_raw.len() + frac_raw.len() + 8);
-    all_digits.push_str(int_raw);
-    all_digits.push_str(frac_raw);
-    let decimal_pos_signed = (int_raw.len() as i32) + exp10;
-
-    let (int_part, frac_part) = if decimal_pos_signed <= 0 {
-        let pad = (-decimal_pos_signed) as usize;
-        let mut frac = String::with_capacity(pad + all_digits.len());
-        for _ in 0..pad {
-            frac.push('0');
-        }
-        frac.push_str(&all_digits);
-        (String::new(), frac)
-    } else if (decimal_pos_signed as usize) >= all_digits.len() {
-        let pad = (decimal_pos_signed as usize) - all_digits.len();
-        let mut intp = all_digits;
-        for _ in 0..pad {
-            intp.push('0');
-        }
-        (intp, String::new())
-    } else {
-        let split = decimal_pos_signed as usize;
-        (all_digits[..split].to_string(), all_digits[split..].to_string())
-    };
-
-    let dscale = u16::try_from(frac_part.len()).map_err(|_| "dscale overflow".to_string())?;
-    let int_trimmed = int_part.trim_start_matches('0');
-    let frac_trimmed = frac_part.trim_end_matches('0');
-
-    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&0i16.to_be_bytes());
-        out.extend_from_slice(&0x0000u16.to_be_bytes());
-        out.extend_from_slice(&dscale.to_be_bytes());
-        return Ok(());
-    }
-
-    let mut int_groups: Vec<u16> = Vec::new();
-    if !int_trimmed.is_empty() {
-        let rem = int_trimmed.len() % 4;
-        let mut idx = 0;
-        if rem != 0 {
-            let chunk = &int_trimmed[..rem];
-            int_groups.push(chunk.parse::<u16>().unwrap());
-            idx = rem;
-        }
-        while idx < int_trimmed.len() {
-            let chunk = &int_trimmed[idx..idx + 4];
-            int_groups.push(chunk.parse::<u16>().unwrap());
-            idx += 4;
-        }
-    }
-
-    let mut frac_groups: Vec<u16> = Vec::new();
-    if !frac_trimmed.is_empty() {
-        let mut idx = 0;
-        while idx < frac_trimmed.len() {
-            let end = (idx + 4).min(frac_trimmed.len());
-            let mut val = frac_trimmed[idx..end].parse::<u16>().unwrap();
-            for _ in 0..(4 - (end - idx)) {
-                val *= 10;
-            }
-            frac_groups.push(val);
-            idx += 4;
-        }
-    }
-
-    let mut weight: i32 = (int_groups.len() as i32) - 1;
-    let mut digits = int_groups;
-    digits.extend(frac_groups);
-
-    while let Some(&0) = digits.first() {
-        digits.remove(0);
-        weight -= 1;
-    }
-    while let Some(&0) = digits.last() {
-        digits.pop();
-    }
-
-    let ndigits = u16::try_from(digits.len()).map_err(|_| "ndigits overflow".to_string())?;
-    let weight_i16 = i16::try_from(weight).map_err(|_| "weight overflow".to_string())?;
-    let sign: u16 = if neg { 0x4000 } else { 0x0000 };
-
-    out.extend_from_slice(&ndigits.to_be_bytes());
-    out.extend_from_slice(&weight_i16.to_be_bytes());
-    out.extend_from_slice(&sign.to_be_bytes());
-    out.extend_from_slice(&dscale.to_be_bytes());
-    for d in digits {
-        out.extend_from_slice(&d.to_be_bytes());
-    }
-    Ok(())
 }
 
 #[cfg(any(feature = "python", test))]
@@ -627,24 +486,6 @@ pub fn run_async_pg_query(
 
 #[cfg(feature = "python")]
 #[derive(Debug)]
-struct PgRawBytes(Vec<u8>);
-
-#[cfg(feature = "python")]
-impl<'a> FromSql<'a> for PgRawBytes {
-    fn from_sql(
-        _ty: &Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        Ok(Self(raw.to_vec()))
-    }
-
-    fn accepts(_ty: &Type) -> bool {
-        true
-    }
-}
-
-#[cfg(feature = "python")]
-#[derive(Debug)]
 enum PgDbapiBoundParam {
     Null,
     Bool(bool),
@@ -782,7 +623,7 @@ mod py_wire_v2 {
     };
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, extract_wire_params, hydrate_row_with_relations,
-        populate_model_attrs, OwnedPyPtr, WireRelationSpec, WireRow,
+        populate_model_attrs, OwnedPyPtr, WirePyCache, WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{bind_pg_params, PgNumeric, WireError, COERCE_NONE};
 
@@ -1080,9 +921,7 @@ mod py_wire_v2 {
         let key_state = PyString::intern(py, "_state");
         let key_db = PyString::intern(py, "db");
         let key_adding = PyString::intern(py, "adding");
-        let py_true = true.into_pyobject(py)?.to_owned();
-        let py_false = false.into_pyobject(py)?.to_owned();
-        let py_none = py.None();
+        let mut cache = WirePyCache::new(py)?;
 
         let model_new = model_cls.getattr("__new__")?;
         let state_new = state_cls.getattr("__new__")?;
@@ -1109,7 +948,7 @@ mod py_wire_v2 {
                     key_db.as_ptr(),
                     key_adding.as_ptr(),
                     db_alias.as_ptr(),
-                    py_false.as_ptr(),
+                    cache.py_false_ptr(),
                 )?;
                 populate_model_attrs(
                     py,
@@ -1121,9 +960,7 @@ mod py_wire_v2 {
                     col_coercions,
                     0,
                     use_inline_setattr,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
+                    &mut cache,
                 )?;
                 ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, inst.into_raw());
                 Ok(())
@@ -1156,9 +993,7 @@ mod py_wire_v2 {
         let key_db = PyString::intern(py, "db");
         let key_adding = PyString::intern(py, "adding");
         let key_fields_cache = PyString::intern(py, "fields_cache");
-        let py_true = true.into_pyobject(py)?.to_owned();
-        let py_false = false.into_pyobject(py)?.to_owned();
-        let py_none = py.None();
+        let mut cache = WirePyCache::new(py)?;
 
         let base_new = model_cls.getattr("__new__")?;
         let state_new = state_cls.getattr("__new__")?;
@@ -1193,9 +1028,7 @@ mod py_wire_v2 {
                     base_coercions,
                     base_use_inline,
                     &rel_specs,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
+                    &mut cache,
                 )
             };
             match base_inst {
@@ -1221,9 +1054,7 @@ mod py_wire_v2 {
         col_coercions: &[u8],
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let field_count = field_names.len();
-        let py_true = true.into_pyobject(py)?.to_owned();
-        let py_false = false.into_pyobject(py)?.to_owned();
-        let py_none = py.None();
+        let mut cache = WirePyCache::new(py)?;
         let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
         unsafe {
             for idx in 0..field_count {
@@ -1245,14 +1076,7 @@ mod py_wire_v2 {
                     .map_err(|_| WireError::CoercionFailed)?;
                 for (col_idx, &k_ptr) in key_ptrs.iter().enumerate() {
                     let coercion = col_coercions.get(col_idx).copied().unwrap_or(COERCE_NONE);
-                    let val = row.decode_cell(
-                        py,
-                        col_idx,
-                        coercion,
-                        py_true.as_ptr(),
-                        py_false.as_ptr(),
-                        py_none.as_ptr(),
-                    )?;
+                    let val = row.decode_cell(py, col_idx, coercion, &mut cache)?;
                     if ffi::PyDict_SetItem(row_dict.as_ptr(), k_ptr, val.as_ptr()) != 0 {
                         return Err(WireError::CoercionFailed);
                     }
@@ -1277,9 +1101,7 @@ mod py_wire_v2 {
         col_coercions: &[u8],
         flat: bool,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
-        let py_true = true.into_pyobject(py)?.to_owned();
-        let py_false = false.into_pyobject(py)?.to_owned();
-        let py_none = py.None();
+        let mut cache = WirePyCache::new(py)?;
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
             return Err(PyErr::fetch(py));
@@ -1291,14 +1113,7 @@ mod py_wire_v2 {
             let step: Result<(), WireError> = (|| unsafe {
                 if flat {
                     let coercion = col_coercions.first().copied().unwrap_or(COERCE_NONE);
-                    let val = row.decode_cell(
-                        py,
-                        0,
-                        coercion,
-                        py_true.as_ptr(),
-                        py_false.as_ptr(),
-                        py_none.as_ptr(),
-                    )?;
+                    let val = row.decode_cell(py, 0, coercion, &mut cache)?;
                     ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, val.into_raw());
                 } else {
                     let out_tuple =
@@ -1306,14 +1121,7 @@ mod py_wire_v2 {
                             .map_err(|_| WireError::CoercionFailed)?;
                     for col_idx in 0..field_count {
                         let coercion = col_coercions[col_idx];
-                        let val = row.decode_cell(
-                            py,
-                            col_idx,
-                            coercion,
-                            py_true.as_ptr(),
-                            py_false.as_ptr(),
-                            py_none.as_ptr(),
-                        )?;
+                        let val = row.decode_cell(py, col_idx, coercion, &mut cache)?;
                         ffi::PyTuple_SET_ITEM(out_tuple.as_ptr(), col_idx as isize, val.into_raw());
                     }
                     ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, out_tuple.into_raw());
@@ -1718,9 +1526,7 @@ mod py_wire_v2 {
             let key_state = PyString::intern(py, "_state");
             let key_db = PyString::intern(py, "db");
             let key_adding = PyString::intern(py, "adding");
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let model_new = model_cls.getattr("__new__")?;
             let state_new = state_cls.getattr("__new__")?;
 
@@ -1750,7 +1556,7 @@ mod py_wire_v2 {
                             key_db.as_ptr(),
                             key_adding.as_ptr(),
                             db_alias.as_ptr(),
-                            py_false.as_ptr(),
+                            cache.py_false_ptr(),
                         )?;
                         populate_model_attrs(
                             py,
@@ -1762,9 +1568,7 @@ mod py_wire_v2 {
                             col_coercions,
                             0,
                             use_inline_setattr,
-                            py_true.as_ptr(),
-                            py_false.as_ptr(),
-                            py_none.as_ptr(),
+                            &mut cache,
                         )?;
                         if ffi::PyList_Append(result.as_ptr(), inst.as_ptr()) != 0 {
                             return Err(WireError::CoercionFailed);
@@ -1804,9 +1608,7 @@ mod py_wire_v2 {
             let key_db = PyString::intern(py, "db");
             let key_adding = PyString::intern(py, "adding");
             let key_fields_cache = PyString::intern(py, "fields_cache");
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let base_new = model_cls.getattr("__new__")?;
             let state_new = state_cls.getattr("__new__")?;
             let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
@@ -1844,9 +1646,7 @@ mod py_wire_v2 {
                             base_coercions,
                             base_use_inline,
                             &rel_specs,
-                            py_true.as_ptr(),
-                            py_false.as_ptr(),
-                            py_none.as_ptr(),
+                            &mut cache,
                         )?;
                         if ffi::PyList_Append(result.as_ptr(), base_inst.as_ptr()) != 0 {
                             return Err(WireError::CoercionFailed);
@@ -1876,9 +1676,7 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let field_count = field_names.len();
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
             unsafe {
                 for idx in 0..field_count {
@@ -1904,9 +1702,7 @@ mod py_wire_v2 {
                                 py,
                                 col_idx,
                                 coercion,
-                                py_true.as_ptr(),
-                                py_false.as_ptr(),
-                                py_none.as_ptr(),
+                                &mut cache,
                             )?;
                             if ffi::PyDict_SetItem(row_dict.as_ptr(), k_ptr, val.as_ptr()) != 0 {
                                 return Err(WireError::CoercionFailed);
@@ -1939,9 +1735,7 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
@@ -1960,9 +1754,7 @@ mod py_wire_v2 {
                                 py,
                                 0,
                                 coercion,
-                                py_true.as_ptr(),
-                                py_false.as_ptr(),
-                                py_none.as_ptr(),
+                                &mut cache,
                             )?;
                             if ffi::PyList_Append(result.as_ptr(), val.as_ptr()) != 0 {
                                 return Err(WireError::CoercionFailed);
@@ -1978,9 +1770,7 @@ mod py_wire_v2 {
                                     py,
                                     col_idx,
                                     coercion,
-                                    py_true.as_ptr(),
-                                    py_false.as_ptr(),
-                                    py_none.as_ptr(),
+                                    &mut cache,
                                 )?;
                                 ffi::PyTuple_SET_ITEM(
                                     out_tuple.as_ptr(),
@@ -2062,9 +1852,7 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let col_count = aliases.len();
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let mut alias_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(col_count);
             let mut default_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(col_count);
             for idx in 0..col_count {
@@ -2102,9 +1890,7 @@ mod py_wire_v2 {
                                     py,
                                     idx,
                                     coercion,
-                                    py_true.as_ptr(),
-                                    py_false.as_ptr(),
-                                    py_none.as_ptr(),
+                                    &mut cache,
                                 )?;
                                 if ffi::PyDict_SetItem(
                                     out_dict.as_ptr(),
@@ -2164,14 +1950,16 @@ mod py_wire_v2 {
                 let mut rows = stmt
                     .query(params_from_iter(wire_params.iter()))
                     .map_err(|e| sqlite_err_to_py(py, e))?;
-                let ret_val = match rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                    Some(row) => {
+                let mut ret_val: Option<Py<PyAny>> = None;
+                let mut row_count: i64 = 0;
+                while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+                    if row_count == 0 {
                         let vref = row.get_ref(0).map_err(|e| sqlite_err_to_py(py, e))?;
-                        sqlite_value_ref_to_py(py, vref)?.unbind()
+                        ret_val = Some(sqlite_value_ref_to_py(py, vref)?.unbind());
                     }
-                    None => py.None(),
-                };
-                Ok(Some((1, ret_val)))
+                    row_count += 1;
+                }
+                Ok(Some((row_count, ret_val.unwrap_or_else(|| py.None()))))
             } else {
                 let affected = stmt
                     .execute(params_from_iter(wire_params.iter()))
@@ -2302,6 +2090,19 @@ mod py_wire_v2 {
         if type_name == "memoryview" {
             let b: Vec<u8> = obj.call_method0("tobytes")?.extract()?;
             return Ok(PgDbapiBoundParam::Bytes(b));
+        }
+
+        if type_name == "Binary" {
+            let inner = obj.getattr("obj")?;
+            if inner.is_instance_of::<PyBytes>() || inner.is_instance_of::<PyByteArray>() {
+                let b: Vec<u8> = inner.extract()?;
+                return Ok(PgDbapiBoundParam::Bytes(b));
+            }
+            let inner_name = inner.get_type().name()?.to_string();
+            if inner_name == "memoryview" {
+                let b: Vec<u8> = inner.call_method0("tobytes")?.extract()?;
+                return Ok(PgDbapiBoundParam::Bytes(b));
+            }
         }
 
         if type_name == "Decimal" {
@@ -3137,9 +2938,7 @@ mod py_wire_v2 {
                 Err(_) => return Ok(None),
             };
             let col_count = aliases.len();
-            let py_true = true.into_pyobject(py)?.to_owned();
-            let py_false = false.into_pyobject(py)?.to_owned();
-            let py_none = py.None();
+            let mut cache = WirePyCache::new(py)?;
             let out_dict = PyDict::new(py);
             unsafe {
                 match pg_rows.first() {
@@ -3159,14 +2958,7 @@ mod py_wire_v2 {
                         for idx in 0..col_count {
                             let coercion =
                                 col_coercions.get(idx).copied().unwrap_or(COERCE_NONE);
-                            let Ok(val) = row.decode_cell(
-                                py,
-                                idx,
-                                coercion,
-                                py_true.as_ptr(),
-                                py_false.as_ptr(),
-                                py_none.as_ptr(),
-                            ) else {
+                            let Ok(val) = row.decode_cell(py, idx, coercion, &mut cache) else {
                                 if PyErr::occurred(py) {
                                     let _ = PyErr::take(py);
                                 }
