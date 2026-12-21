@@ -457,18 +457,10 @@ impl PgConnEntry {
     }
 }
 
+#[derive(Default)]
 pub struct WireConnectionPool {
     sqlite: HashMap<String, SqliteConnEntry>,
     postgres: HashMap<String, PgConnEntry>,
-}
-
-impl Default for WireConnectionPool {
-    fn default() -> Self {
-        Self {
-            sqlite: HashMap::new(),
-            postgres: HashMap::new(),
-        }
-    }
 }
 
 impl WireConnectionPool {

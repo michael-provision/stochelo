@@ -132,6 +132,7 @@ class ScalarExprMeta:
     contains_window: bool = False
     has_frame_exclusion: bool = False
     has_bounded_value_range: bool = False
+    is_literal: bool = False
 
 
 @dataclass
@@ -941,6 +942,9 @@ def build_native_subquery_plan(
     if inner_plan.has_subquery():
         return None, None, True, "has_annotations_or_expressions"
 
+    if inner_plan.has_distinct_on():
+        return None, None, True, "distinct_on_fields"
+
     if (
         inner_plan.is_sliced()
         and inner_schema.has_unsupported_default_ordering
@@ -962,8 +966,12 @@ def build_native_subquery_plan(
             pk_kind = _field_value_kind(inner_schema.pk_spec)
             if pk_kind == "other":
                 return None, None, True, "has_annotations_or_expressions"
-            if inner_plan.is_distinct() and has_expr_order:
-                return None, None, True, "distinct_on_fields"
+            if inner_plan.is_distinct():
+                selected_refs = {(None, inner_schema.pk_column)}
+                if has_expr_order or any(
+                    ref not in selected_refs for ref in inner_plan.effective_order_refs()
+                ):
+                    return None, None, True, "distinct_on_fields"
             return inner_plan, pk_kind, inner_schema.pk_spec.nullable, None
         if len(inner_select_items) != 1:
             return None, None, True, "has_annotations_or_expressions"
@@ -1206,6 +1214,7 @@ def build_native_scalar_expr(
                     value_kind="null",
                     is_col=False,
                     nullable=True,
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1218,6 +1227,7 @@ def build_native_scalar_expr(
                     value_kind="bool",
                     is_col=False,
                     nullable=False,
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1230,6 +1240,7 @@ def build_native_scalar_expr(
                     value_kind="int",
                     is_col=False,
                     nullable=False,
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1242,6 +1253,7 @@ def build_native_scalar_expr(
                     value_kind="float",
                     is_col=False,
                     nullable=False,
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1254,6 +1266,7 @@ def build_native_scalar_expr(
                     value_kind="str",
                     is_col=False,
                     nullable=False,
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1267,6 +1280,7 @@ def build_native_scalar_expr(
                     is_col=False,
                     nullable=False,
                     coerce_kind="decimal",
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1278,6 +1292,7 @@ def build_native_scalar_expr(
                     is_col=False,
                     nullable=False,
                     coerce_kind="date",
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1289,6 +1304,7 @@ def build_native_scalar_expr(
                     is_col=False,
                     nullable=False,
                     coerce_kind="datetime",
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1300,6 +1316,7 @@ def build_native_scalar_expr(
                     is_col=False,
                     nullable=False,
                     coerce_kind="time",
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1311,6 +1328,7 @@ def build_native_scalar_expr(
                     is_col=False,
                     nullable=False,
                     coerce_kind="uuid",
+                    is_literal=True,
                 ),
                 None,
             )
@@ -1701,6 +1719,7 @@ def build_native_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                is_literal=inner_meta.is_literal,
             ),
             None,
         )
@@ -2911,7 +2930,7 @@ def build_native_order_by(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
             )
-            if reason is not None or expr_meta is None:
+            if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, desc))
@@ -2940,7 +2959,7 @@ def build_native_order_by(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
             )
-            if reason is not None or expr_meta is None:
+            if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
@@ -2959,7 +2978,7 @@ def build_native_order_by(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
             )
-            if reason is not None or expr_meta is None:
+            if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
@@ -2987,6 +3006,8 @@ def build_native_order_by(
                 has_non_col = True
                 continue
             if ann.scalar is not None:
+                if ann.scalar.is_literal:
+                    return None, {}, "has_annotations_or_expressions", False
                 if ann.scalar.col_ref is not None:
                     items.append(("col", ann.scalar.col_ref, descending))
                 else:
@@ -2996,6 +3017,15 @@ def build_native_order_by(
 
         if "__" in raw:
             parts = raw.split("__")
+            if len(parts) == 2:
+                fk_shortcut = schema.forward_fks_by_name.get(parts[0])
+                if fk_shortcut is not None:
+                    t_schema = get_native_schema(fk_shortcut.target_model)
+                    if t_schema is not None:
+                        t_spec = t_schema.fields_by_lookup_name.get(parts[1])
+                        if t_spec is not None and t_spec.column == fk_shortcut.target_join_col:
+                            items.append(("col", (None, fk_shortcut.fk_col), descending))
+                            continue
             edges, target_schema, join_key, _, reason = resolve_join_path(
                 schema, parts[:-1], allow_multi_valued=False, for_select_related=False
             )
@@ -3055,6 +3085,15 @@ def build_native_distinct_fields(
             return None, {}, "distinct_on_fields"
         if "__" in item:
             parts = item.split("__")
+            if len(parts) == 2:
+                fk_shortcut = schema.forward_fks_by_name.get(parts[0])
+                if fk_shortcut is not None:
+                    t_schema = get_native_schema(fk_shortcut.target_model)
+                    if t_schema is not None:
+                        t_spec = t_schema.fields_by_lookup_name.get(parts[1])
+                        if t_spec is not None and t_spec.column == fk_shortcut.target_join_col:
+                            cols.append((None, fk_shortcut.fk_col))
+                            continue
             edges, target_schema, join_key, _, reason = resolve_join_path(
                 schema, parts[:-1], allow_multi_valued=False, for_select_related=False
             )

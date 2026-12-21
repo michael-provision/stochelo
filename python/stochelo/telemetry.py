@@ -1,6 +1,8 @@
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import threading
+from typing import Any, Callable, Iterator
 
 
 @dataclass
@@ -57,14 +59,61 @@ class _TelemetryStore:
 
 
 _STORE = _TelemetryStore()
+_TELEMETRY_LOCAL = threading.local()
+_TELEMETRY_HOOK: Callable[[dict[str, Any]], Any] | None = None
+
+
+def set_telemetry_hook(hook: Callable[[dict[str, Any]], Any] | None) -> None:
+    global _TELEMETRY_HOOK
+    if hook is not None and not callable(hook):
+        raise ValueError("telemetry_hook must be callable or None.")
+    _TELEMETRY_HOOK = hook
+
+
+def get_telemetry_hook() -> Callable[[dict[str, Any]], Any] | None:
+    return _TELEMETRY_HOOK
+
+
+def is_telemetry_suppressed() -> bool:
+    return getattr(_TELEMETRY_LOCAL, "suppress_depth", 0) > 0
+
+
+@contextmanager
+def suppress_telemetry() -> Iterator[None]:
+    depth = getattr(_TELEMETRY_LOCAL, "suppress_depth", 0)
+    _TELEMETRY_LOCAL.suppress_depth = depth + 1
+    try:
+        yield
+    finally:
+        _TELEMETRY_LOCAL.suppress_depth = depth
 
 
 def record_native_execution(*, empty_short_circuit: bool = False) -> None:
+    if getattr(_TELEMETRY_LOCAL, "suppress_depth", 0) > 0:
+        return
     _STORE.record_native(empty_short_circuit=empty_short_circuit)
+    hook = _TELEMETRY_HOOK
+    if hook is not None:
+        hook(
+            {
+                "event": "native_execution",
+                "empty_short_circuit": empty_short_circuit,
+            }
+        )
 
 
 def record_fallback_execution(reason: str) -> None:
+    if getattr(_TELEMETRY_LOCAL, "suppress_depth", 0) > 0:
+        return
     _STORE.record_fallback(reason)
+    hook = _TELEMETRY_HOOK
+    if hook is not None:
+        hook(
+            {
+                "event": "fallback_execution",
+                "reason": reason,
+            }
+        )
 
 
 def get_telemetry() -> TelemetrySnapshot:
