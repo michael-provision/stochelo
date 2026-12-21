@@ -23,8 +23,8 @@ mod py_bindings {
     };
     use crate::ir::{
         AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinSpec, Lookup,
-        OrderTarget, OrderTerm, ScalarExpr, SelectItem, SliceSpec, SqlParam, TableSchema,
-        UpdateValue,
+        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectItem, SliceSpec, SqlParam,
+        SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
 
@@ -93,21 +93,56 @@ mod py_bindings {
         }
     }
 
+    fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        for item in &mut subq.select_items {
+            match item {
+                SelectItem::Col(_) => {}
+                SelectItem::Expr { expr, .. } => rebase_opaque_scalar(expr, offset),
+                SelectItem::Agg(agg) => rebase_opaque_agg(agg, offset),
+            }
+        }
+        rebase_opaque_node(&mut subq.filter, offset);
+        rebase_opaque_node(&mut subq.having, offset);
+        for term in &mut subq.order_by {
+            if let OrderTarget::Expr(e) = &mut term.target {
+                rebase_opaque_scalar(e, offset);
+            }
+        }
+    }
+
     fn rebase_opaque_scalar(expr: &mut ScalarExpr, offset: usize) {
         if offset == 0 {
             return;
         }
         match expr {
-            ScalarExpr::Col(_) => {}
+            ScalarExpr::Col(_) | ScalarExpr::OuterCol(_) => {}
             ScalarExpr::Lit(p) => rebase_opaque_param(p, offset),
             ScalarExpr::BinOp { left, right, .. } => {
                 rebase_opaque_scalar(left, offset);
                 rebase_opaque_scalar(right, offset);
             }
-            ScalarExpr::Coalesce(args) => {
+            ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
                 for a in args {
                     rebase_opaque_scalar(a, offset);
                 }
+            }
+            ScalarExpr::UnaryFunc { arg, .. } => rebase_opaque_scalar(arg, offset),
+            ScalarExpr::NullIf { a, b } => {
+                rebase_opaque_scalar(a, offset);
+                rebase_opaque_scalar(b, offset);
+            }
+            ScalarExpr::Case { branches, default } => {
+                for (cond, res) in branches {
+                    rebase_opaque_node(cond, offset);
+                    rebase_opaque_scalar(res, offset);
+                }
+                rebase_opaque_scalar(default, offset);
+            }
+            ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
+                rebase_opaque_subquery(subq, offset);
             }
         }
     }
@@ -165,6 +200,9 @@ mod py_bindings {
                 if let Some(p) = rhs {
                     rebase_opaque_param(p, offset);
                 }
+            }
+            FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
+                rebase_opaque_subquery(subq, offset);
             }
             FilterNode::And(l, r) | FilterNode::Or(l, r) => {
                 rebase_opaque_node(l, offset);
@@ -255,6 +293,15 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (col, join_key=None))]
+        fn outer_col(col: String, join_key: Option<String>) -> Self {
+            Self {
+                expr: ScalarExpr::OuterCol(ColRef { join_key, col }),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
         fn lit(value: &Bound<'_, PyAny>) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
             let param = py_to_sql_param(value, &mut opaque_values)?;
@@ -301,6 +348,109 @@ mod py_bindings {
             }
             Self {
                 expr: ScalarExpr::Coalesce(parsed),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn func(py: Python<'_>, name: &str, arg: &Self) -> PyResult<Self> {
+            let sf = match name {
+                "lower" => ScalarFunc::Lower,
+                "upper" => ScalarFunc::Upper,
+                "length" => ScalarFunc::Length,
+                other => return Err(PyValueError::new_err(format!("unsupported func: {other}"))),
+            };
+            let cloned = arg.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::UnaryFunc {
+                    func: sf,
+                    arg: Box::new(cloned.expr),
+                },
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn null_if(py: Python<'_>, a: &Self, b: &Self) -> Self {
+            let mut a_c = a.clone_with_py(py);
+            let mut b_c = b.clone_with_py(py);
+            let offset = a_c.opaque_values.len();
+            rebase_opaque_scalar(&mut b_c.expr, offset);
+            a_c.opaque_values.extend(b_c.opaque_values);
+            Self {
+                expr: ScalarExpr::NullIf {
+                    a: Box::new(a_c.expr),
+                    b: Box::new(b_c.expr),
+                },
+                opaque_values: a_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn concat(py: Python<'_>, args: Vec<PyRef<'_, Self>>) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                let mut cloned = a.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed.push(cloned.expr);
+            }
+            Self {
+                expr: ScalarExpr::Concat(parsed),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn case_when(
+            py: Python<'_>,
+            branches: Vec<(PyRef<'_, NativeFilter>, PyRef<'_, Self>)>,
+            default_expr: &Self,
+        ) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed_branches = Vec::with_capacity(branches.len());
+            for (cond, res) in branches {
+                let mut c = cond.clone_with_py(py);
+                let off1 = opaque_values.len();
+                rebase_opaque_node(&mut c.node, off1);
+                opaque_values.extend(c.opaque_values);
+
+                let mut r = res.clone_with_py(py);
+                let off2 = opaque_values.len();
+                rebase_opaque_scalar(&mut r.expr, off2);
+                opaque_values.extend(r.opaque_values);
+
+                parsed_branches.push((c.node, r.expr));
+            }
+            let mut d = default_expr.clone_with_py(py);
+            let off_d = opaque_values.len();
+            rebase_opaque_scalar(&mut d.expr, off_d);
+            opaque_values.extend(d.opaque_values);
+            Self {
+                expr: ScalarExpr::Case {
+                    branches: parsed_branches,
+                    default: Box::new(d.expr),
+                },
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn subquery(py: Python<'_>, plan: &NativeQueryPlan) -> Self {
+            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            Self {
+                expr: ScalarExpr::Subquery(Box::new(subq)),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn exists(py: Python<'_>, plan: &NativeQueryPlan) -> Self {
+            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            Self {
+                expr: ScalarExpr::Exists(Box::new(subq)),
                 opaque_values,
             }
         }
@@ -541,6 +691,33 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        fn exists(py: Python<'_>, plan: &NativeQueryPlan) -> Self {
+            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            Self {
+                node: FilterNode::Exists(Box::new(subq)),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, plan, join_key=None))]
+        fn in_subquery(
+            py: Python<'_>,
+            col: String,
+            plan: &NativeQueryPlan,
+            join_key: Option<String>,
+        ) -> Self {
+            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            Self {
+                node: FilterNode::InSubquery {
+                    col_ref: ColRef { join_key, col },
+                    subq: Box::new(subq),
+                },
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
         fn combine_and(py: Python<'_>, left: &Self, right: &Self) -> Self {
             let mut l = left.clone_with_py(py);
             let mut r = right.clone_with_py(py);
@@ -621,6 +798,24 @@ mod py_bindings {
                 &self.schema.default_ordering
             }
         }
+
+        fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
+            let subq = SubqueryPlan {
+                schema: (*self.schema).clone(),
+                joins: self.joins.clone(),
+                select_items: self.select_items.clone(),
+                filter: self.filter.clone(),
+                group_by: self.group_by.clone(),
+                having: self.having.clone(),
+                order_by: self.effective_ordering().to_vec(),
+                reversed: self.reversed,
+                distinct: self.distinct,
+                slice: self.slice,
+                force_empty: self.force_empty,
+            };
+            let opaque = self.opaque_values.iter().map(|v| v.clone_ref(py)).collect();
+            (subq, opaque)
+        }
     }
 
     #[pymethods]
@@ -672,6 +867,20 @@ mod py_bindings {
 
         fn has_group_by(&self) -> bool {
             !self.group_by.is_empty()
+        }
+
+        fn has_subquery(&self) -> bool {
+            self.filter.contains_subquery()
+                || self.having.contains_subquery()
+                || self.select_items.iter().any(|item| match item {
+                    SelectItem::Col(_) => false,
+                    SelectItem::Expr { expr, .. } => expr.contains_subquery(),
+                    SelectItem::Agg(agg) => agg.contains_subquery(),
+                })
+                || self.order_by.iter().any(|term| match &term.target {
+                    OrderTarget::Expr(e) => e.contains_subquery(),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+                })
         }
 
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {

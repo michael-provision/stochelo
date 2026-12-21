@@ -44,7 +44,7 @@ pub enum JoinKind {
     LeftOuter,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JoinSpec {
     pub fk_name: String,
     pub parent_join_key: Option<String>,
@@ -87,9 +87,41 @@ pub enum ArithOp {
     Div,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    Lower,
+    Upper,
+    Length,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubqueryPlan {
+    pub schema: TableSchema,
+    pub joins: Vec<JoinSpec>,
+    pub select_items: Vec<SelectItem>,
+    pub filter: FilterNode,
+    pub group_by: Vec<ColRef>,
+    pub having: FilterNode,
+    pub order_by: Vec<OrderTerm>,
+    pub reversed: bool,
+    pub distinct: bool,
+    pub slice: SliceSpec,
+    pub force_empty: bool,
+}
+
+impl SubqueryPlan {
+    pub fn is_statically_empty(&self) -> bool {
+        self.force_empty
+            || self.slice.is_empty()
+            || matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
+            || matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarExpr {
     Col(ColRef),
+    OuterCol(ColRef),
     Lit(SqlParam),
     BinOp {
         op: ArithOp,
@@ -97,6 +129,21 @@ pub enum ScalarExpr {
         right: Box<ScalarExpr>,
     },
     Coalesce(Vec<ScalarExpr>),
+    UnaryFunc {
+        func: ScalarFunc,
+        arg: Box<ScalarExpr>,
+    },
+    NullIf {
+        a: Box<ScalarExpr>,
+        b: Box<ScalarExpr>,
+    },
+    Concat(Vec<ScalarExpr>),
+    Case {
+        branches: Vec<(FilterNode, ScalarExpr)>,
+        default: Box<ScalarExpr>,
+    },
+    Subquery(Box<SubqueryPlan>),
+    Exists(Box<SubqueryPlan>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +241,11 @@ pub enum FilterNode {
         op: ExprCmpOp,
         rhs: Option<SqlParam>,
     },
+    Exists(Box<SubqueryPlan>),
+    InSubquery {
+        col_ref: ColRef,
+        subq: Box<SubqueryPlan>,
+    },
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
     Not(Box<FilterNode>),
@@ -201,7 +253,53 @@ pub enum FilterNode {
     AlwaysFalse,
 }
 
+impl ScalarExpr {
+    pub fn contains_subquery(&self) -> bool {
+        match self {
+            Self::Subquery(_) | Self::Exists(_) => true,
+            Self::BinOp { left, right, .. } => left.contains_subquery() || right.contains_subquery(),
+            Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_subquery),
+            Self::UnaryFunc { arg, .. } => arg.contains_subquery(),
+            Self::NullIf { a, b } => a.contains_subquery() || b.contains_subquery(),
+            Self::Case { branches, default } => {
+                default.contains_subquery()
+                    || branches
+                        .iter()
+                        .any(|(c, r)| c.contains_subquery() || r.contains_subquery())
+            }
+            Self::Col(_) | Self::OuterCol(_) | Self::Lit(_) => false,
+        }
+    }
+}
+
+impl AggSpec {
+    pub fn contains_subquery(&self) -> bool {
+        let expr_has = match &self.func {
+            AggFunc::CountStar => false,
+            AggFunc::Count { expr, .. }
+            | AggFunc::Sum(expr)
+            | AggFunc::Min(expr)
+            | AggFunc::Max(expr)
+            | AggFunc::Avg(expr) => expr.contains_subquery(),
+        };
+        expr_has || self.filter.as_ref().is_some_and(|f| f.contains_subquery())
+    }
+}
+
 impl FilterNode {
+    pub fn contains_subquery(&self) -> bool {
+        match self {
+            Self::Exists(_) | Self::InSubquery { .. } => true,
+            Self::ExprCmp { lhs, rhs, .. } => {
+                lhs.contains_subquery() || rhs.as_ref().is_some_and(|r| r.contains_subquery())
+            }
+            Self::AggCmp { agg, .. } => agg.contains_subquery(),
+            Self::And(l, r) | Self::Or(l, r) => l.contains_subquery() || r.contains_subquery(),
+            Self::Not(inner) => inner.contains_subquery(),
+            Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
+        }
+    }
+
     pub fn simplify(self) -> Self {
         match self {
             Self::Atom {
@@ -211,6 +309,20 @@ impl FilterNode {
             Self::Atom { col_ref, lookup } => Self::Atom { col_ref, lookup },
             Self::ExprCmp { lhs, op, rhs } => Self::ExprCmp { lhs, op, rhs },
             Self::AggCmp { agg, op, rhs } => Self::AggCmp { agg, op, rhs },
+            Self::Exists(subq) => {
+                if subq.is_statically_empty() {
+                    Self::AlwaysFalse
+                } else {
+                    Self::Exists(subq)
+                }
+            }
+            Self::InSubquery { col_ref, subq } => {
+                if subq.is_statically_empty() {
+                    Self::AlwaysFalse
+                } else {
+                    Self::InSubquery { col_ref, subq }
+                }
+            }
             Self::And(left, right) => {
                 let l = left.simplify();
                 let r = right.simplify();
@@ -244,6 +356,7 @@ impl FilterNode {
             Self::Atom { col_ref, lookup } => {
                 col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
             }
+            Self::InSubquery { col_ref, .. } => col_ref.join_key.as_deref() == Some(fk_name),
             Self::And(left, right) => left.join_strict(fk_name) || right.join_strict(fk_name),
             _ => false,
         }
@@ -348,7 +461,7 @@ pub struct OrderTerm {
     pub descending: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     pub table: String,
     pub nullable_by_col: HashMap<String, bool>,

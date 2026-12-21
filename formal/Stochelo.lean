@@ -9,3 +9,5 @@ import Stochelo.Expressions
 import Stochelo.ExprProofs
 import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
+import Stochelo.AdvancedExprs
+import Stochelo.AdvancedExprProofs

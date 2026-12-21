@@ -1,0 +1,82 @@
+{
+  "backend": "postgres",
+  "workloads": {
+    "annotate_case_when_100_rows": {
+      "django_stock": {
+        "median_us": 636.07,
+        "ops_per_sec": 1572.2
+      },
+      "stochelo_native": {
+        "median_us": 400.68,
+        "ops_per_sec": 2495.8
+      },
+      "speedup_x": 1.59
+    },
+    "annotate_string_null_funcs_100_rows": {
+      "django_stock": {
+        "median_us": 1013.67,
+        "ops_per_sec": 986.5
+      },
+      "stochelo_native": {
+        "median_us": 368.88,
+        "ops_per_sec": 2710.9
+      },
+      "speedup_x": 2.75
+    },
+    "annotate_correlated_subquery_100_rows": {
+      "django_stock": {
+        "median_us": 949.11,
+        "ops_per_sec": 1053.6
+      },
+      "stochelo_native": {
+        "median_us": 667.13,
+        "ops_per_sec": 1499.0
+      },
+      "speedup_x": 1.42
+    },
+    "filter_exists_correlated_100_rows": {
+      "django_stock": {
+        "median_us": 1109.7,
+        "ops_per_sec": 901.1
+      },
+      "stochelo_native": {
+        "median_us": 549.6,
+        "ops_per_sec": 1819.5
+      },
+      "speedup_x": 2.02
+    },
+    "filter_in_subquery_100_rows": {
+      "django_stock": {
+        "median_us": 782.66,
+        "ops_per_sec": 1277.7
+      },
+      "stochelo_native": {
+        "median_us": 425.68,
+        "ops_per_sec": 2349.2
+      },
+      "speedup_x": 1.84
+    },
+    "filter_exists_empty_short_circuit": {
+      "django_stock": {
+        "median_us": 184.62,
+        "ops_per_sec": 5416.5
+      },
+      "stochelo_native": {
+        "median_us": 13.85,
+        "ops_per_sec": 72220.0
+      },
+      "speedup_x": 13.33
+    },
+    "update_case_when_300_rows": {
+      "django_stock": {
+        "median_us": 674.14,
+        "ops_per_sec": 1483.4
+      },
+      "stochelo_native": {
+        "median_us": 599.38,
+        "ops_per_sec": 1668.4
+      },
+      "speedup_x": 1.12
+    }
+  }
+}

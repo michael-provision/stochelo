@@ -462,7 +462,7 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
             .annotate(next_day=F("recorded_on") + datetime.timedelta(days=1))
             .order_by("id")
         )
-        assert shifted[0].next_day == datetime.datetime(2026, 1, 2, 0, 0)
+        assert shifted[0].next_day.replace(tzinfo=None) == datetime.datetime(2026, 1, 2, 0, 0)
         assert stochelo.get_telemetry().fallback_executions == 1
 
         # Nullable compound expression under exclude matches Django 3VL via fallback
@@ -484,7 +484,7 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         assert stochelo.get_telemetry().fallback_executions == 1
     assert nat_having_excl == stock_having_excl
 
-    # Case/When and Subquery fall back
+    # Case/When and Subquery run natively in Slice 6
     with stochelo.patch_django():
         stochelo.reset_telemetry()
         cased = list(
@@ -499,7 +499,16 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         with_subq = list(Metric.objects.annotate(tname=subq).order_by("id").values_list("tname", flat=True))
         assert with_subq[0] == "Core"
         assert with_subq[4] is None
-        assert stochelo.get_telemetry().fallback_executions == 2
+        assert stochelo.get_telemetry().native_executions == 2
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+        # Unsupported RawSQL cleanly falls back
+        from django.db.models.expressions import RawSQL
+
+        stochelo.reset_telemetry()
+        raw_vals = list(Metric.objects.annotate(r=RawSQL("base + 1", [])).order_by("id").values_list("r", flat=True))
+        assert raw_vals[0] == 6
+        assert stochelo.get_telemetry().fallback_executions == 1
 
         # Django validation errors preserved via fallback
         with pytest.raises(OutputFieldIsNoneError):

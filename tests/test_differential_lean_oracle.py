@@ -1032,3 +1032,198 @@ def test_three_way_differential_prefetch_rev_fk_lean_rust_django(writer_ids):
     assert lean_out["groups"] == stock_groups == native_groups
     assert lean_out["counts"] == stock_counts == native_counts
     assert snap.fallback_executions == 0
+
+
+ADV_OUTER_ROWS = [
+    {"id": 1, "name": "Ada", "country": "UK"},
+    {"id": 2, "name": "Bob", "country": None},
+    {"id": 3, "name": "Cy%_\\", "country": "NL"},
+]
+ADV_INNER_ROWS = [
+    {"id": 1, "title": "B1", "author_id": 1, "rating": 10},
+    {"id": 2, "title": "B2", "author_id": 2, "rating": 20},
+    {"id": 3, "title": "B3", "author_id": None, "rating": 30},
+    {"id": 4, "title": "B4", "author_id": 3, "rating": None},
+    {"id": 5, "title": "B5", "author_id": None, "rating": None},
+]
+
+adv_expr_strategy = st.one_of(
+    st.just({"kind": "lower", "arg": {"kind": "col", "col": "name"}}),
+    st.just({"kind": "upper", "arg": {"kind": "col", "col": "country"}}),
+    st.just({"kind": "length", "arg": {"kind": "col", "col": "name"}}),
+    st.just({"kind": "length", "arg": {"kind": "col", "col": "country"}}),
+    st.builds(
+        lambda target: {
+            "kind": "nullif",
+            "a": {"kind": "col", "col": "country"},
+            "b": {"kind": "lit", "value": target},
+        },
+        st.sampled_from(["UK", "NL", "FR"]),
+    ),
+    st.builds(
+        lambda sep: {
+            "kind": "concat",
+            "args": [
+                {"kind": "upper", "arg": {"kind": "col", "col": "name"}},
+                {"kind": "lit", "value": sep},
+                {"kind": "col", "col": "country"},
+            ],
+        },
+        st.sampled_from([":", "-", "/"]),
+    ),
+    st.builds(
+        lambda c1, t1, t2, d: {
+            "kind": "case",
+            "branches": [
+                {
+                    "when": {
+                        "kind": "cmp",
+                        "op": "exact",
+                        "left": {"kind": "col", "col": "country", "join_idx": None},
+                        "right": {"kind": "lit", "value": c1},
+                    },
+                    "then": {"kind": "lit", "value": t1},
+                },
+                {
+                    "when": {
+                        "kind": "isnull",
+                        "expr": {"kind": "col", "col": "country", "join_idx": None},
+                        "flag": True,
+                    },
+                    "then": {"kind": "lit", "value": t2},
+                },
+            ],
+            "default": {"kind": "lit", "value": d},
+        },
+        st.sampled_from(["UK", "NL"]),
+        st.sampled_from(["first", "eu"]),
+        st.sampled_from(["missing", "none"]),
+        st.sampled_from(["other", "fallback"]),
+    ),
+    st.builds(
+        lambda d: {"kind": "case", "branches": [], "default": {"kind": "lit", "value": d}},
+        st.sampled_from(["const", "empty_case"]),
+    ),
+)
+
+adv_inner_filter_strategy = st.one_of(
+    st.builds(
+        lambda op, thr: {
+            "kind": "cmp",
+            "op": op,
+            "left": {"kind": "col", "col": "rating", "join_idx": None},
+            "right": {"kind": "lit", "value": thr},
+        },
+        st.sampled_from(["gt", "gte", "lt", "lte", "exact"]),
+        st.sampled_from([10, 15, 20, 30]),
+    ),
+    st.builds(
+        lambda flag: {
+            "kind": "isnull",
+            "expr": {"kind": "col", "col": "rating", "join_idx": None},
+            "flag": flag,
+        },
+        st.booleans(),
+    ),
+    st.builds(
+        lambda t: {
+            "kind": "cmp",
+            "op": "exact",
+            "left": {"kind": "col", "col": "title", "join_idx": None},
+            "right": {"kind": "lit", "value": t},
+        },
+        st.sampled_from(["B1", "B2", "B4", "missing"]),
+    ),
+)
+
+
+def adv_ir_to_django(expr: dict):
+    from django.db.models import Case, F, Value, When
+    from django.db.models.functions import Concat, Length, Lower, NullIf, Upper
+
+    kind = expr["kind"]
+    if kind == "col":
+        return F(expr["col"])
+    if kind == "lit":
+        return Value(expr["value"])
+    if kind == "lower":
+        return Lower(adv_ir_to_django(expr["arg"]))
+    if kind == "upper":
+        return Upper(adv_ir_to_django(expr["arg"]))
+    if kind == "length":
+        return Length(adv_ir_to_django(expr["arg"]))
+    if kind == "nullif":
+        return NullIf(adv_ir_to_django(expr["a"]), adv_ir_to_django(expr["b"]))
+    if kind == "concat":
+        return Concat(*[adv_ir_to_django(a) for a in expr["args"]])
+    if kind == "case":
+        whens = [
+            When(expr_filter_ir_to_q(b["when"]), then=adv_ir_to_django(b["then"]))
+            for b in expr["branches"]
+        ]
+        return Case(*whens, default=adv_ir_to_django(expr["default"]))
+    raise ValueError(kind)
+
+
+@hyp_settings(max_examples=60, deadline=None)
+@given(adv_expr=adv_expr_strategy, inner_filter=adv_inner_filter_strategy)
+def test_three_way_differential_adv_expr_subquery_lean_rust_django(adv_expr, inner_filter):
+    from django.db.models import Exists, OuterRef, Subquery
+
+    payload = {
+        "op": "adv_expr_subq",
+        "outer_rows": ADV_OUTER_ROWS,
+        "inner_rows": ADV_INNER_ROWS,
+        "outer_key_col": "id",
+        "inner_fk_col": "author_id",
+        "inner_filter": inner_filter,
+        "inner_project_col": "title",
+        "adv_expr": adv_expr,
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+
+    django_adv = adv_ir_to_django(adv_expr)
+    inner_q = expr_filter_ir_to_q(inner_filter)
+
+    def run_orm():
+        corr_qs = DiffBook.objects.filter(author_id=OuterRef("pk")).filter(inner_q).order_by("id")
+        rows = [
+            {
+                "id": a.id,
+                "expr_val": a.expr_val,
+                "has_match": a.has_match,
+                "subq_val": a.subq_val,
+            }
+            for a in DiffAuthor.objects.annotate(
+                expr_val=django_adv,
+                has_match=Exists(corr_qs),
+                subq_val=Subquery(corr_qs.values("title")[:1]),
+            ).order_by("id")
+        ]
+        exists_ids = list(
+            DiffAuthor.objects.filter(Exists(corr_qs)).order_by("id").values_list("id", flat=True)
+        )
+        not_exists_ids = list(
+            DiffAuthor.objects.filter(~Exists(corr_qs)).order_by("id").values_list("id", flat=True)
+        )
+        return rows, exists_ids, not_exists_ids
+
+    stock_rows, stock_ex, stock_nex = run_orm()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_rows, native_ex, native_nex = run_orm()
+        snap = stochelo.get_telemetry()
+
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert lean_out["exists_ids"] == stock_ex == native_ex
+    assert lean_out["not_exists_ids"] == stock_nex == native_nex
+    assert snap.native_executions == 3
+    assert snap.fallback_executions == 0

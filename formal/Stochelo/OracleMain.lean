@@ -10,6 +10,8 @@ import Stochelo.Expressions
 import Stochelo.ExprProofs
 import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
+import Stochelo.AdvancedExprs
+import Stochelo.AdvancedExprProofs
 
 open Lean (Json)
 open Stochelo
@@ -500,6 +502,87 @@ private def evalPrefetchRevFk (j : Json) : Except String Json := do
     ("counts", Json.arr countObjs.toArray)
   ]
 
+private partial def parseAdvExpr (j : Json) : Except String AdvScalarExpr := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "col" =>
+    let col ← j.getObjValAs? String "col"
+    return .col (.base col)
+  | "lit" =>
+    let v ← jsonToVal (← j.getObjVal? "value")
+    return .lit v
+  | "bin_op" =>
+    let opStr ← j.getObjValAs? String "op"
+    let op ← match opStr with
+      | "+" => pure ArithOp.add
+      | "-" => pure ArithOp.sub
+      | "*" => pure ArithOp.mul
+      | other => throw s!"unknown arith op: {other}"
+    return .binOp op (← parseAdvExpr (← j.getObjVal? "left")) (← parseAdvExpr (← j.getObjVal? "right"))
+  | "coalesce" =>
+    let arr ← (← j.getObjVal? "args").getArr?
+    return .coalesce (← arr.toList.mapM parseAdvExpr)
+  | "lower" => return .lower (← parseAdvExpr (← j.getObjVal? "arg"))
+  | "upper" => return .upper (← parseAdvExpr (← j.getObjVal? "arg"))
+  | "length" => return .length (← parseAdvExpr (← j.getObjVal? "arg"))
+  | "nullif" =>
+    return .nullIf (← parseAdvExpr (← j.getObjVal? "a")) (← parseAdvExpr (← j.getObjVal? "b"))
+  | "concat" =>
+    let arr ← (← j.getObjVal? "args").getArr?
+    return .concat (← arr.toList.mapM parseAdvExpr)
+  | "case" =>
+    let branchesJson ← (← j.getObjVal? "branches").getArr?
+    let branches ← branchesJson.toList.mapM (fun b => do
+      let cond ← parseExprFilter (← b.getObjVal? "when")
+      let thenExpr ← parseAdvExpr (← b.getObjVal? "then")
+      pure (cond, thenExpr))
+    let defExpr ← parseAdvExpr (← j.getObjVal? "default")
+    return .caseWhen branches defExpr
+  | other => throw s!"unknown adv expr kind: {other}"
+
+private def evalAdvExprAndSubquery (j : Json) : Except String Json := do
+  let outerRowsJson ← (← j.getObjVal? "outer_rows").getArr?
+  let outerEntries ← outerRowsJson.toList.mapM parseRow
+  let outerRows := outerEntries.map lookupRow
+
+  let innerRowsJson ← (← j.getObjVal? "inner_rows").getArr?
+  let innerEntries ← innerRowsJson.toList.mapM parseRow
+  let innerRows := innerEntries.map lookupRow
+
+  let outerKeyCol ← j.getObjValAs? String "outer_key_col"
+  let innerFkCol ← j.getObjValAs? String "inner_fk_col"
+  let innerFilter ← parseExprFilter (← j.getObjVal? "inner_filter")
+  let innerProjectCol ← j.getObjValAs? String "inner_project_col"
+  let advExpr ← parseAdvExpr (← j.getObjVal? "adv_expr")
+
+  let pred : Row → Row → Bool := fun outer inner =>
+    let ov := outer outerKeyCol
+    let iv := inner innerFkCol
+    !ov.isNull && ov == iv && evalExprFilterDjango innerFilter (inner, fun _ => none)
+
+  let results := outerRows.map (fun outer =>
+    let env : JoinedEnv := (outer, fun _ => none)
+    let exprVal := evalAdvExpr advExpr env
+    let hasMatch := evalExistsSubquery innerRows pred outer
+    let topVal := evalScalarSubquery innerRows pred innerProjectCol outer
+    Json.mkObj [
+      ("id", valToJson (outer "id")),
+      ("expr_val", valToJson exprVal),
+      ("has_match", Json.bool hasMatch),
+      ("subq_val", valToJson topVal)
+    ])
+
+  let existsIds := (outerRows.filter (fun o => evalExistsSubquery innerRows pred o)).map
+    (fun o => valToJson (o "id"))
+  let notExistsIds := (outerRows.filter (fun o => !(evalExistsSubquery innerRows pred o))).map
+    (fun o => valToJson (o "id"))
+
+  return Json.mkObj [
+    ("rows", Json.arr results.toArray),
+    ("exists_ids", Json.arr existsIds.toArray),
+    ("not_exists_ids", Json.arr notExistsIds.toArray)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -513,6 +596,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalMultiHopSelect j
   if op == "prefetch_rev_fk" then
     return ← evalPrefetchRevFk j
+  if op == "adv_expr_subq" then
+    return ← evalAdvExprAndSubquery j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

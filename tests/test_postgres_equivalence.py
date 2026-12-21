@@ -456,3 +456,111 @@ def test_postgres_slice5_multihop_reverse_fk_and_prefetch():
     # 1(ann) + 1(rev_filter) + 2(pf_rev) + 2(pf_custom) + 2(pf_fwd) = 8 queries total
     assert len(ctx) == 8
     assert snap.fallback_executions == 0
+
+
+def test_postgres_slice6_advanced_exprs_and_subqueries():
+    from django.db.models import (
+        Case,
+        Exists,
+        ExpressionWrapper,
+        F,
+        FloatField,
+        OuterRef,
+        Subquery,
+        Value,
+        When,
+    )
+    from django.db.models.functions import Concat, Length, Lower, NullIf, Upper
+    from django.test.utils import CaptureQueriesContext
+
+    def run_queries():
+        # Case/When + string/null functions + ExpressionWrapper
+        expr_rows = list(
+            PgItem.objects.annotate(
+                tier=Case(
+                    When(score__gte=20, then=Value("high")),
+                    When(score__gte=10, then=Value("mid")),
+                    default=Value("low"),
+                ),
+                lo=Lower("name"),
+                up_tag=Upper("tag"),
+                nlen=Length("name"),
+                nz_score=NullIf("score", Value(10)),
+                label=Concat(Upper("name"), Value(":"), F("tag")),
+                f_score=ExpressionWrapper(F("score") + 1, output_field=FloatField()),
+            )
+            .order_by("id")
+            .values("name", "tier", "lo", "up_tag", "nlen", "nz_score", "label", "f_score")
+        )
+        # Correlated Subquery + Exists / ~Exists across PgAuthor <-> PgBook
+        book_subq = PgBook.objects.filter(author_id=OuterRef("pk")).order_by("id")
+        corr_rows = list(
+            PgAuthor.objects.annotate(
+                first_book=Subquery(book_subq.values("title")[:1]),
+                has_book=Exists(book_subq),
+                no_book=~Exists(book_subq),
+            )
+            .order_by("id")
+            .values_list("name", "first_book", "has_book", "no_book")
+        )
+        # Filter Exists, ~Exists, and IN (SELECT ...) + exclude IN (non-null PK subquery)
+        ex_authors = list(
+            PgAuthor.objects.filter(Exists(PgBook.objects.filter(author_id=OuterRef("pk"), title="B1")))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        nex_authors = list(
+            PgAuthor.objects.filter(~Exists(PgBook.objects.filter(author_id=OuterRef("pk"), title="B1")))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        in_books = list(
+            PgBook.objects.filter(author__in=PgAuthor.objects.filter(country="UK"))
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+        excl_in_books = list(
+            PgBook.objects.exclude(author__in=PgAuthor.objects.filter(country="UK"))
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+        return expr_rows, corr_rows, ex_authors, nex_authors, in_books, excl_in_books
+
+    stock = run_queries()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run_queries()
+        snap = stochelo.get_telemetry()
+
+        # Empty subquery 0-query short-circuit on Postgres
+        with CaptureQueriesContext(connection) as ctx:
+            assert list(PgAuthor.objects.filter(Exists(PgBook.objects.none()))) == []
+            assert PgBook.objects.filter(id__in=PgBook.objects.none()).count() == 0
+        assert len(ctx) == 0
+
+        # Case/When inside UPDATE on Postgres (rolled back)
+        try:
+            with transaction.atomic():
+                stochelo.reset_telemetry()
+                cnt = PgItem.objects.update(
+                    score=Case(
+                        When(score__gte=20, then=F("score") + 100),
+                        default=F("score"),
+                    )
+                )
+                assert cnt == 4
+                scores = list(PgItem.objects.order_by("id").values_list("score", flat=True))
+                assert scores == [10, 120, None, 130]
+                assert stochelo.get_telemetry().native_executions == 2
+                assert stochelo.get_telemetry().fallback_executions == 0
+                raise RuntimeError("rollback_pg_slice6")
+        except RuntimeError:
+            pass
+
+    assert native == stock
+    assert native[2] == ["Ada"]
+    assert native[3] == ["Stochelo"]
+    assert native[4] == ["B1"]
+    assert native[5] == ["B2", "B3"]
+    assert snap.native_executions == 6
+    assert snap.fallback_executions == 0

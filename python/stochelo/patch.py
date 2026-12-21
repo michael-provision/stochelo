@@ -2,11 +2,12 @@ from contextlib import contextmanager
 import copy
 from itertools import chain
 from typing import Any, Iterator
+from weakref import WeakSet
 
 from django.db import connections, transaction
 from django.db.models import Q, sql
 from django.db.models.base import ModelState
-from django.db.models.expressions import BaseExpression, Combinable
+from django.db.models.expressions import BaseExpression, Combinable, Exists, Subquery
 from django.db.models.query import (
     FlatValuesListIterable,
     MAX_GET_RESULTS,
@@ -66,6 +67,8 @@ from stochelo.telemetry import (
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 
 _ORIG_METHODS: dict[str, Any] = {}
+_ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
+_LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 
 
@@ -125,6 +128,7 @@ def _init_native_qs_shell(
     qs._native_annotations = {}
     qs._native_has_agg_annotations = False
     qs._native_has_expr_order = False
+    qs._native_has_outer_ref = False
     qs._native_order_explicit = order_explicit
     qs._native_fallback_reason = None
     return qs
@@ -256,6 +260,7 @@ def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: t
     clone._native_annotations = dict(qs._native_annotations)
     clone._native_has_agg_annotations = qs._native_has_agg_annotations
     clone._native_has_expr_order = qs._native_has_expr_order
+    clone._native_has_outer_ref = getattr(qs, "_native_has_outer_ref", False)
     clone._native_order_explicit = qs._native_order_explicit
     clone._native_fallback_reason = None
     return clone
@@ -265,6 +270,9 @@ def _can_execute_plan(qs: QuerySet) -> tuple[bool, str | None, Any]:
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         return False, getattr(qs, "_native_fallback_reason", None) or "direct_query_access", None
+
+    if getattr(qs, "_native_has_outer_ref", False):
+        return False, "has_outer_ref", None
 
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
@@ -314,6 +322,7 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._native_annotations = {}
             self._native_has_agg_annotations = False
             self._native_has_expr_order = False
+            self._native_has_outer_ref = False
             self._native_order_explicit = False
             self._native_fallback_reason = None
             return
@@ -331,6 +340,7 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
     self._native_annotations = {}
     self._native_has_agg_annotations = False
     self._native_has_expr_order = False
+    self._native_has_outer_ref = False
     self._native_order_explicit = False
     self._native_fallback_reason = (
         "model_inheritance_or_proxy" if query is None and model is not None else "direct_query_access"
@@ -367,6 +377,7 @@ def _patched_clone(self: QuerySet) -> QuerySet:
     clone._native_annotations = {}
     clone._native_has_agg_annotations = False
     clone._native_has_expr_order = False
+    clone._native_has_outer_ref = False
     clone._native_order_explicit = False
     clone._native_fallback_reason = getattr(self, "_native_fallback_reason", "direct_query_access")
     return clone
@@ -423,6 +434,11 @@ def _apply_native_filter(
         existing_multi_valued_joins=existing_mv,
     )
     if reason is not None:
+        if reason == "has_outer_ref":
+            next_ops = qs._native_ops + (("filter", (negate, args, kwargs)),)
+            clone = _clone_native_queryset(qs, plan.clone_plan(), next_ops)
+            clone._native_has_outer_ref = True
+            return clone
         clone = qs._chain()
         _materialize_django_query(clone, reason)
         return _ORIG_METHODS["exclude" if negate else "filter"](clone, *args, **kwargs)
@@ -507,6 +523,11 @@ def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
                 schema, alias, expr, merged_annotations, required_joins, allow_multi_valued=True
             )
             if reason is not None or agg_meta is None:
+                if reason == "has_outer_ref":
+                    next_ops = self._native_ops + (("annotate", (args, kwargs)),)
+                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
+                    clone._native_has_outer_ref = True
+                    return clone
                 clone = self._chain()
                 _materialize_django_query(clone, reason or "has_annotations_or_expressions")
                 return _ORIG_METHODS["annotate"](clone, *args, **kwargs)
@@ -517,6 +538,11 @@ def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
                 schema, expr, merged_annotations, required_joins, allow_multi_valued=False
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
+                if reason == "has_outer_ref":
+                    next_ops = self._native_ops + (("annotate", (args, kwargs)),)
+                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
+                    clone._native_has_outer_ref = True
+                    return clone
                 clone = self._chain()
                 _materialize_django_query(clone, reason or "has_annotations_or_expressions")
                 return _ORIG_METHODS["annotate"](clone, *args, **kwargs)
@@ -1020,11 +1046,13 @@ def _resolve_items_converters(
                 converters.append((idx, col_expr, combined))
         elif kind == "expr":
             _, scalar_meta = payload
-            if is_sqlite and scalar_meta.value_kind == "bool":
+            if scalar_meta.coerce_kind == "bool" or (is_sqlite and scalar_meta.value_kind == "bool"):
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
-                if not is_sqlite and scalar_meta.value_kind == "float":
+                if scalar_meta.coerce_kind in ("int", "float", "str"):
+                    coercions.append((idx, scalar_meta.coerce_kind))
+                elif not is_sqlite and scalar_meta.value_kind == "float":
                     coercions.append((idx, "float"))
         elif kind == "agg":
             agg_meta: AggMeta = payload
@@ -1650,7 +1678,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
-    if plan.has_joins() or plan.has_group_by() or getattr(self, "_native_annotations", None):
+    if (
+        plan.has_joins()
+        or plan.has_group_by()
+        or getattr(self, "_native_annotations", None)
+        or getattr(self, "_native_has_outer_ref", False)
+    ):
         record_fallback_execution(
             "has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions"
         )
@@ -1701,7 +1734,12 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if self._fields is not None:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
-    if plan.has_joins() or plan.has_group_by() or getattr(self, "_native_annotations", None):
+    if (
+        plan.has_joins()
+        or plan.has_group_by()
+        or getattr(self, "_native_annotations", None)
+        or getattr(self, "_native_has_outer_ref", False)
+    ):
         record_fallback_execution(
             "has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions"
         )
@@ -1751,6 +1789,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_annotations",
         "_native_has_agg_annotations",
         "_native_has_expr_order",
+        "_native_has_outer_ref",
         "_native_order_explicit",
         "_native_fallback_reason",
     }
@@ -1790,9 +1829,80 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
     obj._native_annotations = {}
     obj._native_has_agg_annotations = False
     obj._native_has_expr_order = False
+    obj._native_has_outer_ref = False
     obj._native_order_explicit = False
     obj._native_fallback_reason = "direct_query_access"
     return obj
+
+
+def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra) -> None:
+    if (
+        isinstance(queryset, QuerySet)
+        and getattr(queryset, "_native_plan", None) is not None
+        and getattr(queryset, "_query", None) is None
+    ):
+        self.__dict__["_native_subquery_qs"] = queryset._chain()
+        self.__dict__["_native_subquery_is_exists"] = False
+        self.template = extra.pop("template", self.template)
+        self.extra = extra
+        BaseExpression.__init__(self, output_field)
+        _LAZY_SUBQUERIES.add(self)
+        return
+    self.__dict__["_native_subquery_qs"] = None
+    self.__dict__["_native_subquery_is_exists"] = False
+    _ORIG_SUBQUERY_METHODS["Subquery.__init__"](self, queryset, output_field=output_field, **extra)
+
+
+def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
+    if (
+        isinstance(queryset, QuerySet)
+        and getattr(queryset, "_native_plan", None) is not None
+        and getattr(queryset, "_query", None) is None
+    ):
+        _patched_subquery_init(self, queryset, **kwargs)
+        self.__dict__["_native_subquery_is_exists"] = True
+        return
+    _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
+
+
+def _patched_subquery_query_get(self: Subquery) -> sql.Query:
+    if "query" in self.__dict__:
+        return self.__dict__["query"]
+    qs = self.__dict__.get("_native_subquery_qs")
+    if qs is None:
+        raise AttributeError("'Subquery' object has no attribute 'query'")
+    q = qs.query.clone()
+    q.subquery = True
+    if self.__dict__.get("_native_subquery_is_exists", False):
+        q = q.exists()
+    self.__dict__["query"] = q
+    self.__dict__["_native_subquery_qs"] = None
+    return q
+
+
+def _patched_subquery_query_set(self: Subquery, value: sql.Query) -> None:
+    self.__dict__["query"] = value
+    self.__dict__["_native_subquery_qs"] = None
+
+
+def _patched_subquery_copy(self: Subquery) -> Subquery:
+    qs = self.__dict__.get("_native_subquery_qs")
+    if "query" not in self.__dict__ and qs is not None:
+        clone = self.__class__.__new__(self.__class__)
+        clone.__dict__.update(self.__dict__)
+        clone.__dict__["_native_subquery_qs"] = qs._chain()
+        _LAZY_SUBQUERIES.add(clone)
+        return clone
+    return _ORIG_SUBQUERY_METHODS["Subquery.copy"](self)
+
+
+def _patched_subquery_getstate(self: Subquery) -> dict[str, Any]:
+    if "query" not in self.__dict__ and self.__dict__.get("_native_subquery_qs") is not None:
+        _ = self.query
+    state = _ORIG_SUBQUERY_METHODS["Subquery.__getstate__"](self)
+    state.pop("_native_subquery_qs", None)
+    state.pop("_native_subquery_is_exists", None)
+    return state
 
 
 def _copy_method_metadata(original: Any, replacement: Any) -> Any:
@@ -1850,6 +1960,17 @@ def install() -> None:
         _ORIG_METHODS[name] = orig
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
+    _ORIG_SUBQUERY_METHODS["Subquery.__init__"] = Subquery.__dict__["__init__"]
+    _ORIG_SUBQUERY_METHODS["Subquery.copy"] = Subquery.__dict__["copy"]
+    _ORIG_SUBQUERY_METHODS["Subquery.__getstate__"] = BaseExpression.__dict__["__getstate__"]
+    _ORIG_SUBQUERY_METHODS["Subquery.query"] = Subquery.__dict__.get("query")
+    _ORIG_SUBQUERY_METHODS["Exists.__init__"] = Exists.__dict__["__init__"]
+    Subquery.__init__ = _patched_subquery_init
+    Subquery.copy = _patched_subquery_copy
+    Subquery.__getstate__ = _patched_subquery_getstate
+    Subquery.query = property(_patched_subquery_query_get, _patched_subquery_query_set)
+    Exists.__init__ = _patched_exists_init
+
     _INSTALLED = True
 
 
@@ -1857,6 +1978,23 @@ def uninstall() -> None:
     global _INSTALLED
     if not _INSTALLED:
         return
+
+    for sq in list(_LAZY_SUBQUERIES):
+        if "query" not in sq.__dict__ and sq.__dict__.get("_native_subquery_qs") is not None:
+            _ = sq.query
+        sq.__dict__.pop("_native_subquery_qs", None)
+        sq.__dict__.pop("_native_subquery_is_exists", None)
+    _LAZY_SUBQUERIES.clear()
+
+    Subquery.__init__ = _ORIG_SUBQUERY_METHODS["Subquery.__init__"]
+    Subquery.copy = _ORIG_SUBQUERY_METHODS["Subquery.copy"]
+    del Subquery.__getstate__
+    if _ORIG_SUBQUERY_METHODS["Subquery.query"] is None:
+        del Subquery.query
+    else:
+        Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
+    Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
+    _ORIG_SUBQUERY_METHODS.clear()
 
     for name, original in _ORIG_METHODS.items():
         setattr(QuerySet, name, original)

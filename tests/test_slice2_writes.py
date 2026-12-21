@@ -195,8 +195,9 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
         assert stochelo.get_telemetry().native_executions == 2
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # Unsupported conditional expression cleanly falls back
+        # Conditional Case/When expression runs natively in Slice 6
         from django.db.models import Case, Value, When
+        from django.db.models.expressions import RawSQL
 
         stochelo.reset_telemetry()
         cnt2 = LeafWidget.objects.filter(name="u1").update(
@@ -204,6 +205,14 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
         )
         assert cnt2 == 1
         assert LeafWidget.objects.get(name="u1").score == 99
+        assert stochelo.get_telemetry().native_executions == 2
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+        # Unsupported RawSQL expression cleanly falls back
+        stochelo.reset_telemetry()
+        cnt3 = LeafWidget.objects.filter(name="u1").update(score=RawSQL("score + %s", [1]))
+        assert cnt3 == 1
+        assert LeafWidget.objects.get(name="u1").score == 100
         assert stochelo.get_telemetry().fallback_executions == 1
 
 
