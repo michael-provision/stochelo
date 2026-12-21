@@ -12,6 +12,8 @@ import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
 import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
+import Stochelo.WindowsCascade
+import Stochelo.WindowsCascadeProofs
 
 open Lean (Json)
 open Stochelo
@@ -583,6 +585,168 @@ private def evalAdvExprAndSubquery (j : Json) : Except String Json := do
     ("not_exists_ids", Json.arr notExistsIds.toArray)
   ]
 
+private def evalWinCascade (j : Json) : Except String Json := do
+  let dialect ← parseDialect (← j.getObjValAs? String "dialect")
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rowEntries ← rowsJson.toList.mapM parseRow
+
+  -- Group rows by partition key (string/int/null) while preserving distinct partition values,
+  -- and sort each partition by (order_col ASC, id ASC) to match deterministic SQL window evaluation.
+  let partCol ← j.getObjValAs? String "part_col"
+  let orderCol ← j.getObjValAs? String "order_col"
+  let valCol ← j.getObjValAs? String "val_col"
+  let lagOffset ← j.getObjValAs? Nat "lag_offset"
+  let lagDefault ← jsonToVal (← j.getObjVal? "lag_default")
+
+  let frameStart : Option Int ←
+    match j.getObjVal? "frame_start" with
+    | .ok .null => pure none
+    | .ok v =>
+      match ← jsonToVal v with
+      | .int n => pure (some n)
+      | _ => throw "frame_start must be int or null"
+    | .error _ => pure none
+  let frameEnd : Option Int ←
+    match j.getObjVal? "frame_end" with
+    | .ok .null => pure none
+    | .ok v =>
+      match ← jsonToVal v with
+      | .int n => pure (some n)
+      | _ => throw "frame_end must be int or null"
+    | .error _ => pure none
+
+  let cmpRow (a b : List (String × Val)) : Bool :=
+    let pA := lookupRow a partCol
+    let pB := lookupRow b partCol
+    match compareVals dialect false pA pB with
+    | .lt => true
+    | .gt => false
+    | .eq =>
+      let oA := lookupRow a orderCol
+      let oB := lookupRow b orderCol
+      match compareVals dialect false oA oB with
+      | .lt => true
+      | .gt => false
+      | .eq => compareVals dialect false (lookupRow a "id") (lookupRow b "id") == .lt
+
+  let sorted := (rowEntries.toArray.qsort cmpRow).toList
+
+  -- Partition consecutive rows with equal partition key.
+  let splitParts : List (List (List (String × Val))) :=
+    sorted.foldl (fun acc r =>
+      match acc.reverse with
+      | [] => [[r]]
+      | lastPart :: revInit =>
+        match lastPart with
+        | [] => (revInit.reverse) ++ [[r]]
+        | firstRow :: _ =>
+          if lookupRow firstRow partCol == lookupRow r partCol then
+            revInit.reverse ++ [lastPart ++ [r]]
+          else
+            acc ++ [[r]]
+    ) []
+
+  let mut winRows : List Json := []
+  for part in splitParts do
+    let orderInts : List Int := part.map (fun r =>
+      match lookupRow r orderCol with
+      | .int n => n
+      | _ => 0)
+    let vals : List Val := part.map (fun r => lookupRow r valCol)
+    let rns := evalRowNumber part
+    let rks := evalRank orderInts
+    let drks := evalDenseRank orderInts
+    let lags := evalLag vals lagOffset lagDefault
+    let leads := evalLead vals lagOffset lagDefault
+
+    for idx in List.range part.length do
+      let r := part[idx]!
+      let frameVals := sliceRowFrame vals idx frameStart frameEnd
+      let fv := evalFirstValue frameVals
+      let lv := evalLastValue frameVals
+      let nonNullInts : List Int := frameVals.filterMap (fun v =>
+        match v with | .int n => some n | _ => none)
+      let fSum : Val :=
+        if nonNullInts.isEmpty then .null
+        else .int (nonNullInts.foldl (· + ·) 0)
+      let fCnt : Val := .int (Int.ofNat nonNullInts.length)
+
+      -- Extended DB functions on row columns
+      let vA := lookupRow r "a"
+      let vB := lookupRow r "b"
+      let sVal := lookupRow r "txt"
+      let gVal := evalGreatestPair dialect vA vB
+      let lVal := evalLeastPair dialect vA vB
+      let absVal := evalAbs vA
+      let trimVal := evalTrim sVal
+      let leftVal := evalLeft sVal 3
+      let rightVal := evalRight sVal 2
+      let substrVal := evalSubstr sVal 2 (some 3)
+      let replVal := evalReplace sVal (.str "a") (.str "X")
+
+      winRows := winRows ++ [Json.mkObj [
+        ("id", valToJson (lookupRow r "id")),
+        ("row_number", Json.num (rns[idx]!)),
+        ("rank", Json.num (rks[idx]!)),
+        ("dense_rank", Json.num (drks[idx]!)),
+        ("lag", valToJson (lags[idx]?.getD .null)),
+        ("lead", valToJson (leads[idx]?.getD .null)),
+        ("first_value", valToJson fv),
+        ("last_value", valToJson lv),
+        ("frame_sum", valToJson fSum),
+        ("frame_count", valToJson fCnt),
+        ("greatest", valToJson gVal),
+        ("least", valToJson lVal),
+        ("abs_a", valToJson absVal),
+        ("trim_txt", valToJson trimVal),
+        ("left_txt", valToJson leftVal),
+        ("right_txt", valToJson rightVal),
+        ("substr_txt", valToJson substrVal),
+        ("replace_txt", valToJson replVal)
+      ]]
+
+  -- Cascade deletion oracle section
+  let parentsArr ← (← j.getObjVal? "cascade_parents").getArr?
+  let parents ← parentsArr.toList.mapM (·.getNat?)
+  let delRootsArr ← (← j.getObjVal? "cascade_delete_roots").getArr?
+  let delRoots ← delRootsArr.toList.mapM (·.getNat?)
+  let parseOptChild (cJ : Json) : Except String (RowId × Option RowId) := do
+    let cid ← cJ.getObjValAs? Nat "id"
+    let fk : Option RowId ←
+      match cJ.getObjVal? "parent_id" with
+      | .ok .null => pure none
+      | .ok v => pure (some (← v.getNat?))
+      | .error _ => pure none
+    return (cid, fk)
+  let cascChildren ← ((← j.getObjVal? "cascade_children").getArr?).bind (·.toList.mapM parseOptChild)
+  let setNullChildren ← ((← j.getObjVal? "set_null_children").getArr?).bind (·.toList.mapM parseOptChild)
+  let protChildren ← ((← j.getObjVal? "protect_children").getArr?).bind (·.toList.mapM parseOptChild)
+
+  let blocked := protectCheck delRoots protChildren
+  let cascEdges : List (RowId × RowId) := cascChildren.filterMap (fun (cid, fk) =>
+    match fk with
+    | some pid => some (cid + 100000, pid)
+    | none => none)
+  let allNodes : List RowId := parents ++ cascChildren.map (fun p => p.1 + 100000)
+  let survivingNodes := applyCascadeDelete allNodes cascEdges delRoots
+  let survivingParents := parents.filter (fun p => survivingNodes.contains p)
+  let survivingCascChildren := (cascChildren.map Prod.fst).filter (fun c =>
+    survivingNodes.contains (c + 100000))
+  let updatedSetNull := applySetNullDelete delRoots setNullChildren
+  let setNullOut := updatedSetNull.map (fun (cid, fk) =>
+    Json.mkObj [
+      ("id", Json.num cid),
+      ("parent_id", match fk with | some p => Json.num p | none => .null)
+    ])
+
+  return Json.mkObj [
+    ("window_rows", Json.arr winRows.toArray),
+    ("protect_blocked", Json.bool blocked),
+    ("surviving_parents", Json.arr (survivingParents.map (fun (n : Nat) => Json.num n)).toArray),
+    ("surviving_cascade_children", Json.arr (survivingCascChildren.map (fun (n : Nat) => Json.num n)).toArray),
+    ("set_null_children", Json.arr setNullOut.toArray)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -598,6 +762,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalPrefetchRevFk j
   if op == "adv_expr_subq" then
     return ← evalAdvExprAndSubquery j
+  if op == "win_cascade" then
+    return ← evalWinCascade j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

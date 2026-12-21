@@ -2,6 +2,7 @@ pub mod compiler;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
+pub mod windows;
 
 #[cfg(feature = "python")]
 mod py_bindings {
@@ -27,6 +28,11 @@ mod py_bindings {
         SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
+    use crate::windows::{
+        plan_window_flags, visit_ext_func_mut, visit_window_mut, ExtFuncExpr,
+        WindowFrameExclusion, WindowFrameKind, WindowFrameSpec, WindowFunc, WindowOrderTerm,
+        WindowSpec,
+    };
 
     fn py_to_sql_param(
         obj: &Bound<'_, PyAny>,
@@ -143,6 +149,16 @@ mod py_bindings {
             }
             ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
                 rebase_opaque_subquery(subq, offset);
+            }
+            ScalarExpr::Window(spec) => {
+                visit_window_mut(
+                    spec,
+                    &mut |e| rebase_opaque_scalar(e, offset),
+                    &mut |a| rebase_opaque_agg(a, offset),
+                );
+            }
+            ScalarExpr::ExtFunc(func) => {
+                visit_ext_func_mut(func, &mut |e| rebase_opaque_scalar(e, offset));
             }
         }
     }
@@ -452,6 +468,289 @@ mod py_bindings {
             Self {
                 expr: ScalarExpr::Exists(Box::new(subq)),
                 opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (func_kind, arg=None, offset=1, default_expr=None, agg=None, partition_by=vec![], order_by=vec![], frame_kind=None, frame_start=None, frame_end=None, frame_exclusion=None))]
+        fn window(
+            py: Python<'_>,
+            func_kind: &str,
+            arg: Option<&Self>,
+            offset: i64,
+            default_expr: Option<&Self>,
+            agg: Option<&NativeAgg>,
+            partition_by: Vec<PyRef<'_, Self>>,
+            order_by: Vec<(PyRef<'_, Self>, bool, Option<bool>)>,
+            frame_kind: Option<&str>,
+            frame_start: Option<i64>,
+            frame_end: Option<i64>,
+            frame_exclusion: Option<&str>,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let func = match func_kind {
+                "row_number" => WindowFunc::RowNumber,
+                "rank" => WindowFunc::Rank,
+                "dense_rank" => WindowFunc::DenseRank,
+                "lag" | "lead" => {
+                    let a = arg.ok_or_else(|| PyValueError::new_err("lag/lead requires arg"))?;
+                    let mut a_c = a.clone_with_py(py);
+                    let off_a = opaque_values.len();
+                    rebase_opaque_scalar(&mut a_c.expr, off_a);
+                    opaque_values.extend(a_c.opaque_values);
+                    let def_box = match default_expr {
+                        Some(d) => {
+                            let mut d_c = d.clone_with_py(py);
+                            let off_d = opaque_values.len();
+                            rebase_opaque_scalar(&mut d_c.expr, off_d);
+                            opaque_values.extend(d_c.opaque_values);
+                            Some(Box::new(d_c.expr))
+                        }
+                        None => None,
+                    };
+                    if func_kind == "lag" {
+                        WindowFunc::Lag {
+                            expr: Box::new(a_c.expr),
+                            offset,
+                            default: def_box,
+                        }
+                    } else {
+                        WindowFunc::Lead {
+                            expr: Box::new(a_c.expr),
+                            offset,
+                            default: def_box,
+                        }
+                    }
+                }
+                "first_value" | "last_value" => {
+                    let a = arg
+                        .ok_or_else(|| PyValueError::new_err("first_value/last_value requires arg"))?;
+                    let mut a_c = a.clone_with_py(py);
+                    let off_a = opaque_values.len();
+                    rebase_opaque_scalar(&mut a_c.expr, off_a);
+                    opaque_values.extend(a_c.opaque_values);
+                    if func_kind == "first_value" {
+                        WindowFunc::FirstValue(Box::new(a_c.expr))
+                    } else {
+                        WindowFunc::LastValue(Box::new(a_c.expr))
+                    }
+                }
+                "agg" => {
+                    let ag = agg.ok_or_else(|| PyValueError::new_err("window agg requires agg"))?;
+                    let mut ag_c = ag.clone_with_py(py);
+                    let off_ag = opaque_values.len();
+                    rebase_opaque_agg(&mut ag_c.spec, off_ag);
+                    opaque_values.extend(ag_c.opaque_values);
+                    WindowFunc::Agg(ag_c.spec)
+                }
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported window func: {other}"
+                    )))
+                }
+            };
+
+            let mut part_exprs = Vec::with_capacity(partition_by.len());
+            for p in partition_by {
+                let mut p_c = p.clone_with_py(py);
+                let off = opaque_values.len();
+                rebase_opaque_scalar(&mut p_c.expr, off);
+                opaque_values.extend(p_c.opaque_values);
+                part_exprs.push(p_c.expr);
+            }
+
+            let mut order_terms = Vec::with_capacity(order_by.len());
+            for (o_expr, desc, nulls_first) in order_by {
+                let mut o_c = o_expr.clone_with_py(py);
+                let off = opaque_values.len();
+                rebase_opaque_scalar(&mut o_c.expr, off);
+                opaque_values.extend(o_c.opaque_values);
+                order_terms.push(WindowOrderTerm {
+                    expr: o_c.expr,
+                    descending: desc,
+                    nulls_first,
+                });
+            }
+
+            let frame = match frame_kind {
+                None => None,
+                Some(fk) => {
+                    let kind = match fk {
+                        "rows" => WindowFrameKind::Rows,
+                        "range" => WindowFrameKind::Range,
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "unsupported frame kind: {other}"
+                            )))
+                        }
+                    };
+                    let exclusion = match frame_exclusion {
+                        None => None,
+                        Some("CURRENT ROW") => Some(WindowFrameExclusion::CurrentRow),
+                        Some("GROUP") => Some(WindowFrameExclusion::Group),
+                        Some("TIES") => Some(WindowFrameExclusion::Ties),
+                        Some("NO OTHERS") => Some(WindowFrameExclusion::NoOthers),
+                        Some(other) => {
+                            return Err(PyValueError::new_err(format!(
+                                "unsupported frame exclusion: {other}"
+                            )))
+                        }
+                    };
+                    Some(WindowFrameSpec {
+                        kind,
+                        start: frame_start,
+                        end: frame_end,
+                        exclusion,
+                    })
+                }
+            };
+
+            Ok(Self {
+                expr: ScalarExpr::Window(Box::new(WindowSpec {
+                    func,
+                    partition_by: part_exprs,
+                    order_by: order_terms,
+                    frame,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn cast(py: Python<'_>, expr: &Self, sqlite_type: String, pg_type: String) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+                    expr: Box::new(cloned.expr),
+                    sqlite_type,
+                    pg_type,
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn greatest(py: Python<'_>, args: Vec<PyRef<'_, Self>>) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                let mut cloned = a.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed.push(cloned.expr);
+            }
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Greatest(parsed))),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn least(py: Python<'_>, args: Vec<PyRef<'_, Self>>) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                let mut cloned = a.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed.push(cloned.expr);
+            }
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Least(parsed))),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn ext_unary(py: Python<'_>, name: &str, arg: &Self) -> PyResult<Self> {
+            let cloned = arg.clone_with_py(py);
+            let ext = match name {
+                "abs" => ExtFuncExpr::Abs(Box::new(cloned.expr)),
+                "trim" => ExtFuncExpr::Trim(Box::new(cloned.expr)),
+                "ltrim" => ExtFuncExpr::LTrim(Box::new(cloned.expr)),
+                "rtrim" => ExtFuncExpr::RTrim(Box::new(cloned.expr)),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported ext_unary func: {other}"
+                    )))
+                }
+            };
+            Ok(Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ext)),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn left_right(py: Python<'_>, is_right: bool, expr: &Self, length: &Self) -> Self {
+            let mut e_c = expr.clone_with_py(py);
+            let mut l_c = length.clone_with_py(py);
+            let offset = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut l_c.expr, offset);
+            e_c.opaque_values.extend(l_c.opaque_values);
+            let ext = if is_right {
+                ExtFuncExpr::Right {
+                    expr: Box::new(e_c.expr),
+                    length: Box::new(l_c.expr),
+                }
+            } else {
+                ExtFuncExpr::Left {
+                    expr: Box::new(e_c.expr),
+                    length: Box::new(l_c.expr),
+                }
+            };
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ext)),
+                opaque_values: e_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (expr, pos, length=None))]
+        fn substr(py: Python<'_>, expr: &Self, pos: &Self, length: Option<&Self>) -> Self {
+            let mut e_c = expr.clone_with_py(py);
+            let mut p_c = pos.clone_with_py(py);
+            let off1 = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut p_c.expr, off1);
+            e_c.opaque_values.extend(p_c.opaque_values);
+            let len_box = length.map(|l| {
+                let mut l_c = l.clone_with_py(py);
+                let off2 = e_c.opaque_values.len();
+                rebase_opaque_scalar(&mut l_c.expr, off2);
+                e_c.opaque_values.extend(l_c.opaque_values);
+                Box::new(l_c.expr)
+            });
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Substr {
+                    expr: Box::new(e_c.expr),
+                    pos: Box::new(p_c.expr),
+                    length: len_box,
+                })),
+                opaque_values: e_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn replace(py: Python<'_>, expr: &Self, text: &Self, replacement: &Self) -> Self {
+            let mut e_c = expr.clone_with_py(py);
+            let mut t_c = text.clone_with_py(py);
+            let off1 = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut t_c.expr, off1);
+            e_c.opaque_values.extend(t_c.opaque_values);
+            let mut r_c = replacement.clone_with_py(py);
+            let off2 = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut r_c.expr, off2);
+            e_c.opaque_values.extend(r_c.opaque_values);
+            Self {
+                expr: ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Replace {
+                    expr: Box::new(e_c.expr),
+                    text: Box::new(t_c.expr),
+                    replacement: Box::new(r_c.expr),
+                })),
+                opaque_values: e_c.opaque_values,
             }
         }
     }
@@ -881,6 +1180,15 @@ mod py_bindings {
                     OrderTarget::Expr(e) => e.contains_subquery(),
                     OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
                 })
+        }
+
+        fn window_feature_flags(&self) -> (bool, bool, bool) {
+            plan_window_flags(
+                &self.select_items,
+                &self.filter,
+                &self.having,
+                self.effective_ordering(),
+            )
         }
 
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {

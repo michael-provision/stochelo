@@ -142,6 +142,8 @@ pub fn scalar_expr_can_be_null(
         }
         ScalarExpr::Subquery(_) => true,
         ScalarExpr::Exists(_) => false,
+        ScalarExpr::Window(w) => crate::windows::window_can_be_null(w),
+        ScalarExpr::ExtFunc(f) => crate::windows::ext_func_can_be_null(schema, joins, f),
     }
 }
 
@@ -286,7 +288,7 @@ pub fn compile_filter(
     }
 }
 
-type OuterCtx<'a> = (&'a str, &'a [(JoinSpec, JoinKind)]);
+pub(crate) type OuterCtx<'a> = (&'a str, &'a [(JoinSpec, JoinKind)]);
 
 fn alias_subquery_joins(joins: &[(JoinSpec, JoinKind)], prefix: &str) -> Vec<(JoinSpec, JoinKind)> {
     joins
@@ -482,7 +484,7 @@ fn render_subquery_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_scalar_expr_ctx(
+pub(crate) fn render_scalar_expr_ctx(
     out: &mut String,
     params: &mut Vec<SqlParam>,
     dialect: Dialect,
@@ -694,11 +696,35 @@ fn render_scalar_expr_ctx(
                 out.push(')');
             }
         }
+        ScalarExpr::Window(spec) => {
+            crate::windows::render_window_expr(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                spec,
+            );
+        }
+        ScalarExpr::ExtFunc(func) => {
+            crate::windows::render_ext_func_expr(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                func,
+            );
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_agg_expr_ctx(
+pub(crate) fn render_agg_expr_ctx(
     out: &mut String,
     params: &mut Vec<SqlParam>,
     dialect: Dialect,
