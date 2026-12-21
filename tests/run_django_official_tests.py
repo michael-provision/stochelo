@@ -30,10 +30,12 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, {str(DJANGO_TESTS_DIR)!r})
 os.chdir({str(DJANGO_TESTS_DIR)!r})
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 os.environ["DJANGO_SETTINGS_MODULE"] = "test_sqlite"
 
 import stochelo

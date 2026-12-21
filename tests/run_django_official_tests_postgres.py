@@ -141,10 +141,12 @@ def run_suite_subprocess(
 import json
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, {str(settings_dir)!r})
 sys.path.insert(0, {str(DJANGO_TESTS_DIR)!r})
 os.chdir({str(DJANGO_TESTS_DIR)!r})
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 os.environ["DJANGO_SETTINGS_MODULE"] = {settings_module!r}
 
 import stochelo
