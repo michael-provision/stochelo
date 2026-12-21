@@ -475,10 +475,11 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         assert shifted[0].next_day.replace(tzinfo=None) == datetime.datetime(2026, 1, 2, 0, 0)
         assert stochelo.get_telemetry().fallback_executions == 1
 
-        # Nullable compound expression under exclude matches Django 3VL via fallback
+        # Nullable compound expression under exclude runs natively with exact Django 3VL
         stochelo.reset_telemetry()
         excl_nat = list(Metric.objects.exclude(score=F("bonus") + 0).values_list("label", flat=True))
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
     excl_stock = list(Metric.objects.exclude(score=F("bonus") + 0).values_list("label", flat=True))
     assert excl_nat == excl_stock
 

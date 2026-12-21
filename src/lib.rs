@@ -253,7 +253,7 @@ mod py_bindings {
             FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
                 rebase_opaque_subquery(subq, offset);
             }
-            FilterNode::ExprInSubquery { lhs, subq } => {
+            FilterNode::ExprInSubquery { lhs, subq, .. } => {
                 rebase_opaque_scalar(lhs, offset);
                 rebase_opaque_subquery(subq, offset);
             }
@@ -1058,12 +1058,14 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (lhs, op, rhs=None))]
+        #[pyo3(signature = (lhs, op, rhs=None, guard_lhs_null=true, guard_rhs_null=true))]
         fn expr_cmp(
             py: Python<'_>,
             lhs: &NativeExpr,
             op: &str,
             rhs: Option<&NativeExpr>,
+            guard_lhs_null: bool,
+            guard_rhs_null: bool,
         ) -> PyResult<Self> {
             let cmp = parse_cmp_op(op)?;
             let mut l = lhs.clone_with_py(py);
@@ -1082,6 +1084,8 @@ mod py_bindings {
                     lhs: l.expr,
                     op: cmp,
                     rhs: r_expr,
+                    guard_lhs_null,
+                    guard_rhs_null,
                 },
                 opaque_values: l.opaque_values,
             })
@@ -1139,7 +1143,13 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        fn expr_in_subquery(py: Python<'_>, lhs: &NativeExpr, plan: &NativeQueryPlan) -> Self {
+        #[pyo3(signature = (lhs, plan, guard_lhs_null=true))]
+        fn expr_in_subquery(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            plan: &NativeQueryPlan,
+            guard_lhs_null: bool,
+        ) -> Self {
             let mut l = lhs.clone_with_py(py);
             let (mut subq, sub_opaque) = plan.to_subquery_plan(py);
             let offset = l.opaque_values.len();
@@ -1149,6 +1159,7 @@ mod py_bindings {
                 node: FilterNode::ExprInSubquery {
                     lhs: l.expr,
                     subq: Box::new(subq),
+                    guard_lhs_null,
                 },
                 opaque_values: l.opaque_values,
             }
@@ -1190,10 +1201,12 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (lhs, values, guard_lhs_null=true))]
         fn expr_in_list(
             py: Python<'_>,
             lhs: &NativeExpr,
             values: Vec<Bound<'_, PyAny>>,
+            guard_lhs_null: bool,
         ) -> PyResult<Self> {
             let mut l = lhs.clone_with_py(py);
             let mut params = Vec::with_capacity(values.len());
@@ -1204,17 +1217,20 @@ mod py_bindings {
                 node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprInList {
                     lhs: l.expr,
                     values: params,
+                    guard_lhs_null,
                 })),
                 opaque_values: l.opaque_values,
             })
         }
 
         #[staticmethod]
+        #[pyo3(signature = (lhs, lo, hi, guard_lhs_null=true))]
         fn expr_range(
             py: Python<'_>,
             lhs: &NativeExpr,
             lo: &Bound<'_, PyAny>,
             hi: &Bound<'_, PyAny>,
+            guard_lhs_null: bool,
         ) -> PyResult<Self> {
             let mut l = lhs.clone_with_py(py);
             let lo_p = py_to_sql_param(lo, &mut l.opaque_values)?;
@@ -1224,6 +1240,7 @@ mod py_bindings {
                     lhs: l.expr,
                     lo: lo_p,
                     hi: hi_p,
+                    guard_lhs_null,
                 })),
                 opaque_values: l.opaque_values,
             })

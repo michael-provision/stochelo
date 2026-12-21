@@ -682,6 +682,8 @@ mod tests {
                         col_ref: ColRef::base("id"),
                         depth: 1,
                     }),
+                    guard_lhs_null: true,
+                    guard_rhs_null: false,
                 }),
                 Box::new(FilterNode::Atom {
                     col_ref: ColRef::base("score"),
