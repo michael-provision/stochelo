@@ -226,13 +226,13 @@ pub fn compile_filter(
                             Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
                         );
                     }
-                    if let Some(r) = rhs {
-                        if scalar_expr_can_be_null(schema, joins, r) {
-                            expr = SqlExpr::And(
-                                Box::new(expr),
-                                Box::new(SqlExpr::ScalarIsNotNull(r.clone())),
-                            );
-                        }
+                    if let Some(r) = rhs
+                        && scalar_expr_can_be_null(schema, joins, r)
+                    {
+                        expr = SqlExpr::And(
+                            Box::new(expr),
+                            Box::new(SqlExpr::ScalarIsNotNull(r.clone())),
+                        );
                     }
                 }
                 expr
@@ -882,6 +882,7 @@ fn render_agg_expr(
     render_agg_expr_ctx(out, params, dialect, schema, &schema.table, joins, None, agg);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_like_expr(
     out: &mut String,
     params: &mut Vec<SqlParam>,

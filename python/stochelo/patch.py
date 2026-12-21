@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import copy
 from itertools import chain
 import keyword
+import time
 from typing import Any, Iterator
 from weakref import WeakSet
 
@@ -80,6 +81,7 @@ from stochelo.combinators import (
     materialize_combinator_query,
 )
 from stochelo.prefetch import run_native_prefetch_related
+from stochelo import shadow as _shadow
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
@@ -783,7 +785,49 @@ def _patched_alias(self: QuerySet, *args, **kwargs) -> QuerySet:
     return _apply_native_annotate(self, args, kwargs, select=False)
 
 
+def _execute_native_aggregate(
+    self: QuerySet,
+    conn: Any,
+    plan: NativeQueryPlan,
+    required_joins: dict[str, JoinEdge],
+    agg_metas: list[AggMeta],
+) -> dict[str, Any]:
+    exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
+    is_empty, sql_str, params = exec_plan.compile_aggregate(
+        conn.vendor, [m.native_agg for m in agg_metas]
+    )
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return {m.alias: m.empty_default for m in agg_metas}
+
+    wire_ok, wire_result = try_execute_wire_aggregate(conn, sql_str, params, agg_metas)
+    if wire_ok and wire_result is not None:
+        record_native_execution(empty_short_circuit=False)
+        return wire_result
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, conn))
+        row = cursor.fetchone()
+
+    is_sqlite = conn.vendor == "sqlite"
+    result: dict[str, Any] = {}
+    if row is None:
+        for m in agg_metas:
+            result[m.alias] = m.empty_default
+    else:
+        for idx, m in enumerate(agg_metas):
+            result[m.alias] = coerce_output_value(row[idx], m.coerce_kind, is_sqlite, conn=conn)
+
+    record_native_execution(empty_short_circuit=False)
+    return result
+
+
 def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
+    if _shadow.is_in_shadow_stock_eval():
+        if self._query is None:
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+
     ok, reason, conn = _can_execute_plan(self)
     if not ok:
         record_fallback_execution(reason or "direct_query_access")
@@ -840,34 +884,51 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
         agg_metas.append(agg_meta)
 
-    exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
-    is_empty, sql_str, params = exec_plan.compile_aggregate(
-        conn.vendor, [m.native_agg for m in agg_metas]
-    )
-    if is_empty:
-        record_native_execution(empty_short_circuit=True)
-        return {m.alias: m.empty_default for m in agg_metas}
+    if _shadow._SHADOW_ENABLED:
+        action = _shadow.decide_shadow_action()
+        if action == "stock_only":
+            stock_qs = self._clone()
+            with _shadow.force_stock_context():
+                if stock_qs._query is None:
+                    _materialize_django_query(stock_qs, "shadow_check")
+                return _ORIG_METHODS["aggregate"](stock_qs, *args, **kwargs)
+        if action == "sample":
+            stock_qs = self._clone()
+            native_res: Any = None
+            native_err: BaseException | None = None
+            stock_res: Any = None
+            stock_err: BaseException | None = None
+            with _shadow.enter_shadow_context():
+                t0 = time.perf_counter_ns()
+                try:
+                    native_res = _execute_native_aggregate(
+                        self, conn, plan, required_joins, agg_metas
+                    )
+                except Exception as exc:
+                    native_err = exc
+                native_us = (time.perf_counter_ns() - t0) / 1000.0
+                with _shadow.force_stock_context():
+                    s0 = time.perf_counter_ns()
+                    try:
+                        if stock_qs._query is None:
+                            _materialize_django_query(stock_qs, "shadow_check")
+                        stock_res = _ORIG_METHODS["aggregate"](stock_qs, *args, **kwargs)
+                    except Exception as exc:
+                        stock_err = exc
+                    stock_us = (time.perf_counter_ns() - s0) / 1000.0
+            chosen, _ = _shadow.record_and_select_result(
+                operation="aggregate",
+                model_label=self.model._meta.label,
+                stock_result=stock_res,
+                stock_error=stock_err,
+                native_result=native_res,
+                native_error=native_err,
+                stock_us=stock_us,
+                native_us=native_us,
+            )
+            return chosen
 
-    wire_ok, wire_result = try_execute_wire_aggregate(conn, sql_str, params, agg_metas)
-    if wire_ok and wire_result is not None:
-        record_native_execution(empty_short_circuit=False)
-        return wire_result
-
-    with conn.cursor() as cursor:
-        cursor.execute(sql_str, resolve_db_params(params, conn))
-        row = cursor.fetchone()
-
-    is_sqlite = conn.vendor == "sqlite"
-    result: dict[str, Any] = {}
-    if row is None:
-        for m in agg_metas:
-            result[m.alias] = m.empty_default
-    else:
-        for idx, m in enumerate(agg_metas):
-            result[m.alias] = coerce_output_value(row[idx], m.coerce_kind, is_sqlite, conn=conn)
-
-    record_native_execution(empty_short_circuit=False)
-    return result
+    return _execute_native_aggregate(self, conn, plan, required_joins, agg_metas)
 
 
 def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
@@ -1418,6 +1479,9 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
 
 
 def _patched_prefetch_related_objects(self: QuerySet) -> None:
+    if _shadow.is_in_shadow_stock_eval():
+        _ORIG_METHODS["_prefetch_related_objects"](self)
+        return
     if self._fields is not None or self._iterable_class is not ModelIterable:
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
@@ -1549,102 +1613,17 @@ def _resolve_for_update_exec(
     return True, (nowait, skip_locked, no_key, of_join_keys), None
 
 
-def _patched_fetch_all(self: QuerySet) -> None:
-    if self._result_cache is not None:
-        if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
-        return
-
-    if getattr(self, "_native_combinator_plan", None) is not None:
-        execute_combinator_fetch(
-            self,
-            _ORIG_METHODS["_fetch_all"],
-            _resolve_items_converters,
-            apply_row_converters,
-            apply_row_coercions,
-        )
-        return
-
-    ok, reason, conn = _can_execute_plan(self)
-    select_related_keys: tuple[str, ...] = getattr(self, "_native_select_related", ())
-    joins_by_key: dict[str, JoinEdge] = getattr(self, "_native_joins", {})
-    annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
-    selected_annotations = {k: v for k, v in annotations.items() if v.selected}
-    has_expr_order: bool = getattr(self, "_native_has_expr_order", False)
-    deferred: tuple[frozenset[str], bool] = getattr(self, "_native_deferred", (frozenset(), True))
-    for_update = getattr(self, "_native_for_update", None)
-
-    base_specs: tuple[Any, ...] | None = None
-    rel_specs_by_key: dict[str, tuple[Any, ...]] | None = None
-    for_update_args: tuple[bool, bool, bool, list[str | None]] | None = None
-
-    if ok:
-        plan_check: NativeQueryPlan = self._native_plan
-        iterable_cls = self._iterable_class
-        schema: ModelNativeSchema = self._native_schema
-        if plan_check.has_distinct_on():
-            if not conn.features.can_distinct_on_fields:
-                raise NotSupportedError(
-                    "DISTINCT ON fields is not supported by this database backend"
-                )
-            if plan_check.has_group_by() or getattr(self, "_native_has_agg_annotations", False):
-                ok = False
-                reason = "distinct_on_fields"
-        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on() and (
-            selected_annotations or has_expr_order
-        ):
-            ok = False
-            reason = "distinct_on_fields"
-        if ok:
-            ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
-                for_update, conn, iterable_cls, plan_check, select_related_keys
-            )
-            if not ok_fu:
-                ok = False
-                reason = fu_reason
-        if ok and iterable_cls is ModelIterable:
-            if not can_hydrate_model_natively(schema):
-                ok = False
-                reason = "has_custom_init_or_signals"
-            elif select_related_keys:
-                for join_key in select_related_keys:
-                    edge = joins_by_key[join_key]
-                    if not can_hydrate_model_natively(edge.target_schema):
-                        ok = False
-                        reason = "has_custom_init_or_signals"
-                        break
-            if ok:
-                is_deferred_active = bool(deferred[0])
-                if is_deferred_active and plan_check.has_group_by():
-                    ok = False
-                    reason = "has_annotations_or_expressions"
-                else:
-                    ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-                        schema, deferred, select_related_keys, joins_by_key
-                    )
-                    if not ok_def:
-                        ok = False
-                        reason = "has_unsupported_lookup"
-        elif ok and iterable_cls not in (
-            ModelIterable,
-            ValuesIterable,
-            ValuesListIterable,
-            FlatValuesListIterable,
-            NamedValuesListIterable,
-        ):
-            ok = False
-            reason = "has_custom_init_or_signals"
-        elif ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
-            selected_set = set(self._native_select_refs)
-            if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
-                ok = False
-                reason = "distinct_on_fields"
-
-    if not ok:
-        record_fallback_execution(reason or "direct_query_access")
-        _ORIG_METHODS["_fetch_all"](self)
-        return
-
+def _execute_native_fetch(
+    self: QuerySet,
+    conn: Any,
+    base_specs: tuple[Any, ...] | None,
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None,
+    selected_annotations: dict[str, AnnotationMeta],
+    select_related_keys: tuple[str, ...],
+    joins_by_key: dict[str, JoinEdge],
+    deferred: tuple[frozenset[str], bool],
+) -> None:
     plan: NativeQueryPlan = self._native_plan
     schema = self._native_schema
     iterable_cls = self._iterable_class
@@ -1821,11 +1800,311 @@ def _patched_fetch_all(self: QuerySet) -> None:
         self._prefetch_related_objects()
 
 
+def _patched_fetch_all(self: QuerySet) -> None:
+    if self._result_cache is not None:
+        if self._prefetch_related_lookups and not self._prefetch_done:
+            self._prefetch_related_objects()
+        return
+
+    if _shadow.is_in_shadow_stock_eval():
+        if self._query is None:
+            _materialize_django_query(self, "shadow_check")
+        _ORIG_METHODS["_fetch_all"](self)
+        return
+
+    if getattr(self, "_native_combinator_plan", None) is not None:
+        if _shadow._SHADOW_ENABLED:
+            action = _shadow.decide_shadow_action()
+            if action == "stock_only":
+                stock_qs = self._clone()
+                with _shadow.force_stock_context():
+                    if stock_qs._query is None:
+                        _materialize_django_query(stock_qs, "shadow_check")
+                    _ORIG_METHODS["_fetch_all"](stock_qs)
+                self._result_cache = stock_qs._result_cache
+                self._prefetch_done = stock_qs._prefetch_done
+                return
+            if action == "sample":
+                native_qs = self._clone()
+                stock_qs = self._clone()
+                native_res: Any = None
+                native_err: BaseException | None = None
+                stock_res: Any = None
+                stock_err: BaseException | None = None
+                with _shadow.enter_shadow_context():
+                    t0 = time.perf_counter_ns()
+                    try:
+                        execute_combinator_fetch(
+                            native_qs,
+                            _ORIG_METHODS["_fetch_all"],
+                            _resolve_items_converters,
+                            apply_row_converters,
+                            apply_row_coercions,
+                        )
+                        native_res = native_qs._result_cache
+                    except Exception as exc:
+                        native_err = exc
+                    native_us = (time.perf_counter_ns() - t0) / 1000.0
+                    with _shadow.force_stock_context():
+                        s0 = time.perf_counter_ns()
+                        try:
+                            if stock_qs._query is None:
+                                _materialize_django_query(stock_qs, "shadow_check")
+                            _ORIG_METHODS["_fetch_all"](stock_qs)
+                            stock_res = stock_qs._result_cache
+                        except Exception as exc:
+                            stock_err = exc
+                        stock_us = (time.perf_counter_ns() - s0) / 1000.0
+                chosen, use_native = _shadow.record_and_select_result(
+                    operation="_fetch_all",
+                    model_label=self.model._meta.label,
+                    stock_result=stock_res,
+                    stock_error=stock_err,
+                    native_result=native_res,
+                    native_error=native_err,
+                    stock_us=stock_us,
+                    native_us=native_us,
+                )
+                self._result_cache = chosen
+                self._prefetch_done = (
+                    native_qs._prefetch_done if use_native else stock_qs._prefetch_done
+                )
+                return
+        execute_combinator_fetch(
+            self,
+            _ORIG_METHODS["_fetch_all"],
+            _resolve_items_converters,
+            apply_row_converters,
+            apply_row_coercions,
+        )
+        return
+
+    ok, reason, conn = _can_execute_plan(self)
+    select_related_keys: tuple[str, ...] = getattr(self, "_native_select_related", ())
+    joins_by_key: dict[str, JoinEdge] = getattr(self, "_native_joins", {})
+    annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
+    selected_annotations = {k: v for k, v in annotations.items() if v.selected}
+    has_expr_order: bool = getattr(self, "_native_has_expr_order", False)
+    deferred: tuple[frozenset[str], bool] = getattr(self, "_native_deferred", (frozenset(), True))
+    for_update = getattr(self, "_native_for_update", None)
+
+    base_specs: tuple[Any, ...] | None = None
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None = None
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None = None
+
+    if ok:
+        plan_check: NativeQueryPlan = self._native_plan
+        iterable_cls = self._iterable_class
+        schema: ModelNativeSchema = self._native_schema
+        if plan_check.has_distinct_on():
+            if not conn.features.can_distinct_on_fields:
+                raise NotSupportedError(
+                    "DISTINCT ON fields is not supported by this database backend"
+                )
+            if plan_check.has_group_by() or getattr(self, "_native_has_agg_annotations", False):
+                ok = False
+                reason = "distinct_on_fields"
+        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on() and (
+            selected_annotations or has_expr_order
+        ):
+            ok = False
+            reason = "distinct_on_fields"
+        if ok:
+            ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
+                for_update, conn, iterable_cls, plan_check, select_related_keys
+            )
+            if not ok_fu:
+                ok = False
+                reason = fu_reason
+        if ok and iterable_cls is ModelIterable:
+            if not can_hydrate_model_natively(schema):
+                ok = False
+                reason = "has_custom_init_or_signals"
+            elif select_related_keys:
+                for join_key in select_related_keys:
+                    edge = joins_by_key[join_key]
+                    if not can_hydrate_model_natively(edge.target_schema):
+                        ok = False
+                        reason = "has_custom_init_or_signals"
+                        break
+            if ok:
+                is_deferred_active = bool(deferred[0])
+                if is_deferred_active and plan_check.has_group_by():
+                    ok = False
+                    reason = "has_annotations_or_expressions"
+                else:
+                    ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                        schema, deferred, select_related_keys, joins_by_key
+                    )
+                    if not ok_def:
+                        ok = False
+                        reason = "has_unsupported_lookup"
+        elif ok and iterable_cls not in (
+            ModelIterable,
+            ValuesIterable,
+            ValuesListIterable,
+            FlatValuesListIterable,
+            NamedValuesListIterable,
+        ):
+            ok = False
+            reason = "has_custom_init_or_signals"
+        elif ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
+            selected_set = set(self._native_select_refs)
+            if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
+                ok = False
+                reason = "distinct_on_fields"
+
+    if not ok:
+        record_fallback_execution(reason or "direct_query_access")
+        _ORIG_METHODS["_fetch_all"](self)
+        return
+
+    if _shadow._SHADOW_ENABLED:
+        action = _shadow.decide_shadow_action()
+        if action == "stock_only":
+            stock_qs = self._clone()
+            with _shadow.force_stock_context():
+                if stock_qs._query is None:
+                    _materialize_django_query(stock_qs, "shadow_check")
+                _ORIG_METHODS["_fetch_all"](stock_qs)
+            self._result_cache = stock_qs._result_cache
+            self._prefetch_done = stock_qs._prefetch_done
+            return
+        if action == "sample":
+            native_qs = self._clone()
+            stock_qs = self._clone()
+            native_res = None
+            native_err = None
+            stock_res = None
+            stock_err = None
+            with _shadow.enter_shadow_context():
+                t0 = time.perf_counter_ns()
+                try:
+                    _execute_native_fetch(
+                        native_qs,
+                        conn,
+                        base_specs,
+                        rel_specs_by_key,
+                        for_update_args,
+                        selected_annotations,
+                        select_related_keys,
+                        joins_by_key,
+                        deferred,
+                    )
+                    native_res = native_qs._result_cache
+                except Exception as exc:
+                    native_err = exc
+                native_us = (time.perf_counter_ns() - t0) / 1000.0
+                with _shadow.force_stock_context():
+                    s0 = time.perf_counter_ns()
+                    try:
+                        if stock_qs._query is None:
+                            _materialize_django_query(stock_qs, "shadow_check")
+                        _ORIG_METHODS["_fetch_all"](stock_qs)
+                        stock_res = stock_qs._result_cache
+                    except Exception as exc:
+                        stock_err = exc
+                    stock_us = (time.perf_counter_ns() - s0) / 1000.0
+            chosen, use_native = _shadow.record_and_select_result(
+                operation="_fetch_all",
+                model_label=self.model._meta.label,
+                stock_result=stock_res,
+                stock_error=stock_err,
+                native_result=native_res,
+                native_error=native_err,
+                stock_us=stock_us,
+                native_us=native_us,
+            )
+            self._result_cache = chosen
+            self._prefetch_done = (
+                native_qs._prefetch_done if use_native else stock_qs._prefetch_done
+            )
+            return
+
+    _execute_native_fetch(
+        self,
+        conn,
+        base_specs,
+        rel_specs_by_key,
+        for_update_args,
+        selected_annotations,
+        select_related_keys,
+        joins_by_key,
+        deferred,
+    )
+
+
+def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
+    is_empty, sql_str, params = plan.compile_count(conn.vendor)
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
+    wire_ok, wire_count = try_execute_wire_count(conn, sql_str, params)
+    if wire_ok:
+        record_native_execution(empty_short_circuit=False)
+        return wire_count
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, conn))
+        row = cursor.fetchone()
+
+    record_native_execution(empty_short_circuit=False)
+    return int(row[0]) if row else 0
+
+
 def _patched_count(self: QuerySet) -> int:
     if self._result_cache is not None:
         return len(self._result_cache)
 
+    if _shadow.is_in_shadow_stock_eval():
+        if self._query is None:
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["count"](self)
+
     if getattr(self, "_native_combinator_plan", None) is not None:
+        if _shadow._SHADOW_ENABLED:
+            action = _shadow.decide_shadow_action()
+            if action == "stock_only":
+                stock_qs = self._clone()
+                with _shadow.force_stock_context():
+                    if stock_qs._query is None:
+                        _materialize_django_query(stock_qs, "shadow_check")
+                    return _ORIG_METHODS["count"](stock_qs)
+            if action == "sample":
+                native_qs = self._clone()
+                stock_qs = self._clone()
+                native_res: Any = None
+                native_err: BaseException | None = None
+                stock_res: Any = None
+                stock_err: BaseException | None = None
+                with _shadow.enter_shadow_context():
+                    t0 = time.perf_counter_ns()
+                    try:
+                        native_res = execute_combinator_count(native_qs, _ORIG_METHODS["count"])
+                    except Exception as exc:
+                        native_err = exc
+                    native_us = (time.perf_counter_ns() - t0) / 1000.0
+                    with _shadow.force_stock_context():
+                        s0 = time.perf_counter_ns()
+                        try:
+                            if stock_qs._query is None:
+                                _materialize_django_query(stock_qs, "shadow_check")
+                            stock_res = _ORIG_METHODS["count"](stock_qs)
+                        except Exception as exc:
+                            stock_err = exc
+                        stock_us = (time.perf_counter_ns() - s0) / 1000.0
+                chosen, _ = _shadow.record_and_select_result(
+                    operation="count",
+                    model_label=self.model._meta.label,
+                    stock_result=stock_res,
+                    stock_error=stock_err,
+                    native_result=native_res,
+                    native_error=native_err,
+                    stock_us=stock_us,
+                    native_us=native_us,
+                )
+                return chosen
         return execute_combinator_count(self, _ORIG_METHODS["count"])
 
     ok, reason, conn = _can_execute_plan(self)
@@ -1849,29 +2128,122 @@ def _patched_count(self: QuerySet) -> int:
         record_fallback_execution("distinct_on_fields")
         return _ORIG_METHODS["count"](self)
 
-    is_empty, sql_str, params = plan.compile_count(conn.vendor)
+    if _shadow._SHADOW_ENABLED:
+        action = _shadow.decide_shadow_action()
+        if action == "stock_only":
+            stock_qs = self._clone()
+            with _shadow.force_stock_context():
+                if stock_qs._query is None:
+                    _materialize_django_query(stock_qs, "shadow_check")
+                return _ORIG_METHODS["count"](stock_qs)
+        if action == "sample":
+            stock_qs = self._clone()
+            native_res = None
+            native_err = None
+            stock_res = None
+            stock_err = None
+            with _shadow.enter_shadow_context():
+                t0 = time.perf_counter_ns()
+                try:
+                    native_res = _execute_native_count(plan, conn)
+                except Exception as exc:
+                    native_err = exc
+                native_us = (time.perf_counter_ns() - t0) / 1000.0
+                with _shadow.force_stock_context():
+                    s0 = time.perf_counter_ns()
+                    try:
+                        if stock_qs._query is None:
+                            _materialize_django_query(stock_qs, "shadow_check")
+                        stock_res = _ORIG_METHODS["count"](stock_qs)
+                    except Exception as exc:
+                        stock_err = exc
+                    stock_us = (time.perf_counter_ns() - s0) / 1000.0
+            chosen, _ = _shadow.record_and_select_result(
+                operation="count",
+                model_label=self.model._meta.label,
+                stock_result=stock_res,
+                stock_error=stock_err,
+                native_result=native_res,
+                native_error=native_err,
+                stock_us=stock_us,
+                native_us=native_us,
+            )
+            return chosen
+
+    return _execute_native_count(plan, conn)
+
+
+def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
+    is_empty, sql_str, params = exec_plan.compile_exists(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
-        return 0
+        return False
 
-    wire_ok, wire_count = try_execute_wire_count(conn, sql_str, params)
+    wire_ok, wire_exists = try_execute_wire_exists(conn, sql_str, params)
     if wire_ok:
         record_native_execution(empty_short_circuit=False)
-        return wire_count
+        return wire_exists
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         row = cursor.fetchone()
 
     record_native_execution(empty_short_circuit=False)
-    return int(row[0]) if row else 0
+    return row is not None
 
 
 def _patched_exists(self: QuerySet) -> bool:
     if self._result_cache is not None:
         return bool(self._result_cache)
 
+    if _shadow.is_in_shadow_stock_eval():
+        if self._query is None:
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["exists"](self)
+
     if getattr(self, "_native_combinator_plan", None) is not None:
+        if _shadow._SHADOW_ENABLED:
+            action = _shadow.decide_shadow_action()
+            if action == "stock_only":
+                stock_qs = self._clone()
+                with _shadow.force_stock_context():
+                    if stock_qs._query is None:
+                        _materialize_django_query(stock_qs, "shadow_check")
+                    return _ORIG_METHODS["exists"](stock_qs)
+            if action == "sample":
+                native_qs = self._clone()
+                stock_qs = self._clone()
+                native_res: Any = None
+                native_err: BaseException | None = None
+                stock_res: Any = None
+                stock_err: BaseException | None = None
+                with _shadow.enter_shadow_context():
+                    t0 = time.perf_counter_ns()
+                    try:
+                        native_res = execute_combinator_exists(native_qs, _ORIG_METHODS["exists"])
+                    except Exception as exc:
+                        native_err = exc
+                    native_us = (time.perf_counter_ns() - t0) / 1000.0
+                    with _shadow.force_stock_context():
+                        s0 = time.perf_counter_ns()
+                        try:
+                            if stock_qs._query is None:
+                                _materialize_django_query(stock_qs, "shadow_check")
+                            stock_res = _ORIG_METHODS["exists"](stock_qs)
+                        except Exception as exc:
+                            stock_err = exc
+                        stock_us = (time.perf_counter_ns() - s0) / 1000.0
+                chosen, _ = _shadow.record_and_select_result(
+                    operation="exists",
+                    model_label=self.model._meta.label,
+                    stock_result=stock_res,
+                    stock_error=stock_err,
+                    native_result=native_res,
+                    native_error=native_err,
+                    stock_us=stock_us,
+                    native_us=native_us,
+                )
+                return chosen
         return execute_combinator_exists(self, _ORIG_METHODS["exists"])
 
     ok, reason, conn = _can_execute_plan(self)
@@ -1912,22 +2284,49 @@ def _patched_exists(self: QuerySet) -> bool:
             fu_nowait, fu_skip, fu_nokey, fu_of = fu_args
             exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
-    is_empty, sql_str, params = exec_plan.compile_exists(conn.vendor)
-    if is_empty:
-        record_native_execution(empty_short_circuit=True)
-        return False
+    if _shadow._SHADOW_ENABLED:
+        action = _shadow.decide_shadow_action()
+        if action == "stock_only":
+            stock_qs = self._clone()
+            with _shadow.force_stock_context():
+                if stock_qs._query is None:
+                    _materialize_django_query(stock_qs, "shadow_check")
+                return _ORIG_METHODS["exists"](stock_qs)
+        if action == "sample":
+            stock_qs = self._clone()
+            native_res = None
+            native_err = None
+            stock_res = None
+            stock_err = None
+            with _shadow.enter_shadow_context():
+                t0 = time.perf_counter_ns()
+                try:
+                    native_res = _execute_native_exists(exec_plan, conn)
+                except Exception as exc:
+                    native_err = exc
+                native_us = (time.perf_counter_ns() - t0) / 1000.0
+                with _shadow.force_stock_context():
+                    s0 = time.perf_counter_ns()
+                    try:
+                        if stock_qs._query is None:
+                            _materialize_django_query(stock_qs, "shadow_check")
+                        stock_res = _ORIG_METHODS["exists"](stock_qs)
+                    except Exception as exc:
+                        stock_err = exc
+                    stock_us = (time.perf_counter_ns() - s0) / 1000.0
+            chosen, _ = _shadow.record_and_select_result(
+                operation="exists",
+                model_label=self.model._meta.label,
+                stock_result=stock_res,
+                stock_error=stock_err,
+                native_result=native_res,
+                native_error=native_err,
+                stock_us=stock_us,
+                native_us=native_us,
+            )
+            return chosen
 
-    wire_ok, wire_exists = try_execute_wire_exists(conn, sql_str, params)
-    if wire_ok:
-        record_native_execution(empty_short_circuit=False)
-        return wire_exists
-
-    with conn.cursor() as cursor:
-        cursor.execute(sql_str, resolve_db_params(params, conn))
-        row = cursor.fetchone()
-
-    record_native_execution(empty_short_circuit=False)
-    return row is not None
+    return _execute_native_exists(exec_plan, conn)
 
 
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
@@ -1942,7 +2341,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
         return _ORIG_METHODS["get"](self, *args, **kwargs)
 
     if not clone._native_plan.is_sliced():
-        clone = clone.order_by()
+        if not clone._native_plan.has_distinct_on():
+            clone = clone.order_by()
         clone = clone[:MAX_GET_RESULTS]
         limit: int | None = MAX_GET_RESULTS
     else:
@@ -2112,6 +2512,7 @@ def _patched_in_bulk(
     is_deferred_active = bool(deferred[0])
     can_direct_dict = (
         ok
+        and not _shadow._SHADOW_ENABLED
         and field_spec is not None
         and (not field_spec.is_foreign_key or field_name == field_spec.attname)
         and can_hydrate_model_natively(schema)

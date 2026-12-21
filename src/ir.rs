@@ -379,12 +379,11 @@ pub fn resolve_join_kinds(
     }
     // Bottom-up upward strictness: a strict child join forces its entire ancestor chain strict.
     for i in (0..n).rev() {
-        if strict[i] {
-            if let Some(parent_key) = &joins[i].parent_join_key {
-                if let Some(pi) = joins.iter().position(|j| j.fk_name == *parent_key) {
-                    strict[pi] = true;
-                }
-            }
+        if strict[i]
+            && let Some(parent_key) = &joins[i].parent_join_key
+            && let Some(pi) = joins.iter().position(|j| j.fk_name == *parent_key)
+        {
+            strict[pi] = true;
         }
     }
     // Top-down LEFT OUTER propagation: a LEFT OUTER parent forces non-strict children LEFT OUTER.
