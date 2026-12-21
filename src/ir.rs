@@ -116,12 +116,36 @@ impl SubqueryPlan {
             || matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
             || matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
     }
+
+    pub fn subquery_depth(&self) -> usize {
+        let mut depth = self.filter.subquery_depth().max(self.having.subquery_depth());
+        for item in &self.select_items {
+            let d = match item {
+                SelectItem::Col(_) => 0,
+                SelectItem::Expr { expr, .. } => expr.subquery_depth(),
+                SelectItem::Agg(agg) => agg.subquery_depth(),
+            };
+            depth = depth.max(d);
+        }
+        for term in &self.order_by {
+            let d = match &term.target {
+                OrderTarget::Expr(e) => e.subquery_depth(),
+                OrderTarget::Agg(a) => a.subquery_depth(),
+                OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+            };
+            depth = depth.max(d);
+        }
+        depth
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarExpr {
     Col(ColRef),
-    OuterCol(ColRef),
+    OuterCol {
+        col_ref: ColRef,
+        depth: usize,
+    },
     Lit(SqlParam),
     BinOp {
         op: ArithOp,
@@ -252,6 +276,10 @@ pub enum FilterNode {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    ExprInSubquery {
+        lhs: ScalarExpr,
+        subq: Box<SubqueryPlan>,
+    },
     CoverageExt(Box<crate::coverage_ext::CoverageExtFilter>),
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
@@ -261,54 +289,71 @@ pub enum FilterNode {
 }
 
 impl ScalarExpr {
-    pub fn contains_subquery(&self) -> bool {
+    pub fn subquery_depth(&self) -> usize {
         match self {
-            Self::Subquery(_) | Self::Exists(_) => true,
-            Self::BinOp { left, right, .. } => left.contains_subquery() || right.contains_subquery(),
-            Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_subquery),
-            Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) => arg.contains_subquery(),
-            Self::NullIf { a, b } => a.contains_subquery() || b.contains_subquery(),
-            Self::Case { branches, default } => {
-                default.contains_subquery()
-                    || branches
-                        .iter()
-                        .any(|(c, r)| c.contains_subquery() || r.contains_subquery())
+            Self::Subquery(subq) | Self::Exists(subq) => 1 + subq.subquery_depth(),
+            Self::BinOp { left, right, .. } => left.subquery_depth().max(right.subquery_depth()),
+            Self::Coalesce(args) | Self::Concat(args) => {
+                args.iter().map(Self::subquery_depth).max().unwrap_or(0)
             }
-            Self::Window(w) => w.contains_subquery(),
-            Self::ExtFunc(f) => f.contains_subquery(),
-            Self::CoverageExt(c) => c.contains_subquery(),
-            Self::Col(_) | Self::OuterCol(_) | Self::Lit(_) => false,
+            Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) => arg.subquery_depth(),
+            Self::NullIf { a, b } => a.subquery_depth().max(b.subquery_depth()),
+            Self::Case { branches, default } => branches
+                .iter()
+                .map(|(c, r)| c.subquery_depth().max(r.subquery_depth()))
+                .max()
+                .unwrap_or(0)
+                .max(default.subquery_depth()),
+            Self::Window(w) => w.subquery_depth(),
+            Self::ExtFunc(f) => f.subquery_depth(),
+            Self::CoverageExt(c) => c.subquery_depth(),
+            Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) => 0,
         }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 }
 
 impl AggSpec {
-    pub fn contains_subquery(&self) -> bool {
-        let expr_has = match &self.func {
-            AggFunc::CountStar => false,
+    pub fn subquery_depth(&self) -> usize {
+        let expr_depth = match &self.func {
+            AggFunc::CountStar => 0,
             AggFunc::Count { expr, .. }
             | AggFunc::Sum(expr)
             | AggFunc::Min(expr)
             | AggFunc::Max(expr)
-            | AggFunc::Avg(expr) => expr.contains_subquery(),
+            | AggFunc::Avg(expr) => expr.subquery_depth(),
         };
-        expr_has || self.filter.as_ref().is_some_and(|f| f.contains_subquery())
+        expr_depth.max(self.filter.as_ref().map_or(0, |f| f.subquery_depth()))
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 }
 
 impl FilterNode {
-    pub fn contains_subquery(&self) -> bool {
+    pub fn subquery_depth(&self) -> usize {
         match self {
-            Self::Exists(_) | Self::InSubquery { .. } => true,
-            Self::ExprCmp { lhs, rhs, .. } => {
-                lhs.contains_subquery() || rhs.as_ref().is_some_and(|r| r.contains_subquery())
+            Self::Exists(subq) | Self::InSubquery { subq, .. } => 1 + subq.subquery_depth(),
+            Self::ExprInSubquery { lhs, subq } => {
+                lhs.subquery_depth().max(1 + subq.subquery_depth())
             }
-            Self::AggCmp { agg, .. } => agg.contains_subquery(),
-            Self::CoverageExt(c) => c.contains_subquery(),
-            Self::And(l, r) | Self::Or(l, r) => l.contains_subquery() || r.contains_subquery(),
-            Self::Not(inner) => inner.contains_subquery(),
-            Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
+            Self::ExprCmp { lhs, rhs, .. } => lhs
+                .subquery_depth()
+                .max(rhs.as_ref().map_or(0, ScalarExpr::subquery_depth)),
+            Self::AggCmp { agg, .. } => agg.subquery_depth(),
+            Self::CoverageExt(c) => c.subquery_depth(),
+            Self::And(l, r) | Self::Or(l, r) => l.subquery_depth().max(r.subquery_depth()),
+            Self::Not(inner) => inner.subquery_depth(),
+            Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => 0,
         }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 
     pub fn simplify(self) -> Self {
@@ -332,6 +377,13 @@ impl FilterNode {
                     Self::AlwaysFalse
                 } else {
                     Self::InSubquery { col_ref, subq }
+                }
+            }
+            Self::ExprInSubquery { lhs, subq } => {
+                if subq.is_statically_empty() {
+                    Self::AlwaysFalse
+                } else {
+                    Self::ExprInSubquery { lhs, subq }
                 }
             }
             Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),
@@ -369,6 +421,10 @@ impl FilterNode {
                 col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
             }
             Self::InSubquery { col_ref, .. } => col_ref.join_key.as_deref() == Some(fk_name),
+            Self::ExprInSubquery {
+                lhs: ScalarExpr::Col(col_ref),
+                ..
+            } => col_ref.join_key.as_deref() == Some(fk_name),
             Self::CoverageExt(ext) => {
                 crate::coverage_ext::coverage_ext_filter_join_strict(ext, fk_name)
             }

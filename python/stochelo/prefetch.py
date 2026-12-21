@@ -24,6 +24,7 @@ from stochelo.schema import (
     get_native_schema,
     get_reverse_rels_by_accessor,
     has_standard_manager,
+    hydrate_models_from_db,
     resolve_column_converters,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
@@ -50,6 +51,14 @@ def _is_compatible_custom_qs(
         return False
     if qs._db is not None and qs._db != db_alias:
         return False
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         return False
@@ -174,8 +183,6 @@ def _prefetch_forward_fk(
 
     if target_schema.has_unsupported_default_ordering and not order_explicit:
         return False, [], ()
-    if not can_hydrate_model_natively(target_schema):
-        return False, [], ()
     target_spec = target_schema.fields_by_column.get(fk.target_join_col)
     if target_spec is None or not _is_fast_pk_spec(target_spec):
         return False, [], ()
@@ -219,14 +226,23 @@ def _prefetch_forward_fk(
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
                 rows = apply_row_converters(rows, converters, conn)
-            hydrated_objs = hydrate_models(
-                target_schema.model,
-                ModelState,
-                db_alias,
-                target_schema.attnames,
-                list(bool_mask),
-                rows,
-            )
+            if can_hydrate_model_natively(target_schema):
+                hydrated_objs = hydrate_models(
+                    target_schema.model,
+                    ModelState,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
+            else:
+                hydrated_objs = hydrate_models_from_db(
+                    target_schema.model,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
             for rel_obj in hydrated_objs:
                 by_key[rel_obj.__dict__.get(fk.target_attname)] = rel_obj
             record_native_execution(empty_short_circuit=False)
@@ -271,8 +287,6 @@ def _prefetch_reverse_o2o(
 
     if target_schema.has_unsupported_default_ordering and not order_explicit:
         return False, [], ()
-    if not can_hydrate_model_natively(target_schema):
-        return False, [], ()
     src_spec = cur_schema.fields_by_column.get(rev.source_col)
     if src_spec is None or not _is_fast_pk_spec(src_spec):
         return False, [], ()
@@ -315,14 +329,23 @@ def _prefetch_reverse_o2o(
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
                 rows = apply_row_converters(rows, converters, conn)
-            hydrated_objs = hydrate_models(
-                target_schema.model,
-                ModelState,
-                db_alias,
-                target_schema.attnames,
-                list(bool_mask),
-                rows,
-            )
+            if can_hydrate_model_natively(target_schema):
+                hydrated_objs = hydrate_models(
+                    target_schema.model,
+                    ModelState,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
+            else:
+                hydrated_objs = hydrate_models_from_db(
+                    target_schema.model,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
             for child in hydrated_objs:
                 by_key[child.__dict__.get(rev.target_fk_attname)] = child
             record_native_execution(empty_short_circuit=False)
@@ -370,8 +393,6 @@ def _prefetch_reverse_fk(
         order_explicit = False
 
     if target_schema.has_unsupported_default_ordering and not order_explicit:
-        return False, [], ()
-    if not can_hydrate_model_natively(target_schema):
         return False, [], ()
     src_spec = cur_schema.fields_by_column.get(rev.source_col)
     if src_spec is None or not _is_fast_pk_spec(src_spec):
@@ -429,17 +450,34 @@ def _prefetch_reverse_fk(
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
                 rows = apply_row_converters(rows, converters, conn)
-            all_children, grouped = hydrate_and_group_by_key(
-                target_schema.model,
-                ModelState,
-                db_alias,
-                target_schema.attnames,
-                list(bool_mask),
-                fk_col_idx,
-                rev.target_fk_name if use_back_link else None,
-                parent_by_key if use_back_link else None,
-                rows,
-            )
+            if can_hydrate_model_natively(target_schema):
+                all_children, grouped = hydrate_and_group_by_key(
+                    target_schema.model,
+                    ModelState,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    fk_col_idx,
+                    rev.target_fk_name if use_back_link else None,
+                    parent_by_key if use_back_link else None,
+                    rows,
+                )
+            else:
+                all_children = hydrate_models_from_db(
+                    target_schema.model,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
+                grouped = {}
+                for row, child in zip(rows, all_children):
+                    key = row[fk_col_idx]
+                    grouped.setdefault(key, []).append(child)
+                    if use_back_link:
+                        parent_obj = parent_by_key.get(key)
+                        if parent_obj is not None:
+                            child._state.fields_cache[rev.target_fk_name] = parent_obj
             record_native_execution(empty_short_circuit=False)
         else:
             record_native_execution(empty_short_circuit=True)
@@ -500,8 +538,6 @@ def _prefetch_m2m(
 
     if target_schema.has_unsupported_default_ordering and not order_explicit:
         return False, [], ()
-    if not can_hydrate_model_natively(target_schema):
-        return False, [], ()
     if not _is_fast_pk_spec(cur_schema.pk_spec):
         return False, [], ()
 
@@ -558,17 +594,30 @@ def _prefetch_m2m(
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
                 rows = apply_row_converters(rows, converters, conn)
-            all_targets, grouped = hydrate_and_group_by_key(
-                target_schema.model,
-                ModelState,
-                db_alias,
-                target_schema.attnames,
-                list(bool_mask),
-                len(target_schema.columns),
-                None,
-                None,
-                rows,
-            )
+            if can_hydrate_model_natively(target_schema):
+                all_targets, grouped = hydrate_and_group_by_key(
+                    target_schema.model,
+                    ModelState,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    len(target_schema.columns),
+                    None,
+                    None,
+                    rows,
+                )
+            else:
+                key_col_idx = len(target_schema.columns)
+                all_targets = hydrate_models_from_db(
+                    target_schema.model,
+                    db_alias,
+                    target_schema.attnames,
+                    list(bool_mask),
+                    rows,
+                )
+                grouped = {}
+                for row, child in zip(rows, all_targets):
+                    grouped.setdefault(row[key_col_idx], []).append(child)
             record_native_execution(empty_short_circuit=False)
         else:
             record_native_execution(empty_short_circuit=True)

@@ -179,6 +179,17 @@ def _to_rust_select_items(items: tuple[tuple[str, Any], ...]) -> list[tuple[str,
     return rust_items
 
 
+def _flush_async_deferred_filter(qs: QuerySet) -> None:
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+
+
 async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     if not is_direct_driver_enabled():
         return False, None
@@ -187,6 +198,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
         return False, None
 
+    _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -427,6 +439,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
         return False, 0
 
+    _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
@@ -489,6 +502,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
         return False, False
 
+    _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
@@ -547,6 +561,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
 
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
+    _flush_async_deferred_filter(self)
     if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
         clone = self.filter(*args, **kwargs)
         if getattr(clone, "_native_plan", None) is not None:
@@ -594,6 +609,7 @@ async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
 
 
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
+    _flush_async_deferred_filter(self)
     if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
         plan = self._native_plan
         if not (plan.has_group_by() and not self.ordered):
@@ -605,6 +621,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 
 
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
+    _flush_async_deferred_filter(self)
     if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
         plan = self._native_plan
         if not (plan.has_group_by() and not self.ordered):

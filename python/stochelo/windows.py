@@ -46,6 +46,10 @@ _CAST_TYPE_MAP: dict[type[models.Field], tuple[str, str, str, str]] = {
     models.FloatField: ("real", "double precision", "float", "float"),
     models.BooleanField: ("bool", "boolean", "bool", "bool_cast"),
     models.TextField: ("text", "text", "str", "str"),
+    models.UUIDField: ("char(32)", "uuid", "uuid", "uuid"),
+    models.DateField: ("date", "date", "date", "date"),
+    models.DateTimeField: ("datetime", "timestamp with time zone", "datetime", "datetime"),
+    models.TimeField: ("time", "time", "time", "time"),
 }
 
 _WINDOW_AGG_TYPES = (Count, Sum, Avg, Min, Max)
@@ -90,13 +94,23 @@ def _resolve_cast_target(out_field: Any) -> tuple[str, str, str, str] | None:
     entry = _CAST_TYPE_MAP.get(ft)
     if entry is not None:
         return entry
-    if ft is models.CharField:
+    if ft in (models.CharField, models.SlugField, models.EmailField, models.URLField):
         max_len = getattr(out_field, "max_length", None)
         if max_len is None:
             return ("text", "varchar", "str", "str")
         if type(max_len) is int and max_len > 0:
             vtype = f"varchar({max_len})"
             return (vtype, vtype, "str", "str")
+    if ft is models.DecimalField:
+        max_digits = getattr(out_field, "max_digits", None)
+        decimal_places = getattr(out_field, "decimal_places", None)
+        if (
+            type(max_digits) is int
+            and max_digits > 0
+            and type(decimal_places) is int
+            and decimal_places >= 0
+        ):
+            return ("decimal", f"numeric({max_digits}, {decimal_places})", "decimal", "decimal")
     return None
 
 
@@ -449,7 +463,7 @@ def build_slice10_scalar_expr(
                 native_expr=NativeExpr.cast(inner_meta.native_expr, sqlite_type, pg_type),
                 value_kind=vk,
                 is_col=False,
-                nullable=inner_meta.nullable,
+                nullable=inner_meta.nullable or (sqlite_type in ("date", "datetime", "time")),
                 coerce_kind=ck,
                 contains_window=hw,
                 has_frame_exclusion=he,
@@ -748,7 +762,7 @@ def build_slice10_scalar_expr(
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
         )
-        if e_reason is not None or e_meta is None or e_meta.value_kind != "str":
+        if e_reason is not None or e_meta is None or e_meta.value_kind not in ("str", "null"):
             return None, e_reason or "has_annotations_or_expressions"
         t_meta, t_reason = bridge.build_native_scalar_expr(
             schema,
@@ -772,6 +786,13 @@ def build_slice10_scalar_expr(
         )
         if r_reason is not None or r_meta is None or r_meta.value_kind not in ("str", "null"):
             return None, r_reason or "has_annotations_or_expressions"
+        if (
+            explicit_out is None
+            and e_meta.value_kind == "null"
+            and t_meta.value_kind == "null"
+            and r_meta.value_kind == "null"
+        ):
+            return None, "has_annotations_or_expressions"
         hw, he, hb = _merge_win_flags(e_meta, t_meta, r_meta)
         return (
             bridge.ScalarExprMeta(

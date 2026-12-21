@@ -97,19 +97,35 @@ pub enum ExtFuncExpr {
 }
 
 impl WindowSpec {
-    pub fn contains_subquery(&self) -> bool {
-        let fn_has = match &self.func {
-            WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => false,
+    pub fn subquery_depth(&self) -> usize {
+        let fn_depth = match &self.func {
+            WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => 0,
             WindowFunc::Lag { expr, default, .. } | WindowFunc::Lead { expr, default, .. } => {
-                expr.contains_subquery()
-                    || default.as_ref().is_some_and(|d| d.contains_subquery())
+                expr.subquery_depth()
+                    .max(default.as_ref().map_or(0, |d| d.subquery_depth()))
             }
-            WindowFunc::FirstValue(e) | WindowFunc::LastValue(e) => e.contains_subquery(),
-            WindowFunc::Agg(agg) => agg.contains_subquery(),
+            WindowFunc::FirstValue(e) | WindowFunc::LastValue(e) => e.subquery_depth(),
+            WindowFunc::Agg(agg) => agg.subquery_depth(),
         };
-        fn_has
-            || self.partition_by.iter().any(ScalarExpr::contains_subquery)
-            || self.order_by.iter().any(|t| t.expr.contains_subquery())
+        fn_depth
+            .max(
+                self.partition_by
+                    .iter()
+                    .map(ScalarExpr::subquery_depth)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(
+                self.order_by
+                    .iter()
+                    .map(|t| t.expr.subquery_depth())
+                    .max()
+                    .unwrap_or(0),
+            )
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 
     pub fn feature_flags(&self) -> (bool, bool, bool) {
@@ -123,30 +139,36 @@ impl WindowSpec {
 }
 
 impl ExtFuncExpr {
-    pub fn contains_subquery(&self) -> bool {
+    pub fn subquery_depth(&self) -> usize {
         match self {
             Self::Cast { expr, .. }
             | Self::Abs(expr)
             | Self::Trim(expr)
             | Self::LTrim(expr)
-            | Self::RTrim(expr) => expr.contains_subquery(),
+            | Self::RTrim(expr) => expr.subquery_depth(),
             Self::Greatest(args) | Self::Least(args) => {
-                args.iter().any(ScalarExpr::contains_subquery)
+                args.iter().map(ScalarExpr::subquery_depth).max().unwrap_or(0)
             }
             Self::Left { expr, length } | Self::Right { expr, length } => {
-                expr.contains_subquery() || length.contains_subquery()
+                expr.subquery_depth().max(length.subquery_depth())
             }
-            Self::Substr { expr, pos, length } => {
-                expr.contains_subquery()
-                    || pos.contains_subquery()
-                    || length.as_ref().is_some_and(|l| l.contains_subquery())
-            }
+            Self::Substr { expr, pos, length } => expr
+                .subquery_depth()
+                .max(pos.subquery_depth())
+                .max(length.as_ref().map_or(0, |l| l.subquery_depth())),
             Self::Replace {
                 expr,
                 text,
                 replacement,
-            } => expr.contains_subquery() || text.contains_subquery() || replacement.contains_subquery(),
+            } => expr
+                .subquery_depth()
+                .max(text.subquery_depth())
+                .max(replacement.subquery_depth()),
         }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 }
 
@@ -207,7 +229,7 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtExpr::TruncDate { expr } => scalar_window_flags(expr),
             crate::coverage_ext::CoverageExtExpr::BoolFilter(node) => filter_window_flags(node),
         },
-        ScalarExpr::Col(_) | ScalarExpr::OuterCol(_) | ScalarExpr::Lit(_) => (false, false, false),
+        ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } | ScalarExpr::Lit(_) => (false, false, false),
     }
 }
 
@@ -238,6 +260,9 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
         FilterNode::AggCmp { agg, .. } => agg_window_flags(agg),
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
             subquery_window_flags(subq)
+        }
+        FilterNode::ExprInSubquery { lhs, subq } => {
+            merge_flags(scalar_window_flags(lhs), subquery_window_flags(subq))
         }
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             merge_flags(filter_window_flags(l), filter_window_flags(r))
@@ -388,8 +413,13 @@ pub fn ext_func_can_be_null(
     func: &ExtFuncExpr,
 ) -> bool {
     match func {
-        ExtFuncExpr::Cast { expr, .. }
-        | ExtFuncExpr::Abs(expr)
+        ExtFuncExpr::Cast {
+            expr, sqlite_type, ..
+        } => {
+            matches!(sqlite_type.as_str(), "date" | "datetime" | "time")
+                || scalar_expr_can_be_null(schema, joins, expr)
+        }
+        ExtFuncExpr::Abs(expr)
         | ExtFuncExpr::Trim(expr)
         | ExtFuncExpr::LTrim(expr)
         | ExtFuncExpr::RTrim(expr) => scalar_expr_can_be_null(schema, joins, expr),
@@ -447,6 +477,7 @@ pub(crate) fn render_window_expr(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     spec: &WindowSpec,
 ) {
     match &spec.func {
@@ -467,6 +498,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push_str(", %s");
@@ -481,6 +513,7 @@ pub(crate) fn render_window_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     def_expr,
                 );
             }
@@ -500,6 +533,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push_str(", %s");
@@ -514,6 +548,7 @@ pub(crate) fn render_window_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     def_expr,
                 );
             }
@@ -529,6 +564,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -543,6 +579,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -556,6 +593,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 agg,
             );
         }
@@ -578,6 +616,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 p_expr,
             );
         }
@@ -601,6 +640,7 @@ pub(crate) fn render_window_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 &term.expr,
             );
             out.push_str(if term.descending { " DESC" } else { " ASC" });
@@ -646,6 +686,7 @@ pub(crate) fn render_ext_func_expr(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     func: &ExtFuncExpr,
 ) {
     match func {
@@ -655,20 +696,67 @@ pub(crate) fn render_ext_func_expr(
             pg_type,
         } => match dialect {
             Dialect::Sqlite => {
-                out.push_str("CAST(");
-                render_scalar_expr_ctx(
-                    out,
-                    params,
-                    dialect,
-                    schema,
-                    base_qualifier,
-                    joins,
-                    outer_ctx,
-                    expr,
-                );
-                out.push_str(" AS ");
-                out.push_str(sqlite_type);
-                out.push(')');
+                if sqlite_type == "date" {
+                    out.push_str("date(");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                    out.push(')');
+                } else if sqlite_type == "datetime" {
+                    out.push_str("strftime(%s, ");
+                    params.push(SqlParam::Str("%Y-%m-%d %H:%M:%f".to_string()));
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                    out.push(')');
+                } else if sqlite_type == "time" {
+                    out.push_str("strftime(%s, ");
+                    params.push(SqlParam::Str("%H:%M:%f".to_string()));
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                    out.push(')');
+                } else {
+                    out.push_str("CAST(");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                    out.push_str(" AS ");
+                    out.push_str(sqlite_type);
+                    out.push(')');
+                }
             }
             Dialect::Postgres => {
                 out.push('(');
@@ -680,6 +768,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     expr,
                 );
                 out.push_str(")::");
@@ -703,6 +792,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     a,
                 );
             }
@@ -725,6 +815,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     a,
                 );
             }
@@ -740,6 +831,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -754,6 +846,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -768,6 +861,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -782,6 +876,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push(')');
@@ -797,6 +892,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     expr,
                 );
                 out.push_str(", ");
@@ -808,6 +904,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     length,
                 );
                 out.push(')');
@@ -822,6 +919,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     expr,
                 );
                 out.push_str(", %s, ");
@@ -834,6 +932,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     length,
                 );
                 out.push(')');
@@ -850,6 +949,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     expr,
                 );
                 out.push_str(", ");
@@ -861,6 +961,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     length,
                 );
                 out.push(')');
@@ -875,6 +976,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     expr,
                 );
                 out.push_str(", (");
@@ -886,6 +988,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     length,
                 );
                 out.push_str(" * %s), ");
@@ -898,6 +1001,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     length,
                 );
                 out.push(')');
@@ -916,6 +1020,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push_str(", ");
@@ -927,6 +1032,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 pos,
             );
             if let Some(len_expr) = length {
@@ -939,6 +1045,7 @@ pub(crate) fn render_ext_func_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     len_expr,
                 );
             }
@@ -958,6 +1065,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 expr,
             );
             out.push_str(", ");
@@ -969,6 +1077,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 text,
             );
             out.push_str(", ");
@@ -980,6 +1089,7 @@ pub(crate) fn render_ext_func_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 replacement,
             );
             out.push(')');

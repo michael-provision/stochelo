@@ -146,7 +146,7 @@ mod py_bindings {
             return;
         }
         match expr {
-            ScalarExpr::Col(_) | ScalarExpr::OuterCol(_) => {}
+            ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } => {}
             ScalarExpr::Lit(p) => rebase_opaque_param(p, offset),
             ScalarExpr::BinOp { left, right, .. } => {
                 rebase_opaque_scalar(left, offset);
@@ -251,6 +251,10 @@ mod py_bindings {
             FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
                 rebase_opaque_subquery(subq, offset);
             }
+            FilterNode::ExprInSubquery { lhs, subq } => {
+                rebase_opaque_scalar(lhs, offset);
+                rebase_opaque_subquery(subq, offset);
+            }
             FilterNode::CoverageExt(ext) => {
                 visit_coverage_ext_filter_mut(
                     ext,
@@ -348,10 +352,13 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, join_key=None))]
-        fn outer_col(col: String, join_key: Option<String>) -> Self {
+        #[pyo3(signature = (col, join_key=None, depth=1))]
+        fn outer_col(col: String, join_key: Option<String>, depth: usize) -> Self {
             Self {
-                expr: ScalarExpr::OuterCol(ColRef { join_key, col }),
+                expr: ScalarExpr::OuterCol {
+                    col_ref: ColRef { join_key, col },
+                    depth: depth.max(1),
+                },
                 opaque_values: Vec::new(),
             }
         }
@@ -1112,6 +1119,22 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        fn expr_in_subquery(py: Python<'_>, lhs: &NativeExpr, plan: &NativeQueryPlan) -> Self {
+            let mut l = lhs.clone_with_py(py);
+            let (mut subq, sub_opaque) = plan.to_subquery_plan(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_subquery(&mut subq, offset);
+            l.opaque_values.extend(sub_opaque);
+            Self {
+                node: FilterNode::ExprInSubquery {
+                    lhs: l.expr,
+                    subq: Box::new(subq),
+                },
+                opaque_values: l.opaque_values,
+            }
+        }
+
+        #[staticmethod]
         fn combine_and(py: Python<'_>, left: &Self, right: &Self) -> Self {
             let mut l = left.clone_with_py(py);
             let mut r = right.clone_with_py(py);
@@ -1466,19 +1489,29 @@ mod py_bindings {
             !self.group_by.is_empty()
         }
 
+        fn subquery_depth(&self) -> usize {
+            let mut depth = self.filter.subquery_depth().max(self.having.subquery_depth());
+            for item in &self.select_items {
+                let d = match item {
+                    SelectItem::Col(_) => 0,
+                    SelectItem::Expr { expr, .. } => expr.subquery_depth(),
+                    SelectItem::Agg(agg) => agg.subquery_depth(),
+                };
+                depth = depth.max(d);
+            }
+            for term in &self.order_by {
+                let d = match &term.target {
+                    OrderTarget::Expr(e) => e.subquery_depth(),
+                    OrderTarget::Agg(a) => a.subquery_depth(),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+                };
+                depth = depth.max(d);
+            }
+            depth
+        }
+
         fn has_subquery(&self) -> bool {
-            self.filter.contains_subquery()
-                || self.having.contains_subquery()
-                || self.select_items.iter().any(|item| match item {
-                    SelectItem::Col(_) => false,
-                    SelectItem::Expr { expr, .. } => expr.contains_subquery(),
-                    SelectItem::Agg(agg) => agg.contains_subquery(),
-                })
-                || self.order_by.iter().any(|term| match &term.target {
-                    OrderTarget::Expr(e) => e.contains_subquery(),
-                    OrderTarget::Agg(a) => a.contains_subquery(),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
-                })
+            self.subquery_depth() > 0
         }
 
         fn window_feature_flags(&self) -> (bool, bool, bool) {
