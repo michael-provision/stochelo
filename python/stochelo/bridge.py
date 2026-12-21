@@ -1045,6 +1045,7 @@ def build_native_subquery_plan(
     for_exists: bool,
     for_in: bool,
     outer_ctx: OuterRefContext | None = None,
+    in_target_column: str | None = None,
 ) -> tuple[NativeQueryPlan | None, str | None, bool, str | None]:
     explicit_out: Any = None
     if isinstance(subq_or_qs, Subquery):
@@ -1141,17 +1142,24 @@ def build_native_subquery_plan(
         if not has_values:
             if inner_plan.is_sliced() and has_expr_order:
                 return None, None, True, "has_annotations_or_expressions"
-            inner_plan = inner_plan.with_select_columns([(None, inner_schema.pk_column)])
-            pk_kind = _field_value_kind(inner_schema.pk_spec)
-            if pk_kind == "other":
+            if in_target_column is not None:
+                target_spec = inner_schema.fields_by_column.get(in_target_column)
+                if target_spec is None:
+                    return None, None, True, "has_annotations_or_expressions"
+            else:
+                target_spec = inner_schema.pk_spec
+            target_ref = (target_spec.parent_join_key, target_spec.column)
+            inner_plan = inner_plan.with_select_columns([target_ref])
+            target_kind = _field_value_kind(target_spec)
+            if target_kind == "other":
                 return None, None, True, "has_annotations_or_expressions"
             if inner_plan.is_distinct():
-                selected_refs = {(None, inner_schema.pk_column)}
+                selected_refs = {target_ref}
                 if has_expr_order or any(
                     ref not in selected_refs for ref in inner_plan.effective_order_refs()
                 ):
                     return None, None, True, "distinct_on_fields"
-            return inner_plan, pk_kind, inner_schema.pk_spec.nullable, None
+            return inner_plan, target_kind, target_spec.nullable, None
         if len(inner_select_items) != 1:
             return None, None, True, "has_annotations_or_expressions"
         meta = _single_select_item_meta(inner_schema, inner_select_items[0], inner_joins)
@@ -2519,6 +2527,14 @@ def _build_col_in_subquery_filter(
     lhs_kind = _field_value_kind(spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
+    in_target_column: str | None = None
+    if (
+        spec.is_foreign_key
+        and isinstance(value, QuerySet)
+        and value._fields is None
+        and issubclass(value.model, spec.field.related_model)
+    ):
+        in_target_column = spec.field.target_field.column
     sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
         value,
         schema,
@@ -2527,6 +2543,7 @@ def _build_col_in_subquery_filter(
         for_exists=False,
         for_in=True,
         outer_ctx=outer_ctx,
+        in_target_column=in_target_column,
     )
     if reason is not None or sub_plan is None or sub_kind is None:
         return None, reason or "has_annotations_or_expressions"
