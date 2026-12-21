@@ -2,6 +2,7 @@ pub mod compiler;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
+pub mod wire_exec;
 
 #[cfg(feature = "python")]
 mod py_bindings {
@@ -27,6 +28,11 @@ mod py_bindings {
         SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
+    use crate::wire_exec::py_wire::{
+        wire_close_connections, wire_exec_aggregate, wire_exec_count, wire_exec_exists,
+        wire_exec_models, wire_exec_models_with_relations, wire_exec_values,
+        wire_exec_values_list, wire_rewrite_sql,
+    };
 
     fn py_to_sql_param(
         obj: &Bound<'_, PyAny>,
@@ -1334,6 +1340,15 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(extract_bulk_insert_columnar, m)?)?;
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_close_connections, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_models, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_models_with_relations, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_values, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_count, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_exists, m)?)?;
+        m.add_function(wrap_pyfunction!(wire_exec_aggregate, m)?)?;
         Ok(())
     }
 }

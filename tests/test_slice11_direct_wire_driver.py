@@ -1,0 +1,872 @@
+import datetime
+from decimal import Decimal
+import json
+from pathlib import Path
+import struct
+import subprocess
+import uuid
+
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=False,
+    )
+    django.setup()
+
+from django.db import connections, models, transaction
+from django.db.models import (
+    Avg,
+    Case,
+    Count,
+    Exists,
+    Max,
+    Min,
+    OuterRef,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
+from django.db.models.functions import Coalesce, Concat, Length, Lower, Upper
+from django.test.utils import CaptureQueriesContext
+import pytest
+
+import stochelo
+from stochelo.wire import evaluate_wire_route, rewrite_wire_sql
+
+ORACLE_BIN = (
+    Path(__file__).resolve().parent.parent
+    / "formal"
+    / ".lake"
+    / "build"
+    / "bin"
+    / "stochelo_oracle"
+)
+
+
+class S11Org(models.Model):
+    name = models.CharField(max_length=64)
+    region = models.CharField(max_length=32, null=True)
+    verified = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_org"
+        ordering = ["id"]
+
+
+class S11Member(models.Model):
+    org = models.ForeignKey(S11Org, on_delete=models.CASCADE, null=True)
+    name = models.CharField(max_length=64)
+    rank = models.SmallIntegerField(default=1)
+    score = models.IntegerField(null=True)
+    big_val = models.BigIntegerField(default=0)
+    ratio = models.FloatField(null=True)
+    active = models.BooleanField(default=True)
+    flag = models.BooleanField(null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_member"
+        ordering = ["id"]
+
+
+class S11Item(models.Model):
+    member = models.ForeignKey(S11Member, on_delete=models.CASCADE, null=True)
+    title = models.CharField(max_length=80)
+    note = models.TextField(null=True)
+    points = models.IntegerField(null=True)
+    weight = models.FloatField(null=True)
+    published = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_item"
+        ordering = ["id"]
+
+
+class S11CustomUpperField(models.CharField):
+    def from_db_value(self, value, expression, connection):
+        if value is None:
+            return None
+        return f"CUSTOM:{value.upper()}"
+
+
+class S11RichRecord(models.Model):
+    name = models.CharField(max_length=64)
+    created_on = models.DateField(null=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    ext_id = models.UUIDField(null=True)
+    custom_tag = S11CustomUpperField(max_length=64, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_rich"
+        ordering = ["id"]
+
+
+S11_MODELS = [S11Org, S11Member, S11Item, S11RichRecord]
+S11_TABLES_DROP_ORDER = [
+    "stochelo_s11_item",
+    "stochelo_s11_member",
+    "stochelo_s11_org",
+    "stochelo_s11_rich",
+]
+
+
+def _register_db_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    connections.databases[alias] = full_cfg
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+
+
+def _unregister_db_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            connections[alias].close()
+    except Exception:
+        pass
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+    connections.databases.pop(alias, None)
+
+
+def _seed_dataset(alias: str) -> dict[str, list]:
+    o1 = S11Org.objects.using(alias).create(name="North", region="US", verified=True)
+    o2 = S11Org.objects.using(alias).create(name="South", region=None, verified=False)
+
+    m1 = S11Member.objects.using(alias).create(
+        org=o1,
+        name="Ada",
+        rank=1,
+        score=90,
+        big_val=5_000_000_000,
+        ratio=1.5,
+        active=True,
+        flag=True,
+    )
+    m2 = S11Member.objects.using(alias).create(
+        org=o2,
+        name="Grace",
+        rank=2,
+        score=45,
+        big_val=6_000_000_000,
+        ratio=-2.25,
+        active=False,
+        flag=False,
+    )
+    m3 = S11Member.objects.using(alias).create(
+        org=None,
+        name="100%s_literal",
+        rank=-3,
+        score=None,
+        big_val=0,
+        ratio=None,
+        active=True,
+        flag=None,
+    )
+
+    items = S11Item.objects.using(alias).bulk_create(
+        [
+            S11Item(
+                member=m1,
+                title="Rust Wire",
+                note="fast %s path",
+                points=100,
+                weight=3.25,
+                published=True,
+            ),
+            S11Item(
+                member=m1,
+                title="Lean Proofs",
+                note=None,
+                points=80,
+                weight=0.0,
+                published=True,
+            ),
+            S11Item(
+                member=m2,
+                title="PG Binary",
+                note="caf\u00e9",
+                points=40,
+                weight=2.5,
+                published=False,
+            ),
+            S11Item(
+                member=m3,
+                title="Orphan Org",
+                note="100%% ok",
+                points=None,
+                weight=None,
+                published=True,
+            ),
+            S11Item(
+                member=None,
+                title="No Member",
+                note="",
+                points=10,
+                weight=-1.0,
+                published=False,
+            ),
+        ]
+    )
+
+    rich = S11RichRecord.objects.using(alias).bulk_create(
+        [
+            S11RichRecord(
+                name="R1",
+                created_on=datetime.date(2026, 6, 15),
+                amount=Decimal("42.75"),
+                ext_id=uuid.UUID("11111111-1111-1111-1111-111111111111"),
+                custom_tag="hello",
+            ),
+            S11RichRecord(
+                name="R2",
+                created_on=None,
+                amount=None,
+                ext_id=None,
+                custom_tag=None,
+            ),
+        ]
+    )
+    return {"orgs": [o1, o2], "members": [m1, m2, m3], "items": items, "rich": rich}
+
+
+@pytest.fixture(scope="module")
+def sqlite_file_db(tmp_path_factory):
+    alias = "s11_sqlite_file"
+    db_file = tmp_path_factory.mktemp("stochelo_s11") / "s11_test.sqlite3"
+    _register_db_alias(
+        alias,
+        {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": str(db_file),
+        },
+    )
+    conn = connections[alias]
+    with conn.schema_editor() as editor:
+        for mdl in S11_MODELS:
+            editor.create_model(mdl)
+    seeded = _seed_dataset(alias)
+    try:
+        yield alias, seeded
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+@pytest.fixture(scope="module")
+def pg_db():
+    alias = "s11_pg"
+    _register_db_alias(
+        alias,
+        {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "postgres",
+            "HOST": "localhost",
+            "PORT": "5432",
+        },
+    )
+    conn = connections[alias]
+    with conn.cursor() as cur:
+        for tbl in S11_TABLES_DROP_ORDER:
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    with conn.schema_editor() as editor:
+        for mdl in S11_MODELS:
+            editor.create_model(mdl)
+    seeded = _seed_dataset(alias)
+    try:
+        yield alias, seeded
+    finally:
+        stochelo.close_direct_connections()
+        try:
+            with conn.cursor() as cur:
+                for tbl in S11_TABLES_DROP_ORDER:
+                    cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+        finally:
+            _unregister_db_alias(alias)
+
+
+def _snapshot_member(m: S11Member) -> tuple:
+    return (
+        m.id,
+        m.org_id,
+        m.name,
+        m.rank,
+        m.score,
+        m.big_val,
+        m.ratio,
+        m.active,
+        m.flag,
+        type(m.active),
+        type(m.flag),
+        m._state.db,
+        m._state.adding,
+    )
+
+
+def _assert_full_read_parity(alias: str, seeded: dict) -> None:
+    first_member_id = seeded["members"][0].id
+
+    def run_all_queries():
+        members = list(S11Member.objects.using(alias).order_by("id"))
+        member_snaps = [_snapshot_member(m) for m in members]
+
+        filtered_members = [
+            _snapshot_member(m)
+            for m in S11Member.objects.using(alias)
+            .filter(active=True)
+            .exclude(score=None)
+            .order_by("-score")
+        ]
+
+        one_member = _snapshot_member(S11Member.objects.using(alias).get(pk=first_member_id))
+
+        # 2-hop select_related with nullable FKs
+        sr_items = list(
+            S11Item.objects.using(alias)
+            .select_related("member", "member__org")
+            .order_by("id")
+        )
+        sr_snaps = [
+            (
+                it.id,
+                it.title,
+                it.points,
+                it.weight,
+                it.published,
+                type(it.published),
+                it._state.fields_cache.get("member").name
+                if it._state.fields_cache.get("member") is not None
+                else None,
+                it._state.fields_cache.get("member")._state.fields_cache.get("org").name
+                if (
+                    it._state.fields_cache.get("member") is not None
+                    and it._state.fields_cache.get("member")._state.fields_cache.get("org")
+                    is not None
+                )
+                else None,
+            )
+            for it in sr_items
+        ]
+
+        vals = list(
+            S11Member.objects.using(alias)
+            .values("id", "name", "active", "flag", "ratio", "org__name")
+            .order_by("id")
+        )
+        vlist = list(
+            S11Member.objects.using(alias)
+            .values_list("id", "name", "active", "flag")
+            .order_by("id")
+        )
+        vlist_flat = list(
+            S11Member.objects.using(alias).order_by("id").values_list("active", flat=True)
+        )
+        vlist_flat_types = [type(x) for x in vlist_flat]
+
+        cnt_all = S11Item.objects.using(alias).count()
+        cnt_pub = S11Item.objects.using(alias).filter(published=True).count()
+        ex_true = S11Item.objects.using(alias).filter(points__gte=80).exists()
+        ex_false = S11Item.objects.using(alias).filter(points__gte=999).exists()
+
+        agg = S11Member.objects.using(alias).aggregate(
+            n=Count("id"),
+            total_score=Sum("score"),
+            total_big=Sum("big_val"),
+            avg_score=Avg("score"),
+            min_rank=Min("rank"),
+            max_ratio=Max("ratio"),
+        )
+        agg_empty = S11Member.objects.using(alias).filter(rank=999).aggregate(
+            n=Count("id"),
+            total_score=Sum("score"),
+            avg_score=Avg("score"),
+        )
+
+        # Annotations: Case/When, string/null functions, Subquery, Exists
+        top_item_title = Subquery(
+            S11Item.objects.filter(member_id=OuterRef("pk"), published=True)
+            .order_by("-points", "id")
+            .values("title")[:1]
+        )
+        has_high_item = Exists(
+            S11Item.objects.filter(member_id=OuterRef("pk"), points__gte=80)
+        )
+        annotated = [
+            (
+                m.id,
+                m.tier,
+                m.label,
+                m.name_len,
+                m.safe_score,
+                m.top_title,
+                m.has_high,
+                type(m.has_high),
+            )
+            for m in S11Member.objects.using(alias)
+            .annotate(
+                tier=Case(
+                    When(score__gte=80, then=Value("gold")),
+                    When(score__gte=40, then=Value("silver")),
+                    default=Value("none"),
+                ),
+                label=Concat(Upper("name"), Value(":"), Lower("name")),
+                name_len=Length("name"),
+                safe_score=Coalesce("score", Value(0)),
+                top_title=top_item_title,
+                has_high=has_high_item,
+            )
+            .order_by("id")
+        ]
+
+        # Literal %s and %% in parameters
+        pct_match = list(
+            S11Member.objects.using(alias)
+            .filter(name__contains="%s")
+            .values_list("name", flat=True)
+        )
+        pct_exact = list(
+            S11Item.objects.using(alias)
+            .filter(note__contains="%s")
+            .values_list("title", flat=True)
+        )
+
+        return {
+            "members": member_snaps,
+            "filtered_members": filtered_members,
+            "one_member": one_member,
+            "sr_snaps": sr_snaps,
+            "vals": vals,
+            "vlist": vlist,
+            "vlist_flat": vlist_flat,
+            "vlist_flat_types": vlist_flat_types,
+            "cnt_all": cnt_all,
+            "cnt_pub": cnt_pub,
+            "ex_true": ex_true,
+            "ex_false": ex_false,
+            "agg": agg,
+            "agg_empty": agg_empty,
+            "annotated": annotated,
+            "pct_match": pct_match,
+            "pct_exact": pct_exact,
+        }
+
+    stock_out = run_all_queries()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        wire_out = run_all_queries()
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+
+    assert wire_out == stock_out
+    assert snap.fallback_executions == 0
+    assert wsnap.direct_wire_fallbacks == 0, wsnap
+    assert wsnap.direct_wire_executions == 16, wsnap
+
+
+def test_direct_driver_public_api_lifecycle():
+    assert stochelo.is_direct_driver_enabled() is False
+    stochelo.enable_direct_driver()
+    assert stochelo.is_direct_driver_enabled() is True
+    stochelo.disable_direct_driver()
+    assert stochelo.is_direct_driver_enabled() is False
+
+    with stochelo.direct_driver():
+        assert stochelo.is_direct_driver_enabled() is True
+        with stochelo.direct_driver():
+            assert stochelo.is_direct_driver_enabled() is True
+        assert stochelo.is_direct_driver_enabled() is True
+    assert stochelo.is_direct_driver_enabled() is False
+
+    with pytest.raises(RuntimeError):
+        with stochelo.direct_driver():
+            assert stochelo.is_direct_driver_enabled() is True
+            raise RuntimeError("boom")
+    assert stochelo.is_direct_driver_enabled() is False
+
+
+def test_sqlite_file_direct_wire_full_parity(sqlite_file_db):
+    alias, seeded = sqlite_file_db
+    _assert_full_read_parity(alias, seeded)
+    stochelo.close_direct_connections()
+    _assert_full_read_parity(alias, seeded)
+
+
+def test_postgres_live_direct_wire_full_parity(pg_db):
+    alias, seeded = pg_db
+    _assert_full_read_parity(alias, seeded)
+    stochelo.close_direct_connections()
+    _assert_full_read_parity(alias, seeded)
+
+
+def _assert_atomic_and_debug_cursor_guards(alias: str) -> None:
+    with stochelo.patch_django(), stochelo.direct_driver():
+        base_count = S11Org.objects.using(alias).count()
+
+        # 1. Inside transaction.atomic(): uncommitted writes MUST be visible and direct wire MUST defer
+        stochelo.reset_wire_telemetry()
+        with transaction.atomic(using=alias):
+            tmp = S11Org.objects.using(alias).create(name="UncommittedTx", region="TX", verified=True)
+            S11Org.objects.using(alias).filter(pk=tmp.pk).update(region="TX2")
+
+            assert S11Org.objects.using(alias).count() == base_count + 1
+            assert S11Org.objects.using(alias).filter(name="UncommittedTx").exists() is True
+            fetched = S11Org.objects.using(alias).get(pk=tmp.pk)
+            assert fetched.region == "TX2"
+            agg_in_tx = S11Org.objects.using(alias).aggregate(n=Count("id"))
+            assert agg_in_tx["n"] == base_count + 1
+
+            wsnap_tx = stochelo.get_wire_telemetry()
+            assert wsnap_tx.direct_wire_executions == 0
+            assert wsnap_tx.fallback_reasons.get("in_atomic_block", 0) >= 4
+            transaction.set_rollback(True, using=alias)
+
+        # 2. After rollback: direct wire resumes and rolled-back row is absent
+        stochelo.reset_wire_telemetry()
+        assert S11Org.objects.using(alias).count() == base_count
+        assert S11Org.objects.using(alias).filter(name="UncommittedTx").exists() is False
+        wsnap_post_rb = stochelo.get_wire_telemetry()
+        assert wsnap_post_rb.direct_wire_executions == 2
+        assert wsnap_post_rb.direct_wire_fallbacks == 0
+
+        # 3. After commit: direct wire sees committed row immediately
+        with transaction.atomic(using=alias):
+            committed = S11Org.objects.using(alias).create(name="CommittedTx", region="OK", verified=True)
+        try:
+            stochelo.reset_wire_telemetry()
+            assert S11Org.objects.using(alias).count() == base_count + 1
+            got = S11Org.objects.using(alias).get(pk=committed.pk)
+            assert got.name == "CommittedTx"
+            wsnap_post_commit = stochelo.get_wire_telemetry()
+            assert wsnap_post_commit.direct_wire_executions == 2
+            assert wsnap_post_commit.direct_wire_fallbacks == 0
+        finally:
+            S11Org.objects.using(alias).filter(pk=committed.pk).delete()
+
+        # 4. CaptureQueriesContext / force_debug_cursor: direct wire MUST defer
+        stochelo.reset_wire_telemetry()
+        with CaptureQueriesContext(connections[alias]) as ctx:
+            _ = list(S11Org.objects.using(alias).all())
+            _ = S11Org.objects.using(alias).count()
+            _ = S11Org.objects.using(alias).exists()
+            _ = S11Org.objects.using(alias).aggregate(n=Count("id"))
+        assert len(ctx.captured_queries) == 4
+        wsnap_dbg = stochelo.get_wire_telemetry()
+        assert wsnap_dbg.direct_wire_executions == 0
+        assert wsnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 4
+
+
+def test_sqlite_file_transaction_and_debug_guards(sqlite_file_db):
+    alias, _ = sqlite_file_db
+    _assert_atomic_and_debug_cursor_guards(alias)
+
+
+def test_postgres_live_transaction_and_debug_guards(pg_db):
+    alias, _ = pg_db
+    _assert_atomic_and_debug_cursor_guards(alias)
+
+
+def _assert_non_primitive_guard(alias: str) -> None:
+    stock_rows = [
+        (r.id, r.name, r.created_on, r.amount, r.ext_id, r.custom_tag)
+        for r in S11RichRecord.objects.using(alias).order_by("id")
+    ]
+    stock_custom = list(
+        S11RichRecord.objects.using(alias).order_by("id").values_list("custom_tag", flat=True)
+    )
+    stock_names = list(
+        S11RichRecord.objects.using(alias).order_by("id").values_list("name", flat=True)
+    )
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_wire_telemetry()
+        wire_rows = [
+            (r.id, r.name, r.created_on, r.amount, r.ext_id, r.custom_tag)
+            for r in S11RichRecord.objects.using(alias).order_by("id")
+        ]
+        wsnap_rich = stochelo.get_wire_telemetry()
+        assert wire_rows == stock_rows
+        assert wire_rows[0][5] == "CUSTOM:HELLO"
+        assert wsnap_rich.direct_wire_executions == 0
+        assert wsnap_rich.fallback_reasons.get("non_primitive_or_converter") == 1
+
+        stochelo.reset_wire_telemetry()
+        wire_custom = list(
+            S11RichRecord.objects.using(alias).order_by("id").values_list("custom_tag", flat=True)
+        )
+        wsnap_custom = stochelo.get_wire_telemetry()
+        assert wire_custom == stock_custom
+        assert wsnap_custom.direct_wire_executions == 0
+        assert wsnap_custom.fallback_reasons.get("non_primitive_or_converter") == 1
+
+        # Selecting only primitive columns on the same model safely uses direct wire
+        stochelo.reset_wire_telemetry()
+        wire_names = list(
+            S11RichRecord.objects.using(alias).order_by("id").values_list("name", flat=True)
+        )
+        wsnap_prim = stochelo.get_wire_telemetry()
+        assert wire_names == stock_names
+        assert wsnap_prim.direct_wire_executions == 1
+        assert wsnap_prim.direct_wire_fallbacks == 0
+
+
+def test_sqlite_non_primitive_and_memory_guards(sqlite_file_db):
+    alias, _ = sqlite_file_db
+    _assert_non_primitive_guard(alias)
+
+    # :memory: SQLite must ALWAYS defer to DB-API
+    mem_alias = "s11_sqlite_mem"
+    _register_db_alias(
+        mem_alias,
+        {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"},
+    )
+    try:
+        with connections[mem_alias].schema_editor() as editor:
+            editor.create_model(S11Org)
+        S11Org.objects.using(mem_alias).create(name="MemOnly", region="M", verified=True)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            rows = list(S11Org.objects.using(mem_alias).all())
+            cnt = S11Org.objects.using(mem_alias).count()
+            wsnap = stochelo.get_wire_telemetry()
+        assert len(rows) == 1 and rows[0].name == "MemOnly" and cnt == 1
+        assert wsnap.direct_wire_executions == 0
+        assert wsnap.fallback_reasons.get("memory_sqlite") == 2
+    finally:
+        _unregister_db_alias(mem_alias)
+
+
+def test_postgres_non_primitive_guard(pg_db):
+    alias, _ = pg_db
+    _assert_non_primitive_guard(alias)
+
+
+def test_autocommit_disabled_guard_sqlite_and_postgres(sqlite_file_db, pg_db):
+    for alias, _ in (sqlite_file_db, pg_db):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            base_count = S11Org.objects.using(alias).count()
+            transaction.set_autocommit(False, using=alias)
+            try:
+                stochelo.reset_wire_telemetry()
+                S11Org.objects.using(alias).create(name="ManualTx", region="M", verified=True)
+                assert S11Org.objects.using(alias).count() == base_count + 1
+                wsnap = stochelo.get_wire_telemetry()
+                assert wsnap.direct_wire_executions == 0
+                assert wsnap.fallback_reasons.get("autocommit_disabled") == 1
+                transaction.rollback(using=alias)
+            finally:
+                transaction.set_autocommit(True, using=alias)
+
+            stochelo.reset_wire_telemetry()
+            assert S11Org.objects.using(alias).count() == base_count
+            wsnap_after = stochelo.get_wire_telemetry()
+            assert wsnap_after.direct_wire_executions == 1
+
+
+def test_disabled_direct_driver_leaves_dbapi_path_untouched(sqlite_file_db):
+    alias, _ = sqlite_file_db
+    assert stochelo.is_direct_driver_enabled() is False
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        cnt = S11Org.objects.using(alias).count()
+        rows = list(S11Org.objects.using(alias).all())
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+    assert cnt == 2 and len(rows) == 2
+    assert snap.native_executions == 2 and snap.fallback_executions == 0
+    assert wsnap.direct_wire_executions == 0 and wsnap.direct_wire_fallbacks == 0
+
+
+def test_postgres_schema_recreate_auto_recovers(pg_db):
+    alias, _ = pg_db
+    conn = connections[alias]
+
+    class S11Ephemeral(models.Model):
+        label = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_s11_ephemeral"
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute('DROP TABLE IF EXISTS "stochelo_s11_ephemeral" CASCADE')
+        with conn.schema_editor() as editor:
+            editor.create_model(S11Ephemeral)
+        S11Ephemeral.objects.using(alias).create(label="v1")
+
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            assert list(S11Ephemeral.objects.using(alias).values_list("label", flat=True)) == ["v1"]
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+            # Drop & recreate the same table while PG statement cache holds an older OID plan
+            with conn.cursor() as cur:
+                cur.execute('DROP TABLE IF EXISTS "stochelo_s11_ephemeral" CASCADE')
+            with conn.schema_editor() as editor:
+                editor.create_model(S11Ephemeral)
+            S11Ephemeral.objects.using(alias).create(label="v2")
+
+            stochelo.reset_wire_telemetry()
+            assert list(S11Ephemeral.objects.using(alias).values_list("label", flat=True)) == ["v2"]
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+    finally:
+        stochelo.close_direct_connections()
+        with conn.cursor() as cur:
+            cur.execute('DROP TABLE IF EXISTS "stochelo_s11_ephemeral" CASCADE')
+
+
+def _call_lean_wire_oracle(payload: dict) -> dict:
+    assert ORACLE_BIN.exists(), f"Lean oracle binary not found at {ORACLE_BIN}"
+    proc = subprocess.run(
+        [str(ORACLE_BIN)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def test_lean4_wire_exec_oracle_differential():
+    sql_cases = [
+        'SELECT "t"."id" FROM "t" WHERE "t"."a" = %s AND "t"."b" = %s',
+        'SELECT "t"."id", "100%s" FROM "t" WHERE "t"."note" != \'%s\'\'%s\' AND "t"."a" = %s AND "t"."b" LIKE %s ESCAPE \'\\\' AND "t"."c" = %s',
+        'SELECT "t"."id" FROM "t" WHERE "t"."pct" = \'100%%\' AND "t"."x" = 10 %% 3 AND "t"."y" = %s',
+        'SELECT "t"."id" FROM "t"',
+    ]
+
+    float_bits = struct.unpack(">Q", struct.pack(">d", 3.25))[0]
+    neg_zero_bits = struct.unpack(">Q", struct.pack(">d", -0.0))[0]
+    base_route = {
+        "direct_driver_enabled": True,
+        "supported_vendor": True,
+        "not_in_atomic_block": True,
+        "autocommit_enabled": True,
+        "not_debug_cursor": True,
+        "not_queries_logged": True,
+        "not_memory_sqlite": True,
+        "primitive_columns_only": True,
+        "no_custom_converters": True,
+        "supported_params_only": True,
+    }
+
+    for dialect in ("sqlite", "postgres"):
+        for sql in sql_cases:
+            rust_sql, rust_cnt = rewrite_wire_sql(sql, dialect)
+            oracle = _call_lean_wire_oracle(
+                {
+                    "op": "wire_exec",
+                    "dialect": dialect,
+                    "sql": sql,
+                    "route_request": base_route,
+                    "specs": [
+                        {"attname": "id", "is_bool": False},
+                        {"attname": "ratio", "is_bool": False},
+                        {"attname": "active", "is_bool": True},
+                        {"attname": "flag", "is_bool": True},
+                    ],
+                    "rows": [
+                        [
+                            {"kind": "int", "value": 1},
+                            {"kind": "float_bits", "value": float_bits},
+                            {"kind": "int", "value": 1},
+                            {"kind": "float_bits", "value": neg_zero_bits},
+                        ],
+                        [
+                            {"kind": "int", "value": 2},
+                            {"kind": "null"},
+                            {"kind": "int", "value": 0},
+                            {"kind": "null"},
+                        ],
+                    ],
+                    "snapshot": {
+                        "committed_ids": [1, 2],
+                        "write_ids": [1, 2, 3],
+                        "in_atomic_block": False,
+                        "autocommit": True,
+                        "commit": False,
+                    },
+                }
+            )
+            assert rust_sql == oracle["rewritten_sql"]
+            assert rust_cnt == oracle["placeholder_count"]
+            assert oracle["param_indices"] == list(range(1, rust_cnt + 1))
+            assert oracle["hydrate_agree"] is True
+            assert oracle["route_decision"] == "direct_wire"
+            assert oracle["snapshot_agree"] is True
+            assert oracle["hydrated_rows"][0]["active"] == {"kind": "bool", "value": True}
+            assert oracle["hydrated_rows"][0]["flag"] == {"kind": "bool", "value": False}
+            assert oracle["hydrated_rows"][1]["active"] == {"kind": "bool", "value": False}
+            assert oracle["hydrated_rows"][1]["flag"] == {"kind": "null"}
+
+    # Exhaustive single-guard negation matrix: toggling ANY of the 10 guards flips to dbapi_native
+    for guard_key in base_route:
+        req = dict(base_route)
+        req[guard_key] = False
+        oracle = _call_lean_wire_oracle(
+            {
+                "op": "wire_exec",
+                "dialect": "sqlite",
+                "sql": 'SELECT "t"."id" FROM "t" WHERE "t"."id" = %s',
+                "route_request": req,
+                "specs": [{"attname": "id", "is_bool": False}],
+                "rows": [[{"kind": "int", "value": 1}]],
+                "snapshot": {
+                    "committed_ids": [1],
+                    "write_ids": [1, 2],
+                    "in_atomic_block": True,
+                    "autocommit": True,
+                    "commit": False,
+                },
+            }
+        )
+        py_decision = "direct_wire" if evaluate_wire_route(**req) else "dbapi_native"
+        assert oracle["route_decision"] == "dbapi_native"
+        assert py_decision == oracle["route_decision"]
+        assert oracle["snapshot_agree"] is False
+        assert oracle["django_ids"] == [1, 2]
+        assert oracle["direct_wire_ids"] == [1]
+
+    # Verify post-commit snapshot agreement in Lean oracle
+    post_commit = _call_lean_wire_oracle(
+        {
+            "op": "wire_exec",
+            "dialect": "postgres",
+            "sql": 'SELECT "t"."id" FROM "t"',
+            "route_request": base_route,
+            "specs": [{"attname": "id", "is_bool": False}],
+            "rows": [],
+            "snapshot": {
+                "committed_ids": [1],
+                "write_ids": [1, 2],
+                "in_atomic_block": True,
+                "autocommit": True,
+                "commit": True,
+            },
+        }
+    )
+    assert post_commit["snapshot_agree"] is True
+    assert post_commit["django_ids"] == [1, 2]
+    assert post_commit["direct_wire_ids"] == [1, 2]

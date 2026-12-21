@@ -12,6 +12,8 @@ import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
 import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
+import Stochelo.WireExec
+import Stochelo.WireExecProofs
 
 open Lean (Json)
 open Stochelo
@@ -583,6 +585,108 @@ private def evalAdvExprAndSubquery (j : Json) : Except String Json := do
     ("not_exists_ids", Json.arr notExistsIds.toArray)
   ]
 
+private def parseWireDialect (s : String) : Except String WireDialect :=
+  match s with
+  | "sqlite" => .ok .sqlite
+  | "postgres" | "postgresql" => .ok .postgres
+  | other => .error s!"unknown wire dialect: {other}"
+
+private def jsonToWireVal (j : Json) : Except String WireVal := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "null" => return .null
+  | "int" =>
+    let n ← j.getObjValAs? Int "value"
+    return .int n
+  | "float_bits" =>
+    let bits ← j.getObjValAs? Nat "value"
+    return .floatBits (UInt64.ofNat bits)
+  | "str" =>
+    let s ← j.getObjValAs? String "value"
+    return .str s
+  | "bool" =>
+    let b ← j.getObjValAs? Bool "value"
+    return .bool b
+  | other => throw s!"unknown wire value kind: {other}"
+
+private def wireValToJson : WireVal → Json
+  | .null => Json.mkObj [("kind", Json.str "null")]
+  | .int n => Json.mkObj [("kind", Json.str "int"), ("value", Json.num n)]
+  | .floatBits bits => Json.mkObj [("kind", Json.str "float_bits"), ("value", Json.num bits.toNat)]
+  | .str s => Json.mkObj [("kind", Json.str "str"), ("value", Json.str s)]
+  | .bool b => Json.mkObj [("kind", Json.str "bool"), ("value", Json.bool b)]
+
+private def parseWireColSpec (j : Json) : Except String WireColSpec := do
+  let attname ← j.getObjValAs? String "attname"
+  let isBool ← j.getObjValAs? Bool "is_bool"
+  return { attname, isBool }
+
+private def evalWireExec (j : Json) : Except String Json := do
+  let dialect ← parseWireDialect (← j.getObjValAs? String "dialect")
+  let sql ← j.getObjValAs? String "sql"
+  let (rewrittenSql, paramIndices) := rewriteDjangoSqlString dialect sql
+
+  let reqJson ← j.getObjVal? "route_request"
+  let routeReq : Slice11WireRouteRequest := {
+    directDriverEnabled := ← reqJson.getObjValAs? Bool "direct_driver_enabled"
+    supportedVendor := ← reqJson.getObjValAs? Bool "supported_vendor"
+    notInAtomicBlock := ← reqJson.getObjValAs? Bool "not_in_atomic_block"
+    autocommitEnabled := ← reqJson.getObjValAs? Bool "autocommit_enabled"
+    notDebugCursor := ← reqJson.getObjValAs? Bool "not_debug_cursor"
+    notQueriesLogged := ← reqJson.getObjValAs? Bool "not_queries_logged"
+    notMemorySqlite := ← reqJson.getObjValAs? Bool "not_memory_sqlite"
+    primitiveColumnsOnly := ← reqJson.getObjValAs? Bool "primitive_columns_only"
+    noCustomConverters := ← reqJson.getObjValAs? Bool "no_custom_converters"
+    supportedParamsOnly := ← reqJson.getObjValAs? Bool "supported_params_only"
+  }
+  let routeStr := match routeSlice11DirectWire routeReq with
+    | .directWire => "direct_wire"
+    | .dbapiNative => "dbapi_native"
+
+  let specsJson ← (← j.getObjVal? "specs").getArr?
+  let specs ← specsJson.toList.mapM parseWireColSpec
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rows ← rowsJson.toList.mapM (fun rj => do
+    let arr ← rj.getArr?
+    arr.toList.mapM jsonToWireVal)
+  let directHydrated := directWireHydrateRows specs rows
+  let dbapiHydrated := dbapiHydrateRows specs rows
+  let hydrateAgree := directHydrated == dbapiHydrated
+  let hydratedJson := directHydrated.map (fun obj =>
+    Json.mkObj (obj.map (fun (k, v) => (k, wireValToJson v))))
+
+  let snapJson ← j.getObjVal? "snapshot"
+  let committedIds ← ((← snapJson.getObjVal? "committed_ids").getArr?).bind
+    (·.toList.mapM (·.getInt?))
+  let writeIds ← ((← snapJson.getObjVal? "write_ids").getArr?).bind
+    (·.toList.mapM (·.getInt?))
+  let inAtomic ← snapJson.getObjValAs? Bool "in_atomic_block"
+  let autocommit ← snapJson.getObjValAs? Bool "autocommit"
+  let doCommit ← snapJson.getObjValAs? Bool "commit"
+  let mkRow (n : Int) : Row := fun col => if col == "id" then .int n else .null
+  let initSt : DbVisibilityState := {
+    committed := committedIds.map mkRow
+    djangoTxBuf := none
+    inAtomicBlock := inAtomic
+    autocommit := autocommit
+  }
+  let afterWrite := applyDjangoWrite initSt (writeIds.map mkRow)
+  let finalSt := if doCommit then commitDjangoTx afterWrite else afterWrite
+  let djangoIds := (observeDjango finalSt).map (fun r => r "id")
+  let wireIds := (observeDirectWire finalSt).map (fun r => r "id")
+
+  return Json.mkObj [
+    ("rewritten_sql", Json.str rewrittenSql),
+    ("placeholder_count", Json.num paramIndices.length),
+    ("param_indices", Json.arr (paramIndices.map (fun (n : Nat) => Lean.toJson n)).toArray),
+    ("route_decision", Json.str routeStr),
+    ("hydrate_agree", Json.bool hydrateAgree),
+    ("hydrated_rows", Json.arr hydratedJson.toArray),
+    ("snapshot_agree", Json.bool (djangoIds == wireIds)),
+    ("django_ids", Json.arr (djangoIds.map valToJson).toArray),
+    ("direct_wire_ids", Json.arr (wireIds.map valToJson).toArray)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -598,6 +702,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalPrefetchRevFk j
   if op == "adv_expr_subq" then
     return ← evalAdvExprAndSubquery j
+  if op == "wire_exec" then
+    return ← evalWireExec j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?
