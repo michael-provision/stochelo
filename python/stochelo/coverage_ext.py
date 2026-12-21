@@ -196,6 +196,7 @@ def build_slice12_scalar_expr(
     *,
     allow_multi_valued: bool,
     outer_ctx: Any,
+    subquery_dbs: set[str] | None = None,
     allow_aggregates: bool = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
@@ -229,6 +230,7 @@ def build_slice12_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
             allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
@@ -284,6 +286,7 @@ def build_slice12_scalar_expr(
             allow_other_col=False,
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
             allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
@@ -320,6 +323,7 @@ def build_expr_wrapper_q(
     required_joins: dict[str, Any],
     *,
     outer_ctx: Any,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[Any, str | None]:
     if type(q_expr) is not Q:
         return None, "has_annotations_or_expressions"
@@ -332,6 +336,7 @@ def build_expr_wrapper_q(
         existing_multi_valued_joins=frozenset(),
         outer_ctx=outer_ctx,
         allow_antijoin=False,
+        subquery_dbs=subquery_dbs,
     )
     if cond_reason is not None or cond_hf is not None:
         return None, cond_reason or "has_annotations_or_expressions"
@@ -395,6 +400,7 @@ def build_datetime_transform_filter(
     required_joins: dict[str, Any],
     under_negation: bool,
     outer_ctx: Any,
+    subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if spec.is_date:
         if transform_name not in DATE_TRANSFORM_PARTS:
@@ -471,6 +477,7 @@ def build_datetime_transform_filter(
             required_joins,
             allow_multi_valued=False,
             outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
         )
         if reason is not None or rhs_meta is None or rhs_meta.contains_window:
             return None, reason or "has_annotations_or_expressions"

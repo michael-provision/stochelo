@@ -51,6 +51,9 @@ def _is_compatible_custom_qs(
         return False
     if qs._db is not None and qs._db != db_alias:
         return False
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        return False
     if (
         getattr(qs, "_deferred_filter", None) is not None
         and getattr(qs, "_query", None) is None

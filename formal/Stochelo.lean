@@ -44,3 +44,5 @@ import Stochelo.DbDefaultNowFileField
 import Stochelo.DbDefaultNowFileFieldProofs
 import Stochelo.ExprWrappedAggs
 import Stochelo.ExprWrappedAggsProofs
+import Stochelo.SubqueryUsingAndAggValues
+import Stochelo.SubqueryUsingAndAggValuesProofs

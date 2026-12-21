@@ -55,6 +55,7 @@ from stochelo.bridge import (
     build_native_order_by,
     build_native_scalar_expr,
     build_native_select_fields,
+    can_project_post_agg_values,
     coerce_output_value,
     expr_empty_result_set_value,
     prepare_bulk_create_rich_params,
@@ -167,6 +168,8 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_deferred": _DEFAULT_DEFERRED,
     "_native_for_update": None,
     "_native_distinct_fields": (),
+    "_native_group_by": (),
+    "_native_subquery_dbs": _EMPTY_FROZENSET,
     "_native_fallback_reason": None,
     "_native_combinator_plan": None,
     "_native_combinator_op": None,
@@ -425,6 +428,10 @@ def _clone_native_queryset(
         clone._native_for_update = qs._native_for_update
     if qs._native_distinct_fields:
         clone._native_distinct_fields = qs._native_distinct_fields
+    if qs._native_group_by:
+        clone._native_group_by = qs._native_group_by
+    if qs._native_subquery_dbs:
+        clone._native_subquery_dbs = qs._native_subquery_dbs
     return clone
 
 
@@ -495,7 +502,12 @@ def _can_execute_plan(qs: QuerySet) -> tuple[bool, str | None, Any]:
     ):
         return False, "has_annotations_or_expressions", None
 
-    conn = connections[qs.db]
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", _EMPTY_FROZENSET)
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        return False, "cross_db_subquery", None
+
+    conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         return False, "unsupported_vendor", None
 
@@ -644,6 +656,7 @@ def _patched_filter_or_exclude_inplace(
         annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
         existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
         sticky_used_mv: frozenset[str] = getattr(self, "_native_sticky_used_mv", _EMPTY_FROZENSET)
+        subquery_dbs: set[str] = set()
         where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
             schema,
             args,
@@ -652,6 +665,7 @@ def _patched_filter_or_exclude_inplace(
             under_negation=negate,
             existing_multi_valued_joins=existing_mv,
             allow_antijoin=not sticky_used_mv,
+            subquery_dbs=subquery_dbs,
         )
         if reason is None and sticky_used_mv and any(
             edge.is_multi_valued for edge in required_joins.values()
@@ -683,6 +697,10 @@ def _patched_filter_or_exclude_inplace(
         self._native_ops = self._native_ops + ((op_kind, (negate, args, kwargs)),)
         self._native_joins = merged_joins
         self._native_multi_valued_joins = merged_mv
+        if subquery_dbs:
+            self._native_subquery_dbs = (
+                getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET) | frozenset(subquery_dbs)
+            )
         new_mv = frozenset(k for k, edge in required_joins.items() if edge.is_multi_valued)
         if new_mv:
             self._native_sticky_used_mv = sticky_used_mv | new_mv
@@ -764,6 +782,7 @@ def _apply_native_annotate(
 
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
     required_joins: dict[str, JoinEdge] = {}
+    subquery_dbs: set[str] = set()
     added_has_agg = False
 
     for alias, expr in incoming.items():
@@ -781,6 +800,7 @@ def _apply_native_annotate(
                 scalar=existing_ann.scalar,
                 agg=existing_ann.agg,
                 selected=True,
+                uses_joins=existing_ann.uses_joins,
             )
             if existing_ann.is_agg:
                 added_has_agg = True
@@ -789,7 +809,13 @@ def _apply_native_annotate(
         is_agg = type(expr) in SUPPORTED_AGG_TYPES
         if is_agg:
             agg_meta, reason = build_native_agg(
-                schema, alias, expr, merged_annotations, required_joins, allow_multi_valued=True
+                schema,
+                alias,
+                expr,
+                merged_annotations,
+                required_joins,
+                allow_multi_valued=True,
+                subquery_dbs=subquery_dbs,
             )
             if reason is not None or agg_meta is None:
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -803,13 +829,16 @@ def _apply_native_annotate(
             )
             added_has_agg = True
         else:
+            expr_joins: dict[str, JoinEdge] = {}
             scalar_meta, reason = build_native_scalar_expr(
                 schema,
                 expr,
                 merged_annotations,
-                required_joins,
+                expr_joins,
                 allow_multi_valued=False,
+                subquery_dbs=subquery_dbs,
                 allow_aggregates=True,
+                filter_annotations=merged_annotations,
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -818,14 +847,25 @@ def _apply_native_annotate(
                     clone._native_has_outer_ref = True
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
+            for jk, edge in expr_joins.items():
+                if jk not in required_joins:
+                    required_joins[jk] = edge
             is_expr_agg = scalar_meta.contains_agg
+            prior_joined = any(
+                ann.uses_joins for ann in merged_annotations.values() if not ann.is_agg
+            )
             merged_annotations[alias] = AnnotationMeta(
-                alias=alias, is_agg=is_expr_agg, scalar=scalar_meta, selected=select
+                alias=alias,
+                is_agg=is_expr_agg,
+                scalar=scalar_meta,
+                selected=select,
+                uses_joins=bool(expr_joins) or prior_joined,
             )
             if is_expr_agg:
                 added_has_agg = True
 
-    next_has_agg = self._native_has_agg_annotations or added_has_agg
+    was_agg = bool(self._native_has_agg_annotations)
+    next_has_agg = was_agg or added_has_agg
     existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
     plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
         plan, self._native_joins, required_joins, existing_mv
@@ -834,6 +874,7 @@ def _apply_native_annotate(
 
     new_select_keys = self._native_select_keys
     new_select_items = self._native_select_items
+    next_group_by: tuple[tuple[str | None, str], ...] = getattr(self, "_native_group_by", ())
 
     if self._fields is not None:
         keys_list = list(self._native_select_keys)
@@ -868,13 +909,21 @@ def _apply_native_annotate(
                             group_cols.append(u_ref)
             if not group_cols:
                 return _fallback("has_annotations_or_expressions")
+            if was_agg and not select and set(group_cols) != set(next_group_by):
+                return _fallback("has_annotations_or_expressions")
             next_plan = next_plan.with_group_by(group_cols)
+            next_group_by = tuple(group_cols)
 
         new_select_keys = tuple(keys_list)
         new_select_items = tuple(items_list)
         next_plan = next_plan.with_select_items(_to_rust_select_items(new_select_items))
     elif next_has_agg:
-        if any(ann.selected and not ann.is_agg for ann in merged_annotations.values()):
+        if any(
+            ann.selected
+            and not ann.is_agg
+            and (ann.uses_joins or ann.scalar is None or ann.scalar.contains_window)
+            for ann in merged_annotations.values()
+        ):
             return _fallback("has_annotations_or_expressions")
         base_group_cols = list(schema.select_refs)
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
@@ -887,11 +936,12 @@ def _apply_native_annotate(
                 continue
             if ann.agg is not None:
                 model_items.append(("agg", ann.agg))
-            elif ann.scalar is not None and ann.is_agg:
+            elif ann.scalar is not None:
                 model_items.append(("expr", (alias, ann.scalar)))
         next_plan = next_plan.with_group_by(base_group_cols).with_select_items(
             _to_rust_select_items(tuple(model_items))
         )
+        next_group_by = tuple(base_group_cols)
 
     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
     clone = _clone_native_queryset(self, next_plan, next_ops)
@@ -899,8 +949,13 @@ def _apply_native_annotate(
     clone._native_multi_valued_joins = merged_mv
     clone._native_annotations = merged_annotations
     clone._native_has_agg_annotations = next_has_agg
+    clone._native_group_by = next_group_by
     clone._native_select_keys = new_select_keys
     clone._native_select_items = new_select_items
+    if subquery_dbs:
+        clone._native_subquery_dbs = (
+            getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET) | frozenset(subquery_dbs)
+        )
     return clone
 
 
@@ -999,10 +1054,12 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
         agg_kwargs[alias] = arg
 
+    all_annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
     annotations: dict[str, AnnotationMeta] = {
-        k: v for k, v in getattr(self, "_native_annotations", {}).items() if v.selected
+        k: v for k, v in all_annotations.items() if v.selected
     }
     required_joins: dict[str, JoinEdge] = {}
+    agg_subquery_dbs: set[str] = set()
     agg_metas: list[AggregateItemMeta] = []
     for alias, expr in agg_kwargs.items():
         if not _is_safe_native_alias(alias):
@@ -1010,7 +1067,14 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
         if type(expr) in SUPPORTED_AGG_TYPES:
             agg_meta, agg_reason = build_native_agg(
-                schema, alias, expr, annotations, required_joins, allow_multi_valued=True
+                schema,
+                alias,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=True,
+                filter_annotations=all_annotations,
+                subquery_dbs=agg_subquery_dbs,
             )
             if agg_reason is not None or agg_meta is None:
                 record_fallback_execution(agg_reason or "has_annotations_or_expressions")
@@ -1035,7 +1099,9 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 annotations,
                 required_joins,
                 allow_multi_valued=False,
+                subquery_dbs=agg_subquery_dbs,
                 allow_aggregates=True,
+                filter_annotations=all_annotations,
             )
             if (
                 agg_reason is not None
@@ -1074,6 +1140,10 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                     elidable=elidable,
                 )
             )
+
+    if agg_subquery_dbs and any(sdb != self.db for sdb in agg_subquery_dbs):
+        record_fallback_execution("cross_db_subquery")
+        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
     if _shadow._SHADOW_ENABLED:
         action = _shadow.decide_shadow_action()
@@ -1145,8 +1215,13 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
             for kind, payload in getattr(self, "_native_select_items", ())
             if kind == "agg" or (kind == "expr" and payload[1].contains_agg)
         )
+    order_subquery_dbs: set[str] = set()
     order_items, required_joins, reason, has_non_col = build_native_order_by(
-        self._native_schema, field_names, annotations, selected_agg_aliases
+        self._native_schema,
+        field_names,
+        annotations,
+        selected_agg_aliases,
+        subquery_dbs=order_subquery_dbs,
     )
     if reason is not None or order_items is None:
         if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -1174,6 +1249,10 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
     clone._native_multi_valued_joins = merged_mv
     clone._native_order_explicit = True
     clone._native_has_expr_order = has_non_col
+    if order_subquery_dbs:
+        clone._native_subquery_dbs = (
+            getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET) | frozenset(order_subquery_dbs)
+        )
     return clone
 
 
@@ -1449,12 +1528,13 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
     plan = _ensure_native_plan(self)
-    if plan is None or getattr(self, "_native_has_agg_annotations", False):
-        if plan is not None:
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS["values"](clone, *fields, **expressions)
+    if plan is None:
         return _ORIG_METHODS["values"](self, *fields, **expressions)
+    has_agg = bool(getattr(self, "_native_has_agg_annotations", False))
+    if has_agg and expressions:
+        clone = self._chain()
+        _materialize_django_query(clone, "has_annotations_or_expressions")
+        return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
     target_qs = self
     eff_fields = fields
@@ -1492,6 +1572,19 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
             return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
+        return _ORIG_METHODS["values"](clone, *fields, **expressions)
+
+    if has_agg and not can_project_post_agg_values(
+        select_items,
+        getattr(target_qs, "_native_group_by", ()),
+        target_qs._native_schema,
+        annotations,
+        target_qs._fields is not None,
+        target_qs._native_select_items,
+        bool(getattr(target_qs, "_native_has_expr_order", False)),
+    ):
+        clone = self._chain()
+        _materialize_django_query(clone, "has_annotations_or_expressions")
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
     existing_mv: frozenset[str] = getattr(target_qs, "_native_multi_valued_joins", frozenset())
@@ -1535,12 +1628,13 @@ def _patched_values_list(
         )
 
     plan = _ensure_native_plan(self)
-    if plan is None or getattr(self, "_native_has_agg_annotations", False):
-        if plan is not None:
-            clone = self._chain()
-            _materialize_django_query(clone, "has_annotations_or_expressions")
-            return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
+    if plan is None:
         return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
+    has_agg = bool(getattr(self, "_native_has_agg_annotations", False))
+    if has_agg and any(hasattr(f, "resolve_expression") for f in fields):
+        clone = self._chain()
+        _materialize_django_query(clone, "has_annotations_or_expressions")
+        return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     target_qs = self
     eff_fields = fields
@@ -1635,6 +1729,19 @@ def _patched_values_list(
             return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
+        return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
+
+    if has_agg and not can_project_post_agg_values(
+        select_items,
+        getattr(target_qs, "_native_group_by", ()),
+        target_qs._native_schema,
+        annotations,
+        target_qs._fields is not None,
+        target_qs._native_select_items,
+        bool(getattr(target_qs, "_native_has_expr_order", False)),
+    ):
+        clone = self._chain()
+        _materialize_django_query(clone, "has_annotations_or_expressions")
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     existing_mv: frozenset[str] = getattr(target_qs, "_native_multi_valued_joins", frozenset())
@@ -3506,7 +3613,8 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         record_native_execution(empty_short_circuit=True)
         return 0
 
-    assignments, reason = prepare_update_assignments(schema, kwargs)
+    assign_subquery_dbs: set[str] = set()
+    assignments, reason = prepare_update_assignments(schema, kwargs, subquery_dbs=assign_subquery_dbs)
     if reason is not None or assignments is None:
         if not _is_nested_fallback():
             record_fallback_execution(reason or "unsupported_filter_or_value")
@@ -3514,6 +3622,11 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     self._for_write = True
     db_alias = self.db
+    all_sub_dbs = getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET) | assign_subquery_dbs
+    if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
+        if not _is_nested_fallback():
+            record_fallback_execution("cross_db_subquery")
+        return _ORIG_METHODS["update"](self, **kwargs)
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         if not _is_nested_fallback():
@@ -3559,11 +3672,19 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
     ):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
-    assignments, reason = prepare_internal_update_assignments(schema, values)
+    assign_subquery_dbs: set[str] = set()
+    assignments, reason = prepare_internal_update_assignments(
+        schema, values, subquery_dbs=assign_subquery_dbs
+    )
     if reason is not None or assignments is None:
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
-    conn = connections[self.db]
+    db_alias = self.db
+    all_sub_dbs = getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET) | assign_subquery_dbs
+    if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
+        return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
+
+    conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
@@ -3624,6 +3745,16 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             )
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["delete"](self)
+
+    sub_dbs = getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET)
+    if sub_dbs:
+        del_check_qs = self._chain()
+        del_check_qs._for_write = True
+        if any(sdb != del_check_qs.db for sdb in sub_dbs):
+            if not _is_nested_fallback():
+                record_fallback_execution("cross_db_subquery")
+            with suppress_nested_fallback_telemetry():
+                return _ORIG_METHODS["delete"](self)
 
     ok_del, reason = can_native_delete(schema)
     if not ok_del:
@@ -3700,6 +3831,10 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
     ):
         return _ORIG_METHODS["_raw_delete"](self, using)
 
+    sub_dbs = getattr(self, "_native_subquery_dbs", _EMPTY_FROZENSET)
+    if sub_dbs and any(sdb != using for sdb in sub_dbs):
+        return _ORIG_METHODS["_raw_delete"](self, using)
+
     conn = connections[using]
     if conn.vendor not in SUPPORTED_VENDORS:
         return _ORIG_METHODS["_raw_delete"](self, using)
@@ -3771,6 +3906,8 @@ _NATIVE_ATTRS = frozenset(
         "_native_deferred",
         "_native_for_update",
         "_native_distinct_fields",
+        "_native_group_by",
+        "_native_subquery_dbs",
         "_native_fallback_reason",
     }
     | COMBINATOR_ATTRS
