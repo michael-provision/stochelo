@@ -5,7 +5,8 @@ import uuid
 import django
 from django.conf import settings
 from django.db import connection, models
-from django.db.models.functions import ExtractYear, Now, TruncDate
+from django.db.models import Value
+from django.db.models.functions import ExtractYear, Now, TruncDate, Upper
 from django.test.utils import override_settings
 from django.utils import timezone
 
@@ -57,6 +58,7 @@ class TrackedRecord(models.Model):
 class NonConstDefaultRecord(models.Model):
     name = models.CharField(max_length=64)
     stamped_at = models.DateTimeField(db_default=Now())
+    upper_tag = models.CharField(max_length=32, db_default=Upper(Value("init")))
 
     class Meta:
         app_label = "stochelo_v011"
@@ -205,8 +207,9 @@ def test_choices_uuid_int_dict_in_and_not_support_combined_queries():
 def test_non_const_db_default_falls_back_cleanly():
     with stochelo.patch_django():
         stochelo.reset_telemetry()
-        rec = NonConstDefaultRecord.objects.create(name="now-default")
+        rec = NonConstDefaultRecord.objects.create(name="expr-default")
         assert rec.stamped_at is not None
+        assert rec.upper_tag == "INIT"
         snap = stochelo.get_telemetry()
         assert snap.fallback_executions >= 1
 

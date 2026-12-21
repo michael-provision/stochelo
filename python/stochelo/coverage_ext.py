@@ -197,6 +197,7 @@ def build_slice12_scalar_expr(
     allow_multi_valued: bool,
     outer_ctx: Any,
     subquery_dbs: set[str] | None = None,
+    allow_aggregates: bool = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 
@@ -230,6 +231,7 @@ def build_slice12_scalar_expr(
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
@@ -244,6 +246,8 @@ def build_slice12_scalar_expr(
         else:
             return None, "has_annotations_or_expressions"
         hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.date_extract(part, source_kind, arg_meta.native_expr),
@@ -254,6 +258,8 @@ def build_slice12_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -281,12 +287,15 @@ def build_slice12_scalar_expr(
             allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
         if arg_meta.value_kind != "datetime":
             return None, "has_annotations_or_expressions"
         hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.trunc_date(arg_meta.native_expr),
@@ -297,6 +306,8 @@ def build_slice12_scalar_expr(
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
             ),
             None,
         )

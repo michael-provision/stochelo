@@ -45,6 +45,7 @@ from stochelo.bridge import (
     RICH_VALUE_KINDS,
     SUPPORTED_AGG_TYPES,
     AggMeta,
+    AggregateItemMeta,
     AnnotationMeta,
     apply_row_coercions,
     apply_row_converters,
@@ -56,6 +57,7 @@ from stochelo.bridge import (
     build_native_select_fields,
     can_project_post_agg_values,
     coerce_output_value,
+    expr_empty_result_set_value,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -109,12 +111,16 @@ from stochelo.telemetry import (
 )
 from stochelo.upserts import (
     _is_nested_fallback,
+    execute_bulk_create_now_group,
+    execute_single_insert_with_now_defaults,
+    has_now_db_default_in_objs,
     native_bulk_create_with_conflicts,
     native_bulk_update,
     native_get_or_create,
     native_model_refresh_from_db,
     native_model_save,
     native_update_or_create,
+    prepare_bulk_create_now_group,
     suppress_nested_fallback_telemetry,
 )
 from stochelo.async_wire import (
@@ -831,6 +837,8 @@ def _apply_native_annotate(
                 expr_joins,
                 allow_multi_valued=False,
                 subquery_dbs=subquery_dbs,
+                allow_aggregates=True,
+                filter_annotations=merged_annotations,
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -842,16 +850,19 @@ def _apply_native_annotate(
             for jk, edge in expr_joins.items():
                 if jk not in required_joins:
                     required_joins[jk] = edge
+            is_expr_agg = scalar_meta.contains_agg
             prior_joined = any(
                 ann.uses_joins for ann in merged_annotations.values() if not ann.is_agg
             )
             merged_annotations[alias] = AnnotationMeta(
                 alias=alias,
-                is_agg=False,
+                is_agg=is_expr_agg,
                 scalar=scalar_meta,
                 selected=select,
                 uses_joins=bool(expr_joins) or prior_joined,
             )
+            if is_expr_agg:
+                added_has_agg = True
 
     was_agg = bool(self._native_has_agg_annotations)
     next_has_agg = was_agg or added_has_agg
@@ -887,9 +898,15 @@ def _apply_native_annotate(
             group_cols: list[tuple[str | None, str]] = []
             for kind, payload in items_list:
                 if kind == "col":
-                    group_cols.append(payload)
+                    if payload not in group_cols:
+                        group_cols.append(payload)
                 elif kind == "expr":
-                    return _fallback("has_annotations_or_expressions")
+                    _, expr_meta = payload
+                    if not expr_meta.contains_agg:
+                        return _fallback("has_annotations_or_expressions")
+                    for u_ref in expr_meta.ungrouped_col_refs:
+                        if u_ref not in group_cols:
+                            group_cols.append(u_ref)
             if not group_cols:
                 return _fallback("has_annotations_or_expressions")
             if was_agg and not select and set(group_cols) != set(next_group_by):
@@ -911,9 +928,13 @@ def _apply_native_annotate(
         base_group_cols = list(schema.select_refs)
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
+            if ann.is_agg and ann.scalar is not None:
+                for u_ref in ann.scalar.ungrouped_col_refs:
+                    if u_ref not in base_group_cols:
+                        base_group_cols.append(u_ref)
             if not ann.selected:
                 continue
-            if ann.is_agg and ann.agg is not None:
+            if ann.agg is not None:
                 model_items.append(("agg", ann.agg))
             elif ann.scalar is not None:
                 model_items.append(("expr", (alias, ann.scalar)))
@@ -951,11 +972,16 @@ def _execute_native_aggregate(
     conn: Any,
     plan: NativeQueryPlan,
     required_joins: dict[str, JoinEdge],
-    agg_metas: list[AggMeta],
+    agg_metas: list[AggregateItemMeta],
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
-    is_empty, sql_str, params = exec_plan.compile_aggregate(
-        conn.vendor, [m.native_agg for m in agg_metas]
+    elide_empty = all(m.elidable for m in agg_metas)
+    rust_items: list[tuple[str, Any]] = [
+        ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
+        for m in agg_metas
+    ]
+    is_empty, sql_str, params = exec_plan.compile_aggregate_items(
+        conn.vendor, rust_items, elide_empty
     )
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -1034,25 +1060,86 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     }
     required_joins: dict[str, JoinEdge] = {}
     agg_subquery_dbs: set[str] = set()
-    agg_metas: list[AggMeta] = []
+    agg_metas: list[AggregateItemMeta] = []
     for alias, expr in agg_kwargs.items():
         if not _is_safe_native_alias(alias):
             record_fallback_execution("has_annotations_or_expressions")
             return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        agg_meta, agg_reason = build_native_agg(
-            schema,
-            alias,
-            expr,
-            annotations,
-            required_joins,
-            allow_multi_valued=True,
-            filter_annotations=all_annotations,
-            subquery_dbs=agg_subquery_dbs,
-        )
-        if agg_reason is not None or agg_meta is None:
-            record_fallback_execution(agg_reason or "has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        agg_metas.append(agg_meta)
+        if type(expr) in SUPPORTED_AGG_TYPES:
+            agg_meta, agg_reason = build_native_agg(
+                schema,
+                alias,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=True,
+                filter_annotations=all_annotations,
+                subquery_dbs=agg_subquery_dbs,
+            )
+            if agg_reason is not None or agg_meta is None:
+                record_fallback_execution(agg_reason or "has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=agg_meta.alias,
+                    kind="agg",
+                    native_agg=agg_meta.native_agg,
+                    native_expr=None,
+                    coerce_kind=agg_meta.coerce_kind,
+                    empty_default=agg_meta.empty_default,
+                    nullable=agg_meta.nullable,
+                    value_kind=agg_meta.value_kind,
+                    elidable=True,
+                )
+            )
+        else:
+            scalar_meta, agg_reason = build_native_scalar_expr(
+                schema,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=False,
+                subquery_dbs=agg_subquery_dbs,
+                allow_aggregates=True,
+                filter_annotations=all_annotations,
+            )
+            if (
+                agg_reason is not None
+                or scalar_meta is None
+                or not scalar_meta.contains_agg
+                or scalar_meta.contains_window
+                or scalar_meta.ungrouped_col_refs
+                or scalar_meta.value_kind in ("other", "null")
+            ):
+                record_fallback_execution(agg_reason or "has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            empty_val = expr_empty_result_set_value(expr)
+            elidable = empty_val is not NotImplemented
+            if scalar_meta.coerce_kind is not None:
+                eff_coerce = scalar_meta.coerce_kind
+            elif scalar_meta.value_kind == "float":
+                eff_coerce = "float"
+            elif scalar_meta.value_kind == "int":
+                eff_coerce = "int"
+            elif scalar_meta.value_kind == "bool":
+                eff_coerce = "bool_sqlite"
+            elif scalar_meta.value_kind in RICH_VALUE_KINDS:
+                eff_coerce = scalar_meta.value_kind
+            else:
+                eff_coerce = "none"
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=alias,
+                    kind="expr",
+                    native_agg=None,
+                    native_expr=scalar_meta.native_expr,
+                    coerce_kind=eff_coerce,
+                    empty_default=empty_val if elidable else None,
+                    nullable=scalar_meta.nullable,
+                    value_kind=scalar_meta.value_kind,
+                    elidable=elidable,
+                )
+            )
 
     if agg_subquery_dbs and any(sdb != self.db for sdb in agg_subquery_dbs):
         record_fallback_execution("cross_db_subquery")
@@ -1124,9 +1211,9 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         )
     else:
         selected_agg_aliases = frozenset(
-            payload.alias
+            payload.alias if kind == "agg" else payload[0]
             for kind, payload in getattr(self, "_native_select_items", ())
-            if kind == "agg"
+            if kind == "agg" or (kind == "expr" and payload[1].contains_agg)
         )
     order_subquery_dbs: set[str] = set()
     order_items, required_joins, reason, has_non_col = build_native_order_by(
@@ -2983,43 +3070,71 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             )
         return obj
 
-    ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
-        prepare_create_payload(schema, kwargs)
-    )
-    if not ok_payload or db_params is None or all_values is None:
+    (
+        ok_payload,
+        db_params,
+        all_values,
+        fields_cache,
+        include_pk,
+        omitted_now_entries,
+        payload_reason,
+    ) = prepare_create_payload(schema, kwargs)
+    if (
+        not ok_payload
+        or db_params is None
+        or all_values is None
+        or (omitted_now_entries and not conn.features.can_return_columns_from_insert)
+    ):
         record_fallback_execution(payload_reason or "unsupported_filter_or_value")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
-    sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
     returning_pk = (not include_pk) and schema.pk_is_auto
 
-    with transaction.mark_for_rollback_on_error(using=db_alias):
-        wire_ok, wire_res = try_execute_wire_write(
-            conn, sql_str, db_params, returning_single=returning_pk
-        )
-        if wire_ok and wire_res is not None:
-            if returning_pk:
-                _, ret_val = wire_res
-                if ret_val is None:
-                    raise RuntimeError("INSERT RETURNING did not return generated primary key")
-                values_list = list(all_values)
-                values_list[schema.pk_index] = ret_val
-                final_values = tuple(values_list)
-            else:
-                final_values = all_values
-        else:
-            with conn.cursor() as cursor:
-                cursor.execute(sql_str, resolve_db_params(db_params, conn))
+    if omitted_now_entries:
+        base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        omitted_attnames = {s.attname for _, s in omitted_now_entries}
+        active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
+        omitted_specs = tuple(s for _, s in omitted_now_entries)
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            returned_pairs = execute_single_insert_with_now_defaults(
+                schema, conn, active_specs, omitted_specs, db_params, returning_pk
+            )
+        values_list = list(all_values)
+        idx_by_attname = {spec.attname: idx for idx, spec in omitted_now_entries}
+        if returning_pk:
+            idx_by_attname[schema.pk_spec.attname] = schema.pk_index
+        for rspec, rval in returned_pairs:
+            values_list[idx_by_attname[rspec.attname]] = rval
+        final_values = tuple(values_list)
+    else:
+        sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, sql_str, db_params, returning_single=returning_pk
+            )
+            if wire_ok and wire_res is not None:
                 if returning_pk:
-                    row = cursor.fetchone()
-                    if row is None:
+                    _, ret_val = wire_res
+                    if ret_val is None:
                         raise RuntimeError("INSERT RETURNING did not return generated primary key")
                     values_list = list(all_values)
-                    values_list[schema.pk_index] = row[0]
+                    values_list[schema.pk_index] = ret_val
                     final_values = tuple(values_list)
                 else:
                     final_values = all_values
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_str, resolve_db_params(db_params, conn))
+                    if returning_pk:
+                        row = cursor.fetchone()
+                        if row is None:
+                            raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                        values_list = list(all_values)
+                        values_list[schema.pk_index] = row[0]
+                        final_values = tuple(values_list)
+                    else:
+                        final_values = all_values
 
     instance = hydrate_single_model(
         self.model,
@@ -3157,68 +3272,108 @@ def _patched_bulk_create(
             types.append(target.cast_db_type(conn))
         return types
 
+    now_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        want_columnar = use_pg_unnest and len(objs_with_pk) > 1
-        if schema.all_fields_with_pk_fast:
-            extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
-            params_with_pk = extractor(
-                objs_with_pk,
-                schema.insert_attnames_with_pk,
-                list(schema.insert_type_tags_with_pk),
-                False,
-            )
-        if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-            params_with_pk = prepare_bulk_create_rich_params(
+        if has_now_db_default_in_objs(objs_with_pk, schema):
+            now_plan_with = prepare_bulk_create_now_group(
+                schema,
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
-                columnar=want_columnar,
-                check_empty_fields_cache=False,
+                want_pk_returning=False,
+                on_conflict=None,
+                can_return=True,
             )
-        if params_with_pk is None:
-            record_fallback_execution("unsupported_filter_or_value")
-            return _ORIG_METHODS["bulk_create"](
-                self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
-            )
+            if now_plan_with is None:
+                record_fallback_execution("unsupported_filter_or_value")
+                return _ORIG_METHODS["bulk_create"](
+                    self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+                )
+        else:
+            want_columnar = use_pg_unnest and len(objs_with_pk) > 1
+            if schema.all_fields_with_pk_fast:
+                extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
+                params_with_pk = extractor(
+                    objs_with_pk,
+                    schema.insert_attnames_with_pk,
+                    list(schema.insert_type_tags_with_pk),
+                    False,
+                )
+            if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                params_with_pk = prepare_bulk_create_rich_params(
+                    objs_with_pk,
+                    schema.insert_fields_with_pk,
+                    conn,
+                    columnar=want_columnar,
+                    check_empty_fields_cache=False,
+                )
+            if params_with_pk is None:
+                record_fallback_execution("unsupported_filter_or_value")
+                return _ORIG_METHODS["bulk_create"](
+                    self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+                )
 
+    now_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        want_columnar = use_pg_unnest and len(objs_without_pk) > 1
-        if schema.all_fields_without_pk_fast:
-            extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
-            params_without_pk = extractor(
-                objs_without_pk,
-                schema.insert_attnames_without_pk,
-                list(schema.insert_type_tags_without_pk),
-                False,
-            )
-        if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-            params_without_pk = prepare_bulk_create_rich_params(
+        if has_now_db_default_in_objs(objs_without_pk, schema):
+            now_plan_without = prepare_bulk_create_now_group(
+                schema,
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
-                columnar=want_columnar,
-                check_empty_fields_cache=False,
+                want_pk_returning=True,
+                on_conflict=None,
+                can_return=True,
             )
-        if params_without_pk is None:
-            record_fallback_execution("unsupported_filter_or_value")
-            return _ORIG_METHODS["bulk_create"](
-                self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
-            )
+            if now_plan_without is None:
+                record_fallback_execution("unsupported_filter_or_value")
+                return _ORIG_METHODS["bulk_create"](
+                    self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+                )
+        else:
+            want_columnar = use_pg_unnest and len(objs_without_pk) > 1
+            if schema.all_fields_without_pk_fast:
+                extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
+                params_without_pk = extractor(
+                    objs_without_pk,
+                    schema.insert_attnames_without_pk,
+                    list(schema.insert_type_tags_without_pk),
+                    False,
+                )
+            if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                params_without_pk = prepare_bulk_create_rich_params(
+                    objs_without_pk,
+                    schema.insert_fields_without_pk,
+                    conn,
+                    columnar=want_columnar,
+                    check_empty_fields_cache=False,
+                )
+            if params_without_pk is None:
+                record_fallback_execution("unsupported_filter_or_value")
+                return _ORIG_METHODS["bulk_create"](
+                    self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
+                )
 
     step_with_pk = 1
     if objs_with_pk:
-        max_batch_with = conn.ops.bulk_batch_size(
-            [s.field for s in schema.insert_fields_with_pk], objs_with_pk
+        batch_fields_with = (
+            ([s.field for s in now_plan_with[0]] or [schema.pk_spec.field])
+            if now_plan_with is not None
+            else [s.field for s in schema.insert_fields_with_pk]
         )
+        max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
         step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
 
     step_without_pk = 1
     if objs_without_pk:
-        max_batch_without = conn.ops.bulk_batch_size(
-            [s.field for s in schema.insert_fields_without_pk], objs_without_pk
+        batch_fields_without = (
+            ([s.field for s in now_plan_without[0]] or [schema.pk_spec.field])
+            if now_plan_without is not None
+            else [s.field for s in schema.insert_fields_without_pk]
         )
+        max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
         step_without_pk = max(
             min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
         )
@@ -3236,7 +3391,20 @@ def _patched_bulk_create(
     )
 
     with outer_ctx:
-        if objs_with_pk and params_with_pk is not None:
+        if objs_with_pk and now_plan_with is not None:
+            execute_bulk_create_now_group(
+                schema,
+                objs_with_pk,
+                now_plan_with,
+                conn,
+                db_alias,
+                step_with_pk,
+                is_with_pk=True,
+                on_conflict=None,
+                unique_cols=[],
+                update_cols=[],
+            )
+        elif objs_with_pk and params_with_pk is not None:
             cols = list(schema.insert_columns_with_pk)
             col_count = len(cols)
             columnar_with = use_pg_unnest and len(objs_with_pk) > 1
@@ -3270,7 +3438,20 @@ def _patched_bulk_create(
                         cursor.execute(sql_str, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
 
-        if objs_without_pk and params_without_pk is not None:
+        if objs_without_pk and now_plan_without is not None:
+            execute_bulk_create_now_group(
+                schema,
+                objs_without_pk,
+                now_plan_without,
+                conn,
+                db_alias,
+                step_without_pk,
+                is_with_pk=False,
+                on_conflict=None,
+                unique_cols=[],
+                update_cols=[],
+            )
+        elif objs_without_pk and params_without_pk is not None:
             cols = list(schema.insert_columns_without_pk)
             col_count = len(cols)
             columnar_without = use_pg_unnest and len(objs_without_pk) > 1

@@ -22,6 +22,7 @@ from django.utils import timezone
 
 from stochelo._native import (
     async_wire_close_pools,
+    hydrate_models,
     wire_close_connections,
     wire_exec_aggregate,
     wire_exec_count,
@@ -32,7 +33,7 @@ from stochelo._native import (
     wire_exec_values_list,
     wire_rewrite_sql,
 )
-from stochelo.bridge import resolve_db_params
+from stochelo.bridge import apply_row_converters, resolve_db_params
 from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
 from stochelo.schema import (
     FieldSpec,
@@ -67,6 +68,13 @@ _DIRECT_DRIVER_ENABLED = False
 _PG_DSN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
 _MODEL_WIRE_CACHE: WeakKeyDictionary[
     type, dict[tuple[str, bool, Any, str | None], tuple[bool, bytes, bool]]
+] = WeakKeyDictionary()
+_MODEL_WIRE_HYBRID_CACHE: WeakKeyDictionary[
+    type,
+    dict[
+        tuple[str, str, bool, Any, str | None],
+        tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]],
+    ],
 ] = WeakKeyDictionary()
 
 
@@ -371,7 +379,7 @@ def _field_wire_coercion(spec: FieldSpec, table: str, conn: Any) -> int | None:
             return None
         return COERCE_BOOL if is_sqlite else COERCE_NONE
 
-    if spec.fast_type_tag in _FAST_PRIMITIVE_TAGS:
+    if spec.fast_type_tag in _FAST_PRIMITIVE_TAGS or spec.is_file:
         col_expr = field.get_col(table)
         if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
@@ -430,6 +438,128 @@ def _field_wire_coercion(spec: FieldSpec, table: str, conn: Any) -> int | None:
         return COERCE_BYTES
 
     return None
+
+
+def _field_hybrid_wire_coercion(
+    spec: FieldSpec,
+    table: str,
+    conn: Any,
+) -> tuple[int, tuple[Any, list[Any]] | None] | None:
+    direct_tag = _field_wire_coercion(spec, table, conn)
+    if direct_tag is not None:
+        return direct_tag, None
+
+    field = spec.field
+    target = field.target_field if spec.is_foreign_key else field
+    if _is_standard_field(field) and _is_standard_field(target):
+        return None
+
+    is_sqlite = conn.vendor == "sqlite"
+    col_expr = field.get_col(table)
+    field_convs = field.get_db_converters(conn)
+    ops_convs = conn.ops.get_db_converters(col_expr)
+
+    if isinstance(target, models.DateTimeField):
+        dt_tag = _wire_datetime_coercion(conn)
+        if dt_tag is None:
+            return None
+        return dt_tag, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.DateField):
+        return COERCE_DATE, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.TimeField):
+        return COERCE_TIME, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.UUIDField):
+        return COERCE_UUID, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.DecimalField):
+        if not is_sqlite:
+            dec_tag: int | None = COERCE_DECIMAL
+        else:
+            dp = getattr(target, "decimal_places", None)
+            md = getattr(target, "max_digits", None)
+            if (
+                isinstance(dp, int)
+                and 0 <= dp <= COERCE_DECIMAL_Q_MAX_PLACES
+                and isinstance(md, int)
+                and 0 < md <= _SQLITE_DECIMAL_MAX_DIGITS
+            ):
+                dec_tag = COERCE_DECIMAL_Q_BASE + dp
+            else:
+                dec_tag = None
+        if dec_tag is None:
+            return None
+        return dec_tag, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.BooleanField):
+        bool_tag = COERCE_BOOL if is_sqlite else COERCE_NONE
+        return bool_tag, ((col_expr, field_convs) if field_convs else None)
+
+    if isinstance(target, models.BinaryField):
+        combined = ops_convs + field_convs
+        return COERCE_BYTES, ((col_expr, combined) if combined else None)
+
+    if isinstance(target, models.JSONField):
+        if getattr(target, "decoder", None) is not None:
+            return None
+        if not is_sqlite:
+            if (
+                not spec.is_foreign_key
+                and type(target).from_db_value is models.JSONField.from_db_value
+                and not ops_convs
+            ):
+                return COERCE_JSON, None
+            return None
+        combined = ops_convs + field_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
+
+    if isinstance(target, (models.DurationField, models.GenericIPAddressField)):
+        return None
+
+    combined = ops_convs + field_convs
+    return COERCE_NONE, ((col_expr, combined) if combined else None)
+
+
+def _get_model_wire_meta_hybrid(
+    schema: ModelNativeSchema,
+    conn: Any,
+) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
+    tz_key = _wire_tz_cache_key(conn)
+    cache_key = (conn.alias, *tz_key)
+    by_key = _MODEL_WIRE_HYBRID_CACHE.get(schema.model)
+    if by_key is not None and cache_key in by_key:
+        return by_key[cache_key]
+
+    coercions: list[int] = []
+    converters: list[tuple[int, Any, list[Any]]] = []
+    eligible = True
+
+    for idx, spec in enumerate(schema.concrete_fields):
+        res = _field_hybrid_wire_coercion(spec, schema.table, conn)
+        if res is None:
+            eligible = False
+            break
+        tag, conv_entry = res
+        coercions.append(tag)
+        if conv_entry is not None:
+            col_expr, combined = conv_entry
+            converters.append((idx, col_expr, combined))
+
+    use_inline = (
+        eligible
+        and not converters
+        and not any(
+            hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
+        )
+    )
+    entry = (eligible, bytes(coercions), use_inline, tuple(converters))
+    if by_key is None:
+        by_key = {}
+        _MODEL_WIRE_HYBRID_CACHE[schema.model] = by_key
+    by_key[cache_key] = entry
+    return entry
 
 
 def _get_model_wire_meta(
@@ -497,12 +627,16 @@ def _map_agg_coercion(coerce_kind: str, value_kind: str, conn: Any) -> int | Non
     is_sqlite = conn.vendor == "sqlite"
     if coerce_kind == "count":
         return COERCE_COUNT
-    if coerce_kind == "avg_float":
+    if coerce_kind in ("avg_float", "sum_float", "float"):
         return COERCE_FLOAT
-    if coerce_kind == "sum_int":
+    if coerce_kind in ("sum_int", "int"):
         return COERCE_INT
-    if coerce_kind == "sum_float":
-        return COERCE_FLOAT
+    if coerce_kind == "str":
+        return COERCE_STR
+    if coerce_kind == "bool":
+        return COERCE_BOOL
+    if coerce_kind == "bool_cast":
+        return None if is_sqlite else COERCE_NONE
     if coerce_kind == "bool_sqlite":
         return COERCE_BOOL if is_sqlite else COERCE_NONE
     if coerce_kind == "decimal":
@@ -561,6 +695,52 @@ def _resolve_wire_items_coercions(
             return None
 
     return coercions
+
+
+def _resolve_wire_items_coercions_hybrid(
+    schema: ModelNativeSchema,
+    items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
+    conn: Any,
+) -> tuple[list[int], list[tuple[int, Any, list[Any]]]] | None:
+    coercions: list[int] = []
+    converters: list[tuple[int, Any, list[Any]]] = []
+
+    for idx, (kind, payload) in enumerate(items):
+        if kind == "col":
+            join_key, col = payload
+            target_schema = schema if join_key is None else joins_by_key[join_key].target_schema
+            eligible, model_coercions, _ = _get_model_wire_meta(target_schema, conn)
+            if eligible:
+                spec = target_schema.fields_by_column[col]
+                col_idx = target_schema.columns.index(spec.column)
+                coercions.append(model_coercions[col_idx])
+                continue
+            spec = target_schema.fields_by_column[col]
+            res = _field_hybrid_wire_coercion(spec, target_schema.table, conn)
+            if res is None:
+                return None
+            tag, conv_entry = res
+            coercions.append(tag)
+            if conv_entry is not None:
+                col_expr, combined = conv_entry
+                converters.append((idx, col_expr, combined))
+        elif kind == "expr":
+            _, scalar_meta = payload
+            tag = _map_expr_coercion(scalar_meta.coerce_kind, scalar_meta.value_kind, conn)
+            if tag is None:
+                return None
+            coercions.append(tag)
+        elif kind == "agg":
+            agg_meta = payload
+            tag = _map_agg_coercion(agg_meta.coerce_kind, agg_meta.value_kind, conn)
+            if tag is None:
+                return None
+            coercions.append(tag)
+        else:
+            return None
+
+    return coercions, converters
 
 
 def _hydrate_wire_rows_from_db(
@@ -680,11 +860,47 @@ def try_execute_wire_select(
         and not is_deferred_active
         and not exec_items
     ):
-        eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+        eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+            schema, conn
+        )
         if not eligible:
             _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
-        if can_hydrate_model_natively(schema):
+        if custom_converters:
+            if unified_session is not None:
+                rows = unified_session.exec_values_list(
+                    sql_str,
+                    resolved_params,
+                    coercions_b,
+                    False,
+                )
+            else:
+                rows = wire_exec_values_list(
+                    vendor,
+                    target,
+                    sql_str,
+                    resolved_params,
+                    coercions_b,
+                    False,
+                )
+            if rows is None:
+                _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
+                return False, None
+            rows = apply_row_converters(rows, list(custom_converters), conn)
+            if can_hydrate_model_natively(schema):
+                result = hydrate_models(
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    schema.attnames,
+                    [False] * len(schema.attnames),
+                    rows,
+                )
+            else:
+                result = _hydrate_wire_rows_from_db(
+                    qs.model, qs.db, schema.attnames, (), [], rows
+                )
+        elif can_hydrate_model_natively(schema):
             if unified_session is not None:
                 result = unified_session.exec_models(
                     sql_str,
@@ -737,12 +953,111 @@ def try_execute_wire_select(
         _WIRE_TELEMETRY.record_execution()
         return True, result
 
-    coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-    if coercions is None:
+    hybrid_resolved = _resolve_wire_items_coercions_hybrid(schema, exec_items, joins_by_key, conn)
+    if hybrid_resolved is None:
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
+    coercions, custom_converters = hybrid_resolved
 
     coercions_b = bytes(coercions)
+    if custom_converters:
+        if iterable_cls is ModelIterable:
+            base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
+            base_field_count = base_total_len - len(ann_aliases)
+            if base_field_count < 0:
+                _WIRE_TELEMETRY.record_fallback("deferred_fields")
+                return False, None
+            if not is_deferred_active and base_field_count == len(schema.attnames):
+                base_field_attnames = schema.attnames
+            else:
+                projected_atts: list[str] = []
+                for item_kind, item_payload in exec_items[:base_field_count]:
+                    if item_kind != "col":
+                        _WIRE_TELEMETRY.record_fallback("deferred_fields")
+                        return False, None
+                    item_jk, item_col = item_payload
+                    if item_jk is not None or item_col not in schema.fields_by_column:
+                        _WIRE_TELEMETRY.record_fallback("deferred_fields")
+                        return False, None
+                    projected_atts.append(schema.fields_by_column[item_col].attname)
+                base_field_attnames = tuple(projected_atts)
+
+        if unified_session is not None:
+            rows = unified_session.exec_values_list(
+                sql_str,
+                resolved_params,
+                coercions_b,
+                False,
+            )
+        else:
+            rows = wire_exec_values_list(
+                vendor,
+                target,
+                sql_str,
+                resolved_params,
+                coercions_b,
+                False,
+            )
+        if rows is None:
+            _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
+            return False, None
+        rows = apply_row_converters(rows, custom_converters, conn)
+
+        if iterable_cls is ModelIterable:
+            if not rel_offsets and not ann_aliases and can_hydrate_model_natively(schema):
+                result = hydrate_models(
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    base_field_attnames,
+                    [False] * len(base_field_attnames),
+                    rows,
+                )
+            else:
+                rel_meta = []
+                for entry in rel_offsets:
+                    edge = entry[1]
+                    col_start = entry[2]
+                    parent_rel_idx = entry[3]
+                    target_schema = edge.target_schema
+                    t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
+                    if t_specs is not None:
+                        t_attnames = tuple(s.attname for s in t_specs)
+                        t_len = len(t_specs)
+                        t_pk_idx = next(
+                            i
+                            for i, s in enumerate(t_specs)
+                            if s.attname == target_schema.pk_spec.attname
+                        )
+                    else:
+                        t_attnames = target_schema.attnames
+                        t_len = len(target_schema.columns)
+                        t_pk_idx = target_schema.pk_index
+                    rel_meta.append(
+                        (
+                            edge.cache_name,
+                            target_schema.model,
+                            t_attnames,
+                            col_start,
+                            t_len,
+                            col_start + t_pk_idx,
+                            edge.reverse_cache_name,
+                            parent_rel_idx,
+                        )
+                    )
+                result = _hydrate_wire_rows_from_db(
+                    qs.model, qs.db, base_field_attnames, ann_aliases, rel_meta, rows
+                )
+        elif iterable_cls is ValuesIterable:
+            keys = qs._native_select_keys
+            result = [dict(zip(keys, row)) for row in rows]
+        elif iterable_cls is FlatValuesListIterable:
+            result = [row[0] for row in rows]
+        else:
+            result = rows
+        _WIRE_TELEMETRY.record_execution()
+        return True, result
+
     if iterable_cls is ModelIterable:
         base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
         base_field_count = base_total_len - len(ann_aliases)

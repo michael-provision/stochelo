@@ -449,7 +449,7 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         assert stochelo.get_telemetry().native_executions == 1
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # Sum(DecimalField) runs natively in Slice 7; DecimalField arithmetic still falls back
+        # Sum(DecimalField) runs natively in Slice 7; DecimalField arithmetic runs natively in PR 7
         stochelo.reset_telemetry()
         dec_sum = Metric.objects.aggregate(s=Sum("amount"))
         assert dec_sum == {"s": Decimal("80.00")}
@@ -462,7 +462,8 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
             .values_list("doubled_amt", flat=True)
         )
         assert dec_arith[0] == Decimal("20.00")
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 2
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # DateField + timedelta falls back
         stochelo.reset_telemetry()

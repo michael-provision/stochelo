@@ -155,6 +155,12 @@ pub fn scalar_expr_can_be_null(
         ScalarExpr::CoverageExt(c) => {
             crate::coverage_ext::coverage_ext_expr_can_be_null(schema, joins, c)
         }
+        ScalarExpr::Agg(agg) => {
+            let is_non_null = matches!(agg.func, AggFunc::CountStar | AggFunc::Count { .. })
+                || agg.default_val.as_ref().is_some_and(|v| !v.is_null());
+            !is_non_null
+        }
+        ScalarExpr::Neg(inner) => scalar_expr_can_be_null(schema, joins, inner),
     }
 }
 
@@ -861,6 +867,34 @@ pub(crate) fn render_scalar_expr_ctx(
                 subq_counter,
                 ext,
             );
+        }
+        ScalarExpr::Agg(agg) => {
+            render_agg_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                agg,
+            );
+        }
+        ScalarExpr::Neg(inner) => {
+            out.push_str("(-(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str("))");
         }
     }
 }
@@ -1971,16 +2005,25 @@ pub fn compile_subquery_for_combinator(
     }
 }
 
-pub fn compile_aggregate(
+pub fn compile_aggregate_items(
     schema: &TableSchema,
     joins: &[JoinSpec],
     dialect: Dialect,
-    aggs: &[AggSpec],
+    items: &[SelectItem],
     filter: &FilterNode,
     force_empty: bool,
+    elide_empty: bool,
 ) -> CompiledQuery {
     let simplified = filter.clone().simplify();
-    if aggs.is_empty() || force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
+    if items.is_empty() {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+    let is_empty_filter = force_empty || matches!(simplified, FilterNode::AlwaysFalse);
+    if is_empty_filter && elide_empty {
         return CompiledQuery {
             empty_result_set: true,
             sql: String::new(),
@@ -1988,29 +2031,58 @@ pub fn compile_aggregate(
         };
     }
 
-    let resolved_joins = resolve_joins(joins, &simplified);
-    let mut sql = String::with_capacity(192 + aggs.len() * 48);
+    let join_filter = if is_empty_filter {
+        &FilterNode::AlwaysFalse
+    } else {
+        &simplified
+    };
+    let resolved_joins = resolve_joins(joins, join_filter);
+    let mut sql = String::with_capacity(192 + items.len() * 48);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
     sql.push_str("SELECT ");
-    for (idx, agg) in aggs.iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        render_agg_expr(
-            &mut sql,
-            &mut params,
-            dialect,
-            schema,
-            &resolved_joins,
-            &mut subq_counter,
-            agg,
-        );
-        sql.push_str(" AS ");
-        quote_identifier(&mut sql, &agg.alias);
+        match item {
+            SelectItem::Col(col_ref) => {
+                push_col_ref(&mut sql, &schema.table, &resolved_joins, col_ref);
+            }
+            SelectItem::Expr { alias, expr } => {
+                render_scalar_expr_ctx(
+                    &mut sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    &schema.table,
+                    &resolved_joins,
+                    None,
+                    &mut subq_counter,
+                    expr,
+                );
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, alias);
+            }
+            SelectItem::Agg(agg) => {
+                render_agg_expr(
+                    &mut sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    &resolved_joins,
+                    &mut subq_counter,
+                    agg,
+                );
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, &agg.alias);
+            }
+        }
     }
     push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
-    if !matches!(simplified, FilterNode::AlwaysTrue) {
+    if is_empty_filter {
+        sql.push_str(" WHERE 1 = 0");
+    } else if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
         sql.push_str(" WHERE ");
         render_expr_ctx(
@@ -2031,6 +2103,18 @@ pub fn compile_aggregate(
         sql,
         params,
     }
+}
+
+pub fn compile_aggregate(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    aggs: &[AggSpec],
+    filter: &FilterNode,
+    force_empty: bool,
+) -> CompiledQuery {
+    let items: Vec<SelectItem> = aggs.iter().cloned().map(SelectItem::Agg).collect();
+    compile_aggregate_items(schema, joins, dialect, &items, filter, force_empty, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3667,5 +3751,211 @@ mod tests {
         assert!(neg_in.sql.contains(
             "WHERE NOT ((REPLACE(\"items\".\"tag\", %s, %s) IN (SELECT \"u0\".\"name\" FROM \"items\" AS \"u0\") AND REPLACE(\"items\".\"tag\", %s, %s) IS NOT NULL))"
         ));
+    }
+
+    #[test]
+    fn expr_wrapped_aggregates_select_having_and_aggregate_items() {
+        use crate::windows::ExtFuncExpr;
+
+        let schema = sample_schema();
+        let filtered_sum = AggSpec {
+            alias: "_agg".to_string(),
+            func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+            default_val: None,
+            filter: Some(Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("name"),
+                lookup: Lookup::Exact(SqlParam::Str("done".to_string())),
+            })),
+        };
+        let neg_sum_mul = ScalarExpr::BinOp {
+            op: ArithOp::Mul,
+            left: Box::new(ScalarExpr::Agg(Box::new(filtered_sum.clone()))),
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(-1))),
+        };
+        let coal_neg_sum = ScalarExpr::Coalesce(vec![
+            neg_sum_mul.clone(),
+            ScalarExpr::Lit(SqlParam::Int(0)),
+        ]);
+        assert!(coal_neg_sum.contains_agg());
+        assert!(!scalar_expr_can_be_null(&schema, &[], &coal_neg_sum));
+        assert!(scalar_expr_can_be_null(&schema, &[], &neg_sum_mul));
+
+        let neg_unary = ScalarExpr::Neg(Box::new(ScalarExpr::Agg(Box::new(filtered_sum.clone()))));
+        assert!(neg_unary.contains_agg());
+        assert!(scalar_expr_can_be_null(&schema, &[], &neg_unary));
+
+        let sum_a_plus_b = ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::Agg(Box::new(AggSpec {
+                alias: "_a".to_string(),
+                func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+                default_val: None,
+                filter: None,
+            }))),
+            right: Box::new(ScalarExpr::Agg(Box::new(AggSpec {
+                alias: "_b".to_string(),
+                func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("bonus"))),
+                default_val: None,
+                filter: None,
+            }))),
+        };
+        let cast_sum = ScalarExpr::ExtFunc(Box::new(ExtFuncExpr::Cast {
+            expr: Box::new(ScalarExpr::Agg(Box::new(AggSpec {
+                alias: "_c".to_string(),
+                func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+                default_val: None,
+                filter: None,
+            }))),
+            sqlite_type: "decimal".to_string(),
+            pg_type: "numeric(10, 2)".to_string(),
+        }));
+        assert!(cast_sum.contains_agg());
+
+        let count_distinct = AggSpec {
+            alias: "cnt".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::base("id")),
+                distinct: true,
+            },
+            default_val: None,
+            filter: None,
+        };
+
+        // Grouped SELECT + HAVING NOT on non-null coalesced aggregate omits IS NOT NULL guard
+        let having_not_zero = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: coal_neg_sum.clone(),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(0))),
+        }));
+        let grp_pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("tag")),
+                SelectItem::Expr {
+                    alias: "completed".to_string(),
+                    expr: coal_neg_sum.clone(),
+                },
+                SelectItem::Agg(count_distinct),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[ColRef::base("tag")],
+            &having_not_zero,
+            &[OrderTerm {
+                target: OrderTarget::Alias("completed".to_string()),
+                descending: false,
+            }],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            grp_pg.sql,
+            "SELECT \"items\".\"tag\", COALESCE((SUM(\"items\".\"score\") FILTER (WHERE \"items\".\"name\" = %s) * %s), %s) AS \"completed\", COUNT(DISTINCT \"items\".\"id\") AS \"cnt\" FROM \"items\" GROUP BY \"items\".\"tag\" HAVING NOT (COALESCE((SUM(\"items\".\"score\") FILTER (WHERE \"items\".\"name\" = %s) * %s), %s) = %s) ORDER BY \"completed\" ASC"
+        );
+        assert_eq!(
+            grp_pg.params,
+            vec![
+                SqlParam::Str("done".to_string()),
+                SqlParam::Int(-1),
+                SqlParam::Int(0),
+                SqlParam::Str("done".to_string()),
+                SqlParam::Int(-1),
+                SqlParam::Int(0),
+                SqlParam::Int(0),
+            ]
+        );
+
+        // Negated HAVING on nullable unary-negated aggregate emits IS NOT NULL guard
+        let having_not_unary = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: neg_unary.clone(),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(-5))),
+        }));
+        let grp_sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[
+                SelectItem::Col(ColRef::base("tag")),
+                SelectItem::Expr {
+                    alias: "neg_s".to_string(),
+                    expr: neg_unary,
+                },
+            ],
+            &FilterNode::AlwaysTrue,
+            &[ColRef::base("tag")],
+            &having_not_unary,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(grp_sq.sql.contains(
+            "(-(SUM(\"items\".\"score\") FILTER (WHERE \"items\".\"name\" = %s))) AS \"neg_s\""
+        ));
+        assert!(grp_sq.sql.contains("IS NOT NULL"));
+
+        // compile_aggregate_items with wrapped expressions on Postgres and SQLite
+        let agg_pg = compile_aggregate_items(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Expr {
+                    alias: "completed".to_string(),
+                    expr: coal_neg_sum.clone(),
+                },
+                SelectItem::Expr {
+                    alias: "combined".to_string(),
+                    expr: sum_a_plus_b,
+                },
+                SelectItem::Expr {
+                    alias: "casted".to_string(),
+                    expr: cast_sum,
+                },
+            ],
+            &FilterNode::AlwaysTrue,
+            false,
+            false,
+        );
+        assert_eq!(
+            agg_pg.sql,
+            "SELECT COALESCE((SUM(\"items\".\"score\") FILTER (WHERE \"items\".\"name\" = %s) * %s), %s) AS \"completed\", (SUM(\"items\".\"score\") + SUM(\"items\".\"bonus\")) AS \"combined\", (SUM(\"items\".\"score\"))::numeric(10, 2) AS \"casted\" FROM \"items\""
+        );
+
+        // Empty filter with elide_empty=false emits WHERE 1 = 0 rather than short-circuiting
+        let empty_non_elided = compile_aggregate_items(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Expr {
+                alias: "completed".to_string(),
+                expr: coal_neg_sum.clone(),
+            }],
+            &FilterNode::AlwaysTrue,
+            true,
+            false,
+        );
+        assert!(!empty_non_elided.empty_result_set);
+        assert!(empty_non_elided.sql.ends_with(" FROM \"items\" WHERE 1 = 0"));
+
+        // Empty filter with elide_empty=true short-circuits with 0 SQL queries
+        let empty_elided = compile_aggregate_items(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Expr {
+                alias: "completed".to_string(),
+                expr: coal_neg_sum,
+            }],
+            &FilterNode::AlwaysTrue,
+            true,
+            true,
+        );
+        assert!(empty_elided.empty_result_set);
     }
 }

@@ -55,6 +55,7 @@ from stochelo.schema import (
     is_standard_insert_base_manager,
     resolve_colref_converters,
     resolve_const_db_default,
+    resolve_field_converter,
 )
 from stochelo.telemetry import (
     record_fallback_execution,
@@ -62,6 +63,9 @@ from stochelo.telemetry import (
 )
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
+
+_NOW_DEFAULT_MARKER = object()
+_SQLITE_NOW_DEFAULT_SQL = "STRFTIME('%%Y-%%m-%%d %%H:%%M:%%f', 'NOW')"
 
 _FALLBACK_GUARD = threading.local()
 
@@ -151,7 +155,7 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
     has_private_relations = any(getattr(f, "is_relation", False) for f in opts.private_fields)
     standard_save_internals = has_standard_save_internals(model)
-    allowed_ret = schema.const_db_default_field_objs
+    allowed_ret = schema.const_db_default_field_objs | schema.now_db_default_field_objs
     standard_returning_fields = not concrete_opts.db_returning_fields or all(
         f == concrete_opts.pk or f in allowed_ret for f in concrete_opts.db_returning_fields
     )
@@ -297,6 +301,240 @@ def _extract_bulk_update_batches_rich(
         params.extend(pk_params)
         batches.append(tuple(params))
     return batches
+
+
+def _convert_returning_row(
+    schema: ModelNativeSchema,
+    ret_specs: tuple[FieldSpec, ...] | list[FieldSpec],
+    row: tuple[Any, ...],
+    conn: Any,
+    resolved_convs: list[tuple[bool, tuple[Any, list[Any]] | None]] | None = None,
+) -> list[Any]:
+    out: list[Any] = []
+    for idx, rspec in enumerate(ret_specs):
+        val = row[idx]
+        if resolved_convs is not None:
+            is_bool, conv_entry = resolved_convs[idx]
+        else:
+            is_bool, conv_entry = resolve_field_converter(schema, rspec.column, conn)
+        if conv_entry is not None:
+            col_expr, combined = conv_entry
+            for conv in combined:
+                val = conv(val, col_expr, conn)
+        elif is_bool and val is not None:
+            val = bool(val)
+        out.append(val)
+    return out
+
+
+def execute_single_insert_with_now_defaults(
+    schema: ModelNativeSchema,
+    conn: Any,
+    active_insert_specs: tuple[FieldSpec, ...],
+    omitted_now_specs: tuple[FieldSpec, ...],
+    db_params: tuple[Any, ...],
+    returning_pk: bool,
+) -> list[tuple[FieldSpec, Any]]:
+    qn = conn.ops.quote_name
+    table_q = qn(schema.table)
+    ret_specs: list[FieldSpec] = []
+    if returning_pk:
+        ret_specs.append(schema.pk_spec)
+    ret_specs.extend(omitted_now_specs)
+
+    if active_insert_specs:
+        cols_sql = ", ".join(qn(s.column) for s in active_insert_specs)
+        ph_sql = ", ".join(["%s"] * len(active_insert_specs))
+        sql_str = f"INSERT INTO {table_q} ({cols_sql}) VALUES ({ph_sql})"
+        exec_params = resolve_db_params(db_params, conn)
+    else:
+        sql_str = f"INSERT INTO {table_q} DEFAULT VALUES"
+        exec_params = ()
+
+    if ret_specs:
+        ret_sql = ", ".join(qn(s.column) for s in ret_specs)
+        sql_str = f"{sql_str} RETURNING {ret_sql}"
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, exec_params)
+        if not ret_specs:
+            return []
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("INSERT RETURNING did not return expected columns")
+
+    converted = _convert_returning_row(schema, ret_specs, row, conn)
+    return list(zip(ret_specs, converted))
+
+
+def has_now_db_default_in_objs(objs: list[Any], schema: ModelNativeSchema) -> bool:
+    now_fields = schema.now_db_default_fields
+    if not now_fields:
+        return False
+    for obj in objs:
+        obj_dict = obj.__dict__
+        for spec in now_fields:
+            if isinstance(obj_dict.get(spec.attname), DatabaseDefault):
+                return True
+    return False
+
+
+def prepare_bulk_create_now_group(
+    schema: ModelNativeSchema,
+    objs: list[Any],
+    base_specs: tuple[FieldSpec, ...],
+    conn: Any,
+    *,
+    want_pk_returning: bool,
+    on_conflict: Any,
+    can_return: bool,
+) -> tuple[
+    tuple[FieldSpec, ...],
+    frozenset[int],
+    tuple[FieldSpec, ...],
+    list[list[Any]],
+] | None:
+    if not objs:
+        return None
+    want_now_returning = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
+    active_specs_list: list[FieldSpec] = []
+    mixed_col_indices: set[int] = set()
+    returning_now_specs: list[FieldSpec] = []
+
+    for spec in base_specs:
+        if spec.has_now_db_default:
+            default_count = sum(
+                1 for obj in objs if isinstance(obj.__dict__.get(spec.attname), DatabaseDefault)
+            )
+            if default_count == len(objs):
+                returning_now_specs.append(spec)
+                continue
+            if default_count > 0:
+                mixed_col_indices.add(len(active_specs_list))
+                returning_now_specs.append(spec)
+                active_specs_list.append(spec)
+                continue
+        active_specs_list.append(spec)
+
+    active_specs = tuple(active_specs_list)
+    row_values: list[list[Any]] = []
+    for obj in objs:
+        obj_dict = obj.__dict__
+        rvals: list[Any] = []
+        for col_idx, spec in enumerate(active_specs):
+            if spec.attname not in obj_dict:
+                return None
+            raw_val = obj_dict[spec.attname]
+            if isinstance(raw_val, DatabaseDefault):
+                if col_idx in mixed_col_indices:
+                    rvals.append(_NOW_DEFAULT_MARKER)
+                    continue
+                if not spec.has_const_db_default:
+                    return None
+                raw_val = resolve_const_db_default(spec)
+                obj_dict[spec.attname] = raw_val
+            ok, db_param, _ = _prep_write_scalar(spec, raw_val)
+            if not ok:
+                return None
+            if type(db_param) is DeferredDbPrep:
+                prepped = db_param.field.get_db_prep_save(db_param.value, connection=conn)
+            else:
+                prepped = db_param
+            rvals.append(prepped)
+        row_values.append(rvals)
+
+    ret_specs_list: list[FieldSpec] = []
+    if want_pk_returning and want_now_returning:
+        ret_specs_list.append(schema.pk_spec)
+    if want_now_returning:
+        ret_specs_list.extend(returning_now_specs)
+
+    return active_specs, frozenset(mixed_col_indices), tuple(ret_specs_list), row_values
+
+
+def execute_bulk_create_now_group(
+    schema: ModelNativeSchema,
+    objs: list[Any],
+    plan: tuple[
+        tuple[FieldSpec, ...],
+        frozenset[int],
+        tuple[FieldSpec, ...],
+        list[list[Any]],
+    ],
+    conn: Any,
+    db_alias: str,
+    step: int,
+    *,
+    is_with_pk: bool,
+    on_conflict: Any,
+    unique_cols: list[str],
+    update_cols: list[str],
+) -> None:
+    active_specs, mixed_col_indices, ret_specs, row_values = plan
+    qn = conn.ops.quote_name
+    table_q = qn(schema.table)
+    insert_stmt = conn.ops.insert_statement(on_conflict=on_conflict)
+    active_field_objs = [s.field for s in active_specs]
+    conflict_suffix = (
+        conn.ops.on_conflict_suffix_sql(active_field_objs, on_conflict, update_cols, unique_cols)
+        if on_conflict is not None
+        else ""
+    )
+    ret_sql = f" RETURNING {', '.join(qn(s.column) for s in ret_specs)}" if ret_specs else ""
+    now_expr_sql = "DEFAULT" if conn.vendor == "postgresql" else _SQLITE_NOW_DEFAULT_SQL
+
+    returned_rows: list[Any] = []
+    with conn.cursor() as cursor:
+        for start in range(0, len(objs), step):
+            end = min(start + step, len(objs))
+            chunk_rows = row_values[start:end]
+            if not active_specs:
+                pk_def = conn.ops.pk_default_value()
+                cols_sql = qn(schema.pk_column)
+                values_sql = ", ".join(f"({pk_def})" for _ in chunk_rows)
+                chunk_params: list[Any] = []
+            else:
+                cols_sql = ", ".join(qn(s.column) for s in active_specs)
+                chunk_params = []
+                if not mixed_col_indices:
+                    single_row_ph = f"({', '.join(['%s'] * len(active_specs))})"
+                    values_sql = ", ".join([single_row_ph] * len(chunk_rows))
+                    for rvals in chunk_rows:
+                        chunk_params.extend(rvals)
+                else:
+                    row_ph_strs: list[str] = []
+                    for rvals in chunk_rows:
+                        phs: list[str] = []
+                        for val in rvals:
+                            if val is _NOW_DEFAULT_MARKER:
+                                phs.append(now_expr_sql)
+                            else:
+                                phs.append("%s")
+                                chunk_params.append(val)
+                        row_ph_strs.append(f"({', '.join(phs)})")
+                    values_sql = ", ".join(row_ph_strs)
+
+            parts = [f"{insert_stmt} {table_q} ({cols_sql}) VALUES {values_sql}"]
+            if conflict_suffix:
+                parts.append(conflict_suffix)
+            sql_str = " ".join(parts) + ret_sql
+            cursor.execute(sql_str, chunk_params)
+            if ret_specs:
+                returned_rows.extend(cursor.fetchall())
+
+    if ret_specs:
+        resolved_convs = [resolve_field_converter(schema, s.column, conn) for s in ret_specs]
+        for obj, ret_row in zip(objs, returned_rows):
+            converted = _convert_returning_row(schema, ret_specs, ret_row, conn, resolved_convs)
+            obj_dict = obj.__dict__
+            for rspec, rval in zip(ret_specs, converted):
+                obj_dict[rspec.attname] = rval
+            obj._state.adding = False
+            obj._state.db = db_alias
+    elif is_with_pk:
+        for obj in objs:
+            obj._state.adding = False
+            obj._state.db = db_alias
 
 
 def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) -> list[str]:
@@ -571,49 +809,81 @@ def native_bulk_create_with_conflicts(
     has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
+    want_returning_without_pk = (
+        can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
+    )
+
+    now_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        want_columnar = use_pg_unnest and len(objs_with_pk) > 1
-        if schema.all_fields_with_pk_fast:
-            extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
-            params_with_pk = extractor(
-                objs_with_pk,
-                schema.insert_attnames_with_pk,
-                list(schema.insert_type_tags_with_pk),
-                False,
-            )
-        if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-            params_with_pk = prepare_bulk_create_rich_params(
+        if has_now_db_default_in_objs(objs_with_pk, schema):
+            now_plan_with = prepare_bulk_create_now_group(
+                schema,
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
-                columnar=want_columnar,
-                check_empty_fields_cache=False,
+                want_pk_returning=False,
+                on_conflict=on_conflict,
+                can_return=can_return,
             )
-        if params_with_pk is None:
-            return _fallback("unsupported_filter_or_value")
+            if now_plan_with is None:
+                return _fallback("unsupported_filter_or_value")
+        else:
+            want_columnar = use_pg_unnest and len(objs_with_pk) > 1
+            if schema.all_fields_with_pk_fast:
+                extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
+                params_with_pk = extractor(
+                    objs_with_pk,
+                    schema.insert_attnames_with_pk,
+                    list(schema.insert_type_tags_with_pk),
+                    False,
+                )
+            if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                params_with_pk = prepare_bulk_create_rich_params(
+                    objs_with_pk,
+                    schema.insert_fields_with_pk,
+                    conn,
+                    columnar=want_columnar,
+                    check_empty_fields_cache=False,
+                )
+            if params_with_pk is None:
+                return _fallback("unsupported_filter_or_value")
 
+    now_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        want_columnar = use_pg_unnest and len(objs_without_pk) > 1
-        if schema.all_fields_without_pk_fast:
-            extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
-            params_without_pk = extractor(
-                objs_without_pk,
-                schema.insert_attnames_without_pk,
-                list(schema.insert_type_tags_without_pk),
-                False,
-            )
-        if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-            params_without_pk = prepare_bulk_create_rich_params(
+        if has_now_db_default_in_objs(objs_without_pk, schema):
+            now_plan_without = prepare_bulk_create_now_group(
+                schema,
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
-                columnar=want_columnar,
-                check_empty_fields_cache=False,
+                want_pk_returning=want_returning_without_pk,
+                on_conflict=on_conflict,
+                can_return=can_return,
             )
-        if params_without_pk is None:
-            return _fallback("unsupported_filter_or_value")
+            if now_plan_without is None:
+                return _fallback("unsupported_filter_or_value")
+        else:
+            want_columnar = use_pg_unnest and len(objs_without_pk) > 1
+            if schema.all_fields_without_pk_fast:
+                extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
+                params_without_pk = extractor(
+                    objs_without_pk,
+                    schema.insert_attnames_without_pk,
+                    list(schema.insert_type_tags_without_pk),
+                    False,
+                )
+            if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                params_without_pk = prepare_bulk_create_rich_params(
+                    objs_without_pk,
+                    schema.insert_fields_without_pk,
+                    conn,
+                    columnar=want_columnar,
+                    check_empty_fields_cache=False,
+                )
+            if params_without_pk is None:
+                return _fallback("unsupported_filter_or_value")
 
     conflict_mode = (
         "ignore"
@@ -625,16 +895,22 @@ def native_bulk_create_with_conflicts(
 
     step_with_pk = 1
     if objs_with_pk:
-        max_batch_with = conn.ops.bulk_batch_size(
-            [s.field for s in schema.insert_fields_with_pk], objs_with_pk
+        batch_fields_with = (
+            ([s.field for s in now_plan_with[0]] or [schema.pk_spec.field])
+            if now_plan_with is not None
+            else [s.field for s in schema.insert_fields_with_pk]
         )
+        max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
         step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
 
     step_without_pk = 1
     if objs_without_pk:
-        max_batch_without = conn.ops.bulk_batch_size(
-            [s.field for s in schema.insert_fields_without_pk], objs_without_pk
+        batch_fields_without = (
+            ([s.field for s in now_plan_without[0]] or [schema.pk_spec.field])
+            if now_plan_without is not None
+            else [s.field for s in schema.insert_fields_without_pk]
         )
+        max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
         step_without_pk = max(
             min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
         )
@@ -651,12 +927,21 @@ def native_bulk_create_with_conflicts(
         else transaction.mark_for_rollback_on_error(using=db_alias)
     )
 
-    want_returning_without_pk = (
-        can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
-    )
-
     with outer_ctx:
-        if objs_with_pk and params_with_pk is not None:
+        if objs_with_pk and now_plan_with is not None:
+            execute_bulk_create_now_group(
+                schema,
+                objs_with_pk,
+                now_plan_with,
+                conn,
+                db_alias,
+                step_with_pk,
+                is_with_pk=True,
+                on_conflict=on_conflict,
+                unique_cols=unique_cols,
+                update_cols=update_cols,
+            )
+        elif objs_with_pk and params_with_pk is not None:
             cols = list(schema.insert_columns_with_pk)
             col_count = len(cols)
             columnar_with = use_pg_unnest and len(objs_with_pk) > 1
@@ -698,7 +983,20 @@ def native_bulk_create_with_conflicts(
                         cursor.execute(sql_str, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
 
-        if objs_without_pk and params_without_pk is not None:
+        if objs_without_pk and now_plan_without is not None:
+            execute_bulk_create_now_group(
+                schema,
+                objs_without_pk,
+                now_plan_without,
+                conn,
+                db_alias,
+                step_without_pk,
+                is_with_pk=False,
+                on_conflict=on_conflict,
+                unique_cols=unique_cols,
+                update_cols=update_cols,
+            )
+        elif objs_without_pk and params_without_pk is not None:
             cols = list(schema.insert_columns_without_pk)
             col_count = len(cols)
             ret_col = schema.pk_column if want_returning_without_pk else None
@@ -856,21 +1154,38 @@ def _execute_native_insert(
     all_values: tuple[Any, ...],
     fields_cache: dict[str, Any] | None,
     include_pk: bool,
+    omitted_now_entries: tuple[tuple[int, FieldSpec], ...] = (),
 ) -> Any:
-    sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
     returning_pk = (not include_pk) and schema.pk_is_auto
 
-    with conn.cursor() as cursor:
-        cursor.execute(sql_str, resolve_db_params(db_params, conn))
+    if omitted_now_entries:
+        base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        omitted_attnames = {s.attname for _, s in omitted_now_entries}
+        active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
+        omitted_specs = tuple(s for _, s in omitted_now_entries)
+        returned_pairs = execute_single_insert_with_now_defaults(
+            schema, conn, active_specs, omitted_specs, db_params, returning_pk
+        )
+        values_list = list(all_values)
+        idx_by_attname = {spec.attname: idx for idx, spec in omitted_now_entries}
         if returning_pk:
-            row = cursor.fetchone()
-            if row is None:
-                raise RuntimeError("INSERT RETURNING did not return generated primary key")
-            values_list = list(all_values)
-            values_list[schema.pk_index] = row[0]
-            final_values = tuple(values_list)
-        else:
-            final_values = all_values
+            idx_by_attname[schema.pk_spec.attname] = schema.pk_index
+        for rspec, rval in returned_pairs:
+            values_list[idx_by_attname[rspec.attname]] = rval
+        final_values = tuple(values_list)
+    else:
+        sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, resolve_db_params(db_params, conn))
+            if returning_pk:
+                row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                values_list = list(all_values)
+                values_list[schema.pk_index] = row[0]
+                final_values = tuple(values_list)
+            else:
+                final_values = all_values
 
     instance = hydrate_single_model(
         schema.model,
@@ -911,15 +1226,33 @@ def _create_instance_for_upsert(
     cls = qs.model
     concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
     if can_fast_direct_create(schema):
-        ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
-            prepare_create_payload(schema, resolved)
-        )
-        if not ok_payload or db_params is None or all_values is None:
+        (
+            ok_payload,
+            db_params,
+            all_values,
+            fields_cache,
+            include_pk,
+            omitted_now_entries,
+            payload_reason,
+        ) = prepare_create_payload(schema, resolved)
+        if (
+            not ok_payload
+            or db_params is None
+            or all_values is None
+            or (omitted_now_entries and not conn.features.can_return_columns_from_insert)
+        ):
             record_fallback_execution(payload_reason or "unsupported_filter_or_value")
             with suppress_nested_fallback_telemetry():
                 return orig_create(qs, **resolved)
         instance = _execute_native_insert(
-            schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
+            schema,
+            db_alias,
+            conn,
+            db_params,
+            all_values,
+            fields_cache,
+            include_pk,
+            omitted_now_entries,
         )
         record_native_execution(empty_short_circuit=False)
         if not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
@@ -1213,7 +1546,7 @@ def native_update_or_create(
                 )
             return obj, False
 
-        if not update_defaults and not schema.auto_now_fields:
+        if not update_defaults and not schema.auto_now_fields and not write_meta.extra_uoc_update_fields:
             record_native_execution(empty_short_circuit=False)
             return obj, False
 
@@ -1232,6 +1565,16 @@ def native_update_or_create(
             if spec.column not in seen_cols:
                 seen_cols.add(spec.column)
                 update_specs.append(spec)
+        if write_meta.extra_uoc_update_fields:
+            for key in write_meta.extra_uoc_update_fields:
+                spec = schema.fields_by_lookup_name.get(key)
+                if spec is not None and spec.is_file and spec.column not in seen_cols:
+                    seen_cols.add(spec.column)
+                    update_specs.append(spec)
+
+        if not update_specs:
+            record_native_execution(empty_short_circuit=False)
+            return obj, False
 
         if (schema.has_foreign_keys or write_meta.has_private_relations) and obj._state.fields_cache:
             obj._prepare_related_fields_for_save(operation_name="save")
@@ -1250,6 +1593,8 @@ def native_update_or_create(
         if upd_params is None or upd_params[-1] is None:
             record_fallback_execution("unsupported_filter_or_value")
             fallback_upd_fields = set(update_defaults)
+            if write_meta.extra_uoc_update_fields:
+                fallback_upd_fields.update(write_meta.extra_uoc_update_fields)
             for s in schema.auto_now_fields:
                 fallback_upd_fields.add(s.name)
             with suppress_nested_fallback_telemetry():
@@ -1516,36 +1861,79 @@ def native_model_save(
 
         include_pk = pk_set or (not schema.pk_is_auto)
         insert_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
-        insert_attnames = (
-            schema.insert_attnames_with_pk if include_pk else schema.insert_attnames_without_pk
-        )
-        insert_tags = (
-            list(schema.insert_type_tags_with_pk)
-            if include_pk
-            else list(schema.insert_type_tags_without_pk)
-        )
-        ins_all_fast = (
-            schema.all_fields_with_pk_fast if include_pk else schema.all_fields_without_pk_fast
-        )
-        ins_params = _extract_instance_params_any(
-            instance, insert_specs, insert_attnames, insert_tags, conn, all_fast=ins_all_fast
-        )
-        if ins_params is None:
-            return _fallback_after_pre_save("unsupported_filter_or_value")
-
-        sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
         returning_pk = (not include_pk) and schema.pk_is_auto
 
-        with transaction.mark_for_rollback_on_error(using=db_alias):
-            with conn.cursor() as cursor:
-                cursor.execute(sql_ins, ins_params)
-                if returning_pk:
-                    row = cursor.fetchone()
-                    if row is None:
-                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
-                    instance.__dict__[pk_attname] = row[0]
-                elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
-                    instance.__dict__[pk_attname] = ins_params[schema.pk_index]
+        omitted_now_specs: tuple[FieldSpec, ...] = ()
+        if schema.now_db_default_fields:
+            inst_dict = instance.__dict__
+            omitted_now_specs = tuple(
+                s
+                for s in insert_specs
+                if s.has_now_db_default and isinstance(inst_dict.get(s.attname), DatabaseDefault)
+            )
+
+        if omitted_now_specs:
+            if not conn.features.can_return_columns_from_insert:
+                return _fallback_after_pre_save("unsupported_vendor")
+            omitted_attnames = {s.attname for s in omitted_now_specs}
+            active_insert_specs = tuple(s for s in insert_specs if s.attname not in omitted_attnames)
+            if active_insert_specs:
+                active_attnames = tuple(s.attname for s in active_insert_specs)
+                active_tags = [s.fast_type_tag for s in active_insert_specs]
+                ins_params = _extract_instance_params_any(
+                    instance,
+                    active_insert_specs,
+                    active_attnames,
+                    active_tags,
+                    conn,
+                    all_fast=all(t != 0 for t in active_tags),
+                )
+                if ins_params is None:
+                    return _fallback_after_pre_save("unsupported_filter_or_value")
+            else:
+                ins_params = ()
+
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                returned_pairs = execute_single_insert_with_now_defaults(
+                    schema, conn, active_insert_specs, omitted_now_specs, ins_params, returning_pk
+                )
+                for rspec, rval in returned_pairs:
+                    instance.__dict__[rspec.attname] = rval
+                if not returning_pk and schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
+                    for active_idx, active_spec in enumerate(active_insert_specs):
+                        if active_spec.attname == pk_attname:
+                            instance.__dict__[pk_attname] = ins_params[active_idx]
+                            break
+        else:
+            insert_attnames = (
+                schema.insert_attnames_with_pk if include_pk else schema.insert_attnames_without_pk
+            )
+            insert_tags = (
+                list(schema.insert_type_tags_with_pk)
+                if include_pk
+                else list(schema.insert_type_tags_without_pk)
+            )
+            ins_all_fast = (
+                schema.all_fields_with_pk_fast if include_pk else schema.all_fields_without_pk_fast
+            )
+            ins_params = _extract_instance_params_any(
+                instance, insert_specs, insert_attnames, insert_tags, conn, all_fast=ins_all_fast
+            )
+            if ins_params is None:
+                return _fallback_after_pre_save("unsupported_filter_or_value")
+
+            sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_ins, ins_params)
+                    if returning_pk:
+                        row = cursor.fetchone()
+                        if row is None:
+                            raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                        instance.__dict__[pk_attname] = row[0]
+                    elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
+                        instance.__dict__[pk_attname] = ins_params[schema.pk_index]
 
         instance._state.db = db_alias
         instance._state.adding = False
