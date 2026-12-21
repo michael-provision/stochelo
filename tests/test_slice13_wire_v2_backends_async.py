@@ -2,6 +2,7 @@ import asyncio
 import datetime
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -307,19 +308,25 @@ def sqlite_file_unified(tmp_path_factory):
 @pytest.fixture(scope="module")
 def pg_unified():
     alias = "s13_pg_unified"
-    _register_db_alias(
-        alias,
-        {
-            "ENGINE": "stochelo.backends.postgresql",
-            "NAME": "postgres",
-            "HOST": "localhost",
-            "PORT": "5432",
-        },
-    )
+    cfg = {
+        "ENGINE": "stochelo.backends.postgresql",
+        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+    }
+    if os.environ.get("PGUSER"):
+        cfg["USER"] = os.environ["PGUSER"]
+    if os.environ.get("PGPASSWORD"):
+        cfg["PASSWORD"] = os.environ["PGPASSWORD"]
+    _register_db_alias(alias, cfg)
     conn = connections[alias]
-    with conn.cursor() as cur:
-        for tbl in S13_TABLES_DROP_ORDER:
-            cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    try:
+        with conn.cursor() as cur:
+            for tbl in S13_TABLES_DROP_ORDER:
+                cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    except Exception as exc:
+        _unregister_db_alias(alias)
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
     with conn.schema_editor() as editor:
         for mdl in S13_MODELS:
             editor.create_model(mdl)

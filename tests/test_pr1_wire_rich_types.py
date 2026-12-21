@@ -2,6 +2,7 @@ import asyncio
 import datetime
 from decimal import Decimal
 import json
+import os
 import uuid
 
 import django
@@ -297,20 +298,30 @@ def _make_sqlite_fixture(alias: str, engine: str, db_name: str):
     return alias, seeded
 
 
+def _pg_settings(engine: str) -> dict:
+    cfg = {
+        "ENGINE": engine,
+        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+    }
+    if os.environ.get("PGUSER"):
+        cfg["USER"] = os.environ["PGUSER"]
+    if os.environ.get("PGPASSWORD"):
+        cfg["PASSWORD"] = os.environ["PGPASSWORD"]
+    return cfg
+
+
 def _make_pg_fixture(alias: str, engine: str):
-    _register_alias(
-        alias,
-        {
-            "ENGINE": engine,
-            "NAME": "postgres",
-            "HOST": "localhost",
-            "PORT": "5432",
-        },
-    )
+    _register_alias(alias, _pg_settings(engine))
     conn = connections[alias]
-    with conn.cursor() as cur:
-        for tbl in PR1_DROP_ORDER:
-            cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    try:
+        with conn.cursor() as cur:
+            for tbl in PR1_DROP_ORDER:
+                cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    except Exception:
+        _unregister_alias(alias)
+        raise
     with conn.schema_editor() as ed:
         for mdl in PR1_MODELS:
             ed.create_model(mdl)
@@ -740,18 +751,13 @@ def test_use_tz_naive_utc_non_utc_fallback_and_cache_invalidation(tmp_path):
 def test_pg_use_tz_utc_and_non_utc_fallback():
     pg_alias = "pr1_tz_pg"
     try:
-        _register_alias(
-            pg_alias,
-            {
-                "ENGINE": "stochelo.backends.postgresql",
-                "NAME": "postgres",
-                "HOST": "localhost",
-                "PORT": "5432",
-            },
-        )
+        _register_alias(pg_alias, _pg_settings("stochelo.backends.postgresql"))
         conn = connections[pg_alias]
-        with conn.cursor() as cur:
-            cur.execute('DROP TABLE IF EXISTS "stochelo_pr1_utc_event" CASCADE')
+        try:
+            with conn.cursor() as cur:
+                cur.execute('DROP TABLE IF EXISTS "stochelo_pr1_utc_event" CASCADE')
+        except Exception as exc:
+            pytest.skip(f"PostgreSQL unavailable: {exc}")
         with override_settings(USE_TZ=True, TIME_ZONE="UTC"):
             with conn.schema_editor() as ed:
                 ed.create_model(Pr1UtcEvent)
