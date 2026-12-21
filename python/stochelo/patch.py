@@ -23,6 +23,7 @@ from django.db.models.query import (
     ValuesListIterable,
     create_namedtuple_class,
 )
+from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
@@ -57,6 +58,7 @@ from stochelo.bridge import (
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
+    prepare_related_fields_for_bulk,
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
@@ -88,12 +90,14 @@ from stochelo import shadow as _shadow
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
+    can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
     can_native_create,
     can_native_delete,
     compute_auto_now_value,
     get_native_schema,
+    hydrate_models_from_db,
     resolve_colref_converters,
     resolve_const_db_default,
     resolve_field_converter,
@@ -1785,26 +1789,34 @@ def _execute_native_fetch(
             self._prefetch_related_objects()
         return
 
-    wire_ok, wire_result = try_execute_wire_select(
-        self,
-        conn,
-        schema,
-        iterable_cls,
-        sql_str,
-        params,
-        exec_items,
-        joins_by_key,
-        ann_aliases,
-        rel_offsets,
-    )
-    if wire_ok:
-        if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
-            _apply_known_related_objects(self, wire_result)
-        self._result_cache = wire_result
-        record_native_execution(empty_short_circuit=False)
-        if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
-        return
+    use_rust_hydrate = True
+    if iterable_cls is ModelIterable:
+        use_rust_hydrate = can_hydrate_model_natively(schema) and all(
+            can_hydrate_model_natively(joins_by_key[jk].target_schema)
+            for jk in select_related_keys
+        )
+
+    if use_rust_hydrate:
+        wire_ok, wire_result = try_execute_wire_select(
+            self,
+            conn,
+            schema,
+            iterable_cls,
+            sql_str,
+            params,
+            exec_items,
+            joins_by_key,
+            ann_aliases,
+            rel_offsets,
+        )
+        if wire_ok:
+            if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
+                _apply_known_related_objects(self, wire_result)
+            self._result_cache = wire_result
+            record_native_execution(empty_short_circuit=False)
+            if self._prefetch_related_lookups and not self._prefetch_done:
+                self._prefetch_related_objects()
+            return
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -1837,10 +1849,11 @@ def _execute_native_fetch(
             tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
         )
         base_attnames = base_field_attnames + ann_aliases if ann_aliases else base_field_attnames
+        rel_payload: list[Any] = []
+        base_bool: list[bool] = bool_mask
         if rel_offsets:
             base_len = len(base_attnames)
             base_bool = bool_mask[:base_len]
-            rel_payload = []
             for join_key, edge, col_start, parent_rel_idx, t_specs in rel_offsets:
                 target_schema = edge.target_schema
                 t_len = len(t_specs)
@@ -1861,6 +1874,17 @@ def _execute_native_fetch(
                         parent_rel_idx,
                     )
                 )
+        if not use_rust_hydrate:
+            self._result_cache = hydrate_models_from_db(
+                self.model,
+                self.db,
+                base_field_attnames,
+                bool_mask,
+                rows,
+                ann_aliases=ann_aliases,
+                rel_payload=rel_payload if rel_payload else None,
+            )
+        elif rel_payload:
             self._result_cache = hydrate_models_with_relations(
                 self.model,
                 ModelState,
@@ -2017,28 +2041,17 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            if not can_hydrate_model_natively(schema):
+            is_deferred_active = bool(deferred[0])
+            if is_deferred_active and plan_check.has_group_by():
                 ok = False
-                reason = "has_custom_init_or_signals"
-            elif select_related_keys:
-                for join_key in select_related_keys:
-                    edge = joins_by_key[join_key]
-                    if not can_hydrate_model_natively(edge.target_schema):
-                        ok = False
-                        reason = "has_custom_init_or_signals"
-                        break
-            if ok:
-                is_deferred_active = bool(deferred[0])
-                if is_deferred_active and plan_check.has_group_by():
+                reason = "has_annotations_or_expressions"
+            else:
+                ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                    schema, deferred, select_related_keys, joins_by_key
+                )
+                if not ok_def:
                     ok = False
-                    reason = "has_annotations_or_expressions"
-                else:
-                    ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-                        schema, deferred, select_related_keys, joins_by_key
-                    )
-                    if not ok_def:
-                        ok = False
-                        reason = "has_unsupported_lookup"
+                    reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -2711,6 +2724,14 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
+    cls = self.model
+    concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
+    has_custom_save = cls.save is not models.Model.save
+    if has_custom_save and not is_installed():
+        record_fallback_execution("custom_save_or_init")
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
+
     self._for_write = True
     db_alias = self.db
     conn = connections[db_alias]
@@ -2718,6 +2739,29 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         record_fallback_execution("unsupported_vendor")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
+
+    if not can_fast_direct_create(schema):
+        reverse_one_to_one_fields = frozenset(kwargs).intersection(
+            cls._meta._reverse_one_to_one_field_names
+        )
+        if reverse_one_to_one_fields:
+            raise ValueError(
+                "The following fields do not exist in this model: %s"
+                % ", ".join(reverse_one_to_one_fields)
+            )
+        obj = cls(**kwargs)
+        if has_custom_save:
+            obj.save(force_insert=True, using=db_alias)
+        else:
+            native_model_save(
+                obj,
+                force_insert=True,
+                force_update=False,
+                using=db_alias,
+                update_fields=None,
+                orig_save=_ORIG_MODEL_METHODS.get("save", models.Model.save),
+            )
+        return obj
 
     ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
         prepare_create_payload(schema, kwargs)
@@ -2772,6 +2816,15 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 if fk_spec is not None and fk_spec.reverse_cache_name is not None:
                     rel_obj._state.fields_cache[fk_spec.reverse_cache_name] = instance
     record_native_execution(empty_short_circuit=False)
+    if not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
+        post_save.send(
+            sender=cls,
+            instance=instance,
+            created=True,
+            update_fields=None,
+            raw=False,
+            using=db_alias,
+        )
     return instance
 
 
@@ -2849,6 +2902,10 @@ def _patched_bulk_create(
             return _ORIG_METHODS["bulk_create"](
                 self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
             )
+
+    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
+
+    for obj in objs_list:
         if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
         if auto_fields:
@@ -2870,8 +2927,8 @@ def _patched_bulk_create(
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
 
-    has_json_field = any(s.is_json for s in schema.concrete_fields)
-    use_pg_unnest = conn.vendor == "postgresql" and not has_json_field
+    has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
+    use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     def _pg_cast_types(specs) -> list[str]:
         types: list[str] = []
@@ -2889,7 +2946,7 @@ def _patched_bulk_create(
                 objs_with_pk,
                 schema.insert_attnames_with_pk,
                 list(schema.insert_type_tags_with_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
             params_with_pk = prepare_bulk_create_rich_params(
@@ -2897,7 +2954,7 @@ def _patched_bulk_create(
                 schema.insert_fields_with_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_with_pk is None:
             record_fallback_execution("unsupported_filter_or_value")
@@ -2914,7 +2971,7 @@ def _patched_bulk_create(
                 objs_without_pk,
                 schema.insert_attnames_without_pk,
                 list(schema.insert_type_tags_without_pk),
-                schema.has_foreign_keys,
+                False,
             )
         if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
             params_without_pk = prepare_bulk_create_rich_params(
@@ -2922,7 +2979,7 @@ def _patched_bulk_create(
                 schema.insert_fields_without_pk,
                 conn,
                 columnar=want_columnar,
-                check_empty_fields_cache=schema.has_foreign_keys,
+                check_empty_fields_cache=False,
             )
         if params_without_pk is None:
             record_fallback_execution("unsupported_filter_or_value")
@@ -3041,8 +3098,15 @@ def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
 
 
 def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
+    orig_save = _ORIG_MODEL_METHODS.get("save", models.Model.save)
     return native_get_or_create(
-        self, defaults, _ORIG_METHODS["get_or_create"], _ORIG_METHODS["create"], kwargs
+        self,
+        defaults,
+        _ORIG_METHODS["get_or_create"],
+        _ORIG_METHODS["create"],
+        kwargs,
+        orig_model_save=orig_save,
+        model_save_patched=is_installed(),
     )
 
 
@@ -3058,6 +3122,7 @@ def _patched_update_or_create(
         _ORIG_METHODS["create"],
         orig_save,
         kwargs,
+        model_save_patched=is_installed(),
     )
 
 

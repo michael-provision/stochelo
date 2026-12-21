@@ -373,9 +373,9 @@ def test_sound_fallbacks_preserve_exact_django_behavior():
         assert len(list(qs)) == 2
 
         snap = stochelo.get_telemetry()
-        assert snap.native_executions >= 1  # Article.objects.annotate(c=Count("id")) is native in Slice 5
-        assert snap.fallback_executions >= 3
-        assert "has_custom_init_or_signals" in snap.fallback_reasons
+        assert snap.native_executions == 3
+        assert snap.fallback_executions == 1
+        assert "has_custom_init_or_signals" not in snap.fallback_reasons
         assert "direct_query_access" in snap.fallback_reasons
 
 

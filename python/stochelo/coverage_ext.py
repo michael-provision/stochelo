@@ -638,27 +638,17 @@ def native_queryset_iterator(
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            if not patch_mod.can_hydrate_model_natively(schema):
+            is_deferred_active = bool(deferred[0])
+            if is_deferred_active and plan_check.has_group_by():
                 ok = False
-                reason = "has_custom_init_or_signals"
-            elif select_related_keys:
-                for jk in select_related_keys:
-                    if not patch_mod.can_hydrate_model_natively(joins_by_key[jk].target_schema):
-                        ok = False
-                        reason = "has_custom_init_or_signals"
-                        break
-            if ok:
-                is_deferred_active = bool(deferred[0])
-                if is_deferred_active and plan_check.has_group_by():
+                reason = "has_annotations_or_expressions"
+            else:
+                ok_def, base_specs, rel_specs_by_key = patch_mod._resolve_deferred_projection(
+                    schema, deferred, select_related_keys, joins_by_key
+                )
+                if not ok_def:
                     ok = False
-                    reason = "has_annotations_or_expressions"
-                else:
-                    ok_def, base_specs, rel_specs_by_key = patch_mod._resolve_deferred_projection(
-                        schema, deferred, select_related_keys, joins_by_key
-                    )
-                    if not ok_def:
-                        ok = False
-                        reason = "has_unsupported_lookup"
+                    reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -785,13 +775,19 @@ def _stream_native_iterator(
             schema, exec_items, joins_by_key, conn
         )
 
+    base_field_attnames: tuple[str, ...] = ()
     base_attnames: tuple[str, ...] = ()
     rel_payload: list[Any] = []
     base_bool: list[bool] = bool_mask
     named_tuple_cls = None
+    use_rust_hydrate = True
 
     if iterable_cls is ModelIterable:
         assert base_specs is not None
+        use_rust_hydrate = patch_mod.can_hydrate_model_natively(schema) and all(
+            patch_mod.can_hydrate_model_natively(joins_by_key[jk].target_schema)
+            for jk in select_related_keys
+        )
         base_field_attnames = (
             tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
         )
@@ -833,7 +829,17 @@ def _stream_native_iterator(
         if coercions:
             rows = patch_mod.apply_row_coercions(rows, coercions, is_sqlite, conn=conn)
         if iterable_cls is ModelIterable:
-            if rel_payload:
+            if not use_rust_hydrate:
+                batch = patch_mod.hydrate_models_from_db(
+                    model_cls,
+                    db_alias,
+                    base_field_attnames,
+                    bool_mask,
+                    rows,
+                    ann_aliases=ann_aliases,
+                    rel_payload=rel_payload if rel_payload else None,
+                )
+            elif rel_payload:
                 batch = hydrate_models_with_relations(
                     model_cls,
                     ModelState,

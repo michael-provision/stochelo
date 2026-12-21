@@ -29,7 +29,7 @@ from stochelo._native import (
     wire_rewrite_sql,
 )
 from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
-from stochelo.schema import JoinEdge, ModelNativeSchema
+from stochelo.schema import JoinEdge, ModelNativeSchema, can_hydrate_model_natively
 
 COERCE_NONE = 0
 COERCE_BOOL = 1
@@ -464,6 +464,15 @@ def try_execute_wire_select(
     ):
         _WIRE_TELEMETRY.record_fallback("unsupported_iterable")
         return False, None
+
+    if iterable_cls is ModelIterable:
+        if not can_hydrate_model_natively(schema):
+            _WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+            return False, None
+        for _join_key, edge, *_rest in rel_offsets:
+            if not can_hydrate_model_natively(edge.target_schema):
+                _WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+                return False, None
 
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
     if deferred and deferred[0]:
