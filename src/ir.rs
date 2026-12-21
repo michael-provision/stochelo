@@ -144,6 +144,7 @@ pub enum ScalarExpr {
     },
     Subquery(Box<SubqueryPlan>),
     Exists(Box<SubqueryPlan>),
+    CastNumeric(Box<ScalarExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,7 +260,7 @@ impl ScalarExpr {
             Self::Subquery(_) | Self::Exists(_) => true,
             Self::BinOp { left, right, .. } => left.contains_subquery() || right.contains_subquery(),
             Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_subquery),
-            Self::UnaryFunc { arg, .. } => arg.contains_subquery(),
+            Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) => arg.contains_subquery(),
             Self::NullIf { a, b } => a.contains_subquery() || b.contains_subquery(),
             Self::Case { branches, default } => {
                 default.contains_subquery()
@@ -448,11 +449,20 @@ impl SliceSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectForUpdateSpec {
+    pub nowait: bool,
+    pub skip_locked: bool,
+    pub no_key: bool,
+    pub of_join_keys: Vec<Option<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderTarget {
     Col(ColRef),
     Expr(ScalarExpr),
     Alias(String),
+    Agg(AggSpec),
 }
 
 #[derive(Debug, Clone, PartialEq)]

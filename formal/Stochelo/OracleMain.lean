@@ -12,6 +12,8 @@ import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
 import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
+import Stochelo.RichTypes
+import Stochelo.RichTypesProofs
 
 open Lean (Json)
 open Stochelo
@@ -583,6 +585,67 @@ private def evalAdvExprAndSubquery (j : Json) : Except String Json := do
     ("not_exists_ids", Json.arr notExistsIds.toArray)
   ]
 
+private def evalRichTypes (j : Json) : Except String Json := do
+  let allCols ← ((← j.getObjVal? "all_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+  let pkCol ← j.getObjValAs? String "pk_col"
+  let modeKind ← j.getObjValAs? String "defer_mode"
+  let modeFields ← ((← j.getObjVal? "defer_fields").getArr?).bind (·.toList.mapM (·.getStr?))
+  let mode : DeferMode :=
+    if modeKind == "only" then .onlySet modeFields else .deferSet modeFields
+
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rowEntries ← rowsJson.toList.mapM parseRow
+  let rows := rowEntries.map lookupRow
+
+  let selectedCols := projectColumns allCols pkCol mode
+  let hydratedRows := rows.map (fun r =>
+    Json.mkObj (allCols.map (fun c =>
+      match hydrateDeferredRow allCols pkCol mode r c with
+      | .loaded v => (c, valToJson v)
+      | .deferred => (c, Json.str "__DEFERRED__"))))
+
+  let bulkKeyCol ← j.getObjValAs? String "in_bulk_key_col"
+  let idList : Option (List Val) ←
+    match j.getObjVal? "in_bulk_ids" with
+    | .ok .null => pure none
+    | .ok arr => pure (some (← (← arr.getArr?).toList.mapM jsonToVal))
+    | .error _ => pure none
+  let bulkPairs := evalInBulk rows bulkKeyCol idList
+  let bulkEntries := bulkPairs.map (fun (k, r) =>
+    Json.mkObj [("key", valToJson k), ("pk", valToJson (r pkCol))])
+
+  let distinctCols ← ((← j.getObjVal? "distinct_on_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+  let distinctRows := evalDistinctOn distinctCols rows
+  let distinctPks := distinctRows.map (fun r => valToJson (r pkCol))
+
+  let inAtomic ← j.getObjValAs? Bool "in_atomic"
+  let vendorLocks ← j.getObjValAs? Bool "vendor_supports_for_update"
+  let nowait ← j.getObjValAs? Bool "nowait"
+  let skipLocked ← j.getObjValAs? Bool "skip_locked"
+  let lockVal := validateForUpdate
+    { inAtomicBlock := inAtomic, vendorSupportsForUpdate := vendorLocks }
+    { nowait := nowait, skipLocked := skipLocked, noKey := false, ofTables := [] }
+  let lockStatus := match lockVal with
+    | .ok => "ok"
+    | .errInvalidOptions => "err_invalid_options"
+    | .errOutsideTransaction => "err_outside_transaction"
+
+  let aliasNames ← ((← j.getObjVal? "alias_names").getArr?).bind (·.toList.mapM (·.getStr?))
+  let annNames ← ((← j.getObjVal? "annotate_names").getArr?).bind (·.toList.mapM (·.getStr?))
+  let exprSpecs :=
+    (annNames.map (fun n => { name := n, selected := true : NamedExprSpec })) ++
+    (aliasNames.map (fun n => { name := n, selected := false : NamedExprSpec }))
+  let outCols := outputColumnNames selectedCols exprSpecs
+
+  return Json.mkObj [
+    ("selected_cols", Json.arr (selectedCols.map Json.str).toArray),
+    ("output_cols", Json.arr (outCols.map Json.str).toArray),
+    ("hydrated_rows", Json.arr hydratedRows.toArray),
+    ("in_bulk", Json.arr bulkEntries.toArray),
+    ("distinct_on_pks", Json.arr distinctPks.toArray),
+    ("for_update_status", Json.str lockStatus)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -598,6 +661,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalPrefetchRevFk j
   if op == "adv_expr_subq" then
     return ← evalAdvExprAndSubquery j
+  if op == "rich_types" then
+    return ← evalRichTypes j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

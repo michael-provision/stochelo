@@ -1,7 +1,11 @@
 from dataclasses import dataclass
+import datetime
+from decimal import Context as DecimalContext, Decimal
 import math
 from typing import Any
+import uuid
 
+from django.conf import settings
 from django.db import models
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.aggregates import AggregateFilter
@@ -19,8 +23,10 @@ from django.db.models.expressions import (
     Subquery,
     When,
 )
+from django.db.models.fields.json import JSONExact
 from django.db.models.functions import Coalesce, Concat, ConcatPair, Length, Lower, NullIf, Upper
 from django.db.models.query import FlatValuesListIterable, QuerySet
+from django.utils import timezone
 
 from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
 from stochelo.schema import (
@@ -50,8 +56,16 @@ TEXT_LOOKUPS = frozenset(
 
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
+RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid"})
 ARITH_OPS = frozenset({"+", "-", "*", "/"})
 SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
+
+_SQLITE_DECIMAL_CTX = DecimalContext(prec=15)
+_SYNTH_DECIMAL_FIELD = models.DecimalField()
+_SYNTH_DATE_FIELD = models.DateField()
+_SYNTH_DATETIME_FIELD = models.DateTimeField()
+_SYNTH_TIME_FIELD = models.TimeField()
+_SYNTH_UUID_FIELD = models.UUIDField()
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,44 @@ class DeferredDbPrep:
     field: models.Field
     value: Any
     lookup_name: str
+    for_save: bool = False
+
+
+def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
+    if not params:
+        return params
+    has_deferred = False
+    for p in params:
+        if type(p) is DeferredDbPrep:
+            has_deferred = True
+            break
+    if not has_deferred:
+        return params
+    out: list[Any] = []
+    for p in params:
+        if type(p) is DeferredDbPrep:
+            if p.for_save:
+                out.append(p.field.get_db_prep_save(p.value, connection=conn))
+            else:
+                out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
+        else:
+            out.append(p)
+    return tuple(out)
+
+
+def _is_valid_json_value(value: Any, depth: int = 0) -> bool:
+    if depth > 16:
+        return False
+    t = type(value)
+    if value is None or t is bool or t is int or t is str:
+        return True
+    if t is float:
+        return math.isfinite(value)
+    if t is list:
+        return all(_is_valid_json_value(v, depth + 1) for v in value)
+    if t is dict:
+        return all(type(k) is str and _is_valid_json_value(v, depth + 1) for k, v in value.items())
+    return False
 
 
 @dataclass(frozen=True)
@@ -104,6 +156,16 @@ def _output_field_value_kind(field: Any) -> str | None:
         return "str"
     if ft in _BOOL_OUTPUT_FIELD_TYPES:
         return "bool"
+    if ft is models.DecimalField:
+        return "decimal"
+    if ft is models.DateField:
+        return "date"
+    if ft is models.DateTimeField:
+        return "datetime"
+    if ft is models.TimeField:
+        return "time"
+    if ft is models.UUIDField:
+        return "uuid"
     return None
 
 
@@ -146,6 +208,7 @@ class AnnotationMeta:
     is_agg: bool
     scalar: ScalarExprMeta | None = None
     agg: AggMeta | None = None
+    selected: bool = True
 
 
 def _field_value_kind(spec: FieldSpec) -> str:
@@ -157,6 +220,16 @@ def _field_value_kind(spec: FieldSpec) -> str:
         return "str"
     if spec.is_boolean:
         return "bool"
+    if spec.is_decimal:
+        return "decimal"
+    if spec.is_date:
+        return "date"
+    if spec.is_datetime:
+        return "datetime"
+    if spec.is_time:
+        return "time"
+    if spec.is_uuid:
+        return "uuid"
     return "other"
 
 
@@ -197,10 +270,34 @@ def _prep_kind_value(kind: str, value: Any) -> tuple[bool, Any]:
         if type(value) is bool:
             return True, value
         return False, None
+    if kind == "decimal":
+        if isinstance(value, Decimal) and value.is_finite():
+            return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, value, "exact")
+        if type(value) is int and I64_MIN <= value <= I64_MAX:
+            return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(value), "exact")
+        return False, None
+    if kind == "date":
+        if type(value) is datetime.date:
+            return True, DeferredDbPrep(_SYNTH_DATE_FIELD, value, "exact")
+        return False, None
+    if kind == "datetime":
+        if type(value) is datetime.datetime:
+            if settings.USE_TZ and timezone.is_naive(value):
+                return False, None
+            return True, DeferredDbPrep(_SYNTH_DATETIME_FIELD, value, "exact")
+        return False, None
+    if kind == "time":
+        if type(value) is datetime.time and value.tzinfo is None:
+            return True, DeferredDbPrep(_SYNTH_TIME_FIELD, value, "exact")
+        return False, None
+    if kind == "uuid":
+        if isinstance(value, uuid.UUID):
+            return True, DeferredDbPrep(_SYNTH_UUID_FIELD, value, "exact")
+        return False, None
     return False, None
 
 
-def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool) -> Any:
+def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any = None) -> Any:
     if val is None:
         return 0 if coerce_kind == "count" else None
     if coerce_kind == "count":
@@ -217,6 +314,36 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool) -> Any:
         return bool(val)
     if coerce_kind == "bool_sqlite":
         return bool(val) if is_sqlite else val
+    if coerce_kind == "decimal":
+        if isinstance(val, Decimal):
+            return val
+        if isinstance(val, (int, float)):
+            return _SQLITE_DECIMAL_CTX.create_decimal_from_float(val)
+        return Decimal(str(val))
+    if coerce_kind == "date":
+        if type(val) is datetime.date:
+            return val
+        if isinstance(val, str):
+            return datetime.date.fromisoformat(val)
+        return val
+    if coerce_kind == "datetime":
+        if isinstance(val, str):
+            if conn is not None:
+                return conn.ops.convert_datetimefield_value(val, None, conn)
+            return datetime.datetime.fromisoformat(val)
+        return val
+    if coerce_kind == "time":
+        if type(val) is datetime.time:
+            return val
+        if isinstance(val, str):
+            return datetime.time.fromisoformat(val)
+        return val
+    if coerce_kind == "uuid":
+        if isinstance(val, uuid.UUID):
+            return val
+        if isinstance(val, str):
+            return uuid.UUID(val)
+        return val
     return val
 
 
@@ -259,6 +386,10 @@ def _prep_scalar_value(
 
     if spec.is_fast_int:
         if type(value) is int and I64_MIN <= value <= I64_MAX:
+            if spec.int_min is not None and value < spec.int_min:
+                return False, None
+            if spec.int_max is not None and value > spec.int_max:
+                return False, None
             return True, value
         return False, None
 
@@ -275,6 +406,37 @@ def _prep_scalar_value(
     if spec.is_fast_float:
         if type(value) in (float, int) and math.isfinite(float(value)):
             return True, float(value)
+        return False, None
+
+    target = spec.field.target_field if spec.is_foreign_key else spec.field
+
+    if spec.is_decimal:
+        if isinstance(value, Decimal) and value.is_finite():
+            return True, DeferredDbPrep(target, value, lookup_name)
+        if type(value) is int and I64_MIN <= value <= I64_MAX:
+            return True, DeferredDbPrep(target, Decimal(value), lookup_name)
+        return False, None
+
+    if spec.is_date:
+        if type(value) is datetime.date:
+            return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_datetime:
+        if type(value) is datetime.datetime:
+            if settings.USE_TZ and timezone.is_naive(value):
+                return False, None
+            return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_time:
+        if type(value) is datetime.time and value.tzinfo is None:
+            return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_uuid:
+        if isinstance(value, uuid.UUID):
+            return True, DeferredDbPrep(target, value, lookup_name)
         return False, None
 
     return False, None
@@ -564,7 +726,8 @@ def _replay_inner_ops_with_outer(
             select_keys = keys
             select_items = items
             has_values = True
-        elif op_kind == "annotate":
+        elif op_kind in ("annotate", "alias"):
+            is_selected = op_kind == "annotate"
             a_args, a_kwargs = payload
             incoming: dict[str, Any] = {}
             for a_arg in a_args:
@@ -591,7 +754,9 @@ def _replay_inner_ops_with_outer(
                     )
                     if reason is not None or agg_m is None:
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
-                    annotations[alias] = AnnotationMeta(alias=alias, is_agg=True, agg=agg_m)
+                    annotations[alias] = AnnotationMeta(
+                        alias=alias, is_agg=True, agg=agg_m, selected=is_selected
+                    )
                     added_agg = True
                 else:
                     sc_m, reason = build_native_scalar_expr(
@@ -604,24 +769,27 @@ def _replay_inner_ops_with_outer(
                     )
                     if reason is not None or sc_m is None or sc_m.value_kind == "null":
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
-                    annotations[alias] = AnnotationMeta(alias=alias, is_agg=False, scalar=sc_m)
+                    annotations[alias] = AnnotationMeta(
+                        alias=alias, is_agg=False, scalar=sc_m, selected=is_selected
+                    )
             has_agg = has_agg or added_agg
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)
             if has_values:
                 keys_list = list(select_keys)
                 items_list = list(select_items)
-                for alias in incoming:
-                    ann = annotations[alias]
-                    new_item = (
-                        ("agg", ann.agg)
-                        if (ann.is_agg and ann.agg is not None)
-                        else ("expr", (alias, ann.scalar))
-                    )
-                    if alias in keys_list:
-                        items_list[keys_list.index(alias)] = new_item
-                    else:
-                        keys_list.append(alias)
-                        items_list.append(new_item)
+                if is_selected:
+                    for alias in incoming:
+                        ann = annotations[alias]
+                        new_item = (
+                            ("agg", ann.agg)
+                            if (ann.is_agg and ann.agg is not None)
+                            else ("expr", (alias, ann.scalar))
+                        )
+                        if alias in keys_list:
+                            items_list[keys_list.index(alias)] = new_item
+                        else:
+                            keys_list.append(alias)
+                            items_list.append(new_item)
                 if has_agg:
                     group_cols: list[tuple[str | None, str]] = []
                     for k_i, p_i in items_list:
@@ -636,12 +804,13 @@ def _replay_inner_ops_with_outer(
                 select_items = tuple(items_list)
                 plan = plan.with_select_items(_select_items_to_rust(select_items))
             elif has_agg:
-                if any(not a.is_agg for a in annotations.values()):
+                if any(a.selected and not a.is_agg for a in annotations.values()):
                     return None, None, {}, False, False, False, "has_annotations_or_expressions"
                 base_group = [(None, c) for c in inner_schema.columns]
                 m_items: list[tuple[str, Any]] = [("col", (None, c)) for c in inner_schema.columns]
                 for ann in annotations.values():
-                    m_items.append(("agg", ann.agg))
+                    if ann.selected and ann.agg is not None:
+                        m_items.append(("agg", ann.agg))
                 plan = plan.with_group_by(base_group).with_select_items(
                     _select_items_to_rust(tuple(m_items))
                 )
@@ -1024,6 +1193,63 @@ def build_native_scalar_expr(
                 ),
                 None,
             )
+        if isinstance(val, Decimal) and val.is_finite():
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.cast_numeric(
+                        NativeExpr.lit(DeferredDbPrep(_SYNTH_DECIMAL_FIELD, val, "lit"))
+                    ),
+                    value_kind="decimal",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="decimal",
+                ),
+                None,
+            )
+        if type(val) is datetime.date:
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_DATE_FIELD, val, "lit")),
+                    value_kind="date",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="date",
+                ),
+                None,
+            )
+        if type(val) is datetime.datetime and not (settings.USE_TZ and timezone.is_naive(val)):
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_DATETIME_FIELD, val, "lit")),
+                    value_kind="datetime",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="datetime",
+                ),
+                None,
+            )
+        if type(val) is datetime.time and val.tzinfo is None:
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_TIME_FIELD, val, "lit")),
+                    value_kind="time",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="time",
+                ),
+                None,
+            )
+        if isinstance(val, uuid.UUID):
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_UUID_FIELD, val, "lit")),
+                    value_kind="uuid",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="uuid",
+                ),
+                None,
+            )
         return None, "has_annotations_or_expressions"
 
     if expr_type is CombinedExpression:
@@ -1114,13 +1340,17 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
         res_nullable = all(p.nullable for p in parsed)
+        out_coerce = explicit_kind or (res_kind if res_kind in RICH_VALUE_KINDS else None)
+        coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
+        if res_kind == "decimal":
+            coal_expr = NativeExpr.cast_numeric(coal_expr)
         return (
             ScalarExprMeta(
-                native_expr=NativeExpr.coalesce([p.native_expr for p in parsed]),
+                native_expr=coal_expr,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
-                coerce_kind=explicit_kind,
+                coerce_kind=out_coerce,
             ),
             None,
         )
@@ -1200,15 +1430,18 @@ def build_native_scalar_expr(
         if b_meta.value_kind != "null" and b_meta.value_kind != a_meta.value_kind:
             return None, "has_annotations_or_expressions"
         explicit_out = _get_explicit_output_field(expr)
-        coerce_kind: str | None = None
+        coerce_kind: str | None = a_meta.value_kind if a_meta.value_kind in RICH_VALUE_KINDS else None
         if explicit_out is not None:
             ek = _output_field_value_kind(explicit_out)
             if ek != a_meta.value_kind:
                 return None, "has_annotations_or_expressions"
             coerce_kind = ek
+        ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
+        if a_meta.value_kind == "decimal":
+            ni_expr = NativeExpr.cast_numeric(ni_expr)
         return (
             ScalarExprMeta(
-                native_expr=NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr),
+                native_expr=ni_expr,
                 value_kind=a_meta.value_kind,
                 is_col=False,
                 nullable=True,
@@ -1329,16 +1562,20 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
         res_nullable = default_meta.nullable or any(m.nullable for _, m in parsed_branches)
+        out_coerce = explicit_kind or (res_kind if res_kind in RICH_VALUE_KINDS else None)
+        case_expr = NativeExpr.case_when(
+            [(wf, m.native_expr) for wf, m in parsed_branches],
+            default_meta.native_expr,
+        )
+        if res_kind == "decimal":
+            case_expr = NativeExpr.cast_numeric(case_expr)
         return (
             ScalarExprMeta(
-                native_expr=NativeExpr.case_when(
-                    [(wf, m.native_expr) for wf, m in parsed_branches],
-                    default_meta.native_expr,
-                ),
+                native_expr=case_expr,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
-                coerce_kind=explicit_kind,
+                coerce_kind=out_coerce,
             ),
             None,
         )
@@ -1388,7 +1625,11 @@ def build_native_scalar_expr(
         if reason is not None or sub_plan is None or sub_kind is None:
             return None, reason or "has_annotations_or_expressions"
         explicit_out = _get_explicit_output_field(expr)
-        coerce_kind = _output_field_value_kind(explicit_out) if explicit_out is not None else None
+        coerce_kind = (
+            _output_field_value_kind(explicit_out)
+            if explicit_out is not None
+            else (sub_kind if sub_kind in RICH_VALUE_KINDS else None)
+        )
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.subquery(sub_plan),
@@ -1567,6 +1808,33 @@ def build_native_agg(
         return None, reason or "has_annotations_or_expressions"
 
     if agg_type is Sum:
+        if src_meta.value_kind == "decimal":
+            def_param: Any = None
+            empty_def: Any = None
+            if has_default:
+                if isinstance(def_val, Decimal) and def_val.is_finite():
+                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, def_val, "exact")
+                    empty_def = def_val
+                elif type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
+                    d_v = Decimal(def_val)
+                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, d_v, "exact")
+                    empty_def = d_v
+                else:
+                    return None, "has_annotations_or_expressions"
+            native_agg = NativeAgg.make(
+                alias, "sum", src_meta.native_expr, False, def_param, native_agg_filter
+            )
+            return (
+                AggMeta(
+                    alias=alias,
+                    native_agg=native_agg,
+                    coerce_kind="decimal",
+                    empty_default=empty_def,
+                    nullable=(not has_default) or (def_val is None),
+                    value_kind="decimal",
+                ),
+                None,
+            )
         if src_meta.value_kind not in NUMERIC_KINDS:
             return None, "has_annotations_or_expressions"
         if has_default:
@@ -1603,6 +1871,33 @@ def build_native_agg(
         )
 
     if agg_type is Avg:
+        if src_meta.value_kind == "decimal":
+            def_param = None
+            empty_def = None
+            if has_default:
+                if isinstance(def_val, Decimal) and def_val.is_finite():
+                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, def_val, "exact")
+                    empty_def = def_val
+                elif type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
+                    d_v = Decimal(def_val)
+                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, d_v, "exact")
+                    empty_def = d_v
+                else:
+                    return None, "has_annotations_or_expressions"
+            native_agg = NativeAgg.make(
+                alias, "avg", src_meta.native_expr, False, def_param, native_agg_filter
+            )
+            return (
+                AggMeta(
+                    alias=alias,
+                    native_agg=native_agg,
+                    coerce_kind="decimal",
+                    empty_default=empty_def,
+                    nullable=(not has_default) or (def_val is None),
+                    value_kind="decimal",
+                ),
+                None,
+            )
         if src_meta.value_kind not in NUMERIC_KINDS:
             return None, "has_annotations_or_expressions"
         if has_default:
@@ -1633,17 +1928,34 @@ def build_native_agg(
         )
 
     if agg_type in (Min, Max):
-        if src_meta.value_kind not in ("int", "float", "str", "bool"):
+        if src_meta.value_kind not in (
+            "int",
+            "float",
+            "str",
+            "bool",
+            "decimal",
+            "date",
+            "datetime",
+            "time",
+        ):
             return None, "has_annotations_or_expressions"
+        empty_def = def_val if has_default else None
         if has_default:
             ok_def, prepped_def = _prep_kind_value(src_meta.value_kind, def_val)
             if not ok_def:
                 return None, "has_annotations_or_expressions"
             if src_meta.value_kind == "int" and type(def_val) is not int:
                 return None, "has_annotations_or_expressions"
+            if src_meta.value_kind == "decimal" and type(def_val) is int:
+                empty_def = Decimal(def_val)
             def_val = prepped_def
         func_name = "min" if agg_type is Min else "max"
-        coerce_kind = "bool_sqlite" if src_meta.value_kind == "bool" else "none"
+        if src_meta.value_kind == "bool":
+            coerce_kind = "bool_sqlite"
+        elif src_meta.value_kind in RICH_VALUE_KINDS:
+            coerce_kind = src_meta.value_kind
+        else:
+            coerce_kind = "none"
         native_agg = NativeAgg.make(
             alias,
             func_name,
@@ -1657,8 +1969,8 @@ def build_native_agg(
                 alias=alias,
                 native_agg=native_agg,
                 coerce_kind=coerce_kind,
-                empty_default=def_val if has_default else None,
-                nullable=(not has_default) or (def_val is None),
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
                 value_kind=src_meta.value_kind,
             ),
             None,
@@ -1673,6 +1985,29 @@ def _build_lookup_atom(
     value: Any,
     join_key: str | None,
 ) -> tuple[NativeFilter | None, str | None]:
+    if spec.is_json:
+        if lookup_name == "isnull":
+            if spec.field.get_lookup("isnull") is not STANDARD_LOOKUP_CLASSES["isnull"]:
+                return None, "has_unsupported_lookup"
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            return NativeFilter.atom(spec.column, "isnull", value, join_key), None
+        if lookup_name == "exact":
+            if spec.field.get_lookup("exact") is not JSONExact:
+                return None, "has_unsupported_lookup"
+            if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+                return None, "has_annotations_or_expressions"
+            if not _is_valid_json_value(value):
+                return None, "has_unsupported_lookup"
+            target = spec.field.target_field if spec.is_foreign_key else spec.field
+            return (
+                NativeFilter.atom(
+                    spec.column, "exact", DeferredDbPrep(target, value, "exact"), join_key
+                ),
+                None,
+            )
+        return None, "has_unsupported_lookup"
+
     if lookup_name not in STANDARD_LOOKUP_CLASSES:
         if spec.is_foreign_key:
             return None, "has_joins_or_relations"
@@ -1935,8 +2270,11 @@ def _build_annotation_filter(
         ok, prepped = _prep_kind_value(ann.scalar.value_kind, value)
         if not ok:
             return None, None, "has_annotations_or_expressions"
+        rhs_lit = NativeExpr.lit(prepped)
+        if ann.scalar.value_kind == "decimal":
+            rhs_lit = NativeExpr.cast_numeric(rhs_lit)
         return (
-            NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, NativeExpr.lit(prepped)),
+            NativeFilter.expr_cmp(ann.scalar.native_expr, lookup_name, rhs_lit),
             None,
             None,
         )
@@ -2398,8 +2736,14 @@ def build_native_order_by(
                 return None, {}, "has_annotations_or_expressions", False
             inner = item.expression
             desc = bool(item.descending)
-            if type(inner) is F and inner.name in selected_agg_aliases:
-                items.append(("alias", inner.name, desc))
+            if type(inner) is F and inner.name in ann_map and ann_map[inner.name].is_agg:
+                agg_ann = ann_map[inner.name]
+                if inner.name in selected_agg_aliases:
+                    items.append(("alias", inner.name, desc))
+                elif agg_ann.agg is not None:
+                    items.append(("agg", agg_ann.agg.native_agg, desc))
+                else:
+                    return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True
                 continue
             expr_meta, reason = build_native_scalar_expr(
@@ -2421,8 +2765,14 @@ def build_native_order_by(
             continue
 
         if type(item) is F:
-            if item.name in selected_agg_aliases:
-                items.append(("alias", item.name, False))
+            if item.name in ann_map and ann_map[item.name].is_agg:
+                agg_ann = ann_map[item.name]
+                if item.name in selected_agg_aliases:
+                    items.append(("alias", item.name, False))
+                elif agg_ann.agg is not None:
+                    items.append(("agg", agg_ann.agg.native_agg, False))
+                else:
+                    return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True
                 continue
             expr_meta, reason = build_native_scalar_expr(
@@ -2472,9 +2822,12 @@ def build_native_order_by(
         if raw in ann_map:
             ann = ann_map[raw]
             if ann.is_agg:
-                if raw not in selected_agg_aliases:
+                if raw in selected_agg_aliases:
+                    items.append(("alias", raw, descending))
+                elif ann.agg is not None:
+                    items.append(("agg", ann.agg.native_agg, descending))
+                else:
                     return None, {}, "has_annotations_or_expressions", False
-                items.append(("alias", raw, descending))
                 has_non_col = True
                 continue
             if ann.scalar is not None:
@@ -2535,6 +2888,35 @@ def build_native_order_by(
     return items, required_joins, None, has_non_col
 
 
+def build_native_distinct_fields(
+    schema: ModelNativeSchema,
+    field_names: tuple[Any, ...],
+) -> tuple[list[tuple[str | None, str]] | None, dict[str, JoinEdge], str | None]:
+    cols: list[tuple[str | None, str]] = []
+    required_joins: dict[str, JoinEdge] = {}
+    for item in field_names:
+        if not isinstance(item, str) or not item:
+            return None, {}, "distinct_on_fields"
+        if "__" in item:
+            parts = item.split("__")
+            edges, target_schema, join_key, _, reason = resolve_join_path(
+                schema, parts[:-1], allow_multi_valued=False, for_select_related=False
+            )
+            if reason is not None or edges is None or target_schema is None or join_key is None:
+                return None, {}, "distinct_on_fields"
+            target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
+            if target_spec is None:
+                return None, {}, "distinct_on_fields"
+            _record_edges(required_joins, edges)
+            cols.append((join_key, target_spec.column))
+            continue
+        spec = schema.fields_by_lookup_name.get(item)
+        if spec is None:
+            return None, {}, "distinct_on_fields"
+        cols.append((None, spec.column))
+    return cols, required_joins, None
+
+
 def build_native_select_fields(
     schema: ModelNativeSchema,
     fields: tuple[Any, ...],
@@ -2550,6 +2932,8 @@ def build_native_select_fields(
         out_keys = list(schema.attnames)
         out_items: list[tuple[str, Any]] = [("col", (None, col)) for col in schema.columns]
         for alias, ann in ann_map.items():
+            if not ann.selected:
+                continue
             if ann.is_agg and ann.agg is not None:
                 out_keys.append(alias)
                 out_items.append(("agg", ann.agg))
@@ -2567,6 +2951,8 @@ def build_native_select_fields(
             return None, None, {}, "has_annotations_or_expressions"
         if item in ann_map:
             ann = ann_map[item]
+            if not ann.selected:
+                return None, None, {}, "has_annotations_or_expressions"
             if ann.is_agg and ann.agg is not None:
                 out_keys.append(item)
                 out_items.append(("agg", ann.agg))
@@ -2639,6 +3025,7 @@ def apply_row_coercions(
     rows: list[tuple[Any, ...]],
     coercions: list[tuple[int, str]],
     is_sqlite: bool,
+    conn: Any = None,
 ) -> list[tuple[Any, ...]]:
     if not coercions or not rows:
         return rows
@@ -2646,40 +3033,117 @@ def apply_row_coercions(
     for row in rows:
         mutable = list(row)
         for col_idx, kind in coercions:
-            mutable[col_idx] = coerce_output_value(mutable[col_idx], kind, is_sqlite)
+            mutable[col_idx] = coerce_output_value(mutable[col_idx], kind, is_sqlite, conn=conn)
         converted.append(tuple(mutable))
     return converted
 
 
-def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
+    """Returns (ok, db_param, py_val) for native create/update writes."""
     if isinstance(value, (BaseExpression, Combinable, QuerySet)):
-        return False, None
+        return False, None, None
     if value is None:
-        return True, None
+        return True, None, None
     if spec.is_fast_int:
         if type(value) is int and I64_MIN <= value <= I64_MAX:
-            return True, value
-        return False, None
+            return True, value, value
+        return False, None, None
     if spec.is_fast_str:
         if type(value) is str:
-            return True, value
-        return False, None
+            return True, value, value
+        return False, None, None
     if spec.is_boolean:
         if type(value) is bool:
-            return True, value
-        return False, None
+            return True, value, value
+        return False, None, None
     if spec.is_fast_float:
         if type(value) is float and math.isfinite(value):
-            return True, value
-        return False, None
-    return False, None
+            return True, value, value
+        return False, None, None
+    target = spec.field.target_field if spec.is_foreign_key else spec.field
+    if spec.is_decimal:
+        if isinstance(value, Decimal) and value.is_finite():
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if type(value) is int and I64_MIN <= value <= I64_MAX:
+            dec_v = Decimal(value)
+            return True, DeferredDbPrep(target, dec_v, "save", for_save=True), dec_v
+        return False, None, None
+    if spec.is_date:
+        if type(value) is datetime.date:
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_datetime:
+        if type(value) is datetime.datetime:
+            if settings.USE_TZ and timezone.is_naive(value):
+                return False, None, None
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_time:
+        if type(value) is datetime.time and value.tzinfo is None:
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_uuid:
+        if isinstance(value, uuid.UUID):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_json:
+        if _is_valid_json_value(value):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    return False, None, None
+
+
+def prepare_bulk_create_rich_params(
+    objs: list[Any],
+    specs: tuple[FieldSpec, ...],
+    conn: Any,
+    *,
+    columnar: bool,
+    check_empty_fields_cache: bool,
+) -> tuple[Any, ...] | None:
+    """Extracts and DB-preps bulk_create parameters when a model contains rich fields."""
+    row_count = len(objs)
+    col_count = len(specs)
+    if columnar:
+        col_lists: list[list[Any]] = [[] for _ in range(col_count)]
+    else:
+        flat_params: list[Any] = []
+
+    for obj in objs:
+        obj_dict = obj.__dict__
+        if check_empty_fields_cache:
+            state = obj_dict.get("_state")
+            if state is not None and getattr(state, "fields_cache", None):
+                return None
+        for col_idx, spec in enumerate(specs):
+            if spec.attname not in obj_dict:
+                return None
+            raw_val = obj_dict[spec.attname]
+            ok, db_param, _ = _prep_write_scalar(spec, raw_val)
+            if not ok:
+                return None
+            if type(db_param) is DeferredDbPrep:
+                prepped = db_param.field.get_db_prep_save(db_param.value, connection=conn)
+            else:
+                prepped = db_param
+            if columnar:
+                col_lists[col_idx].append(prepped)
+            else:
+                flat_params.append(prepped)
+
+    if columnar:
+        return tuple(col_lists)
+    if len(flat_params) != row_count * col_count:
+        return None
+    return tuple(flat_params)
 
 
 def prepare_create_payload(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
 ) -> tuple[bool, tuple[Any, ...] | None, tuple[Any, ...] | None, dict[str, Any] | None, bool, str | None]:
-    provided_by_attname: dict[str, Any] = {}
+    provided_py_by_attname: dict[str, Any] = {}
+    provided_db_by_attname: dict[str, Any] = {}
     fields_cache: dict[str, Any] = {}
 
     for key, val in kwargs.items():
@@ -2688,14 +3152,15 @@ def prepare_create_payload(
         spec = schema.fields_by_lookup_name.get(key)
         if spec is None:
             return False, None, None, None, False, "unsupported_filter_or_value"
-        if spec.attname in provided_by_attname:
+        if spec.attname in provided_py_by_attname:
             return False, None, None, None, False, "unsupported_filter_or_value"
 
         if spec.is_foreign_key and key == spec.name:
             if val is None:
                 if not spec.nullable:
                     return False, None, None, None, False, "unsupported_filter_or_value"
-                provided_by_attname[spec.attname] = None
+                provided_py_by_attname[spec.attname] = None
+                provided_db_by_attname[spec.attname] = None
                 fields_cache[spec.name] = None
                 continue
             fk = spec.field
@@ -2706,20 +3171,34 @@ def prepare_create_payload(
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
                 return False, None, None, None, False, "unsupported_filter_or_value"
-            ok, prepped = _prep_write_scalar(spec, pk_val)
+            ok, db_p, py_v = _prep_write_scalar(spec, pk_val)
             if not ok:
                 return False, None, None, None, False, "unsupported_filter_or_value"
-            provided_by_attname[spec.attname] = prepped
+            provided_py_by_attname[spec.attname] = py_v
+            provided_db_by_attname[spec.attname] = db_p
             fields_cache[spec.name] = val
             continue
 
-        ok, prepped = _prep_write_scalar(spec, val)
+        ok, db_p, py_v = _prep_write_scalar(spec, val)
         if not ok:
             return False, None, None, None, False, "unsupported_filter_or_value"
-        provided_by_attname[spec.attname] = prepped
+        provided_py_by_attname[spec.attname] = py_v
+        provided_db_by_attname[spec.attname] = db_p
 
     pk_attname = schema.pk_spec.attname
-    explicit_pk = provided_by_attname.get(pk_attname)
+    if (
+        not schema.pk_is_auto
+        and provided_py_by_attname.get(pk_attname) is None
+        and schema.pk_spec.field.has_default()
+    ):
+        gen_pk = schema.pk_spec.field.get_default()
+        ok_pk, pk_db, pk_py = _prep_write_scalar(schema.pk_spec, gen_pk)
+        if not ok_pk:
+            return False, None, None, None, False, "custom_field_presave_or_default"
+        provided_py_by_attname[pk_attname] = pk_py
+        provided_db_by_attname[pk_attname] = pk_db
+
+    explicit_pk = provided_py_by_attname.get(pk_attname)
     include_pk = (not schema.pk_is_auto) or (explicit_pk is not None)
 
     insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
@@ -2727,19 +3206,24 @@ def prepare_create_payload(
     all_values: list[Any] = []
 
     for spec in schema.concrete_fields:
-        if spec.attname in provided_by_attname:
-            val = provided_by_attname[spec.attname]
+        if spec.attname in provided_py_by_attname:
+            py_val = provided_py_by_attname[spec.attname]
+            db_val = provided_db_by_attname[spec.attname]
         elif spec.attname == pk_attname and not include_pk:
-            val = None
+            py_val = None
+            db_val = None
         else:
-            val = spec.field.get_default()
-            if val is not None:
-                ok, val = _prep_write_scalar(spec, val)
+            def_val = spec.field.get_default()
+            if def_val is not None:
+                ok, db_val, py_val = _prep_write_scalar(spec, def_val)
                 if not ok:
                     return False, None, None, None, False, "custom_field_presave_or_default"
-        all_values.append(val)
+            else:
+                py_val = None
+                db_val = None
+        all_values.append(py_val)
         if include_pk or spec.attname != pk_attname:
-            db_params.append(val)
+            db_params.append(db_val)
 
     if len(db_params) != len(insert_fields):
         return False, None, None, None, False, "unsupported_filter_or_value"
@@ -2781,7 +3265,7 @@ def prepare_update_assignments(
                     return None, "has_annotations_or_expressions"
                 if lhs_kind == "float" and expr_meta.value_kind not in NUMERIC_KINDS:
                     return None, "has_annotations_or_expressions"
-                if lhs_kind in ("str", "bool") and expr_meta.value_kind != lhs_kind:
+                if lhs_kind in ("str", "bool", "decimal", "date", "datetime", "time", "uuid") and expr_meta.value_kind != lhs_kind:
                     return None, "has_annotations_or_expressions"
             assignments.append((spec.column, expr_meta.native_expr))
             continue
@@ -2798,13 +3282,13 @@ def prepare_update_assignments(
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
                 return None, "unsupported_filter_or_value"
-            ok, prepped = _prep_write_scalar(spec, pk_val)
+            ok, prepped, _ = _prep_write_scalar(spec, pk_val)
             if not ok:
                 return None, "unsupported_filter_or_value"
             assignments.append((spec.column, prepped))
             continue
 
-        ok, prepped = _prep_write_scalar(spec, val)
+        ok, prepped, _ = _prep_write_scalar(spec, val)
         if not ok:
             return None, "unsupported_filter_or_value"
         assignments.append((spec.column, prepped))

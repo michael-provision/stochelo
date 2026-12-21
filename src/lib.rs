@@ -13,18 +13,19 @@ mod py_bindings {
     use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyTuple};
 
     use crate::compiler::{
-        compile_aggregate, compile_count, compile_delete, compile_exists, compile_insert_sql,
-        compile_pg_unnest_insert_sql, compile_select, compile_update, CompiledQuery,
+        compile_aggregate, compile_count_with_options, compile_delete, compile_exists_with_options,
+        compile_insert_sql, compile_pg_unnest_insert_sql, compile_select_with_options,
+        compile_update, CompiledQuery,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
-        hydrate_and_group_by_key, hydrate_models, hydrate_models_with_relations,
-        hydrate_single_model, hydrate_values, hydrate_values_list,
+        hydrate_and_group_by_key, hydrate_in_bulk, hydrate_models, hydrate_models_with_relations,
+        hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
         AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinSpec, Lookup,
-        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectItem, SliceSpec, SqlParam,
-        SubqueryPlan, TableSchema, UpdateValue,
+        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem, SliceSpec,
+        SqlParam, SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
 
@@ -107,8 +108,10 @@ mod py_bindings {
         rebase_opaque_node(&mut subq.filter, offset);
         rebase_opaque_node(&mut subq.having, offset);
         for term in &mut subq.order_by {
-            if let OrderTarget::Expr(e) = &mut term.target {
-                rebase_opaque_scalar(e, offset);
+            match &mut term.target {
+                OrderTarget::Expr(e) => rebase_opaque_scalar(e, offset),
+                OrderTarget::Agg(a) => rebase_opaque_agg(a, offset),
+                OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
             }
         }
     }
@@ -129,7 +132,9 @@ mod py_bindings {
                     rebase_opaque_scalar(a, offset);
                 }
             }
-            ScalarExpr::UnaryFunc { arg, .. } => rebase_opaque_scalar(arg, offset),
+            ScalarExpr::UnaryFunc { arg, .. } | ScalarExpr::CastNumeric(arg) => {
+                rebase_opaque_scalar(arg, offset)
+            }
             ScalarExpr::NullIf { a, b } => {
                 rebase_opaque_scalar(a, offset);
                 rebase_opaque_scalar(b, offset);
@@ -454,6 +459,15 @@ mod py_bindings {
                 opaque_values,
             }
         }
+
+        #[staticmethod]
+        fn cast_numeric(py: Python<'_>, inner: &Self) -> Self {
+            let cloned = inner.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CastNumeric(Box::new(cloned.expr)),
+                opaque_values: cloned.opaque_values,
+            }
+        }
     }
 
     #[pyclass]
@@ -766,8 +780,10 @@ mod py_bindings {
         order_by_explicit: bool,
         reversed: bool,
         distinct: bool,
+        distinct_on: Vec<ColRef>,
         slice: SliceSpec,
         force_empty: bool,
+        for_update: Option<SelectForUpdateSpec>,
     }
 
     impl NativeQueryPlan {
@@ -784,8 +800,10 @@ mod py_bindings {
                 order_by_explicit: self.order_by_explicit,
                 reversed: self.reversed,
                 distinct: self.distinct,
+                distinct_on: self.distinct_on.clone(),
                 slice: self.slice,
                 force_empty: self.force_empty,
+                for_update: self.for_update.clone(),
             }
         }
 
@@ -840,8 +858,10 @@ mod py_bindings {
                 order_by_explicit: false,
                 reversed: false,
                 distinct: false,
+                distinct_on: Vec::new(),
                 slice: SliceSpec::default(),
                 force_empty: false,
+                for_update: None,
             }
         }
 
@@ -857,8 +877,20 @@ mod py_bindings {
             self.force_empty || !self.effective_ordering().is_empty()
         }
 
+        fn is_reversed(&self) -> bool {
+            self.reversed
+        }
+
         fn is_distinct(&self) -> bool {
             self.distinct
+        }
+
+        fn has_distinct_on(&self) -> bool {
+            !self.distinct_on.is_empty()
+        }
+
+        fn has_for_update(&self) -> bool {
+            self.for_update.is_some()
         }
 
         fn has_joins(&self) -> bool {
@@ -879,6 +911,7 @@ mod py_bindings {
                 })
                 || self.order_by.iter().any(|term| match &term.target {
                     OrderTarget::Expr(e) => e.contains_subquery(),
+                    OrderTarget::Agg(a) => a.contains_subquery(),
                     OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
                 })
         }
@@ -889,7 +922,7 @@ mod py_bindings {
                 .filter_map(|term| match &term.target {
                     OrderTarget::Col(cref) => Some((cref.join_key.clone(), cref.col.clone())),
                     OrderTarget::Alias(a) => Some((None, a.clone())),
-                    OrderTarget::Expr(_) => None,
+                    OrderTarget::Expr(_) | OrderTarget::Agg(_) => None,
                 })
                 .collect()
         }
@@ -1016,6 +1049,14 @@ mod py_bindings {
                         next.opaque_values.extend(cloned.opaque_values);
                         OrderTarget::Expr(cloned.expr)
                     }
+                    "agg" => {
+                        let a_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                        let mut cloned = a_ref.clone_with_py(py);
+                        let offset = next.opaque_values.len();
+                        rebase_opaque_agg(&mut cloned.spec, offset);
+                        next.opaque_values.extend(cloned.opaque_values);
+                        OrderTarget::Agg(cloned.spec)
+                    }
                     other => {
                         return Err(PyValueError::new_err(format!(
                             "unsupported order target: {other}"
@@ -1046,6 +1087,35 @@ mod py_bindings {
         fn with_distinct(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             next.distinct = true;
+            next.distinct_on.clear();
+            next
+        }
+
+        fn with_distinct_on(&self, py: Python<'_>, cols: Vec<(Option<String>, String)>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.distinct = true;
+            next.distinct_on = cols
+                .into_iter()
+                .map(|(join_key, col)| ColRef { join_key, col })
+                .collect();
+            next
+        }
+
+        fn with_for_update(
+            &self,
+            py: Python<'_>,
+            nowait: bool,
+            skip_locked: bool,
+            no_key: bool,
+            of_join_keys: Vec<Option<String>>,
+        ) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.for_update = Some(SelectForUpdateSpec {
+                nowait,
+                skip_locked,
+                no_key,
+                of_join_keys,
+            });
             next
         }
 
@@ -1120,7 +1190,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_select(
+            let compiled = compile_select_with_options(
                 &self.schema,
                 &self.joins,
                 dialect,
@@ -1131,8 +1201,10 @@ mod py_bindings {
                 self.effective_ordering(),
                 self.reversed,
                 self.distinct,
+                &self.distinct_on,
                 self.slice,
                 self.force_empty,
+                self.for_update.as_ref(),
             );
             compiled_to_py(py, compiled, &self.opaque_values)
         }
@@ -1176,7 +1248,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_count(
+            let compiled = compile_count_with_options(
                 &self.schema,
                 &self.joins,
                 dialect,
@@ -1187,6 +1259,7 @@ mod py_bindings {
                 self.effective_ordering(),
                 self.reversed,
                 self.distinct,
+                &self.distinct_on,
                 self.slice,
                 self.force_empty,
             );
@@ -1200,7 +1273,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_exists(
+            let compiled = compile_exists_with_options(
                 &self.schema,
                 &self.joins,
                 dialect,
@@ -1209,8 +1282,10 @@ mod py_bindings {
                 &self.having,
                 self.effective_ordering(),
                 self.reversed,
+                &self.distinct_on,
                 self.slice,
                 self.force_empty,
+                self.for_update.as_ref(),
             );
             compiled_to_py(py, compiled, &self.opaque_values)
         }
@@ -1327,9 +1402,11 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models_with_relations, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_and_group_by_key, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_in_bulk, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_single_model, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_named_values_list, m)?)?;
         m.add_function(wrap_pyfunction!(extract_bulk_insert_params, m)?)?;
         m.add_function(wrap_pyfunction!(extract_bulk_insert_columnar, m)?)?;
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;

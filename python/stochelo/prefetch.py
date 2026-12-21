@@ -13,7 +13,7 @@ from stochelo._native import (
     hydrate_and_group_by_key,
     hydrate_models,
 )
-from stochelo.bridge import apply_row_converters
+from stochelo.bridge import apply_row_converters, resolve_db_params
 from stochelo.schema import (
     ForwardFkSpec,
     M2MRelSpec,
@@ -62,6 +62,10 @@ def _is_compatible_custom_qs(
     if getattr(qs, "_native_select_related", None):
         return False
     if getattr(qs, "_native_has_expr_order", False):
+        return False
+    if getattr(qs, "_native_deferred", (frozenset(), True)) != (frozenset(), True):
+        return False
+    if getattr(qs, "_native_for_update", None) is not None:
         return False
     return True
 
@@ -210,7 +214,7 @@ def _prefetch_forward_fk(
         is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
         if not is_empty:
             with conn.cursor() as cursor:
-                cursor.execute(sql_str, params)
+                cursor.execute(sql_str, resolve_db_params(params, conn))
                 rows = cursor.fetchall()
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
@@ -306,7 +310,7 @@ def _prefetch_reverse_o2o(
         is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
         if not is_empty:
             with conn.cursor() as cursor:
-                cursor.execute(sql_str, params)
+                cursor.execute(sql_str, resolve_db_params(params, conn))
                 rows = cursor.fetchall()
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
@@ -420,7 +424,7 @@ def _prefetch_reverse_fk(
         is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
         if not is_empty:
             with conn.cursor() as cursor:
-                cursor.execute(sql_str, params)
+                cursor.execute(sql_str, resolve_db_params(params, conn))
                 rows = cursor.fetchall()
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:
@@ -549,7 +553,7 @@ def _prefetch_m2m(
         is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
         if not is_empty:
             with conn.cursor() as cursor:
-                cursor.execute(sql_str, params)
+                cursor.execute(sql_str, resolve_db_params(params, conn))
                 rows = cursor.fetchall()
             bool_mask, converters = resolve_column_converters(target_schema, target_schema.columns, conn)
             if converters:

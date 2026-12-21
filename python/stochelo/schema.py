@@ -69,6 +69,15 @@ class FieldSpec:
     is_fast_str: bool
     is_fast_float: bool
     fast_type_tag: int
+    is_decimal: bool = False
+    is_date: bool = False
+    is_datetime: bool = False
+    is_time: bool = False
+    is_uuid: bool = False
+    is_json: bool = False
+    is_rich: bool = False
+    int_min: int | None = None
+    int_max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -180,22 +189,42 @@ def _is_standard_field_class(field: models.Field) -> bool:
     return type(field).__module__.startswith("django.db.models.fields")
 
 
+def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None]:
+    ft = type(target)
+    if ft is models.PositiveSmallIntegerField:
+        return 0, 32767
+    if ft is models.SmallIntegerField or ft is models.SmallAutoField:
+        return -32768, 32767
+    if ft is models.PositiveIntegerField:
+        return 0, 2147483647
+    if ft is models.IntegerField or ft is models.AutoField:
+        return -2147483648, 2147483647
+    if ft is models.PositiveBigIntegerField:
+        return 0, None
+    return None, None
+
+
 def _build_field_spec(field: models.Field) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field.target_field if is_fk else field
+    std = _is_standard_field_class(target)
     is_bool = isinstance(target, models.BooleanField)
-    is_fast_int = (
-        not is_bool
-        and isinstance(target, FAST_INT_FIELD_TYPES)
-        and _is_standard_field_class(target)
-    )
-    is_fast_str = isinstance(target, FAST_STR_FIELD_TYPES) and _is_standard_field_class(target)
-    is_fast_float = isinstance(target, models.FloatField) and _is_standard_field_class(target)
+    is_fast_int = not is_bool and isinstance(target, FAST_INT_FIELD_TYPES) and std
+    is_fast_str = isinstance(target, FAST_STR_FIELD_TYPES) and std
+    is_fast_float = isinstance(target, models.FloatField) and std
+    is_decimal = isinstance(target, models.DecimalField) and std
+    is_datetime = isinstance(target, models.DateTimeField) and std
+    is_date = isinstance(target, models.DateField) and not is_datetime and std
+    is_time = isinstance(target, models.TimeField) and std
+    is_uuid = isinstance(target, models.UUIDField) and std
+    is_json = isinstance(target, models.JSONField) and std
+    is_rich = is_decimal or is_date or is_datetime or is_time or is_uuid or is_json
+    int_min, int_max = _int_field_safe_bounds(target) if is_fast_int else (None, None)
     if is_fast_int:
         fast_type_tag = 1
     elif is_fast_str:
         fast_type_tag = 2
-    elif is_bool and _is_standard_field_class(target):
+    elif is_bool and std:
         fast_type_tag = 3
     elif is_fast_float:
         fast_type_tag = 4
@@ -213,6 +242,15 @@ def _build_field_spec(field: models.Field) -> FieldSpec:
         is_fast_str=is_fast_str,
         is_fast_float=is_fast_float,
         fast_type_tag=fast_type_tag,
+        is_decimal=is_decimal,
+        is_date=is_date,
+        is_datetime=is_datetime,
+        is_time=is_time,
+        is_uuid=is_uuid,
+        is_json=is_json,
+        is_rich=is_rich,
+        int_min=int_min,
+        int_max=int_max,
     )
 
 
