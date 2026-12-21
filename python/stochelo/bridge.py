@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import datetime
 from decimal import Context as DecimalContext, Decimal
 import math
+import sys
 from typing import Any
 import uuid
 
@@ -37,6 +38,11 @@ from stochelo.schema import (
     get_native_schema,
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
+)
+from stochelo.windows import (
+    _merge_win_flags,
+    build_slice10_scalar_expr,
+    is_slice10_expr,
 )
 
 I64_MIN = -(1 << 63)
@@ -121,6 +127,9 @@ class ScalarExprMeta:
     nullable: bool
     col_ref: tuple[str | None, str] | None = None
     coerce_kind: str | None = None
+    contains_window: bool = False
+    has_frame_exclusion: bool = False
+    has_bounded_value_range: bool = False
 
 
 @dataclass
@@ -312,6 +321,8 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
         return str(val)
     if coerce_kind == "bool":
         return bool(val)
+    if coerce_kind == "bool_cast":
+        return (bool(val) if val in (1, 0) else val) if is_sqlite else val
     if coerce_kind == "bool_sqlite":
         return bool(val) if is_sqlite else val
     if coerce_kind == "decimal":
@@ -973,7 +984,7 @@ def build_native_scalar_expr(
             return None, "has_outer_ref"
         if ref_name in outer_ctx.annotations:
             ann = outer_ctx.annotations[ref_name]
-            if ann.is_agg or ann.scalar is None or ann.scalar.col_ref is None:
+            if ann.is_agg or ann.scalar is None or ann.scalar.col_ref is None or ann.scalar.contains_window:
                 return None, "has_annotations_or_expressions"
             outer_jk, outer_col = ann.scalar.col_ref
             return (
@@ -1140,10 +1151,16 @@ def build_native_scalar_expr(
         return None, "has_joins_or_relations"
 
     if expr_type is Value:
-        if _has_explicit_output_field(expr):
-            return None, "has_annotations_or_expressions"
+        explicit_out = _get_explicit_output_field(expr)
+        explicit_kind: str | None = None
+        if explicit_out is not None:
+            explicit_kind = _output_field_value_kind(explicit_out)
+            if explicit_kind is None:
+                return None, "has_annotations_or_expressions"
         val = expr.value
         if val is None:
+            if explicit_kind is not None:
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(None),
@@ -1154,6 +1171,8 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is bool:
+            if explicit_kind is not None and explicit_kind != "bool":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(val),
@@ -1164,6 +1183,8 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is int and I64_MIN <= val <= I64_MAX:
+            if explicit_kind is not None and explicit_kind != "int":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(val),
@@ -1174,6 +1195,8 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is float and math.isfinite(val):
+            if explicit_kind is not None and explicit_kind != "float":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(val),
@@ -1184,6 +1207,8 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is str:
+            if explicit_kind is not None and explicit_kind != "str":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(val),
@@ -1288,12 +1313,16 @@ def build_native_scalar_expr(
             else "int"
         )
         res_nullable = (op == "/") or left_meta.nullable or right_meta.nullable
+        hw, he, hb = _merge_win_flags(left_meta, right_meta)
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr),
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1344,6 +1373,7 @@ def build_native_scalar_expr(
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
             coal_expr = NativeExpr.cast_numeric(coal_expr)
+        hw, he, hb = _merge_win_flags(*parsed)
         return (
             ScalarExprMeta(
                 native_expr=coal_expr,
@@ -1351,6 +1381,9 @@ def build_native_scalar_expr(
                 is_col=False,
                 nullable=res_nullable,
                 coerce_kind=out_coerce,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1383,12 +1416,16 @@ def build_native_scalar_expr(
         if arg_meta.value_kind != "str":
             return None, "has_annotations_or_expressions"
         func_name = "lower" if expr_type is Lower else ("upper" if expr_type is Upper else "length")
+        hw, he, hb = _merge_win_flags(arg_meta)
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.func(func_name, arg_meta.native_expr),
                 value_kind=expected_out,
                 is_col=False,
                 nullable=arg_meta.nullable,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1439,6 +1476,7 @@ def build_native_scalar_expr(
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
+        hw, he, hb = _merge_win_flags(a_meta, b_meta)
         return (
             ScalarExprMeta(
                 native_expr=ni_expr,
@@ -1446,6 +1484,9 @@ def build_native_scalar_expr(
                 is_col=False,
                 nullable=True,
                 coerce_kind=coerce_kind,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1483,12 +1524,16 @@ def build_native_scalar_expr(
             parsed_concat.append(arg_meta)
         if not has_str and explicit_out is None:
             return None, "has_annotations_or_expressions"
+        hw, he, hb = _merge_win_flags(*parsed_concat)
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.concat([m.native_expr for m in parsed_concat]),
                 value_kind="str",
                 is_col=False,
                 nullable=False,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1569,6 +1614,7 @@ def build_native_scalar_expr(
         )
         if res_kind == "decimal":
             case_expr = NativeExpr.cast_numeric(case_expr)
+        hw, he, hb = _merge_win_flags(*all_metas)
         return (
             ScalarExprMeta(
                 native_expr=case_expr,
@@ -1576,6 +1622,9 @@ def build_native_scalar_expr(
                 is_col=False,
                 nullable=res_nullable,
                 coerce_kind=out_coerce,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1601,6 +1650,7 @@ def build_native_scalar_expr(
         if inner_meta.value_kind != "null" and inner_meta.value_kind != out_kind:
             if not (out_kind in NUMERIC_KINDS and inner_meta.value_kind in NUMERIC_KINDS):
                 return None, "has_annotations_or_expressions"
+        hw, he, hb = _merge_win_flags(inner_meta)
         return (
             ScalarExprMeta(
                 native_expr=inner_meta.native_expr,
@@ -1608,6 +1658,9 @@ def build_native_scalar_expr(
                 is_col=False,
                 nullable=inner_meta.nullable,
                 coerce_kind=out_kind,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
             ),
             None,
         )
@@ -1686,6 +1739,17 @@ def build_native_scalar_expr(
                 nullable=False,
             ),
             None,
+        )
+
+    if is_slice10_expr(expr):
+        return build_slice10_scalar_expr(
+            sys.modules[__name__],
+            schema,
+            expr,
+            annotations,
+            required_joins,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
         )
 
     return None, "has_annotations_or_expressions"
@@ -1778,7 +1842,7 @@ def build_native_agg(
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
             )
-            if reason is not None or src_meta is None:
+            if reason is not None or src_meta is None or src_meta.contains_window:
                 return None, reason or "has_annotations_or_expressions"
             native_agg = NativeAgg.make(
                 alias, "count", src_meta.native_expr, is_distinct, None, native_agg_filter
@@ -1804,7 +1868,7 @@ def build_native_agg(
         allow_multi_valued=allow_multi_valued,
         outer_ctx=outer_ctx,
     )
-    if reason is not None or src_meta is None:
+    if reason is not None or src_meta is None or src_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
 
     if agg_type is Sum:
@@ -2145,7 +2209,7 @@ def _build_col_vs_expr_filter(
         allow_multi_valued=False,
         outer_ctx=outer_ctx,
     )
-    if reason is not None or rhs_meta is None:
+    if reason is not None or rhs_meta is None or rhs_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
     if rhs_meta.value_kind == "null":
         return None, "has_annotations_or_expressions"
@@ -2229,6 +2293,8 @@ def _build_annotation_filter(
         return None, NativeFilter.agg_cmp(ann.agg.native_agg, lookup_name, prepped), None
 
     if ann.scalar is not None:
+        if ann.scalar.contains_window:
+            return None, None, "has_annotations_or_expressions"
         if lookup_name == "isnull":
             if type(value) is not bool:
                 return None, None, "has_unsupported_lookup"
@@ -2249,7 +2315,7 @@ def _build_annotation_filter(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
             )
-            if reason is not None or rhs_meta is None or rhs_meta.value_kind == "null":
+            if reason is not None or rhs_meta is None or rhs_meta.value_kind == "null" or rhs_meta.contains_window:
                 return None, None, reason or "has_annotations_or_expressions"
             if not _kinds_comparable(ann.scalar.value_kind, rhs_meta.value_kind):
                 return None, None, "has_annotations_or_expressions"
@@ -3256,7 +3322,7 @@ def prepare_update_assignments(
             expr_meta, reason = build_native_scalar_expr(
                 schema, val, {}, expr_joins, allow_multi_valued=False
             )
-            if reason is not None or expr_meta is None:
+            if reason is not None or expr_meta is None or expr_meta.contains_window:
                 return None, reason or "has_annotations_or_expressions"
             if expr_joins:
                 return None, "has_joins_or_relations"

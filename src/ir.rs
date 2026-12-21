@@ -145,6 +145,8 @@ pub enum ScalarExpr {
     Subquery(Box<SubqueryPlan>),
     Exists(Box<SubqueryPlan>),
     CastNumeric(Box<ScalarExpr>),
+    Window(Box<crate::windows::WindowSpec>),
+    ExtFunc(Box<crate::windows::ExtFuncExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +270,8 @@ impl ScalarExpr {
                         .iter()
                         .any(|(c, r)| c.contains_subquery() || r.contains_subquery())
             }
+            Self::Window(w) => w.contains_subquery(),
+            Self::ExtFunc(f) => f.contains_subquery(),
             Self::Col(_) | Self::OuterCol(_) | Self::Lit(_) => false,
         }
     }

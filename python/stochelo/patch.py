@@ -58,6 +58,7 @@ from stochelo.bridge import (
     resolve_db_params,
     resolve_join_path,
 )
+from stochelo.cascade import try_native_cascade_delete
 from stochelo.prefetch import run_native_prefetch_related
 from stochelo.schema import (
     JoinEdge,
@@ -329,6 +330,23 @@ def _can_execute_plan(qs: QuerySet) -> tuple[bool, str | None, Any]:
     conn = connections[qs.db]
     if conn.vendor not in SUPPORTED_VENDORS:
         return False, "unsupported_vendor", None
+
+    has_win, has_excl, has_bounded = plan.window_feature_flags()
+    for ann in getattr(qs, "_native_annotations", {}).values():
+        sc = ann.scalar
+        if sc is not None and sc.contains_window:
+            has_win = True
+            if sc.has_frame_exclusion:
+                has_excl = True
+            if sc.has_bounded_value_range:
+                has_bounded = True
+    if has_win:
+        if not conn.features.supports_over_clause:
+            return False, "has_annotations_or_expressions", None
+        if has_excl and not conn.features.supports_frame_exclusion:
+            return False, "has_annotations_or_expressions", None
+        if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
+            return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -725,6 +743,10 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
         or plan.is_distinct()
         or plan.has_group_by()
         or getattr(self, "_native_has_agg_annotations", False)
+        or any(
+            ann.scalar is not None and ann.scalar.contains_window
+            for ann in getattr(self, "_native_annotations", {}).values()
+        )
     ):
         record_fallback_execution("has_annotations_or_expressions")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
@@ -1260,7 +1282,11 @@ def _resolve_items_converters(
                 converters.append((idx, col_expr, combined))
         elif kind == "expr":
             _, scalar_meta = payload
-            if scalar_meta.coerce_kind == "bool" or (is_sqlite and scalar_meta.value_kind == "bool"):
+            if scalar_meta.coerce_kind == "bool_cast":
+                bool_mask.append(False)
+                if is_sqlite:
+                    coercions.append((idx, "bool_cast"))
+            elif scalar_meta.coerce_kind == "bool" or (is_sqlite and scalar_meta.value_kind == "bool"):
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
@@ -2448,6 +2474,11 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
     ok_del, reason = can_native_delete(schema)
     if not ok_del:
+        if reason == "has_cascade_or_private_relations":
+            handled, res, casc_reason = try_native_cascade_delete(self, plan, schema)
+            if handled and res is not None:
+                return res
+            reason = casc_reason or reason
         record_fallback_execution(reason or "has_cascade_or_private_relations")
         return _ORIG_METHODS["delete"](self)
 

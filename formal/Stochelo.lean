@@ -15,3 +15,5 @@ import Stochelo.RichTypes
 import Stochelo.RichTypesProofs
 import Stochelo.Upserts
 import Stochelo.UpsertsProofs
+import Stochelo.WindowsCascade
+import Stochelo.WindowsCascadeProofs
