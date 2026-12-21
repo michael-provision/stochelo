@@ -51,6 +51,14 @@ def _is_compatible_custom_qs(
         return False
     if qs._db is not None and qs._db != db_alias:
         return False
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         return False

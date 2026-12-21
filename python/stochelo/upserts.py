@@ -341,6 +341,15 @@ def native_bulk_update(
         with suppress_nested_fallback_telemetry():
             return orig_bulk_update(qs, objs_tuple, [f.name for f in field_objs], batch_size=batch_size)
 
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
@@ -351,6 +360,7 @@ def native_bulk_update(
     if (
         plan is None
         or getattr(qs, "_query", None) is not None
+        or getattr(qs, "_deferred_filter", None) is not None
         or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
@@ -952,6 +962,15 @@ def native_get_or_create(
     orig_model_save: Any = models.Model.save,
     model_save_patched: bool = True,
 ) -> tuple[Any, bool]:
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
 
@@ -968,7 +987,8 @@ def native_get_or_create(
         )
 
     if (
-        getattr(qs, "_native_ops", ())
+        getattr(qs, "_deferred_filter", None) is not None
+        or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
@@ -1055,6 +1075,15 @@ def native_update_or_create(
     update_defaults = defaults or {}
     effective_create_defaults = update_defaults if create_defaults is None else create_defaults
 
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
 
@@ -1073,7 +1102,8 @@ def native_update_or_create(
         )
 
     if (
-        getattr(qs, "_native_ops", ())
+        getattr(qs, "_deferred_filter", None) is not None
+        or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()

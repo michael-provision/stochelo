@@ -189,6 +189,14 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
 def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if not isinstance(qs, QuerySet):
         return False
+    if (
+        getattr(qs, "_deferred_filter", None) is not None
+        and getattr(qs, "_query", None) is None
+        and getattr(qs, "_native_plan", None) is not None
+    ):
+        _neg, _f_args, _f_kwargs = qs._deferred_filter
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
     if getattr(qs, "_query", None) is not None:
         return False
     if getattr(qs, "_native_has_outer_ref", False):

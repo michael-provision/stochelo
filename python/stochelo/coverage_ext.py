@@ -858,6 +858,8 @@ def _stream_native_iterator(
                     bool_mask,
                     rows,
                 )
+            if qs._known_related_objects and batch:
+                patch_mod._apply_known_related_objects(qs, batch)
             if prefetch_lookups and batch:
                 patch_mod.run_native_prefetch_related(batch, prefetch_lookups, db_alias)
             return batch

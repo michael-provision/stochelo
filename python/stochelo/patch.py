@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import copy
 from itertools import chain
 import keyword
+import operator
 import time
 from typing import Any, Iterator
 from weakref import WeakSet
@@ -56,12 +57,13 @@ from stochelo.bridge import (
     coerce_output_value,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
+    prepare_internal_update_assignments,
     prepare_related_fields_for_bulk,
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
 )
-from stochelo.cascade import try_native_cascade_delete
+from stochelo.cascade import try_native_cascade_delete, try_native_model_delete
 from stochelo.coverage_ext import make_initial_plan, native_queryset_iterator
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
@@ -105,6 +107,7 @@ from stochelo.telemetry import (
     record_native_execution,
 )
 from stochelo.upserts import (
+    _is_nested_fallback,
     native_bulk_create_with_conflicts,
     native_bulk_update,
     native_get_or_create,
@@ -147,6 +150,8 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_select_items": (),
     "_native_joins": _EMPTY_DICT,
     "_native_multi_valued_joins": _EMPTY_FROZENSET,
+    "_native_filter_is_sticky": False,
+    "_native_sticky_used_mv": _EMPTY_FROZENSET,
     "_native_select_related": (),
     "_native_annotations": _EMPTY_DICT,
     "_native_has_agg_annotations": False,
@@ -241,7 +246,9 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
     saw_values = False
 
     for op_kind, payload in ops:
-        if op_kind == "filter":
+        if op_kind in ("filter", "filter_sticky"):
+            if op_kind == "filter":
+                django_query.used_aliases = set()
             negate, args, kwargs = payload
             if negate:
                 django_query.add_q(~Q(*args, **kwargs))
@@ -304,6 +311,13 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
             django_query.select_for_update_of = of
             django_query.select_for_no_key_update = no_key
 
+    if not getattr(qs, "_native_sticky_used_mv", _EMPTY_FROZENSET):
+        django_query.used_aliases = set()
+    if getattr(qs, "_native_filter_is_sticky", False):
+        django_query.filter_is_sticky = True
+    qs._native_filter_is_sticky = False
+    qs._native_sticky_used_mv = _EMPTY_FROZENSET
+
     if qs._result_cache is not None:
         django_query.get_initial_alias()
 
@@ -338,14 +352,19 @@ def _attach_joins_to_plan(
     return next_plan, merged, frozenset(mv_set)
 
 
-def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: tuple[Any, ...]) -> QuerySet:
+def _clone_native_queryset(
+    qs: QuerySet,
+    next_plan: NativeQueryPlan,
+    next_ops: tuple[Any, ...],
+    *,
+    for_clone: bool = False,
+) -> QuerySet:
     clone = qs.__class__.__new__(qs.__class__)
     clone.model = qs.model
     clone._db = qs._db
     clone._hints = qs._hints
     clone._query = None
     clone._result_cache = None
-    clone._sticky_filter = qs._sticky_filter
     clone._for_write = qs._for_write
     clone._prefetch_related_lookups = qs._prefetch_related_lookups[:]
     clone._prefetch_done = False
@@ -364,6 +383,14 @@ def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: t
         clone._native_joins = dict(qs._native_joins)
     if qs._native_multi_valued_joins:
         clone._native_multi_valued_joins = qs._native_multi_valued_joins
+    if qs._native_filter_is_sticky and qs._native_sticky_used_mv:
+        clone._native_sticky_used_mv = qs._native_sticky_used_mv
+    if for_clone:
+        clone._sticky_filter = qs._sticky_filter
+    else:
+        if qs._sticky_filter:
+            clone._native_filter_is_sticky = True
+        clone._sticky_filter = False
     if qs._native_select_related:
         clone._native_select_related = qs._native_select_related
     if qs._native_annotations:
@@ -385,8 +412,56 @@ def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: t
     return clone
 
 
+def _flush_deferred_filter(qs: QuerySet) -> None:
+    deferred = qs._deferred_filter
+    if deferred is not None:
+        negate, args, kwargs = deferred
+        qs._deferred_filter = None
+        qs._filter_or_exclude_inplace(negate, args, kwargs)
+
+
+def _ensure_native_plan(qs: QuerySet) -> NativeQueryPlan | None:
+    if qs._deferred_filter is not None and qs._query is None and qs._native_plan is not None:
+        _flush_deferred_filter(qs)
+    return getattr(qs, "_native_plan", None)
+
+
+def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
+    known_map = qs._known_related_objects
+    if not known_map or not objs:
+        return
+    known = [
+        (
+            field,
+            related_objs,
+            operator.attrgetter(
+                *[
+                    (
+                        field.attname
+                        if from_field == "self"
+                        else qs.model._meta.get_field(from_field).attname
+                    )
+                    for from_field in field.from_fields
+                ]
+            ),
+        )
+        for field, related_objs in known_map.items()
+    ]
+    for obj in objs:
+        for field, rel_objs, rel_getter in known:
+            if field.is_cached(obj):
+                continue
+            rel_obj_id = rel_getter(obj)
+            try:
+                rel_obj = rel_objs[rel_obj_id]
+            except KeyError:
+                pass
+            else:
+                setattr(obj, field.name, rel_obj)
+
+
 def _can_execute_plan(qs: QuerySet) -> tuple[bool, str | None, Any]:
-    plan = getattr(qs, "_native_plan", None)
+    plan = _ensure_native_plan(qs)
     if plan is None:
         return False, getattr(qs, "_native_fallback_reason", None) or "direct_query_access", None
 
@@ -478,13 +553,25 @@ def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
     _ORIG_METHODS["query"].fset(self, value)
 
 
+def _patched_chain(self: QuerySet) -> QuerySet:
+    obj = self._clone()
+    if obj._sticky_filter:
+        if obj._query is None and getattr(obj, "_native_plan", None) is not None:
+            obj._native_filter_is_sticky = True
+            obj._sticky_filter = False
+        else:
+            obj.query.filter_is_sticky = True
+            obj._sticky_filter = False
+    return obj
+
+
 def _patched_clone(self: QuerySet) -> QuerySet:
     comb_plan = self._native_combinator_plan
     if comb_plan is not None:
         return clone_combinator_queryset(self, comb_plan.clone_plan(), self._native_combinator_ops)
-    plan = self._native_plan
-    if plan is not None and not self._deferred_filter:
-        return _clone_native_queryset(self, plan.clone_plan(), self._native_ops)
+    plan = _ensure_native_plan(self)
+    if plan is not None:
+        return _clone_native_queryset(self, plan.clone_plan(), self._native_ops, for_clone=True)
     clone = _ORIG_METHODS["_clone"](self)
     clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
     return clone
@@ -501,7 +588,7 @@ def _patched_ordered_get(self: QuerySet) -> bool:
     comb_plan = getattr(self, "_native_combinator_plan", None)
     if comb_plan is not None:
         return comb_plan.is_ordered()
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema = getattr(self, "_native_schema", None)
     if plan is not None and schema is not None:
         if getattr(self, "_native_order_explicit", False) or plan.has_group_by():
@@ -511,9 +598,80 @@ def _patched_ordered_get(self: QuerySet) -> bool:
     return _ORIG_METHODS["ordered"].fget(self)
 
 
+def _patched_filter_or_exclude(
+    self: QuerySet, negate: bool, args: Any, kwargs: Any
+) -> QuerySet:
+    plan = _ensure_native_plan(self)
+    if plan is not None and self._query is None:
+        if (args or kwargs) and plan.is_sliced():
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        clone = self._chain()
+        if self._defer_next_filter:
+            self._defer_next_filter = False
+            clone._deferred_filter = (negate, args, kwargs)
+        else:
+            clone._filter_or_exclude_inplace(negate, args, kwargs)
+        return clone
+    return _ORIG_METHODS["_filter_or_exclude"](self, negate, args, kwargs)
+
+
 def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
+    plan = getattr(self, "_native_plan", None)
+    if plan is not None and self._query is None:
+        if invalid_kwargs := PROHIBITED_FILTER_KWARGS.intersection(kwargs):
+            invalid_kwargs_str = ", ".join(f"'{k}'" for k in sorted(invalid_kwargs))
+            raise TypeError(f"The following kwargs are invalid: {invalid_kwargs_str}")
+
+        schema: ModelNativeSchema = self._native_schema
+        annotations: dict[str, AnnotationMeta] = getattr(self, "_native_annotations", {})
+        existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
+        sticky_used_mv: frozenset[str] = getattr(self, "_native_sticky_used_mv", _EMPTY_FROZENSET)
+        where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
+            schema,
+            args,
+            kwargs,
+            annotations=annotations,
+            under_negation=negate,
+            existing_multi_valued_joins=existing_mv,
+            allow_antijoin=not sticky_used_mv,
+        )
+        if reason is None and sticky_used_mv and any(
+            edge.is_multi_valued for edge in required_joins.values()
+        ):
+            reason = "has_joins_or_relations"
+        if reason is not None:
+            if reason == "has_outer_ref":
+                op_kind = "filter_sticky" if sticky_used_mv else "filter"
+                self._native_ops = self._native_ops + ((op_kind, (negate, args, kwargs)),)
+                self._native_has_outer_ref = True
+                return
+            _materialize_django_query(self, reason)
+            _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+            return
+
+        if is_empty or (where_filter is None and having_filter is None):
+            return
+
+        plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
+            plan, self._native_joins, required_joins, existing_mv
+        )
+        next_plan = plan_with_joins
+        if where_filter is not None:
+            next_plan = next_plan.with_filter(where_filter, negate)
+        if having_filter is not None:
+            next_plan = next_plan.with_having(having_filter, negate)
+        op_kind = "filter_sticky" if sticky_used_mv else "filter"
+        self._native_plan = next_plan
+        self._native_ops = self._native_ops + ((op_kind, (negate, args, kwargs)),)
+        self._native_joins = merged_joins
+        self._native_multi_valued_joins = merged_mv
+        new_mv = frozenset(k for k, edge in required_joins.items() if edge.is_multi_valued)
+        if new_mv:
+            self._native_sticky_used_mv = sticky_used_mv | new_mv
+        return
+
     if self._query is None:
         _materialize_django_query(self, "direct_query_access")
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
@@ -521,81 +679,12 @@ def _patched_filter_or_exclude_inplace(
 
 def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
     check_not_supported_on_combinator(self, "filter")
-    plan = getattr(self, "_native_plan", None)
-    if (
-        plan is not None
-        and not self._defer_next_filter
-        and not self._deferred_filter
-        and not self._sticky_filter
-    ):
-        return _apply_native_filter(self, False, args, kwargs)
-    return _ORIG_METHODS["filter"](self, *args, **kwargs)
+    return self._filter_or_exclude(False, args, kwargs)
 
 
 def _patched_exclude(self: QuerySet, *args, **kwargs) -> QuerySet:
     check_not_supported_on_combinator(self, "exclude")
-    plan = getattr(self, "_native_plan", None)
-    if (
-        plan is not None
-        and not self._defer_next_filter
-        and not self._deferred_filter
-        and not self._sticky_filter
-    ):
-        return _apply_native_filter(self, True, args, kwargs)
-    return _ORIG_METHODS["exclude"](self, *args, **kwargs)
-
-
-def _apply_native_filter(
-    qs: QuerySet,
-    negate: bool,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> QuerySet:
-    plan: NativeQueryPlan = qs._native_plan
-    if (args or kwargs) and plan.is_sliced():
-        raise TypeError("Cannot filter a query once a slice has been taken.")
-
-    if invalid_kwargs := PROHIBITED_FILTER_KWARGS.intersection(kwargs):
-        invalid_kwargs_str = ", ".join(f"'{k}'" for k in sorted(invalid_kwargs))
-        raise TypeError(f"The following kwargs are invalid: {invalid_kwargs_str}")
-
-    schema: ModelNativeSchema = qs._native_schema
-    annotations: dict[str, AnnotationMeta] = getattr(qs, "_native_annotations", {})
-    existing_mv: frozenset[str] = getattr(qs, "_native_multi_valued_joins", frozenset())
-    where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
-        schema,
-        args,
-        kwargs,
-        annotations=annotations,
-        under_negation=negate,
-        existing_multi_valued_joins=existing_mv,
-    )
-    if reason is not None:
-        if reason == "has_outer_ref":
-            next_ops = qs._native_ops + (("filter", (negate, args, kwargs)),)
-            clone = _clone_native_queryset(qs, plan.clone_plan(), next_ops)
-            clone._native_has_outer_ref = True
-            return clone
-        clone = qs._chain()
-        _materialize_django_query(clone, reason)
-        return _ORIG_METHODS["exclude" if negate else "filter"](clone, *args, **kwargs)
-
-    if is_empty or (where_filter is None and having_filter is None):
-        return _clone_native_queryset(qs, plan.clone_plan(), qs._native_ops)
-
-    plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, qs._native_joins, required_joins, existing_mv
-    )
-    next_plan = plan_with_joins
-    if where_filter is not None:
-        next_plan = next_plan.with_filter(where_filter, negate)
-    if having_filter is not None:
-        next_plan = next_plan.with_having(having_filter, negate)
-    next_ops = qs._native_ops + (("filter", (negate, args, kwargs)),)
-    clone = _clone_native_queryset(qs, next_plan, next_ops)
-    clone._native_joins = merged_joins
-    clone._native_multi_valued_joins = merged_mv
-    return clone
+    return self._filter_or_exclude(True, args, kwargs)
 
 
 def _apply_native_annotate(
@@ -603,7 +692,7 @@ def _apply_native_annotate(
 ) -> QuerySet:
     orig_name = "annotate" if select else "alias"
     check_not_supported_on_combinator(self, orig_name)
-    plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
+    plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS[orig_name](self, *args, **kwargs)
@@ -942,7 +1031,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         return apply_combinator_order_by(
             self, field_names, _ORIG_METHODS["order_by"], _materialize_django_query
         )
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["order_by"](self, *field_names)
 
@@ -991,7 +1080,7 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
     if self._fields is not None:
         raise TypeError("Cannot call select_related() after .values() or .values_list()")
 
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS["select_related"](self, *fields)
@@ -1090,7 +1179,7 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
 def _patched_reverse(self: QuerySet) -> QuerySet:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return apply_combinator_reverse(self)
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS["reverse"](self)
@@ -1117,7 +1206,7 @@ def _patched_defer(self: QuerySet, *fields) -> QuerySet:
     check_not_supported_on_combinator(self, "defer")
     if self._fields is not None:
         raise TypeError("Cannot call defer() after .values() or .values_list()")
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["defer"](self, *fields)
 
@@ -1155,7 +1244,7 @@ def _patched_only(self: QuerySet, *fields) -> QuerySet:
     if fields == (None,):
         raise TypeError("Cannot pass None as an argument to only().")
 
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS["only"](self, *fields)
@@ -1192,7 +1281,7 @@ def _patched_select_for_update(
     if nowait and skip_locked:
         raise ValueError("The nowait option cannot be used with skip_locked.")
 
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["select_for_update"](
             self, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
@@ -1208,7 +1297,7 @@ def _patched_select_for_update(
 
 def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
     check_not_supported_on_combinator(self, "distinct")
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS["distinct"](self, *field_names)
@@ -1244,7 +1333,7 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
 def _patched_none(self: QuerySet) -> QuerySet:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return apply_combinator_none(self)
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["none"](self)
     next_plan = plan.with_empty()
@@ -1257,7 +1346,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         return apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None or expressions or getattr(self, "_native_has_agg_annotations", False):
         if plan is not None:
             clone = self._chain()
@@ -1314,7 +1403,7 @@ def _patched_values_list(
             self, fields, flat, named, _ORIG_METHODS["values_list"], _materialize_django_query
         )
 
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None or getattr(self, "_native_has_agg_annotations", False):
         if plan is not None:
             clone = self._chain()
@@ -1390,7 +1479,7 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return apply_combinator_getitem(self, k)
 
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["__getitem__"](self, k)
 
@@ -1463,7 +1552,7 @@ def _resolve_items_converters(
 
 def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
     check_not_supported_on_combinator(self, "prefetch_related")
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["prefetch_related"](self, *lookups)
 
@@ -1721,6 +1810,8 @@ def _execute_native_fetch(
             rel_offsets,
         )
         if wire_ok:
+            if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
+                _apply_known_related_objects(self, wire_result)
             self._result_cache = wire_result
             record_native_execution(empty_short_circuit=False)
             if self._prefetch_related_lookups and not self._prefetch_done:
@@ -1812,6 +1903,8 @@ def _execute_native_fetch(
                 bool_mask,
                 rows,
             )
+        if self._known_related_objects and self._result_cache:
+            _apply_known_related_objects(self, self._result_cache)
     elif iterable_cls is ValuesIterable:
         self._result_cache = hydrate_values(
             self._native_select_keys,
@@ -2363,7 +2456,7 @@ def _patched_exists(self: QuerySet) -> bool:
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return execute_combinator_get(self, args, kwargs)
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["get"](self, *args, **kwargs)
 
@@ -2396,7 +2489,7 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
 def _patched_first(self: QuerySet) -> Any:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return execute_combinator_first(self)
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["first"](self)
     if plan.has_group_by() and not self.ordered:
@@ -2410,7 +2503,7 @@ def _patched_first(self: QuerySet) -> Any:
 def _patched_last(self: QuerySet) -> Any:
     if getattr(self, "_native_combinator_plan", None) is not None:
         return execute_combinator_last(self)
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["last"](self)
     if plan.has_group_by() and not self.ordered:
@@ -2422,7 +2515,7 @@ def _patched_last(self: QuerySet) -> Any:
 
 
 def _patched_earliest(self: QuerySet, *fields) -> Any:
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["earliest"](self, *fields)
     if plan.is_sliced():
@@ -2448,7 +2541,7 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
 
 
 def _patched_latest(self: QuerySet, *fields) -> Any:
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["latest"](self, *fields)
     if plan.is_sliced():
@@ -2474,7 +2567,7 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
 
 
 def _patched_contains(self: QuerySet, obj: Any) -> bool:
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     if plan is None:
         return _ORIG_METHODS["contains"](self, obj)
     if self._fields is not None:
@@ -2496,7 +2589,7 @@ def _patched_contains(self: QuerySet, obj: Any) -> bool:
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
 ) -> dict[Any, Any]:
-    plan = getattr(self, "_native_plan", None)
+    plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
         return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
@@ -2608,6 +2701,8 @@ def _patched_in_bulk(
                 key_idx,
                 rows,
             )
+            if self._known_related_objects and result:
+                _apply_known_related_objects(self, list(result.values()))
             record_native_execution(empty_short_circuit=False)
             return result
 
@@ -3064,12 +3159,34 @@ def _patched_model_refresh_from_db(
     )
 
 
+def _patched_model_delete(
+    self: models.Model,
+    using=None,
+    keep_parents=False,
+) -> tuple[int, dict[str, int]]:
+    if not self._is_pk_set():
+        raise ValueError(
+            "%s object can't be deleted because its %s attribute is set "
+            "to None." % (self._meta.object_name, self._meta.pk.attname)
+        )
+    handled, res, reason = try_native_model_delete(self, using=using, keep_parents=keep_parents)
+    if handled and res is not None:
+        return res
+    if not _is_nested_fallback():
+        record_fallback_execution(reason or "has_cascade_or_private_relations")
+    with suppress_nested_fallback_telemetry():
+        return _ORIG_MODEL_METHODS["delete"](self, using=using, keep_parents=keep_parents)
+
+
 def _patched_update(self: QuerySet, **kwargs) -> int:
     check_not_supported_on_combinator(self, "update")
-    plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
+    plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
-        record_fallback_execution(getattr(self, "_native_fallback_reason", None) or "direct_query_access")
+        if not _is_nested_fallback():
+            record_fallback_execution(
+                getattr(self, "_native_fallback_reason", None) or "direct_query_access"
+            )
         return _ORIG_METHODS["update"](self, **kwargs)
 
     if plan.is_sliced():
@@ -3082,11 +3199,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_has_outer_ref", False)
     ):
-        record_fallback_execution(
-            "model_inheritance_or_proxy"
-            if schema.is_mti
-            else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
-        )
+        if not _is_nested_fallback():
+            record_fallback_execution(
+                "model_inheritance_or_proxy"
+                if schema.is_mti
+                else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
+            )
         return _ORIG_METHODS["update"](self, **kwargs)
 
     if not kwargs:
@@ -3096,14 +3214,16 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     assignments, reason = prepare_update_assignments(schema, kwargs)
     if reason is not None or assignments is None:
-        record_fallback_execution(reason or "unsupported_filter_or_value")
+        if not _is_nested_fallback():
+            record_fallback_execution(reason or "unsupported_filter_or_value")
         return _ORIG_METHODS["update"](self, **kwargs)
 
     self._for_write = True
     db_alias = self.db
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
-        record_fallback_execution("unsupported_vendor")
+        if not _is_nested_fallback():
+            record_fallback_execution("unsupported_vendor")
         return _ORIG_METHODS["update"](self, **kwargs)
 
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
@@ -3126,13 +3246,66 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     return int(rows_affected)
 
 
+def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> Any:
+    plan: NativeQueryPlan | None = _ensure_native_plan(self)
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if plan is not None and self._query is None and plan.is_sliced():
+        raise TypeError("Cannot update a query once a slice has been taken.")
+
+    if (
+        plan is None
+        or schema is None
+        or self._query is not None
+        or returning_fields
+        or schema.is_mti
+        or plan.has_joins()
+        or plan.has_group_by()
+        or getattr(self, "_native_annotations", None)
+        or getattr(self, "_native_has_outer_ref", False)
+    ):
+        return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
+
+    assignments, reason = prepare_internal_update_assignments(schema, values)
+    if reason is not None or assignments is None:
+        return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
+
+    conn = connections[self.db]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
+
+    is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
+    if is_empty:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0 if returning_fields is None else []
+
+    wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+    if wire_ok and wire_res is not None:
+        rows_affected = wire_res[0]
+    else:
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, resolve_db_params(params, conn))
+            rows_affected = cursor.rowcount
+
+    self._result_cache = None
+    record_native_execution(empty_short_circuit=False)
+    rows_int = int(rows_affected) if rows_affected and rows_affected > 0 else 0
+    if returning_fields is None:
+        return rows_int
+    return [()] * rows_int
+
+
 def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     check_not_supported_on_combinator(self, "delete")
-    plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
+    plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
-        record_fallback_execution(getattr(self, "_native_fallback_reason", None) or "direct_query_access")
-        return _ORIG_METHODS["delete"](self)
+        if not _is_nested_fallback():
+            record_fallback_execution(
+                getattr(self, "_native_fallback_reason", None) or "direct_query_access"
+            )
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["delete"](self)
 
     if plan.is_sliced():
         raise TypeError("Cannot use 'limit' or 'offset' with delete().")
@@ -3145,41 +3318,61 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
     if (
         schema.is_mti
-        or plan.has_joins()
         or plan.has_group_by()
         or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_has_outer_ref", False)
     ):
-        record_fallback_execution(
-            "model_inheritance_or_proxy"
-            if schema.is_mti
-            else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
-        )
-        return _ORIG_METHODS["delete"](self)
+        if not _is_nested_fallback():
+            record_fallback_execution(
+                "model_inheritance_or_proxy"
+                if schema.is_mti
+                else "has_annotations_or_expressions"
+            )
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["delete"](self)
 
     ok_del, reason = can_native_delete(schema)
     if not ok_del:
-        if reason == "has_cascade_or_private_relations":
+        if reason in ("has_cascade_or_private_relations", "has_signals"):
             handled, res, casc_reason = try_native_cascade_delete(self, plan, schema)
             if handled and res is not None:
                 return res
             reason = casc_reason or reason
-        record_fallback_execution(reason or "has_cascade_or_private_relations")
-        return _ORIG_METHODS["delete"](self)
+        if not _is_nested_fallback():
+            record_fallback_execution(reason or "has_cascade_or_private_relations")
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["delete"](self)
 
     del_qs = self._chain()
     del_qs._for_write = True
     db_alias = del_qs.db
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
-        record_fallback_execution("unsupported_vendor")
-        return _ORIG_METHODS["delete"](self)
+        if not _is_nested_fallback():
+            record_fallback_execution("unsupported_vendor")
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["delete"](self)
 
-    is_empty, sql_str, params = plan.compile_delete(conn.vendor)
-    if is_empty:
-        self._result_cache = None
-        record_native_execution(empty_short_circuit=True)
-        return 0, {}
+    if plan.has_joins():
+        if not conn.features.delete_can_self_reference_subquery:
+            if not _is_nested_fallback():
+                record_fallback_execution("has_joins_or_relations")
+            with suppress_nested_fallback_telemetry():
+                return _ORIG_METHODS["delete"](self)
+        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
+        is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
+        if is_empty:
+            self._result_cache = None
+            record_native_execution(empty_short_circuit=True)
+            return 0, {}
+        qn = conn.ops.quote_name
+        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+    else:
+        is_empty, sql_str, params = plan.compile_delete(conn.vendor)
+        if is_empty:
+            self._result_cache = None
+            record_native_execution(empty_short_circuit=True)
+            return 0, {}
 
     with transaction.atomic(using=db_alias, savepoint=False):
         wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
@@ -3194,6 +3387,55 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     record_native_execution(empty_short_circuit=False)
     deleted_int = int(deleted) if deleted and deleted > 0 else 0
     return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
+
+
+def _patched_raw_delete(self: QuerySet, using: str) -> int:
+    plan: NativeQueryPlan | None = _ensure_native_plan(self)
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if (
+        plan is None
+        or schema is None
+        or self._query is not None
+        or schema.is_mti
+        or plan.is_sliced()
+        or plan.is_distinct()
+        or getattr(self, "_native_distinct_fields", ())
+        or plan.has_group_by()
+        or getattr(self, "_native_annotations", None)
+        or getattr(self, "_native_has_outer_ref", False)
+    ):
+        return _ORIG_METHODS["_raw_delete"](self, using)
+
+    conn = connections[using]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _ORIG_METHODS["_raw_delete"](self, using)
+
+    if plan.has_joins():
+        if not conn.features.delete_can_self_reference_subquery:
+            return _ORIG_METHODS["_raw_delete"](self, using)
+        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
+        is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
+        if is_empty:
+            record_native_execution(empty_short_circuit=True)
+            return 0
+        qn = conn.ops.quote_name
+        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+    else:
+        is_empty, sql_str, params = plan.compile_delete(conn.vendor)
+        if is_empty:
+            record_native_execution(empty_short_circuit=True)
+            return 0
+
+    wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+    if wire_ok and wire_res is not None:
+        deleted = wire_res[0]
+    else:
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, resolve_db_params(params, conn))
+            deleted = cursor.rowcount
+
+    record_native_execution(empty_short_circuit=False)
+    return int(deleted) if deleted and deleted > 0 else 0
 
 
 def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
@@ -3224,6 +3466,8 @@ _NATIVE_ATTRS = frozenset(
         "_native_select_items",
         "_native_joins",
         "_native_multi_valued_joins",
+        "_native_filter_is_sticky",
+        "_native_sticky_used_mv",
         "_native_select_related",
         "_native_annotations",
         "_native_has_agg_annotations",
@@ -3382,9 +3626,11 @@ def install() -> None:
         "__getstate__": _patched_getstate,
         "__deepcopy__": _patched_deepcopy,
         "query": property(_patched_query_get, _patched_query_set),
+        "_chain": _patched_chain,
         "_clone": _patched_clone,
         "_not_support_combined_queries": _patched_not_support_combined_queries,
         "ordered": property(_patched_ordered_get),
+        "_filter_or_exclude": _patched_filter_or_exclude,
         "_filter_or_exclude_inplace": _patched_filter_or_exclude_inplace,
         "filter": _patched_filter,
         "exclude": _patched_exclude,
@@ -3421,7 +3667,9 @@ def install() -> None:
         "get_or_create": _patched_get_or_create,
         "update_or_create": _patched_update_or_create,
         "update": _patched_update,
+        "_update": _patched_update_internal,
         "delete": _patched_delete,
+        "_raw_delete": _patched_raw_delete,
         "union": _patched_union,
         "intersection": _patched_intersection,
         "difference": _patched_difference,
@@ -3440,6 +3688,7 @@ def install() -> None:
     model_targets = {
         "save": _patched_model_save,
         "refresh_from_db": _patched_model_refresh_from_db,
+        "delete": _patched_model_delete,
     }
     for name, replacement in model_targets.items():
         orig = models.Model.__dict__[name]

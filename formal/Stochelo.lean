@@ -34,3 +34,5 @@ import Stochelo.CustomModelSignals
 import Stochelo.CustomModelSignalsProofs
 import Stochelo.RichWritesBulk
 import Stochelo.RichWritesBulkProofs
+import Stochelo.RelFiltersDelete
+import Stochelo.RelFiltersDeleteProofs

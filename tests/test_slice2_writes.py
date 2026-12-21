@@ -289,9 +289,9 @@ def test_write_fallbacks_for_custom_save_and_signals():
                 "post_save:sig_obj:True",
                 "post_delete:sig_obj",
             ]
-            snap_sig = stochelo.get_telemetry()
-            assert snap_sig.native_executions == 1
-            assert snap_sig.fallback_reasons.get("has_signals") == 1
+            snap = stochelo.get_telemetry()
+            assert snap.native_executions == 2
+            assert snap.fallback_executions == 0
         finally:
             pre_save.disconnect(on_pre_save, sender=LeafWidget)
             post_save.disconnect(on_post_save, sender=LeafWidget)
