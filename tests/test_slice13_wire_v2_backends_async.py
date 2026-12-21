@@ -527,7 +527,7 @@ def _assert_unified_atomic_savepoint_and_capture(alias: str) -> None:
         assert wsnap_dbg.direct_wire_executions == 0
         assert wsnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 4
 
-        # 7. Rich types + custom converter field work via unified DB-API fallback
+        # 7. Rich types + custom converter field execute via hybrid direct wire
         stochelo.reset_wire_telemetry()
         rich_rows = list(S13RichRecord.objects.using(alias).order_by("id"))
         assert len(rich_rows) == 2
@@ -542,8 +542,8 @@ def _assert_unified_atomic_savepoint_and_capture(alias: str) -> None:
         assert rich_rows[1].payload is None
         assert rich_rows[1].custom_tag is None
         wsnap_rich = stochelo.get_wire_telemetry()
-        assert wsnap_rich.direct_wire_executions == 0
-        assert wsnap_rich.fallback_reasons.get("non_primitive_or_converter") == 1
+        assert wsnap_rich.direct_wire_executions == 1
+        assert wsnap_rich.direct_wire_fallbacks == 0
 
 
 def test_sqlite_memory_unified_backend_full(sqlite_mem_unified):
