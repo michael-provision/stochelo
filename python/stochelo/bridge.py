@@ -8,7 +8,7 @@ from typing import Any
 import uuid
 
 from django.conf import settings
-from django.db import models
+from django.db import models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.aggregates import AggregateFilter
 from django.db.models.expressions import (
@@ -122,18 +122,62 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     return tuple(out)
 
 
-def _is_valid_json_value(value: Any, depth: int = 0) -> bool:
-    if depth > 16:
+def _is_valid_json_key(key: Any) -> bool:
+    if key is None:
+        return True
+    t = type(key)
+    if t is str or t is int or t is bool:
+        return True
+    if t is float:
+        return math.isfinite(key)
+    if isinstance(key, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False
+    if isinstance(key, (str, int, bool)):
+        return True
+    if isinstance(key, float):
+        return math.isfinite(key)
+    return False
+
+
+def _is_valid_json_value(value: Any, _seen: set[int] | None = None) -> bool:
+    if value is None:
+        return True
     t = type(value)
-    if value is None or t is bool or t is int or t is str:
+    if t is bool or t is int or t is str:
         return True
     if t is float:
         return math.isfinite(value)
-    if t is list:
-        return all(_is_valid_json_value(v, depth + 1) for v in value)
-    if t is dict:
-        return all(type(k) is str and _is_valid_json_value(v, depth + 1) for k, v in value.items())
+    if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+        return False
+    if t is list or t is tuple or isinstance(value, (list, tuple)):
+        if _seen is None:
+            _seen = set()
+        vid = id(value)
+        if vid in _seen:
+            return False
+        _seen.add(vid)
+        try:
+            return all(_is_valid_json_value(v, _seen) for v in value)
+        finally:
+            _seen.remove(vid)
+    if t is dict or isinstance(value, dict):
+        if _seen is None:
+            _seen = set()
+        vid = id(value)
+        if vid in _seen:
+            return False
+        _seen.add(vid)
+        try:
+            return all(
+                _is_valid_json_key(k) and _is_valid_json_value(v, _seen)
+                for k, v in value.items()
+            )
+        finally:
+            _seen.remove(vid)
+    if isinstance(value, (bool, int, str)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
     return False
 
 
@@ -440,6 +484,17 @@ def _prep_scalar_value(
                 if spec.int_max is not None and iv > spec.int_max:
                     return False, None
                 return True, iv
+        elif isinstance(value, str):
+            try:
+                iv = int(value)
+            except ValueError:
+                return False, None
+            if I64_MIN <= iv <= I64_MAX:
+                if spec.int_min is not None and iv < spec.int_min:
+                    return False, None
+                if spec.int_max is not None and iv > spec.int_max:
+                    return False, None
+                return True, iv
         return False, None
 
     if spec.is_fast_str:
@@ -496,6 +551,21 @@ def _prep_scalar_value(
             except (ValueError, AttributeError):
                 return False, None
             return True, DeferredDbPrep(target, parsed_uuid, lookup_name)
+        return False, None
+
+    if spec.is_binary:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_ip:
+        if isinstance(value, str):
+            return True, DeferredDbPrep(target, value, lookup_name)
+        return False, None
+
+    if spec.is_duration:
+        if isinstance(value, datetime.timedelta):
+            return True, DeferredDbPrep(target, value, lookup_name)
         return False, None
 
     return False, None
@@ -2190,17 +2260,20 @@ def _build_lookup_atom(
         if lookup_name == "exact":
             if spec.field.get_lookup("exact") is not JSONExact:
                 return None, "has_unsupported_lookup"
-            if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+            if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
                 return None, "has_annotations_or_expressions"
-            if not _is_valid_json_value(value):
-                return None, "has_unsupported_lookup"
             target = spec.field.target_field if spec.is_foreign_key else spec.field
+            if target.encoder is None and not _is_valid_json_value(value):
+                return None, "has_unsupported_lookup"
             return (
                 NativeFilter.atom(
                     spec.column, "exact", DeferredDbPrep(target, value, "exact"), join_key
                 ),
                 None,
             )
+        return None, "has_unsupported_lookup"
+
+    if spec.is_binary and lookup_name not in ("exact", "isnull", "in"):
         return None, "has_unsupported_lookup"
 
     if lookup_name not in STANDARD_LOOKUP_CLASSES:
@@ -2233,11 +2306,16 @@ def _build_lookup_atom(
         return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
-        if not isinstance(value, str):
-            return None, "has_unsupported_lookup"
         if not spec.is_fast_str:
             return None, "has_unsupported_lookup"
-        val_str = value if type(value) is str else str(value)
+        if type(value) is str:
+            val_str = value
+        elif isinstance(value, str):
+            val_str = str(value)
+        elif isinstance(value, uuid.UUID) or type(value) is int:
+            val_str = str(value)
+        else:
+            return None, "has_unsupported_lookup"
         return NativeFilter.atom(spec.column, lookup_name, val_str, join_key), None
 
     if lookup_name == "in":
@@ -3435,7 +3513,7 @@ def apply_row_coercions(
 
 def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
     """Returns (ok, db_param, py_val) for native create/update writes."""
-    if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+    if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None, None
     if value is None:
         return True, None, None
@@ -3444,6 +3522,18 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
             iv = value if type(value) is int else int(value)
             if I64_MIN <= iv <= I64_MAX:
                 return True, iv, value
+        elif isinstance(value, str):
+            try:
+                iv = int(value)
+            except ValueError:
+                return False, None, None
+            if I64_MIN <= iv <= I64_MAX:
+                py_val = (
+                    iv
+                    if (not spec.is_foreign_key and isinstance(spec.field, models.AutoField))
+                    else value
+                )
+                return True, iv, py_val
         return False, None, None
     if spec.is_fast_str:
         if type(value) is str:
@@ -3496,10 +3586,114 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
             return True, DeferredDbPrep(target, parsed_uuid, "save", for_save=True), value
         return False, None, None
     if spec.is_json:
-        if _is_valid_json_value(value):
+        if target.encoder is not None or _is_valid_json_value(value):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_binary:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_ip:
+        if isinstance(value, str):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        return False, None, None
+    if spec.is_duration:
+        if isinstance(value, datetime.timedelta):
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
         return False, None, None
     return False, None, None
+
+
+def prepare_related_fields_for_bulk(
+    objs: list[Any],
+    schema: ModelNativeSchema,
+    operation_name: str,
+    db_alias: str,
+    *,
+    field_specs: list[FieldSpec] | tuple[FieldSpec, ...] | None = None,
+    field_objs: list[models.Field] | None = None,
+) -> None:
+    """Validates and synchronizes cached ForeignKey / OneToOneField / GFK instances
+    before bulk_create or bulk_update parameter extraction, matching Django's
+    Model._prepare_related_fields_for_save."""
+    model_cls = schema.model
+    opts = model_cls._meta
+    if field_specs is None:
+        fk_specs = tuple(s for s in schema.concrete_fields if s.is_foreign_key)
+        priv_rels = tuple(
+            f for f in opts.private_fields if f.is_relation and hasattr(f, "fk_field")
+        )
+    else:
+        fk_specs = tuple(s for s in field_specs if s.is_foreign_key)
+        priv_rels = tuple(
+            f
+            for f in opts.private_fields
+            if f.is_relation
+            and hasattr(f, "fk_field")
+            and (not field_objs or f in field_objs)
+        )
+    if not fk_specs and not priv_rels:
+        return
+
+    if (
+        model_cls._prepare_related_fields_for_save
+        is not models.Model._prepare_related_fields_for_save
+    ):
+        for obj in objs:
+            obj._prepare_related_fields_for_save(
+                operation_name=operation_name, fields=field_objs
+            )
+        return
+
+    for obj in objs:
+        state = obj.__dict__.get("_state")
+        fields_cache = getattr(state, "fields_cache", None) if state is not None else None
+        if not fields_cache:
+            continue
+        obj_dict = obj.__dict__
+        for spec in fk_specs:
+            if spec.name not in fields_cache:
+                continue
+            rel_obj = fields_cache[spec.name]
+            if rel_obj is None:
+                if spec.attname not in obj_dict:
+                    obj_dict[spec.attname] = None
+                continue
+            fk = spec.field
+            if not rel_obj._is_pk_set():
+                if not fk.remote_field.multiple:
+                    fk.remote_field.delete_cached_value(rel_obj)
+                raise ValueError(
+                    "%s() prohibited to prevent data loss due to unsaved "
+                    "related object '%s'." % (operation_name, spec.name)
+                )
+            rel_db = rel_obj._state.db
+            if rel_db is not None and rel_db != db_alias:
+                prev_db = obj._state.db
+                if prev_db != db_alias:
+                    obj._state.db = db_alias
+                try:
+                    if not router.allow_relation(rel_obj, obj):
+                        raise ValueError(
+                            'Cannot assign "%r": the current database router prevents this '
+                            "relation." % rel_obj
+                        )
+                finally:
+                    if prev_db != db_alias:
+                        obj._state.db = prev_db
+            cur_val = obj_dict.get(spec.attname)
+            if cur_val in fk.empty_values:
+                setattr(obj, spec.name, rel_obj)
+            if getattr(rel_obj, fk.target_field.attname) != obj_dict.get(spec.attname):
+                fields_cache.pop(spec.name, None)
+        for priv_f in priv_rels:
+            if priv_f.is_cached(obj):
+                rel_obj = priv_f.get_cached_value(obj, default=None)
+                if rel_obj and not rel_obj._is_pk_set():
+                    raise ValueError(
+                        f"{operation_name}() prohibited to prevent data loss due to "
+                        f"unsaved related object '{priv_f.name}'."
+                    )
 
 
 def prepare_bulk_create_rich_params(
