@@ -11,3 +11,5 @@ import Stochelo.MultiHop
 import Stochelo.MultiHopProofs
 import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
+import Stochelo.Upserts
+import Stochelo.UpsertsProofs

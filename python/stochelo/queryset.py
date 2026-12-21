@@ -43,6 +43,9 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("last", QuerySet.last)
             patch._ORIG_METHODS.setdefault("create", QuerySet.create)
             patch._ORIG_METHODS.setdefault("bulk_create", QuerySet.bulk_create)
+            patch._ORIG_METHODS.setdefault("bulk_update", QuerySet.bulk_update)
+            patch._ORIG_METHODS.setdefault("get_or_create", QuerySet.get_or_create)
+            patch._ORIG_METHODS.setdefault("update_or_create", QuerySet.update_or_create)
             patch._ORIG_METHODS.setdefault("update", QuerySet.update)
             patch._ORIG_METHODS.setdefault("delete", QuerySet.delete)
             patch._patched_init(self, model=model, query=query, using=using, hints=hints)
@@ -148,6 +151,17 @@ class StocheloQuerySet(QuerySet):
             update_conflicts=update_conflicts,
             update_fields=update_fields,
             unique_fields=unique_fields,
+        )
+
+    def bulk_update(self, objs, fields, batch_size=None) -> int:
+        return patch._patched_bulk_update(self, objs, fields, batch_size=batch_size)
+
+    def get_or_create(self, defaults=None, **kwargs):
+        return patch._patched_get_or_create(self, defaults=defaults, **kwargs)
+
+    def update_or_create(self, defaults=None, create_defaults=None, **kwargs):
+        return patch._patched_update_or_create(
+            self, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
 
     def update(self, **kwargs) -> int:
