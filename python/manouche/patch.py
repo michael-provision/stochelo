@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from django.db import connections
+from django.db import connections, transaction
 from django.db.models import Q, sql
 from django.db.models.base import ModelState
 from django.db.models.query import (
@@ -16,7 +16,13 @@ from django.db.models.query import (
 
 from manouche._native import (
     NativeQueryPlan,
+    compile_insert,
+    compile_pg_unnest_insert,
+    extract_bulk_insert_columnar,
+    extract_bulk_insert_params,
+    finalize_bulk_insert_objs,
     hydrate_models,
+    hydrate_single_model,
     hydrate_values,
     hydrate_values_list,
 )
@@ -25,10 +31,15 @@ from manouche.bridge import (
     build_native_filter,
     build_native_order_by,
     build_native_select_fields,
+    prepare_create_payload,
+    prepare_update_assignments,
 )
 from manouche.schema import (
     ModelNativeSchema,
     can_hydrate_model_natively,
+    can_native_bulk_create,
+    can_native_create,
+    can_native_delete,
     get_native_schema,
     resolve_column_converters,
 )
@@ -595,6 +606,354 @@ def _patched_last(self: QuerySet) -> Any:
     return None
 
 
+def _patched_create(self: QuerySet, **kwargs) -> Any:
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if schema is None:
+        schema = get_native_schema(self.model)
+    if schema is None:
+        record_fallback_execution("model_inheritance_or_proxy")
+        return _ORIG_METHODS["create"](self, **kwargs)
+
+    ok_create, reason = can_native_create(schema)
+    if not ok_create:
+        record_fallback_execution(reason or "custom_save_or_init")
+        return _ORIG_METHODS["create"](self, **kwargs)
+
+    self._for_write = True
+    db_alias = self.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor")
+        return _ORIG_METHODS["create"](self, **kwargs)
+
+    ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
+        prepare_create_payload(schema, kwargs)
+    )
+    if not ok_payload or db_params is None or all_values is None:
+        record_fallback_execution(payload_reason or "unsupported_filter_or_value")
+        return _ORIG_METHODS["create"](self, **kwargs)
+
+    sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+    returning_pk = (not include_pk) and schema.pk_is_auto
+
+    with transaction.mark_for_rollback_on_error(using=db_alias):
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, db_params)
+            if returning_pk:
+                row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                values_list = list(all_values)
+                values_list[schema.pk_index] = row[0]
+                final_values = tuple(values_list)
+            else:
+                final_values = all_values
+
+    instance = hydrate_single_model(
+        self.model,
+        ModelState,
+        db_alias,
+        schema.attnames,
+        final_values,
+        fields_cache if fields_cache else None,
+    )
+    record_native_execution(empty_short_circuit=False)
+    return instance
+
+
+def _patched_bulk_create(
+    self: QuerySet,
+    objs,
+    batch_size=None,
+    ignore_conflicts: bool = False,
+    update_conflicts: bool = False,
+    update_fields=None,
+    unique_fields=None,
+):
+    if batch_size is not None and batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer.")
+
+    if ignore_conflicts or update_conflicts or update_fields is not None or unique_fields is not None:
+        record_fallback_execution("unsupported_write_option")
+        return _ORIG_METHODS["bulk_create"](
+            self,
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
+
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if schema is None:
+        schema = get_native_schema(self.model)
+    if schema is None:
+        record_fallback_execution("model_inheritance_or_proxy")
+        return _ORIG_METHODS["bulk_create"](self, objs, batch_size=batch_size)
+
+    ok_bulk, reason = can_native_bulk_create(schema)
+    if not ok_bulk:
+        record_fallback_execution(reason or "custom_field_presave_or_default")
+        return _ORIG_METHODS["bulk_create"](self, objs, batch_size=batch_size)
+
+    if not objs:
+        return objs
+
+    objs_list = list(objs)
+    if not objs_list:
+        return objs_list
+
+    self._for_write = True
+    db_alias = self.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS or not conn.features.can_return_rows_from_bulk_insert:
+        record_fallback_execution("unsupported_vendor")
+        return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+
+    model_cls = self.model
+    pk_attname = schema.pk_spec.attname
+    objs_with_pk: list[Any] = []
+    objs_without_pk: list[Any] = []
+
+    for obj in objs_list:
+        if type(obj) is not model_cls:
+            record_fallback_execution("unsupported_filter_or_value")
+            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+        if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
+            objs_without_pk.append(obj)
+        else:
+            objs_with_pk.append(obj)
+
+    if objs_without_pk and not schema.insert_columns_without_pk:
+        record_fallback_execution("unsupported_write_option")
+        return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+
+    use_pg_unnest = conn.vendor == "postgresql"
+
+    def _pg_cast_types(specs) -> list[str]:
+        types: list[str] = []
+        for s in specs:
+            target = s.field.target_field if s.is_foreign_key else s.field
+            types.append(target.cast_db_type(conn))
+        return types
+
+    params_with_pk = None
+    if objs_with_pk:
+        extractor = (
+            extract_bulk_insert_columnar
+            if (use_pg_unnest and len(objs_with_pk) > 1)
+            else extract_bulk_insert_params
+        )
+        params_with_pk = extractor(
+            objs_with_pk,
+            schema.insert_attnames_with_pk,
+            list(schema.insert_type_tags_with_pk),
+            schema.has_foreign_keys,
+        )
+        if params_with_pk is None:
+            record_fallback_execution("unsupported_filter_or_value")
+            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+
+    params_without_pk = None
+    if objs_without_pk:
+        extractor = (
+            extract_bulk_insert_columnar
+            if (use_pg_unnest and len(objs_without_pk) > 1)
+            else extract_bulk_insert_params
+        )
+        params_without_pk = extractor(
+            objs_without_pk,
+            schema.insert_attnames_without_pk,
+            list(schema.insert_type_tags_without_pk),
+            schema.has_foreign_keys,
+        )
+        if params_without_pk is None:
+            record_fallback_execution("unsupported_filter_or_value")
+            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
+
+    step_with_pk = 1
+    if objs_with_pk:
+        max_batch_with = conn.ops.bulk_batch_size(
+            [s.field for s in schema.insert_fields_with_pk], objs_with_pk
+        )
+        step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
+
+    step_without_pk = 1
+    if objs_without_pk:
+        max_batch_without = conn.ops.bulk_batch_size(
+            [s.field for s in schema.insert_fields_without_pk], objs_without_pk
+        )
+        step_without_pk = max(
+            min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
+        )
+
+    batches_with = (len(objs_with_pk) + step_with_pk - 1) // step_with_pk if objs_with_pk else 0
+    batches_without = (
+        (len(objs_without_pk) + step_without_pk - 1) // step_without_pk if objs_without_pk else 0
+    )
+    total_batches = batches_with + batches_without
+
+    outer_ctx = (
+        transaction.atomic(using=db_alias, savepoint=False)
+        if total_batches > 1
+        else transaction.mark_for_rollback_on_error(using=db_alias)
+    )
+
+    with outer_ctx:
+        if objs_with_pk and params_with_pk is not None:
+            cols = list(schema.insert_columns_with_pk)
+            col_count = len(cols)
+            columnar_with = use_pg_unnest and len(objs_with_pk) > 1
+            unnest_sql = (
+                compile_pg_unnest_insert(
+                    schema.table,
+                    cols,
+                    _pg_cast_types(schema.insert_fields_with_pk),
+                    None,
+                )
+                if columnar_with
+                else None
+            )
+            with conn.cursor() as cursor:
+                for start in range(0, len(objs_with_pk), step_with_pk):
+                    end = min(start + step_with_pk, len(objs_with_pk))
+                    chunk_len = end - start
+                    if columnar_with and unnest_sql is not None:
+                        chunk_params = (
+                            params_with_pk
+                            if (start == 0 and end == len(objs_with_pk))
+                            else tuple(col_arr[start:end] for col_arr in params_with_pk)
+                        )
+                        cursor.execute(unnest_sql, chunk_params)
+                    else:
+                        sql_str = compile_insert(schema.table, cols, chunk_len, None)
+                        chunk_params = params_with_pk[start * col_count : end * col_count]
+                        cursor.execute(sql_str, chunk_params)
+            finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
+
+        if objs_without_pk and params_without_pk is not None:
+            cols = list(schema.insert_columns_without_pk)
+            col_count = len(cols)
+            columnar_without = use_pg_unnest and len(objs_without_pk) > 1
+            unnest_sql = (
+                compile_pg_unnest_insert(
+                    schema.table,
+                    cols,
+                    _pg_cast_types(schema.insert_fields_without_pk),
+                    schema.pk_column,
+                )
+                if columnar_without
+                else None
+            )
+            returned_rows: list[Any] = []
+            with conn.cursor() as cursor:
+                for start in range(0, len(objs_without_pk), step_without_pk):
+                    end = min(start + step_without_pk, len(objs_without_pk))
+                    chunk_len = end - start
+                    if columnar_without and unnest_sql is not None:
+                        chunk_params = (
+                            params_without_pk
+                            if (start == 0 and end == len(objs_without_pk))
+                            else tuple(col_arr[start:end] for col_arr in params_without_pk)
+                        )
+                        cursor.execute(unnest_sql, chunk_params)
+                    else:
+                        sql_str = compile_insert(schema.table, cols, chunk_len, schema.pk_column)
+                        chunk_params = params_without_pk[start * col_count : end * col_count]
+                        cursor.execute(sql_str, chunk_params)
+                    returned_rows.extend(cursor.fetchall())
+            finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+
+    record_native_execution(empty_short_circuit=False)
+    return objs_list
+
+
+def _patched_update(self: QuerySet, **kwargs) -> int:
+    plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if plan is None or schema is None:
+        record_fallback_execution(getattr(self, "_native_fallback_reason", None) or "direct_query_access")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
+    if plan.is_sliced():
+        raise TypeError("Cannot update a query once a slice has been taken.")
+
+    if not kwargs:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
+    assignments, reason = prepare_update_assignments(schema, kwargs)
+    if reason is not None or assignments is None:
+        record_fallback_execution(reason or "unsupported_filter_or_value")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
+    self._for_write = True
+    db_alias = self.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
+    is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
+    if is_empty:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
+    with transaction.mark_for_rollback_on_error(using=db_alias):
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, params)
+            rows_affected = cursor.rowcount
+
+    self._result_cache = None
+    record_native_execution(empty_short_circuit=False)
+    return int(rows_affected)
+
+
+def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
+    plan: NativeQueryPlan | None = getattr(self, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if plan is None or schema is None:
+        record_fallback_execution(getattr(self, "_native_fallback_reason", None) or "direct_query_access")
+        return _ORIG_METHODS["delete"](self)
+
+    if plan.is_sliced():
+        raise TypeError("Cannot use 'limit' or 'offset' with delete().")
+    if self._fields is not None:
+        raise TypeError("Cannot call delete() after .values() or .values_list()")
+
+    ok_del, reason = can_native_delete(schema)
+    if not ok_del:
+        record_fallback_execution(reason or "has_cascade_or_private_relations")
+        return _ORIG_METHODS["delete"](self)
+
+    del_qs = self._chain()
+    del_qs._for_write = True
+    db_alias = del_qs.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution("unsupported_vendor")
+        return _ORIG_METHODS["delete"](self)
+
+    is_empty, sql_str, params = plan.compile_delete(conn.vendor)
+    if is_empty:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0, {}
+
+    with transaction.atomic(using=db_alias, savepoint=False):
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, params)
+            deleted = cursor.rowcount
+
+    self._result_cache = None
+    record_native_execution(empty_short_circuit=False)
+    deleted_int = int(deleted) if deleted and deleted > 0 else 0
+    return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
+
+
 def _patched_getstate(self: QuerySet) -> dict[str, Any]:
     if getattr(self, "_query", None) is None:
         _materialize_django_query(self, "direct_query_access")
@@ -650,6 +1009,10 @@ def install() -> None:
         "get": _patched_get,
         "first": _patched_first,
         "last": _patched_last,
+        "create": _patched_create,
+        "bulk_create": _patched_bulk_create,
+        "update": _patched_update,
+        "delete": _patched_delete,
     }
 
     for name, replacement in targets.items():

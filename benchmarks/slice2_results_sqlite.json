@@ -1,0 +1,71 @@
+{
+  "backend": "sqlite",
+  "workloads": {
+    "create_single_model": {
+      "django_stock": {
+        "median_us": 50.06,
+        "ops_per_sec": 19976.1
+      },
+      "manouche_native": {
+        "median_us": 23.46,
+        "ops_per_sec": 42618.4
+      },
+      "speedup_x": 2.13
+    },
+    "bulk_create_500_models": {
+      "django_stock": {
+        "median_us": 3525.99,
+        "ops_per_sec": 283.6
+      },
+      "manouche_native": {
+        "median_us": 1449.02,
+        "ops_per_sec": 690.1
+      },
+      "speedup_x": 2.43
+    },
+    "update_filtered_rows": {
+      "django_stock": {
+        "median_us": 121.4,
+        "ops_per_sec": 8237.2
+      },
+      "manouche_native": {
+        "median_us": 50.7,
+        "ops_per_sec": 19723.6
+      },
+      "speedup_x": 2.39
+    },
+    "delete_filtered_rows": {
+      "django_stock": {
+        "median_us": 131.76,
+        "ops_per_sec": 7589.4
+      },
+      "manouche_native": {
+        "median_us": 53.83,
+        "ops_per_sec": 18577.0
+      },
+      "speedup_x": 2.45
+    },
+    "update_empty_in_short_circuit": {
+      "django_stock": {
+        "median_us": 31.98,
+        "ops_per_sec": 31269.4
+      },
+      "manouche_native": {
+        "median_us": 4.88,
+        "ops_per_sec": 204724.9
+      },
+      "speedup_x": 6.55
+    },
+    "delete_empty_in_short_circuit": {
+      "django_stock": {
+        "median_us": 48.76,
+        "ops_per_sec": 20506.7
+      },
+      "manouche_native": {
+        "median_us": 6.4,
+        "ops_per_sec": 156361.5
+      },
+      "speedup_x": 7.62
+    }
+  }
+}

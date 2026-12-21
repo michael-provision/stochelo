@@ -4,9 +4,17 @@ from weakref import WeakKeyDictionary
 
 from django.db import models
 from django.db.models import lookups as django_lookups
-from django.db.models.signals import post_init, pre_init
+from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
+from django.db.models.signals import (
+    post_delete,
+    post_init,
+    post_save,
+    pre_delete,
+    pre_init,
+    pre_save,
+)
 
-from manouche._native import NativeSchema
+from manouche._native import NativeSchema, compile_insert
 
 STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "exact": django_lookups.Exact,
@@ -59,6 +67,7 @@ class FieldSpec:
     is_fast_int: bool
     is_fast_str: bool
     is_fast_float: bool
+    fast_type_tag: int
 
 
 @dataclass
@@ -66,6 +75,10 @@ class ModelNativeSchema:
     model: type[models.Model]
     table: str
     pk_column: str
+    pk_spec: FieldSpec
+    pk_index: int
+    pk_is_auto: bool
+    has_foreign_keys: bool
     concrete_fields: tuple[FieldSpec, ...]
     attnames: tuple[str, ...]
     columns: tuple[str, ...]
@@ -75,6 +88,18 @@ class ModelNativeSchema:
     default_ordering: tuple[tuple[str, bool], ...]
     has_unsupported_default_ordering: bool
     standard_model_methods: bool
+    standard_save_methods: bool
+    standard_insert_fields: bool
+    insert_fields_without_pk: tuple[FieldSpec, ...]
+    insert_columns_without_pk: tuple[str, ...]
+    insert_attnames_without_pk: tuple[str, ...]
+    insert_type_tags_without_pk: tuple[int, ...]
+    insert_fields_with_pk: tuple[FieldSpec, ...]
+    insert_columns_with_pk: tuple[str, ...]
+    insert_attnames_with_pk: tuple[str, ...]
+    insert_type_tags_with_pk: tuple[int, ...]
+    insert_sql_without_pk: str
+    insert_sql_with_pk: str
     native_schema: NativeSchema
 
 
@@ -98,6 +123,16 @@ def _build_field_spec(field: models.Field) -> FieldSpec:
     )
     is_fast_str = isinstance(target, FAST_STR_FIELD_TYPES) and _is_standard_field_class(target)
     is_fast_float = isinstance(target, models.FloatField) and _is_standard_field_class(target)
+    if is_fast_int:
+        fast_type_tag = 1
+    elif is_fast_str:
+        fast_type_tag = 2
+    elif is_bool and _is_standard_field_class(target):
+        fast_type_tag = 3
+    elif is_fast_float:
+        fast_type_tag = 4
+    else:
+        fast_type_tag = 0
     return FieldSpec(
         name=field.name,
         attname=field.attname,
@@ -109,6 +144,7 @@ def _build_field_spec(field: models.Field) -> FieldSpec:
         is_fast_int=is_fast_int,
         is_fast_str=is_fast_str,
         is_fast_float=is_fast_float,
+        fast_type_tag=fast_type_tag,
     )
 
 
@@ -118,6 +154,28 @@ def _has_standard_model_methods(model: type[models.Model]) -> bool:
     from_db_func = getattr(model.from_db, "__func__", None)
     base_from_db_func = getattr(models.Model.from_db, "__func__", None)
     return from_db_func is base_from_db_func
+
+
+def _has_standard_save_methods(model: type[models.Model]) -> bool:
+    return model.save is models.Model.save and model.save_base is models.Model.save_base
+
+
+def _field_supports_native_insert(field: models.Field) -> bool:
+    if getattr(field, "generated", False):
+        return False
+    if getattr(field, "db_default", models.NOT_PROVIDED) is not models.NOT_PROVIDED:
+        return False
+    if isinstance(field, models.FileField):
+        return False
+    if type(field).pre_save is models.Field.pre_save:
+        return _is_standard_field_class(field)
+    if isinstance(field, (models.DateField, models.DateTimeField, models.TimeField)):
+        return (
+            _is_standard_field_class(field)
+            and not getattr(field, "auto_now", False)
+            and not getattr(field, "auto_now_add", False)
+        )
+    return False
 
 
 def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
@@ -144,6 +202,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     pk_spec = by_lookup.get(pk.name)
     if pk_spec is None:
         return None
+    pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
     by_lookup["pk"] = pk_spec
 
     default_ordering: list[tuple[str, bool]] = []
@@ -164,6 +223,30 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             break
         default_ordering.append((order_spec.column, descending))
 
+    pk_is_auto = isinstance(pk, models.AutoField)
+    standard_insert_fields = meta.order_with_respect_to is None and all(
+        _field_supports_native_insert(spec.field) for spec in specs
+    )
+    insert_fields_with_pk = tuple(specs)
+    insert_fields_without_pk = tuple(
+        spec for spec in specs if not (pk_is_auto and spec.column == pk_spec.column)
+    )
+    insert_columns_with_pk = tuple(spec.column for spec in insert_fields_with_pk)
+    insert_columns_without_pk = tuple(spec.column for spec in insert_fields_without_pk)
+
+    insert_sql_without_pk = compile_insert(
+        meta.db_table,
+        list(insert_columns_without_pk),
+        1,
+        pk_spec.column if pk_is_auto else None,
+    )
+    insert_sql_with_pk = compile_insert(
+        meta.db_table,
+        list(insert_columns_with_pk),
+        1,
+        None,
+    )
+
     native_schema = NativeSchema(
         meta.db_table,
         [(spec.column, spec.nullable) for spec in specs],
@@ -174,6 +257,10 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         model=model,
         table=meta.db_table,
         pk_column=pk_spec.column,
+        pk_spec=pk_spec,
+        pk_index=pk_index,
+        pk_is_auto=pk_is_auto,
+        has_foreign_keys=any(spec.is_foreign_key for spec in specs),
         concrete_fields=tuple(specs),
         attnames=tuple(spec.attname for spec in specs),
         columns=tuple(spec.column for spec in specs),
@@ -183,6 +270,18 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         default_ordering=tuple(default_ordering),
         has_unsupported_default_ordering=has_unsupported_default_ordering,
         standard_model_methods=_has_standard_model_methods(model),
+        standard_save_methods=_has_standard_save_methods(model),
+        standard_insert_fields=standard_insert_fields,
+        insert_fields_without_pk=insert_fields_without_pk,
+        insert_columns_without_pk=insert_columns_without_pk,
+        insert_attnames_without_pk=tuple(spec.attname for spec in insert_fields_without_pk),
+        insert_type_tags_without_pk=tuple(spec.fast_type_tag for spec in insert_fields_without_pk),
+        insert_fields_with_pk=insert_fields_with_pk,
+        insert_columns_with_pk=insert_columns_with_pk,
+        insert_attnames_with_pk=tuple(spec.attname for spec in insert_fields_with_pk),
+        insert_type_tags_with_pk=tuple(spec.fast_type_tag for spec in insert_fields_with_pk),
+        insert_sql_without_pk=insert_sql_without_pk,
+        insert_sql_with_pk=insert_sql_with_pk,
         native_schema=native_schema,
     )
 
@@ -203,6 +302,50 @@ def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
     if pre_init.has_listeners(schema.model) or post_init.has_listeners(schema.model):
         return False
     return True
+
+
+def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if not (schema.standard_model_methods and schema.standard_save_methods):
+        return False, "custom_save_or_init"
+    if not schema.standard_insert_fields:
+        return False, "custom_field_presave_or_default"
+    model = schema.model
+    if (
+        pre_init.has_listeners(model)
+        or post_init.has_listeners(model)
+        or pre_save.has_listeners(model)
+        or post_save.has_listeners(model)
+    ):
+        return False, "has_signals"
+    return True, None
+
+
+def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if not schema.standard_insert_fields:
+        return False, "custom_field_presave_or_default"
+    opts = schema.model._meta
+    if opts.db_returning_fields and not (
+        len(opts.db_returning_fields) == 1 and opts.db_returning_fields[0] == opts.pk
+    ):
+        return False, "custom_field_presave_or_default"
+    return True, None
+
+
+def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    model = schema.model
+    if pre_delete.has_listeners(model) or post_delete.has_listeners(model):
+        return False, "has_signals"
+    opts = model._meta
+    if opts.many_to_many:
+        return False, "has_cascade_or_private_relations"
+    if any(hasattr(field, "bulk_related_objects") for field in opts.private_fields):
+        return False, "has_cascade_or_private_relations"
+    if any(
+        rel.field.remote_field.on_delete is not DO_NOTHING
+        for rel in get_candidate_relations_to_delete(opts)
+    ):
+        return False, "has_cascade_or_private_relations"
+    return True, None
 
 
 def resolve_column_converters(

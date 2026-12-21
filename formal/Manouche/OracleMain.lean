@@ -2,6 +2,8 @@ import Lean.Data.Json
 import Manouche.Semantics
 import Manouche.Compiler
 import Manouche.Proofs
+import Manouche.Writes
+import Manouche.WriteProofs
 
 open Lean (Json)
 open Manouche
@@ -138,7 +140,18 @@ private def sortRows (dialect : Dialect) (terms : List OrderTerm)
   if terms.isEmpty then rows
   else (rows.toArray.qsort (fun a b => compareRows dialect terms a b == .lt)).toList
 
+private def applyRowEntriesUpdate (assignments : List (String × Val))
+    (entries : List (String × Val)) : List (String × Val) :=
+  entries.map (fun (k, v) =>
+    match assignments.reverse.find? (fun p => p.1 == k) with
+    | some (_, newV) => (k, newV)
+    | none => (k, v))
+
 private def evalRequest (j : Json) : Except String Json := do
+  let op : String :=
+    match j.getObjValAs? String "op" with
+    | .ok s => s
+    | .error _ => "select"
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?
@@ -146,6 +159,53 @@ private def evalRequest (j : Json) : Except String Json := do
   let schema : TableSchema := { table, columns }
   let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
   let filterNode ← parseFilter (← j.getObjVal? "filter")
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rows ← rowsJson.toList.mapM parseRow
+
+  if op == "update" then
+    let assignObj ← (← j.getObjVal? "assignments").getObj?
+    let mut assignments : List (String × Val) := []
+    for (k, v) in assignObj.toList do
+      assignments := assignments ++ [(k, ← jsonToVal v)]
+    let compiledExpr := compileFilter schema false filterNode
+    let (sql, params) := materializeSql (renderUpdateTokens schema dialect assignments filterNode)
+    let updatedDjango := rows.map (fun entries =>
+      if evalFilterDjango filterNode (lookupRow entries)
+      then applyRowEntriesUpdate assignments entries
+      else entries)
+    let updatedSql := rows.map (fun entries =>
+      if (evalSqlExpr compiledExpr (lookupRow entries)).isTrue
+      then applyRowEntriesUpdate assignments entries
+      else entries)
+    let affected := (rows.filter (fun entries => evalFilterDjango filterNode (lookupRow entries))).length
+    let projected := updatedDjango.map (fun entries =>
+      Json.arr (selectCols.map (fun col => valToJson (lookupRow entries col))).toArray)
+    return Json.mkObj [
+      ("sql", Json.str sql),
+      ("params", Json.arr (params.map valToJson).toArray),
+      ("django_sql_agree", Json.bool (updatedDjango == updatedSql)),
+      ("affected", Json.num affected),
+      ("rows", Json.arr projected.toArray)
+    ]
+
+  if op == "delete" then
+    let compiledExpr := compileFilter schema false filterNode
+    let (sql, params) := materializeSql (renderDeleteTokens schema dialect filterNode)
+    let survivingDjango := rows.filter (fun entries =>
+      !(evalFilterDjango filterNode (lookupRow entries)))
+    let survivingSql := rows.filter (fun entries =>
+      !((evalSqlExpr compiledExpr (lookupRow entries)).isTrue))
+    let deleted := (rows.filter (fun entries => evalFilterDjango filterNode (lookupRow entries))).length
+    let projected := survivingDjango.map (fun entries =>
+      Json.arr (selectCols.map (fun col => valToJson (lookupRow entries col))).toArray)
+    return Json.mkObj [
+      ("sql", Json.str sql),
+      ("params", Json.arr (params.map valToJson).toArray),
+      ("django_sql_agree", Json.bool (survivingDjango == survivingSql)),
+      ("deleted", Json.num deleted),
+      ("rows", Json.arr projected.toArray)
+    ]
+
   let orderTerms ← ((← j.getObjVal? "order_by").getArr?).bind (·.toList.mapM parseOrderTerm)
   let sliceStart ← j.getObjValAs? Nat "slice_start"
   let sliceStop : Option Nat ←
@@ -154,8 +214,6 @@ private def evalRequest (j : Json) : Except String Json := do
     | .ok other => pure (some (← other.getNat?))
     | .error _ => pure none
   let slice : SliceSpec := { start := sliceStart, stop := sliceStop }
-  let rowsJson ← (← j.getObjVal? "rows").getArr?
-  let rows ← rowsJson.toList.mapM parseRow
 
   let compiledExpr := compileFilter schema false filterNode
   let tokens := renderExprTokens dialect table compiledExpr

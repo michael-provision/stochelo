@@ -211,3 +211,38 @@ def test_postgres_transaction_atomic_rollback():
         except RuntimeError:
             pass
         assert PgItem.objects.filter(tag="tx").exists() is False
+
+
+def test_postgres_slice2_native_writes_and_lean_oracle():
+    with manouche.patch_django():
+        try:
+            with transaction.atomic():
+                manouche.reset_telemetry()
+                created = PgItem.objects.create(name="PgCreate", tag="w2", score=11, active=True)
+                assert created.pk is not None
+                assert created._state.adding is False
+
+                bulk = PgItem.objects.bulk_create(
+                    [
+                        PgItem(name="PgBulk1", tag="w2", score=22, active=False),
+                        PgItem(name="PgBulk2", tag=None, score=33, active=True),
+                    ],
+                    batch_size=2,
+                )
+                assert all(o.pk is not None for o in bulk)
+
+                updated = PgItem.objects.filter(name__startswith="Pg").exclude(tag="w2").update(score=999)
+                assert updated == 1
+                assert PgItem.objects.get(name="PgBulk2").score == 999
+
+                deleted_count, del_map = PgItem.objects.filter(name__startswith="Pg").delete()
+                assert deleted_count == 3
+                assert del_map == {"contenttypes.PgItem": 3}
+
+                snap = manouche.get_telemetry()
+                assert snap.native_executions >= 5
+                assert snap.fallback_executions == 0
+                raise RuntimeError("rollback_cleanup")
+        except RuntimeError:
+            pass
+        assert PgItem.objects.filter(name__startswith="Pg").count() == 0

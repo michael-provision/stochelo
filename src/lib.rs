@@ -12,8 +12,14 @@ mod py_bindings {
     use pyo3::prelude::*;
     use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
 
-    use crate::compiler::{compile_count, compile_exists, compile_select, CompiledQuery};
-    use crate::hydrate::{hydrate_models, hydrate_values, hydrate_values_list};
+    use crate::compiler::{
+        compile_count, compile_delete, compile_exists, compile_insert_sql,
+        compile_pg_unnest_insert_sql, compile_select, compile_update, CompiledQuery,
+    };
+    use crate::hydrate::{
+        extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
+        hydrate_models, hydrate_single_model, hydrate_values, hydrate_values_list,
+    };
     use crate::ir::{Dialect, FilterNode, Lookup, OrderTerm, SliceSpec, SqlParam, TableSchema};
     use crate::router::{route_query, RouteDecision, StranglerRequest};
 
@@ -472,6 +478,67 @@ mod py_bindings {
             );
             compiled_to_py(py, compiled, &self.opaque_values)
         }
+
+        fn compile_update<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+            assignments: Vec<(String, Bound<'py, PyAny>)>,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let mut opaque = self
+                .opaque_values
+                .iter()
+                .map(|v| v.clone_ref(py))
+                .collect::<Vec<_>>();
+            let mut parsed = Vec::with_capacity(assignments.len());
+            for (col, val) in assignments {
+                let param = py_to_sql_param(&val, &mut opaque)?;
+                parsed.push((col, param));
+            }
+            let compiled = compile_update(
+                &self.schema,
+                dialect,
+                &parsed,
+                &self.filter,
+                self.force_empty,
+            );
+            compiled_to_py(py, compiled, &opaque)
+        }
+
+        fn compile_delete<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let compiled = compile_delete(&self.schema, dialect, &self.filter, self.force_empty);
+            compiled_to_py(py, compiled, &self.opaque_values)
+        }
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (table, columns, row_count, returning_col=None))]
+    fn compile_insert(
+        table: &str,
+        columns: Vec<String>,
+        row_count: usize,
+        returning_col: Option<&str>,
+    ) -> String {
+        compile_insert_sql(table, &columns, row_count, returning_col)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (table, columns, pg_types, returning_col=None))]
+    fn compile_pg_unnest_insert(
+        table: &str,
+        columns: Vec<String>,
+        pg_types: Vec<String>,
+        returning_col: Option<&str>,
+    ) -> String {
+        compile_pg_unnest_insert_sql(table, &columns, &pg_types, returning_col)
     }
 
     #[pyfunction]
@@ -509,9 +576,15 @@ mod py_bindings {
         m.add_class::<NativeSchema>()?;
         m.add_class::<NativeFilter>()?;
         m.add_class::<NativeQueryPlan>()?;
+        m.add_function(wrap_pyfunction!(compile_insert, m)?)?;
+        m.add_function(wrap_pyfunction!(compile_pg_unnest_insert, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_single_model, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_bulk_insert_params, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_bulk_insert_columnar, m)?)?;
+        m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
         Ok(())
     }

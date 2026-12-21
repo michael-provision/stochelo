@@ -443,6 +443,161 @@ pub fn compile_exists(
     }
 }
 
+pub fn compile_insert_sql(
+    table: &str,
+    columns: &[String],
+    row_count: usize,
+    returning_col: Option<&str>,
+) -> String {
+    if row_count == 0 {
+        return String::new();
+    }
+    let mut sql = String::with_capacity(64 + columns.len() * 16 + row_count * columns.len() * 4);
+    sql.push_str("INSERT INTO ");
+    quote_identifier(&mut sql, table);
+    if columns.is_empty() {
+        sql.push_str(" DEFAULT VALUES");
+    } else {
+        sql.push_str(" (");
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            quote_identifier(&mut sql, col);
+        }
+        sql.push_str(") VALUES ");
+        let mut row_pattern = String::with_capacity(2 + columns.len() * 4);
+        row_pattern.push('(');
+        for idx in 0..columns.len() {
+            if idx > 0 {
+                row_pattern.push_str(", ");
+            }
+            row_pattern.push_str("%s");
+        }
+        row_pattern.push(')');
+        for row_idx in 0..row_count {
+            if row_idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&row_pattern);
+        }
+    }
+    if let Some(ret_col) = returning_col {
+        sql.push_str(" RETURNING ");
+        push_qualified_col(&mut sql, table, ret_col);
+    }
+    sql
+}
+
+pub fn compile_pg_unnest_insert_sql(
+    table: &str,
+    columns: &[String],
+    pg_types: &[String],
+    returning_col: Option<&str>,
+) -> String {
+    let mut sql = String::with_capacity(96 + columns.len() * 32);
+    sql.push_str("INSERT INTO ");
+    quote_identifier(&mut sql, table);
+    sql.push_str(" (");
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        quote_identifier(&mut sql, col);
+    }
+    sql.push_str(") SELECT * FROM UNNEST(");
+    for (idx, pg_type) in pg_types.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str("%s::");
+        sql.push_str(pg_type);
+        sql.push_str("[]");
+    }
+    sql.push(')');
+    if let Some(ret_col) = returning_col {
+        sql.push_str(" RETURNING ");
+        push_qualified_col(&mut sql, table, ret_col);
+    }
+    sql
+}
+
+pub fn compile_update(
+    schema: &TableSchema,
+    dialect: Dialect,
+    assignments: &[(String, SqlParam)],
+    filter: &FilterNode,
+    force_empty: bool,
+) -> CompiledQuery {
+    let simplified = filter.clone().simplify();
+    if assignments.is_empty() || force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+
+    let mut sql = String::with_capacity(192);
+    let mut params = Vec::with_capacity(assignments.len() + 4);
+    sql.push_str("UPDATE ");
+    quote_identifier(&mut sql, &schema.table);
+    sql.push_str(" SET ");
+    for (idx, (col, val)) in assignments.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        quote_identifier(&mut sql, col);
+        sql.push_str(" = %s");
+        params.push(val.clone());
+    }
+
+    if !matches!(simplified, FilterNode::AlwaysTrue) {
+        let compiled = compile_filter(schema, false, &simplified);
+        sql.push_str(" WHERE ");
+        render_expr(&mut sql, &mut params, dialect, &schema.table, &compiled);
+    }
+
+    CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    }
+}
+
+pub fn compile_delete(
+    schema: &TableSchema,
+    dialect: Dialect,
+    filter: &FilterNode,
+    force_empty: bool,
+) -> CompiledQuery {
+    let simplified = filter.clone().simplify();
+    if force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+
+    let mut sql = String::with_capacity(160);
+    let mut params = Vec::new();
+    sql.push_str("DELETE FROM ");
+    quote_identifier(&mut sql, &schema.table);
+
+    if !matches!(simplified, FilterNode::AlwaysTrue) {
+        let compiled = compile_filter(schema, false, &simplified);
+        sql.push_str(" WHERE ");
+        render_expr(&mut sql, &mut params, dialect, &schema.table, &compiled);
+    }
+
+    CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +769,81 @@ mod tests {
             "SELECT \"items\".\"id\" FROM \"items\" WHERE \"items\".\"name\" LIKE %s ESCAPE '\\'"
         );
         assert_eq!(r_sq.params, vec![SqlParam::Str("Ab\\%c".to_string())]);
+    }
+
+    #[test]
+    fn compile_insert_single_bulk_and_default_values() {
+        let single = compile_insert_sql(
+            "items",
+            &["name".to_string(), "score".to_string()],
+            1,
+            Some("id"),
+        );
+        assert_eq!(
+            single,
+            "INSERT INTO \"items\" (\"name\", \"score\") VALUES (%s, %s) RETURNING \"items\".\"id\""
+        );
+
+        let bulk = compile_insert_sql(
+            "items",
+            &["name".to_string(), "score".to_string()],
+            3,
+            Some("id"),
+        );
+        assert_eq!(
+            bulk,
+            "INSERT INTO \"items\" (\"name\", \"score\") VALUES (%s, %s), (%s, %s), (%s, %s) RETURNING \"items\".\"id\""
+        );
+
+        let def_vals = compile_insert_sql("items", &[], 1, Some("id"));
+        assert_eq!(
+            def_vals,
+            "INSERT INTO \"items\" DEFAULT VALUES RETURNING \"items\".\"id\""
+        );
+
+        let unnest = compile_pg_unnest_insert_sql(
+            "items",
+            &["name".to_string(), "score".to_string()],
+            &["varchar(100)".to_string(), "integer".to_string()],
+            Some("id"),
+        );
+        assert_eq!(
+            unnest,
+            "INSERT INTO \"items\" (\"name\", \"score\") SELECT * FROM UNNEST(%s::varchar(100)[], %s::integer[]) RETURNING \"items\".\"id\""
+        );
+    }
+
+    #[test]
+    fn compile_update_and_delete_preserve_null_guard_and_param_order() {
+        let schema = sample_schema();
+        let filter = FilterNode::Not(Box::new(FilterNode::Atom {
+            col: "tag".to_string(),
+            lookup: Lookup::Exact(SqlParam::Str("x".to_string())),
+        }));
+
+        let upd = compile_update(
+            &schema,
+            Dialect::Postgres,
+            &[("score".to_string(), SqlParam::Int(99))],
+            &filter,
+            false,
+        );
+        assert!(!upd.empty_result_set);
+        assert_eq!(
+            upd.sql,
+            "UPDATE \"items\" SET \"score\" = %s WHERE NOT ((\"items\".\"tag\" = %s AND \"items\".\"tag\" IS NOT NULL))"
+        );
+        assert_eq!(
+            upd.params,
+            vec![SqlParam::Int(99), SqlParam::Str("x".to_string())]
+        );
+
+        let del = compile_delete(&schema, Dialect::Sqlite, &filter, false);
+        assert!(!del.empty_result_set);
+        assert_eq!(
+            del.sql,
+            "DELETE FROM \"items\" WHERE NOT ((\"items\".\"tag\" = %s AND \"items\".\"tag\" IS NOT NULL))"
+        );
+        assert_eq!(del.params, vec![SqlParam::Str("x".to_string())]);
     }
 }

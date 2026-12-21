@@ -7,8 +7,9 @@ Instead of a big-bang rewrite, `manouche` intercepts Django `QuerySet` chains in
 ## Architecture Decisions
 
 - **Language (Rust/PyO3 over Go/c-shared)**: Selected via head-to-head benchmarking ([ADR-001](docs/ADR-001-rust-vs-go.md)). Rust beat Go across every measured metric: `0.78 us` vs `2.08 us` (flat C ABI) / `9.96 us` (JSON) SQL compilation, `19.7 us` native CPython C-API hydration for 100 `Model` instances (which Go cannot do without a separate C extension), `+0.21 MB` RSS and `1` OS thread on import vs `+3.65 MB` and `7` OS threads for Go (`os.fork()` prefork safety).
-- **Formal Verification (Lean 4.37.1)**: Core Slice 1 semantics, SQL 3-valued logic (`NULL` handling under `exclude()` and `~Q()`), chained slicing algebra, parameter bijection, and strangler routing soundness are machine-checked in [`formal/Manouche/Proofs.lean`](formal/Manouche/Proofs.lean) with **zero `sorry`s** and only standard axioms (`propext`, `Classical.choice`, `Quot.sound`). The same Lean specification compiles to an executable reference oracle (`lake exe manouche_oracle`) used in 3-way Hypothesis differential testing (`Lean 4 Oracle == Rust Native == Django 6.0.11`).
-- **Slice 1 Scope**: Single-table QuerySet read/filter/select/hydrate pipeline (`filter`, `exclude`, nested `Q`/`~Q`, 15 built-in lookups, `order_by`, `reverse`, `distinct`, chained slicing, `values`, `values_list`, `count`, `exists`, `get`, `first`, `last`, `none`, `using`, `transaction.atomic()` compatibility, SQLite and PostgreSQL dialects). See [ADR-002](docs/ADR-002-slice-1-strangler.md) for the strangler boundary and multi-slice roadmap.
+- **Formal Verification (Lean 4.37.1)**: Core Slice 1 and Slice 2 semantics, SQL 3-valued logic (`NULL` handling under `exclude()` and `~Q()`), chained slicing algebra, write transitions (`UPDATE`, `DELETE`, batch chunking, PostgreSQL `UNNEST`), parameter bijection, and strangler routing soundness are machine-checked in [`formal/Manouche/Proofs.lean`](formal/Manouche/Proofs.lean) and [`formal/Manouche/WriteProofs.lean`](formal/Manouche/WriteProofs.lean) with **zero `sorry`s** and only standard axioms (`propext`, `Classical.choice`, `Quot.sound`). The same Lean specification compiles to an executable reference oracle (`lake exe manouche_oracle`) used in 3-way Hypothesis differential testing (`Lean 4 Oracle == Rust Native == Django 6.0.11`).
+- **Slice 1 (Reads)**: Single-table QuerySet read/filter/select/hydrate pipeline (`filter`, `exclude`, nested `Q`/`~Q`, 15 built-in lookups, `order_by`, `reverse`, `distinct`, chained slicing, `values`, `values_list`, `count`, `exists`, `get`, `first`, `last`, `none`, `using`, `transaction.atomic()` compatibility, SQLite and PostgreSQL dialects). See [ADR-002](docs/ADR-002-slice-1-strangler.md).
+- **Slice 2 (Writes)**: Single-table writes (`create`, `bulk_create` with PostgreSQL columnar `UNNEST`, `update`, and fast-path `delete`) with verified signal, override, cascade, and transaction-rollback routing guards. See [ADR-003](docs/ADR-003-slice-2-writes.md).
 
 ## Benchmarks
 
@@ -33,6 +34,17 @@ Measured on Apple Silicon (`darwin/arm64`, CPython 3.14.5, Django 6.0.11, Rust 1
 | `filter().exclude().count()` | `144.25 us` | `29.92 us` | **4.82x** | `214.08 us` | `88.11 us` | **2.43x** |
 | `filter().exists()` | `81.12 us` | `13.91 us` | **5.83x** | `133.12 us` | `58.65 us` | **2.27x** |
 | `filter(tag__in=[])` (`EmptyResultSet` short-circuit) | `50.56 us` | `5.33 us` | **9.49x** | `48.09 us` | `5.20 us` | **9.25x** |
+
+### End-to-End Slice 2 Write Speedups (`with manouche.patch_django():` vs Stock Django 6.0.11)
+
+| Workload | SQLite Stock | SQLite Native | SQLite Speedup | PostgreSQL 18.7 Stock | PostgreSQL 18.7 Native | Postgres Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `create()` (single model + `RETURNING`) | `50.06 us` | `23.46 us` | **2.13x** | `177.07 us` | `122.73 us` | **1.44x** |
+| `bulk_create()` (500 models + `RETURNING` / PG `UNNEST`) | `3,525.99 us` | `1,449.02 us` | **2.43x** | `5,225.22 us` | `3,881.61 us` | **1.35x** |
+| `filter().exclude().update()` | `121.40 us` | `50.70 us` | **2.39x** | `861.03 us` | `691.88 us` | **1.24x** |
+| `filter().exclude().delete()` | `131.76 us` | `53.83 us` | **2.45x** | `282.00 us` | `204.59 us` | **1.38x** |
+| `filter(tag__in=[]).update()` short-circuit | `31.98 us` | `4.88 us` | **6.55x** | `32.99 us` | `4.92 us` | **6.71x** |
+| `filter(tag__in=[]).delete()` short-circuit | `48.76 us` | `6.40 us` | **7.62x** | `48.15 us` | `6.54 us` | **7.36x** |
 
 ## Usage
 
@@ -62,12 +74,12 @@ class Article(models.Model):
 
 | Verification Layer | Command | Result |
 |---|---|---|
-| Lean 4 machine-checked proofs (0 `sorry`, standard axioms only) | `cd formal && lake build` | 11 core theorems verified |
-| Rust core unit tests | `cargo test --no-default-features` | 6/6 passed |
-| SQLite Slice 1 equivalence suite | `pytest tests/test_slice1_equivalence.py` | 53/53 passed |
-| 3-way differential & Hypothesis fuzzing (`Lean 4 == Rust == Django`) | `pytest tests/test_differential_lean_oracle.py` | 80 random ASTs + edge cases passed |
-| Live PostgreSQL 18.7 equivalence suite | `pytest tests/test_postgres_equivalence.py` | 21/21 passed |
-| Official Django 6.0.11 ORM test suites (11 suites) | `python tests/run_django_official_tests.py basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions` | **867/867 passed, 0 failures** (`559` native Rust executions, `38.55%` coverage) |
+| Lean 4 machine-checked proofs (0 `sorry`, standard axioms only) | `cd formal && lake build` | 25 core theorems verified (Slices 1 + 2) |
+| Rust core unit tests | `cargo test --no-default-features` | 8/8 passed |
+| SQLite Slice 1 + Slice 2 equivalence suites | `pytest tests/test_slice1_equivalence.py tests/test_slice2_writes.py` | 59/59 passed |
+| 3-way differential & Hypothesis fuzzing (`SELECT`, `UPDATE`, `DELETE`) | `pytest tests/test_differential_lean_oracle.py` | 160 random ASTs + edge cases passed |
+| Live PostgreSQL 18.7 equivalence suite (Slices 1 + 2) | `pytest tests/test_postgres_equivalence.py` | 22/22 passed |
+| Official Django 6.0.11 ORM test suites (16 suites) | `python tests/run_django_official_tests.py bulk_create update delete delete_regress signals basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions` | **1,064/1,064 passed, 0 failures** (`4,625` native Rust executions, `68.42%` coverage) |
 
 ## Quickstart
 
@@ -83,15 +95,18 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 # 3. Run all verification suites
 cargo test --no-default-features
 .venv/bin/pytest -q tests/test_slice1_equivalence.py
+.venv/bin/pytest -q tests/test_slice2_writes.py
 .venv/bin/pytest -q tests/test_differential_lean_oracle.py
 .venv/bin/pytest -q tests/test_postgres_equivalence.py
 
 # 4. Clone Django 6.0.11 tests and run the official suites
 git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
 git -C vendor/django sparse-checkout set tests django
-.venv/bin/python tests/run_django_official_tests.py basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions
+.venv/bin/python tests/run_django_official_tests.py bulk_create update delete delete_regress signals basic ordering null_queries or_lookups lookup queries empty get_earliest_or_latest get_object_or_404 pagination transactions
 
 # 5. Reproduce benchmarks
 .venv/bin/python benchmarks/slice1_before_after.py sqlite
 .venv/bin/python benchmarks/slice1_before_after.py postgres
+.venv/bin/python benchmarks/slice2_writes_before_after.py sqlite
+.venv/bin/python benchmarks/slice2_writes_before_after.py postgres
 ```

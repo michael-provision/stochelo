@@ -329,3 +329,138 @@ def apply_row_converters(
             mutable[col_idx] = val
         converted.append(tuple(mutable))
     return converted
+
+
+def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+    if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+        return False, None
+    if value is None:
+        return True, None
+    if spec.is_fast_int:
+        if type(value) is int and I64_MIN <= value <= I64_MAX:
+            return True, value
+        return False, None
+    if spec.is_fast_str:
+        if type(value) is str:
+            return True, value
+        return False, None
+    if spec.is_boolean:
+        if type(value) is bool:
+            return True, value
+        return False, None
+    if spec.is_fast_float:
+        if type(value) is float and math.isfinite(value):
+            return True, value
+        return False, None
+    return False, None
+
+
+def prepare_create_payload(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> tuple[bool, tuple[Any, ...] | None, tuple[Any, ...] | None, dict[str, Any] | None, bool, str | None]:
+    provided_by_attname: dict[str, Any] = {}
+    fields_cache: dict[str, Any] = {}
+
+    for key, val in kwargs.items():
+        if isinstance(val, (BaseExpression, Combinable, QuerySet)):
+            return False, None, None, None, False, "has_annotations_or_expressions"
+        spec = schema.fields_by_lookup_name.get(key)
+        if spec is None:
+            return False, None, None, None, False, "unsupported_filter_or_value"
+        if spec.attname in provided_by_attname:
+            return False, None, None, None, False, "unsupported_filter_or_value"
+
+        if spec.is_foreign_key and key == spec.name:
+            if val is None:
+                if not spec.nullable:
+                    return False, None, None, None, False, "unsupported_filter_or_value"
+                provided_by_attname[spec.attname] = None
+                fields_cache[spec.name] = None
+                continue
+            fk = spec.field
+            if not isinstance(val, fk.related_model):
+                return False, None, None, None, False, "unsupported_filter_or_value"
+            pk_val = getattr(val, fk.target_field.attname)
+            if pk_val is None:
+                return False, None, None, None, False, "unsupported_filter_or_value"
+            ok, prepped = _prep_write_scalar(spec, pk_val)
+            if not ok:
+                return False, None, None, None, False, "unsupported_filter_or_value"
+            provided_by_attname[spec.attname] = prepped
+            fields_cache[spec.name] = val
+            continue
+
+        ok, prepped = _prep_write_scalar(spec, val)
+        if not ok:
+            return False, None, None, None, False, "unsupported_filter_or_value"
+        provided_by_attname[spec.attname] = prepped
+
+    pk_attname = schema.pk_spec.attname
+    explicit_pk = provided_by_attname.get(pk_attname)
+    include_pk = (not schema.pk_is_auto) or (explicit_pk is not None)
+
+    insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+    db_params: list[Any] = []
+    all_values: list[Any] = []
+
+    for spec in schema.concrete_fields:
+        if spec.attname in provided_by_attname:
+            val = provided_by_attname[spec.attname]
+        elif spec.attname == pk_attname and not include_pk:
+            val = None
+        else:
+            val = spec.field.get_default()
+            if val is not None:
+                ok, val = _prep_write_scalar(spec, val)
+                if not ok:
+                    return False, None, None, None, False, "custom_field_presave_or_default"
+        all_values.append(val)
+        if include_pk or spec.attname != pk_attname:
+            db_params.append(val)
+
+    if len(db_params) != len(insert_fields):
+        return False, None, None, None, False, "unsupported_filter_or_value"
+
+    return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, None
+
+
+def prepare_update_assignments(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> tuple[list[tuple[str, Any]] | None, str | None]:
+    assignments: list[tuple[str, Any]] = []
+    seen_columns: set[str] = set()
+
+    for key, val in kwargs.items():
+        if isinstance(val, (BaseExpression, Combinable, QuerySet)):
+            return None, "has_annotations_or_expressions"
+        spec = schema.fields_by_lookup_name.get(key)
+        if spec is None:
+            return None, "unsupported_filter_or_value"
+        if spec.column in seen_columns:
+            return None, "unsupported_filter_or_value"
+        seen_columns.add(spec.column)
+
+        if spec.is_foreign_key and key == spec.name:
+            if val is None:
+                assignments.append((spec.column, None))
+                continue
+            fk = spec.field
+            if not isinstance(val, fk.related_model):
+                return None, "unsupported_filter_or_value"
+            pk_val = getattr(val, fk.target_field.attname)
+            if pk_val is None:
+                return None, "unsupported_filter_or_value"
+            ok, prepped = _prep_write_scalar(spec, pk_val)
+            if not ok:
+                return None, "unsupported_filter_or_value"
+            assignments.append((spec.column, prepped))
+            continue
+
+        ok, prepped = _prep_write_scalar(spec, val)
+        if not ok:
+            return None, "unsupported_filter_or_value"
+        assignments.append((spec.column, prepped))
+
+    return assignments, None

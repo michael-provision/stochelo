@@ -252,3 +252,107 @@ def test_chained_slice_three_way_with_null_order_and_exclude():
     assert lean_out["rows"] == stock_rows == native_rows
     assert snap.native_executions == 1
     assert snap.fallback_executions == 0
+
+
+def run_lean_write_oracle(op: str, filter_ir: dict, assignments: dict | None = None, dialect: str = "sqlite") -> dict:
+    payload: dict = {
+        "op": op,
+        "dialect": dialect,
+        "table": DiffRow._meta.db_table,
+        "columns": TABLE_COLUMNS,
+        "select_cols": ["id", "name", "tag", "score", "active"],
+        "filter": filter_ir,
+        "rows": SEED_ROWS,
+    }
+    if assignments is not None:
+        payload["assignments"] = assignments
+    proc = subprocess.run(
+        [str(ORACLE_BIN)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+@hyp_settings(max_examples=40, deadline=None)
+@given(
+    filter_ir=filter_strategy,
+    new_score=st.sampled_from([-1, 0, 42, None]),
+    new_active=st.booleans(),
+)
+def test_three_way_differential_update_lean_rust_django(filter_ir, new_score, new_active):
+    assignments = {"score": new_score, "active": new_active}
+    lean_out = run_lean_write_oracle("update", filter_ir, assignments=assignments, dialect="sqlite")
+    assert lean_out["django_sql_agree"] is True
+
+    q_obj = ir_to_q(filter_ir)
+
+    with connection.cursor():
+        pass
+
+    from django.db import transaction
+
+    try:
+        with transaction.atomic():
+            qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
+            stock_affected = qs.update(**assignments)
+            stock_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
+            raise RuntimeError("rollback_stock")
+    except RuntimeError:
+        pass
+
+    try:
+        with transaction.atomic():
+            with manouche.patch_django():
+                manouche.reset_telemetry()
+                qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
+                native_affected = qs.update(**assignments)
+                native_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
+                snap = manouche.get_telemetry()
+            raise RuntimeError("rollback_native")
+    except RuntimeError:
+        pass
+
+    assert lean_out["affected"] == stock_affected == native_affected
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0
+
+
+@hyp_settings(max_examples=40, deadline=None)
+@given(filter_ir=filter_strategy)
+def test_three_way_differential_delete_lean_rust_django(filter_ir):
+    lean_out = run_lean_write_oracle("delete", filter_ir, dialect="sqlite")
+    assert lean_out["django_sql_agree"] is True
+
+    q_obj = ir_to_q(filter_ir)
+    from django.db import transaction
+
+    try:
+        with transaction.atomic():
+            qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
+            stock_deleted, _ = qs.delete()
+            stock_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
+            raise RuntimeError("rollback_stock")
+    except RuntimeError:
+        pass
+
+    try:
+        with transaction.atomic():
+            with manouche.patch_django():
+                manouche.reset_telemetry()
+                qs = DiffRow.objects.all() if q_obj is None else DiffRow.objects.filter(q_obj)
+                native_deleted, _ = qs.delete()
+                native_rows = normalize_rows(list(DiffRow.objects.order_by("id")))
+                snap = manouche.get_telemetry()
+            raise RuntimeError("rollback_native")
+    except RuntimeError:
+        pass
+
+    assert lean_out["deleted"] == stock_deleted == native_deleted
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert len(native_rows) + native_deleted == len(SEED_ROWS)
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0

@@ -33,6 +33,10 @@ class ManoucheQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("get", QuerySet.get)
             patch._ORIG_METHODS.setdefault("first", QuerySet.first)
             patch._ORIG_METHODS.setdefault("last", QuerySet.last)
+            patch._ORIG_METHODS.setdefault("create", QuerySet.create)
+            patch._ORIG_METHODS.setdefault("bulk_create", QuerySet.bulk_create)
+            patch._ORIG_METHODS.setdefault("update", QuerySet.update)
+            patch._ORIG_METHODS.setdefault("delete", QuerySet.delete)
             patch._patched_init(self, model=model, query=query, using=using, hints=hints)
 
     @property
@@ -97,6 +101,34 @@ class ManoucheQuerySet(QuerySet):
 
     def last(self):
         return patch._patched_last(self)
+
+    def create(self, **kwargs):
+        return patch._patched_create(self, **kwargs)
+
+    def bulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts: bool = False,
+        update_conflicts: bool = False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        return patch._patched_bulk_create(
+            self,
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
+
+    def update(self, **kwargs) -> int:
+        return patch._patched_update(self, **kwargs)
+
+    def delete(self):
+        return patch._patched_delete(self)
 
 
 class ManoucheManager(BaseManager.from_queryset(ManoucheQuerySet)):
