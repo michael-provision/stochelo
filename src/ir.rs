@@ -147,6 +147,7 @@ pub enum ScalarExpr {
     CastNumeric(Box<ScalarExpr>),
     Window(Box<crate::windows::WindowSpec>),
     ExtFunc(Box<crate::windows::ExtFuncExpr>),
+    CoverageExt(Box<crate::coverage_ext::CoverageExtExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +208,8 @@ pub enum Lookup {
     IStartsWith(String),
     EndsWith(String),
     IEndsWith(String),
+    Regex(String),
+    IRegex(String),
 }
 
 impl Lookup {
@@ -249,6 +252,7 @@ pub enum FilterNode {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    CoverageExt(Box<crate::coverage_ext::CoverageExtFilter>),
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
     Not(Box<FilterNode>),
@@ -272,6 +276,7 @@ impl ScalarExpr {
             }
             Self::Window(w) => w.contains_subquery(),
             Self::ExtFunc(f) => f.contains_subquery(),
+            Self::CoverageExt(c) => c.contains_subquery(),
             Self::Col(_) | Self::OuterCol(_) | Self::Lit(_) => false,
         }
     }
@@ -299,6 +304,7 @@ impl FilterNode {
                 lhs.contains_subquery() || rhs.as_ref().is_some_and(|r| r.contains_subquery())
             }
             Self::AggCmp { agg, .. } => agg.contains_subquery(),
+            Self::CoverageExt(c) => c.contains_subquery(),
             Self::And(l, r) | Self::Or(l, r) => l.contains_subquery() || r.contains_subquery(),
             Self::Not(inner) => inner.contains_subquery(),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
@@ -328,6 +334,7 @@ impl FilterNode {
                     Self::InSubquery { col_ref, subq }
                 }
             }
+            Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),
             Self::And(left, right) => {
                 let l = left.simplify();
                 let r = right.simplify();
@@ -362,6 +369,9 @@ impl FilterNode {
                 col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
             }
             Self::InSubquery { col_ref, .. } => col_ref.join_key.as_deref() == Some(fk_name),
+            Self::CoverageExt(ext) => {
+                crate::coverage_ext::coverage_ext_filter_join_strict(ext, fk_name)
+            }
             Self::And(left, right) => left.join_strict(fk_name) || right.join_strict(fk_name),
             _ => false,
         }

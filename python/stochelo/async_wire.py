@@ -192,6 +192,10 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
+    if schema.is_mti:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("mti_model")
+        return False, None
+
     if qs._prefetch_related_lookups:
         _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
         return False, None

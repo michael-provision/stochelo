@@ -63,14 +63,15 @@ def resolve_m2m_hop_edges(
         return None, None, None, "has_joins_or_relations"
     through_schema = get_native_schema(m2m.through_model)
     target_schema = get_native_schema(m2m.target_model)
-    if through_schema is None or target_schema is None:
+    if through_schema is None or target_schema is None or through_schema.is_mti or target_schema.is_mti:
         return None, None, None, "model_inheritance_or_proxy"
 
     next_key = seg if cur_key is None else f"{cur_key}__{seg}"
     through_key = f"{next_key}__through"
+    edge_parent_key = m2m.source_join_key if cur_key is None else cur_key
     edge_through = JoinEdge(
         join_key=through_key,
-        parent_join_key=cur_key,
+        parent_join_key=edge_parent_key,
         left_col=m2m.source_col,
         target_schema=through_schema,
         right_col=m2m.through_from_col,
@@ -103,7 +104,7 @@ def build_antijoin_exists_filter(
 ) -> tuple[NativeFilter | None, str | None]:
     """Compile a negated multi-valued relation predicate into a correlated `EXISTS(...)`
     subquery (matching Django's `split_exclude` for both positive and NULL/IS NULL lookups)."""
-    if not edges or not edges[0].is_multi_valued:
+    if outer_schema.is_mti or not edges or not edges[0].is_multi_valued:
         return None, "has_joins_or_relations"
 
     matches_null = (lookup_name == "isnull" and value is True) or (
@@ -202,7 +203,7 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
 
     plan = getattr(qs, "_native_plan", None)
     schema = getattr(qs, "_native_schema", None)
-    if plan is None or schema is None:
+    if plan is None or schema is None or schema.is_mti:
         return False
     if getattr(qs, "_native_select_related", ()):
         return False

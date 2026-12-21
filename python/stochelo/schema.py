@@ -33,6 +33,8 @@ STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "istartswith": django_lookups.IStartsWith,
     "endswith": django_lookups.EndsWith,
     "iendswith": django_lookups.IEndsWith,
+    "regex": django_lookups.Regex,
+    "iregex": django_lookups.IRegex,
 }
 
 FAST_INT_FIELD_TYPES = (
@@ -78,6 +80,7 @@ class FieldSpec:
     is_rich: bool = False
     int_min: int | None = None
     int_max: int | None = None
+    parent_join_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,8 @@ class ForwardFkSpec:
     target_model: type[models.Model]
     target_join_col: str
     target_attname: str
+    parent_join_key: str | None = None
+    is_parent_link: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,7 @@ class ReverseRelSpec:
     target_fk_attname: str
     target_fk_name: str
     target_fk_field: models.ForeignKey
+    source_join_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +129,7 @@ class M2MRelSpec:
     through_from_col: str
     through_to_col: str
     is_reverse: bool
+    source_join_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +177,12 @@ class ModelNativeSchema:
     insert_sql_without_pk: str
     insert_sql_with_pk: str
     native_schema: NativeSchema
+    is_mti: bool = False
+    parent_joins: tuple[JoinEdge, ...] = ()
+    select_refs: tuple[tuple[str | None, str], ...] = ()
+    local_concrete_fields: tuple[FieldSpec, ...] = ()
+    local_fields_by_column: dict[str, FieldSpec] = None  # type: ignore[assignment]
+    parent_join_key_by_model: dict[type[models.Model], str | None] = None  # type: ignore[assignment]
 
 
 _SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
@@ -207,7 +220,7 @@ def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None
     return None, None
 
 
-def _build_field_spec(field: models.Field) -> FieldSpec:
+def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field.target_field if is_fk else field
     std = _is_standard_field_class(target)
@@ -254,6 +267,7 @@ def _build_field_spec(field: models.Field) -> FieldSpec:
         is_rich=is_rich,
         int_min=int_min,
         int_max=int_max,
+        parent_join_key=parent_join_key,
     )
 
 
@@ -305,34 +319,56 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     meta = model._meta
     if meta.abstract:
         return None
+    is_mti = False
+    parent_joins: tuple[JoinEdge, ...] = ()
+    parent_join_key_by_model: dict[type[models.Model], str | None] = {model: None}
     if meta.proxy:
         concrete = meta.concrete_model
         if concrete is None or concrete._meta.abstract or concrete._meta.parents:
             return None
+        parent_join_key_by_model[concrete] = None
     elif meta.parents:
-        return None
+        from stochelo.coverage_ext import build_mti_parent_chain
+
+        mti_info = build_mti_parent_chain(model, get_native_schema, JoinEdge)
+        if mti_info is None:
+            return None
+        parent_joins, parent_join_key_by_model = mti_info
+        is_mti = True
     pk = meta.pk
     if pk is None or getattr(meta, "is_composite_pk", False) or getattr(pk, "column", None) is None:
         return None
 
     specs: list[FieldSpec] = []
+    local_specs: list[FieldSpec] = []
     by_lookup: dict[str, FieldSpec] = {}
     by_column: dict[str, FieldSpec] = {}
+    local_by_column: dict[str, FieldSpec] = {}
     forward_fks_by_name: dict[str, ForwardFkSpec] = {}
 
     for field in meta.concrete_fields:
         if getattr(field, "column", None) is None:
             return None
-        spec = _build_field_spec(field)
+        if is_mti:
+            if field.model not in parent_join_key_by_model:
+                return None
+            p_jk = parent_join_key_by_model[field.model]
+        else:
+            p_jk = None
+        spec = _build_field_spec(field, parent_join_key=p_jk)
         specs.append(spec)
         by_lookup[field.name] = spec
         by_lookup[field.attname] = spec
         by_column[field.column] = spec
+        if p_jk is None:
+            local_specs.append(spec)
+            local_by_column[field.column] = spec
         if isinstance(field, models.ForeignKey) and getattr(field, "related_model", None) is not None:
             target_field = getattr(field, "target_field", None)
             if target_field is not None and getattr(target_field, "column", None) is not None:
                 is_o2o = isinstance(field, models.OneToOneField)
                 rev_cache = field.remote_field.cache_name if is_o2o else None
+                is_plink = bool(getattr(field.remote_field, "parent_link", False))
                 forward_fks_by_name[field.name] = ForwardFkSpec(
                     fk_name=field.name,
                     fk_attname=field.attname,
@@ -343,10 +379,12 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                     target_model=field.related_model,
                     target_join_col=target_field.column,
                     target_attname=target_field.attname,
+                    parent_join_key=p_jk,
+                    is_parent_link=is_plink,
                 )
 
     pk_spec = by_lookup.get(pk.name)
-    if pk_spec is None:
+    if pk_spec is None or pk_spec.parent_join_key is not None:
         return None
     pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
     by_lookup["pk"] = pk_spec
@@ -367,10 +405,10 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             has_unsupported_default_ordering = True
             default_ordering = []
             break
-        default_ordering.append((None, order_spec.column, descending))
+        default_ordering.append((order_spec.parent_join_key, order_spec.column, descending))
 
     pk_is_auto = isinstance(pk, models.AutoField)
-    standard_insert_fields = meta.order_with_respect_to is None and all(
+    standard_insert_fields = (not is_mti) and meta.order_with_respect_to is None and all(
         _field_supports_native_insert(spec.field) for spec in specs
     )
     insert_fields_with_pk = tuple(specs)
@@ -380,22 +418,27 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     insert_columns_with_pk = tuple(spec.column for spec in insert_fields_with_pk)
     insert_columns_without_pk = tuple(spec.column for spec in insert_fields_without_pk)
 
-    insert_sql_without_pk = compile_insert(
-        meta.db_table,
-        list(insert_columns_without_pk),
-        1,
-        pk_spec.column if pk_is_auto else None,
-    )
-    insert_sql_with_pk = compile_insert(
-        meta.db_table,
-        list(insert_columns_with_pk),
-        1,
-        None,
-    )
+    if is_mti:
+        insert_sql_without_pk = ""
+        insert_sql_with_pk = ""
+    else:
+        insert_sql_without_pk = compile_insert(
+            meta.db_table,
+            list(insert_columns_without_pk),
+            1,
+            pk_spec.column if pk_is_auto else None,
+        )
+        insert_sql_with_pk = compile_insert(
+            meta.db_table,
+            list(insert_columns_with_pk),
+            1,
+            None,
+        )
 
+    select_refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
     native_schema = NativeSchema(
         meta.db_table,
-        [(spec.column, spec.nullable) for spec in specs],
+        [(spec.column, spec.nullable) for spec in local_specs],
         default_ordering,
         pk_spec.column,
     )
@@ -430,6 +473,12 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         insert_sql_without_pk=insert_sql_without_pk,
         insert_sql_with_pk=insert_sql_with_pk,
         native_schema=native_schema,
+        is_mti=is_mti,
+        parent_joins=parent_joins,
+        select_refs=select_refs,
+        local_concrete_fields=tuple(local_specs),
+        local_fields_by_column=local_by_column,
+        parent_join_key_by_model=parent_join_key_by_model,
     )
 
 
@@ -485,6 +534,9 @@ def _get_relation_maps(
             cache_name = rel.cache_name
             if not qname or not accessor or accessor.endswith("+"):
                 continue
+            src_jk = schema.parent_join_key_by_model.get(target_field.model) if schema.is_mti else None
+            if schema.is_mti and target_field.model not in schema.parent_join_key_by_model:
+                continue
             spec = ReverseRelSpec(
                 query_name=qname,
                 accessor_name=accessor,
@@ -497,6 +549,7 @@ def _get_relation_maps(
                 target_fk_attname=fk_field.attname,
                 target_fk_name=fk_field.name,
                 target_fk_field=fk_field,
+                source_join_key=src_jk,
             )
             by_query_name[qname] = spec
             by_accessor[accessor] = spec
@@ -532,6 +585,11 @@ def _get_relation_maps(
                 or getattr(to_target, "column", None) is None
             ):
                 continue
+            src_jk_m2m_r = (
+                schema.parent_join_key_by_model.get(from_target.model) if schema.is_mti else None
+            )
+            if schema.is_mti and from_target.model not in schema.parent_join_key_by_model:
+                continue
             spec = M2MRelSpec(
                 query_name=qname or accessor,
                 accessor_name=accessor,
@@ -546,6 +604,7 @@ def _get_relation_maps(
                 through_from_col=from_field.column,
                 through_to_col=to_field.column,
                 is_reverse=True,
+                source_join_key=src_jk_m2m_r,
             )
             m2m_by_accessor[accessor] = spec
             if qname and not qname.endswith("+"):
@@ -580,6 +639,11 @@ def _get_relation_maps(
         rev_qname = m2m_field.related_query_name()
         if not rev_qname or rev_qname.endswith("+"):
             rev_qname = None
+        src_jk_m2m_f = (
+            schema.parent_join_key_by_model.get(from_target.model) if schema.is_mti else None
+        )
+        if schema.is_mti and from_target.model not in schema.parent_join_key_by_model:
+            continue
         spec = M2MRelSpec(
             query_name=m2m_field.name,
             accessor_name=m2m_field.name,
@@ -594,6 +658,7 @@ def _get_relation_maps(
             through_from_col=from_field.column,
             through_to_col=to_field.column,
             is_reverse=False,
+            source_join_key=src_jk_m2m_f,
         )
         m2m_by_accessor[m2m_field.name] = spec
         m2m_by_query_name[m2m_field.name] = spec
@@ -634,6 +699,8 @@ def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
 
 
 def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if schema.is_mti:
+        return False, "model_inheritance_or_proxy"
     if not (schema.standard_model_methods and schema.standard_save_methods):
         return False, "custom_save_or_init"
     if not schema.standard_insert_fields:
@@ -650,6 +717,8 @@ def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
 
 
 def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if schema.is_mti:
+        return False, "model_inheritance_or_proxy"
     if not schema.standard_insert_fields:
         return False, "custom_field_presave_or_default"
     opts = schema.model._meta
@@ -661,6 +730,8 @@ def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]
 
 
 def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if schema.is_mti:
+        return False, "model_inheritance_or_proxy"
     model = schema.model
     if pre_delete.has_listeners(model) or post_delete.has_listeners(model):
         return False, "has_signals"
@@ -689,7 +760,7 @@ def resolve_colref_converters(
 
     for idx, (join_key, column) in enumerate(col_refs):
         target_schema = base_schema if join_key is None else joins_by_key[join_key].target_schema
-        spec = target_schema.fields_by_column[column]
+        spec = target_schema.local_fields_by_column[column]
         if is_sqlite and spec.is_boolean and _is_standard_field_class(spec.field):
             bool_mask.append(True)
             continue

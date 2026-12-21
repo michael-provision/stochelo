@@ -26,3 +26,5 @@ import Stochelo.WireV2Proofs
 import Stochelo.ShadowMode
 import Stochelo.ShadowModeProofs
 import Stochelo.DjangoBugsProofs
+import Stochelo.CoverageExt
+import Stochelo.CoverageExtProofs

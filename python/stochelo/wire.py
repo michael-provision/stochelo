@@ -28,6 +28,7 @@ from stochelo._native import (
     wire_exec_values_list,
     wire_rewrite_sql,
 )
+from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
 from stochelo.schema import JoinEdge, ModelNativeSchema
 
 COERCE_NONE = 0
@@ -440,11 +441,20 @@ def try_execute_wire_select(
         if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, None
+        vendor = conn.vendor
     else:
         vendor, target, reason = _resolve_wire_target(conn)
         if reason is not None or vendor is None or target is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, None
+
+    if schema.is_mti:
+        _WIRE_TELEMETRY.record_fallback("mti_model")
+        return False, None
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, None
 
     if iterable_cls not in (
         ModelIterable,
@@ -647,17 +657,28 @@ def try_execute_wire_count(
     if not _DIRECT_DRIVER_ENABLED:
         return False, 0
 
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
     if getattr(conn, "_stochelo_is_unified_backend", False):
-        session, reason = _resolve_unified_session(conn)
-        if reason is not None or session is None:
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, 0
-        result = session.exec_count(sql_str, params)
+        vendor = conn.vendor
     else:
         vendor, target, reason = _resolve_wire_target(conn)
         if reason is not None or vendor is None or target is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, 0
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, 0
+
+    if unified_session is not None:
+        result = unified_session.exec_count(sql_str, params)
+    else:
         result = wire_exec_count(vendor, target, sql_str, params)
 
     if result is None:
@@ -675,17 +696,28 @@ def try_execute_wire_exists(
     if not _DIRECT_DRIVER_ENABLED:
         return False, False
 
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
     if getattr(conn, "_stochelo_is_unified_backend", False):
-        session, reason = _resolve_unified_session(conn)
-        if reason is not None or session is None:
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, False
-        result = session.exec_exists(sql_str, params)
+        vendor = conn.vendor
     else:
         vendor, target, reason = _resolve_wire_target(conn)
         if reason is not None or vendor is None or target is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, False
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, False
+
+    if unified_session is not None:
+        result = unified_session.exec_exists(sql_str, params)
+    else:
         result = wire_exec_exists(vendor, target, sql_str, params)
 
     if result is None:
@@ -718,6 +750,10 @@ def try_execute_wire_aggregate(
         if reason is not None or vendor is None or target is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
             return False, None
+
+    if vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
+        return False, None
 
     is_sqlite = vendor == "sqlite"
     aliases: list[str] = []
@@ -765,6 +801,9 @@ def try_execute_wire_write(
     returning_single: bool = False,
 ) -> tuple[bool, tuple[int, Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or not getattr(conn, "_stochelo_is_unified_backend", False):
+        return False, None
+    if conn.vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
     session, reason = _resolve_unified_session(conn)
     if reason is not None or session is None:

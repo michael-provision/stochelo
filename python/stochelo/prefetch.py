@@ -694,7 +694,7 @@ def run_native_prefetch_related(
                 handled = False
                 break
             cur_schema = get_native_schema(cur_model)
-            if cur_schema is None:
+            if cur_schema is None or cur_schema.is_mti:
                 handled = False
                 break
 
@@ -714,7 +714,7 @@ def run_native_prefetch_related(
             fk = cur_schema.forward_fks_by_name.get(attr_name)
             if fk is not None:
                 target_schema = get_native_schema(fk.target_model)
-                if target_schema is None:
+                if target_schema is None or target_schema.is_mti:
                     handled = False
                     break
                 ok, next_objs, extra_lkps = _prefetch_forward_fk(
@@ -731,7 +731,7 @@ def run_native_prefetch_related(
             rev = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
             if rev is not None:
                 target_schema = get_native_schema(rev.target_model)
-                if target_schema is None:
+                if target_schema is None or target_schema.is_mti:
                     handled = False
                     break
                 if rev.is_one_to_one:
@@ -767,7 +767,7 @@ def run_native_prefetch_related(
             m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
             if m2m is not None:
                 target_schema = get_native_schema(m2m.target_model)
-                if target_schema is None:
+                if target_schema is None or target_schema.is_mti:
                     handled = False
                     break
                 ok, next_objs, extra_lkps = _prefetch_m2m(

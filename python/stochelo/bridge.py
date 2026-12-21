@@ -31,6 +31,16 @@ from django.utils import timezone
 
 from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
+from stochelo.coverage_ext import (
+    DATE_TRANSFORM_PARTS,
+    DATETIME_TRANSFORM_PARTS,
+    build_datetime_transform_filter,
+    build_expr_wrapper_q,
+    build_json_path_filter,
+    build_slice12_scalar_expr,
+    is_slice12_expr,
+    make_initial_plan,
+)
 from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
@@ -59,6 +69,8 @@ TEXT_LOOKUPS = frozenset(
         "istartswith",
         "endswith",
         "iendswith",
+        "regex",
+        "iregex",
     }
 )
 
@@ -491,14 +503,17 @@ def resolve_join_path(
     for seg in segments:
         fk = cur_schema.forward_fks_by_name.get(seg)
         if fk is not None:
+            if for_select_related and fk.is_parent_link:
+                return None, None, None, False, "model_inheritance_or_proxy"
             target_schema = get_native_schema(fk.target_model)
-            if target_schema is None:
+            if target_schema is None or target_schema.is_mti:
                 return None, None, None, False, "model_inheritance_or_proxy"
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            edge_parent_key = fk.parent_join_key if cur_key is None else cur_key
             edges.append(
                 JoinEdge(
                     join_key=next_key,
-                    parent_join_key=cur_key,
+                    parent_join_key=edge_parent_key,
                     left_col=fk.fk_col,
                     target_schema=target_schema,
                     right_col=fk.target_join_col,
@@ -524,13 +539,14 @@ def resolve_join_path(
                     return None, None, None, False, "has_joins_or_relations"
                 has_multi_valued = True
             target_schema = get_native_schema(rev.target_model)
-            if target_schema is None:
+            if target_schema is None or target_schema.is_mti:
                 return None, None, None, False, "model_inheritance_or_proxy"
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            edge_parent_key = rev.source_join_key if cur_key is None else cur_key
             edges.append(
                 JoinEdge(
                     join_key=next_key,
-                    parent_join_key=cur_key,
+                    parent_join_key=edge_parent_key,
                     left_col=rev.source_col,
                     target_schema=target_schema,
                     right_col=rev.target_fk_col,
@@ -613,7 +629,7 @@ def _attach_joins_local(
                 edge.target_schema.table,
                 edge.right_col,
                 edge.nullable,
-                [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                 edge.parent_join_key,
             )
     return next_plan, merged, frozenset(mv_set)
@@ -641,11 +657,11 @@ def _single_select_item_meta(
     if kind == "col":
         jk, col = payload
         if jk is None:
-            spec = inner_schema.fields_by_column[col]
+            spec = inner_schema.local_fields_by_column[col]
             vk = _field_value_kind(spec)
             return (vk, spec.nullable) if vk != "other" else None
         edge = inner_joins[jk]
-        spec = edge.target_schema.fields_by_column[col]
+        spec = edge.target_schema.local_fields_by_column[col]
         vk = _field_value_kind(spec)
         if vk == "other":
             return None
@@ -682,11 +698,10 @@ def _replay_inner_ops_with_outer(
     bool,
     str | None,
 ]:
-    plan = NativeQueryPlan(inner_schema.native_schema)
-    joins: dict[str, JoinEdge] = {}
+    plan, joins = make_initial_plan(inner_schema)
     mv_joins: frozenset[str] = frozenset()
     annotations: dict[str, AnnotationMeta] = {}
-    select_items: tuple[tuple[str, Any], ...] = tuple(("col", (None, c)) for c in inner_schema.columns)
+    select_items: tuple[tuple[str, Any], ...] = tuple(("col", ref) for ref in inner_schema.select_refs)
     select_keys: tuple[str, ...] = inner_schema.attnames
     has_values = False
     has_agg = False
@@ -757,7 +772,7 @@ def _replay_inner_ops_with_outer(
             if not fields and inner_qs._iterable_class is FlatValuesListIterable:
                 keys = (inner_schema.concrete_fields[0].attname,)
                 items: tuple[tuple[str, Any], ...] = (
-                    ("col", (None, inner_schema.concrete_fields[0].column)),
+                    ("col", inner_schema.select_refs[0]),
                 )
                 req_joins = {}
                 reason = None
@@ -855,8 +870,8 @@ def _replay_inner_ops_with_outer(
             elif has_agg:
                 if any(a.selected and not a.is_agg for a in annotations.values()):
                     return None, None, {}, False, False, False, "has_annotations_or_expressions"
-                base_group = [(None, c) for c in inner_schema.columns]
-                m_items: list[tuple[str, Any]] = [("col", (None, c)) for c in inner_schema.columns]
+                base_group = list(inner_schema.select_refs)
+                m_items: list[tuple[str, Any]] = [("col", ref) for ref in inner_schema.select_refs]
                 for ann in annotations.values():
                     if ann.selected and ann.agg is not None:
                         m_items.append(("agg", ann.agg))
@@ -1079,7 +1094,7 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.outer_col(spec.column, None),
+                    native_expr=NativeExpr.outer_col(spec.column, spec.parent_join_key),
                     value_kind=kind,
                     is_col=True,
                     nullable=spec.nullable,
@@ -1163,11 +1178,11 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.col(spec.column, None),
+                    native_expr=NativeExpr.col(spec.column, spec.parent_join_key),
                     value_kind=kind,
                     is_col=True,
                     nullable=spec.nullable,
-                    col_ref=(None, spec.column),
+                    col_ref=(spec.parent_join_key, spec.column),
                 ),
                 None,
             )
@@ -1694,6 +1709,15 @@ def build_native_scalar_expr(
         out_kind = _output_field_value_kind(out_field)
         if out_kind is None:
             return None, "has_annotations_or_expressions"
+        if out_kind == "bool" and type(expr.expression) is Q:
+            return build_expr_wrapper_q(
+                sys.modules[__name__],
+                schema,
+                expr.expression,
+                annotations,
+                required_joins,
+                outer_ctx=outer_ctx,
+            )
         inner_meta, reason = build_native_scalar_expr(
             schema,
             expr.expression,
@@ -1802,6 +1826,17 @@ def build_native_scalar_expr(
 
     if is_slice10_expr(expr):
         return build_slice10_scalar_expr(
+            sys.modules[__name__],
+            schema,
+            expr,
+            annotations,
+            required_joins,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+        )
+
+    if is_slice12_expr(expr):
+        return build_slice12_scalar_expr(
             sys.modules[__name__],
             schema,
             expr,
@@ -2346,7 +2381,12 @@ def _build_annotation_filter(
         if lookup_name not in EXPR_CMP_LOOKUPS or value is None:
             return None, None, "has_annotations_or_expressions"
         if ann.agg.value_kind == "decimal":
-            return None, None, "has_annotations_or_expressions"
+            if under_negation and ann.agg.nullable:
+                return None, None, "has_annotations_or_expressions"
+            ok, prepped = _prep_kind_value("decimal", value)
+            if not ok:
+                return None, None, "has_annotations_or_expressions"
+            return None, NativeFilter.decimal_agg_cmp(ann.agg.native_agg, lookup_name, prepped), None
         if under_negation and ann.agg.nullable:
             return None, None, "has_annotations_or_expressions"
         ok, prepped = _prep_kind_value(ann.agg.value_kind, value)
@@ -2478,10 +2518,46 @@ def _build_atom_filter(
         if isinstance(value, QuerySet):
             return None, "has_annotations_or_expressions"
         if is_expr_rhs:
+            if (target_spec.is_date or target_spec.is_datetime) and lookup_name in (
+                DATE_TRANSFORM_PARTS if target_spec.is_date else DATETIME_TRANSFORM_PARTS
+            ):
+                return build_datetime_transform_filter(
+                    sys.modules[__name__],
+                    schema,
+                    target_spec,
+                    lookup_name,
+                    "exact",
+                    value,
+                    jk,
+                    annotations,
+                    required_joins,
+                    under_negation,
+                    outer_ctx,
+                )
             return _build_col_vs_expr_filter(
                 schema,
                 target_spec,
                 lookup_name,
+                value,
+                jk,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+            )
+        if target_spec.is_json and lookup_name not in ("isnull", "exact"):
+            return build_json_path_filter(
+                sys.modules[__name__], target_spec, [lookup_name], value, jk
+            )
+        if (target_spec.is_date or target_spec.is_datetime) and lookup_name in (
+            DATE_TRANSFORM_PARTS if target_spec.is_date else DATETIME_TRANSFORM_PARTS
+        ):
+            return build_datetime_transform_filter(
+                sys.modules[__name__],
+                schema,
+                target_spec,
+                lookup_name,
+                "exact",
                 value,
                 jk,
                 annotations,
@@ -2515,7 +2591,7 @@ def _build_atom_filter(
     if len(parts) == 1:
         spec = schema.fields_by_lookup_name.get(parts[0])
         if spec is not None:
-            wf, reason = _build_field_filter(spec, parts[0], "exact", None)
+            wf, reason = _build_field_filter(spec, parts[0], "exact", spec.parent_join_key)
             return wf, None, reason
         # Check reverse O2O, reverse FK, or M2M exact match (e.g. filter(profile=p) / filter(books=b) / exclude(topics=t))
         if not is_expr_rhs and not is_subq_rhs:
@@ -2542,11 +2618,15 @@ def _build_atom_filter(
         fk_spec = schema.forward_fks_by_name.get(part0)
         if fk_spec is not None:
             target_schema = get_native_schema(fk_spec.target_model)
-            if target_schema is not None and part1 in target_schema.fields_by_lookup_name:
+            if (
+                target_schema is not None
+                and not target_schema.is_mti
+                and part1 in target_schema.fields_by_lookup_name
+            ):
                 target_spec = target_schema.fields_by_lookup_name[part1]
                 edge = JoinEdge(
                     join_key=fk_spec.fk_name,
-                    parent_join_key=None,
+                    parent_join_key=fk_spec.parent_join_key,
                     left_col=fk_spec.fk_col,
                     target_schema=target_schema,
                     right_col=fk_spec.target_join_col,
@@ -2563,13 +2643,43 @@ def _build_atom_filter(
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
             if _field_name_exists_on_related(base_fk_field_spec, part1):
                 return None, None, "has_joins_or_relations"
-            wf, reason = _build_field_filter(base_fk_field_spec, part0, part1, None)
+            wf, reason = _build_field_filter(
+                base_fk_field_spec, part0, part1, base_fk_field_spec.parent_join_key
+            )
             return wf, None, reason
 
         spec = schema.fields_by_lookup_name.get(part0)
         if spec is not None:
-            wf, reason = _build_field_filter(spec, part0, part1, None)
+            wf, reason = _build_field_filter(spec, part0, part1, spec.parent_join_key)
             return wf, None, reason
+
+    # Base JSONField nested path (e.g. payload__nested__key=val, payload__arr__0=val, payload__k__isnull=True)
+    # and base Date/DateTime transform + lookup (e.g. dt__year__gt=2020, dt__date__range=(d1, d2))
+    if len(parts) >= 3:
+        base_spec = schema.fields_by_lookup_name.get(parts[0])
+        if base_spec is not None and not base_spec.is_foreign_key:
+            if base_spec.is_json:
+                wf, reason = build_json_path_filter(
+                    sys.modules[__name__], base_spec, parts[1:], value, base_spec.parent_join_key
+                )
+                return wf, None, reason
+            if len(parts) == 3 and (base_spec.is_date or base_spec.is_datetime):
+                valid_tfs = DATE_TRANSFORM_PARTS if base_spec.is_date else DATETIME_TRANSFORM_PARTS
+                if parts[1] in valid_tfs:
+                    wf, reason = build_datetime_transform_filter(
+                        sys.modules[__name__],
+                        schema,
+                        base_spec,
+                        parts[1],
+                        parts[2],
+                        value,
+                        base_spec.parent_join_key,
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                    )
+                    return wf, None, reason
 
     # General multi-hop path resolution (supports 1..N hops across forward FKs, reverse O2Os, reverse FKs, M2Ms):
     # Priority 1: parts[:-1] is a join path and parts[-1] is a concrete field on the final model (exact).
@@ -2637,6 +2747,54 @@ def _build_atom_filter(
                     lookup_name,
                     lambda jk: _build_field_filter(target_spec, target_field_name, lookup_name, jk),
                 )
+
+    # Priority 3b: joined JSON nested path or joined date/datetime transform + lookup
+    if len(parts) >= 4:
+        for split_idx in range(1, len(parts) - 1):
+            edges_j, target_schema_j, join_key_j, has_mv_j, reason_j = resolve_join_path(
+                schema, parts[:split_idx], allow_multi_valued=allow_mv, for_select_related=False
+            )
+            if (
+                reason_j is not None
+                or edges_j is None
+                or target_schema_j is None
+                or join_key_j is None
+            ):
+                continue
+            t_spec_j = target_schema_j.fields_by_lookup_name.get(parts[split_idx])
+            if t_spec_j is None or t_spec_j.is_foreign_key:
+                continue
+            tail_j = parts[split_idx + 1 :]
+            if t_spec_j.is_json and len(tail_j) >= 2:
+                return _finalize_joined_atom(
+                    edges_j,
+                    has_mv_j,
+                    tail_j[-1],
+                    lambda jk, sp=t_spec_j, tl=tail_j: build_json_path_filter(
+                        sys.modules[__name__], sp, tl, value, jk
+                    ),
+                )
+            if (t_spec_j.is_date or t_spec_j.is_datetime) and len(tail_j) == 2:
+                valid_tfs = DATE_TRANSFORM_PARTS if t_spec_j.is_date else DATETIME_TRANSFORM_PARTS
+                if tail_j[0] in valid_tfs:
+                    return _finalize_joined_atom(
+                        edges_j,
+                        has_mv_j,
+                        tail_j[1],
+                        lambda jk, sp=t_spec_j, tf=tail_j[0], lk=tail_j[1]: build_datetime_transform_filter(
+                            sys.modules[__name__],
+                            schema,
+                            sp,
+                            tf,
+                            lk,
+                            value,
+                            jk,
+                            annotations,
+                            required_joins,
+                            under_negation,
+                            outer_ctx,
+                        ),
+                    )
 
     # Priority 4: entire `parts` is a multi-hop reverse/M2M relation exact filter (e.g. author__profile=p)
     if not is_expr_rhs and not is_subq_rhs:
@@ -3045,14 +3203,18 @@ def build_native_order_by(
         fk_spec = schema.forward_fks_by_name.get(raw)
         if fk_spec is not None:
             target_schema = get_native_schema(fk_spec.target_model)
-            if target_schema is None or target_schema.has_unsupported_default_ordering:
+            if (
+                target_schema is None
+                or target_schema.is_mti
+                or target_schema.has_unsupported_default_ordering
+            ):
                 return None, {}, "has_joins_or_relations", False
             if not target_schema.default_ordering:
-                items.append(("col", (None, fk_spec.fk_col), descending))
+                items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
             else:
                 edge = JoinEdge(
                     join_key=fk_spec.fk_name,
-                    parent_join_key=None,
+                    parent_join_key=fk_spec.parent_join_key,
                     left_col=fk_spec.fk_col,
                     target_schema=target_schema,
                     right_col=fk_spec.target_join_col,
@@ -3069,7 +3231,7 @@ def build_native_order_by(
         spec = schema.fields_by_lookup_name.get(raw)
         if spec is None:
             return None, {}, "has_joins_or_relations", False
-        items.append(("col", (None, spec.column), descending))
+        items.append(("col", (spec.parent_join_key, spec.column), descending))
 
     return items, required_joins, None, has_non_col
 
@@ -3108,7 +3270,7 @@ def build_native_distinct_fields(
         spec = schema.fields_by_lookup_name.get(item)
         if spec is None:
             return None, {}, "distinct_on_fields"
-        cols.append((None, spec.column))
+        cols.append((spec.parent_join_key, spec.column))
     return cols, required_joins, None
 
 
@@ -3125,7 +3287,7 @@ def build_native_select_fields(
     ann_map = annotations or {}
     if not fields:
         out_keys = list(schema.attnames)
-        out_items: list[tuple[str, Any]] = [("col", (None, col)) for col in schema.columns]
+        out_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in ann_map.items():
             if not ann.selected:
                 continue
@@ -3174,7 +3336,7 @@ def build_native_select_fields(
         spec = schema.fields_by_lookup_name.get(item)
         if spec is not None:
             out_keys.append(item)
-            out_items.append(("col", (None, spec.column)))
+            out_items.append(("col", (spec.parent_join_key, spec.column)))
             continue
 
         # Reverse relation PK selection (e.g. Author.objects.values("id", "books"))

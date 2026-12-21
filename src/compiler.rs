@@ -24,6 +24,7 @@ pub enum SqlExpr {
     StrContains(ColRef, String, bool),
     StrStartsWith(ColRef, String, bool),
     StrEndsWith(ColRef, String, bool),
+    Regex(ColRef, String, bool),
     IsNull(ColRef),
     IsNotNull(ColRef),
     ScalarCmp {
@@ -43,6 +44,7 @@ pub enum SqlExpr {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    CoverageExt(Box<crate::coverage_ext::CoverageExtSqlExpr>),
     And(Box<SqlExpr>, Box<SqlExpr>),
     Or(Box<SqlExpr>, Box<SqlExpr>),
     Not(Box<SqlExpr>),
@@ -85,7 +87,7 @@ fn resolve_col_qualifier<'a>(
     }
 }
 
-fn push_col_ref(
+pub(crate) fn push_col_ref(
     out: &mut String,
     base_table: &str,
     joins: &[(JoinSpec, JoinKind)],
@@ -95,7 +97,7 @@ fn push_col_ref(
     push_qualified_col(out, tbl, col);
 }
 
-fn col_ref_effective_nullable(
+pub(crate) fn col_ref_effective_nullable(
     schema: &TableSchema,
     joins: &[(JoinSpec, JoinKind)],
     col_ref: &ColRef,
@@ -146,6 +148,9 @@ pub fn scalar_expr_can_be_null(
         ScalarExpr::Exists(_) => false,
         ScalarExpr::Window(w) => crate::windows::window_can_be_null(w),
         ScalarExpr::ExtFunc(f) => crate::windows::ext_func_can_be_null(schema, joins, f),
+        ScalarExpr::CoverageExt(c) => {
+            crate::coverage_ext::coverage_ext_expr_can_be_null(schema, joins, c)
+        }
     }
 }
 
@@ -189,6 +194,8 @@ fn compile_lookup_raw(col_ref: &ColRef, lookup: &Lookup) -> SqlExpr {
         Lookup::IStartsWith(s) => SqlExpr::StrStartsWith(col_ref.clone(), s.clone(), false),
         Lookup::EndsWith(s) => SqlExpr::StrEndsWith(col_ref.clone(), s.clone(), true),
         Lookup::IEndsWith(s) => SqlExpr::StrEndsWith(col_ref.clone(), s.clone(), false),
+        Lookup::Regex(s) => SqlExpr::Regex(col_ref.clone(), s.clone(), true),
+        Lookup::IRegex(s) => SqlExpr::Regex(col_ref.clone(), s.clone(), false),
     }
 }
 
@@ -273,6 +280,9 @@ pub fn compile_filter(
             } else {
                 base
             }
+        }
+        FilterNode::CoverageExt(ext) => {
+            crate::coverage_ext::compile_coverage_ext_filter(schema, joins, under_negation, ext)
         }
         FilterNode::And(left, right) => SqlExpr::And(
             Box::new(compile_filter(schema, joins, under_negation, left)),
@@ -750,6 +760,18 @@ pub(crate) fn render_scalar_expr_ctx(
                 func,
             );
         }
+        ScalarExpr::CoverageExt(ext) => {
+            crate::coverage_ext::render_coverage_ext_expr(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                ext,
+            );
+        }
     }
 }
 
@@ -913,7 +935,7 @@ fn push_like_expr(
     }
 }
 
-fn push_cmp_op(out: &mut String, op: ExprCmpOp) {
+pub(crate) fn push_cmp_op(out: &mut String, op: ExprCmpOp) {
     match op {
         ExprCmpOp::Eq => out.push_str(" = "),
         ExprCmpOp::Gt => out.push_str(" > "),
@@ -926,7 +948,7 @@ fn push_cmp_op(out: &mut String, op: ExprCmpOp) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_expr_ctx(
+pub(crate) fn render_expr_ctx(
     out: &mut String,
     params: &mut Vec<SqlParam>,
     dialect: Dialect,
@@ -1005,6 +1027,28 @@ fn render_expr_ctx(
             let pattern = format!("%{}", escape_like(s));
             push_like_expr(out, params, dialect, base_qualifier, joins, col_ref, pattern, *cs);
         }
+        SqlExpr::Regex(col_ref, s, cs) => match (dialect, cs) {
+            (Dialect::Sqlite, true) => {
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str(" REGEXP %s");
+                params.push(SqlParam::Str(s.clone()));
+            }
+            (Dialect::Sqlite, false) => {
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str(" REGEXP '(?i)' || %s");
+                params.push(SqlParam::Str(s.clone()));
+            }
+            (Dialect::Postgres, true) => {
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str("::text ~ %s");
+                params.push(SqlParam::Str(s.clone()));
+            }
+            (Dialect::Postgres, false) => {
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str("::text ~* %s");
+                params.push(SqlParam::Str(s.clone()));
+            }
+        },
         SqlExpr::IsNull(col_ref) => {
             push_col_ref(out, base_qualifier, joins, col_ref);
             out.push_str(" IS NULL");
@@ -1103,6 +1147,18 @@ fn render_expr_ctx(
                 render_subquery_body(out, params, dialect, subq, (base_qualifier, joins), false);
                 out.push(')');
             }
+        }
+        SqlExpr::CoverageExt(ext) => {
+            crate::coverage_ext::render_coverage_ext_sql_expr(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                ext,
+            );
         }
         SqlExpr::And(left, right) => {
             out.push('(');

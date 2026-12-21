@@ -43,6 +43,7 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault(
                 "_prefetch_related_objects", QuerySet._prefetch_related_objects
             )
+            patch._ORIG_METHODS.setdefault("iterator", QuerySet.iterator)
             patch._ORIG_METHODS.setdefault("count", QuerySet.count)
             patch._ORIG_METHODS.setdefault("exists", QuerySet.exists)
             patch._ORIG_METHODS.setdefault("contains", QuerySet.contains)
@@ -146,6 +147,9 @@ class StocheloQuerySet(QuerySet):
 
     def _prefetch_related_objects(self) -> None:
         patch._patched_prefetch_related_objects(self)
+
+    def iterator(self, chunk_size=None):
+        return patch._patched_iterator(self, chunk_size=chunk_size)
 
     def count(self) -> int:
         return patch._patched_count(self)
