@@ -21,3 +21,4 @@ import Stochelo.WindowsCascade
 import Stochelo.WindowsCascadeProofs
 import Stochelo.WireExec
 import Stochelo.WireExecProofs
+import Stochelo.DjangoBugsProofs

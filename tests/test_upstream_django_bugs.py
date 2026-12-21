@@ -1,0 +1,773 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import django
+from django.conf import settings
+
+ROOT = Path(__file__).resolve().parent.parent
+ORACLE_BIN = ROOT / "formal" / ".lake" / "build" / "bin" / "stochelo_oracle"
+REPRO_DIR = ROOT / "docs" / "upstream-django-bugs"
+
+SQLITE_DB_CONFIG = {
+    "ENGINE": "django.db.backends.sqlite3",
+    "NAME": ":memory:",
+}
+POSTGRES_DB_CONFIG = {
+    "ENGINE": "django.db.backends.postgresql",
+    "NAME": os.environ.get("PGDATABASE", "postgres"),
+    "HOST": os.environ.get("PGHOST", "localhost"),
+    "PORT": os.environ.get("PGPORT", "5432"),
+}
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={
+            "default": SQLITE_DB_CONFIG,
+            "postgres": POSTGRES_DB_CONFIG,
+        },
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=False,
+    )
+    django.setup()
+
+from django.db import connections, models
+from django.db.models import Q
+import pytest
+
+import stochelo
+
+
+def _ensure_db_aliases() -> tuple[str, str]:
+    sqlite_alias = None
+    pg_alias = None
+    for alias, cfg in connections.databases.items():
+        engine = cfg.get("ENGINE", "")
+        if "sqlite3" in engine and sqlite_alias is None:
+            sqlite_alias = alias
+        elif "postgresql" in engine and pg_alias is None:
+            pg_alias = alias
+
+    if sqlite_alias is None:
+        sqlite_alias = "stochelo_bug_sqlite"
+        merged = {**connections.databases, sqlite_alias: dict(SQLITE_DB_CONFIG)}
+        configured = connections.configure_settings(merged)
+        connections.databases[sqlite_alias] = configured[sqlite_alias]
+        settings.DATABASES[sqlite_alias] = configured[sqlite_alias]
+    if pg_alias is None:
+        pg_alias = "stochelo_bug_postgres"
+        merged = {**connections.databases, pg_alias: dict(POSTGRES_DB_CONFIG)}
+        configured = connections.configure_settings(merged)
+        connections.databases[pg_alias] = configured[pg_alias]
+        settings.DATABASES[pg_alias] = configured[pg_alias]
+
+    return sqlite_alias, pg_alias
+
+
+SQLITE_ALIAS, POSTGRES_ALIAS = _ensure_db_aliases()
+ENGINE_ALIASES = [
+    pytest.param(SQLITE_ALIAS, id="sqlite"),
+    pytest.param(POSTGRES_ALIAS, id="postgres"),
+]
+
+
+class UpstreamBugAuthor(models.Model):
+    name = models.CharField(max_length=64)
+    country = models.CharField(max_length=32, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_bug_authors"
+        ordering = ["id"]
+
+
+class UpstreamBugBook(models.Model):
+    title = models.CharField(max_length=64)
+    author = models.ForeignKey(UpstreamBugAuthor, on_delete=models.CASCADE, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_bug_books"
+        ordering = ["id"]
+
+
+class UpstreamBugPublisher(models.Model):
+    name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_bug_publishers"
+        ordering = ["id"]
+
+
+class UpstreamBugWriter(models.Model):
+    name = models.CharField(max_length=64)
+    publisher = models.ForeignKey(
+        UpstreamBugPublisher, on_delete=models.CASCADE, null=False
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_bug_writers"
+        ordering = ["id"]
+
+
+class UpstreamBugVolume(models.Model):
+    title = models.CharField(max_length=64)
+    writer = models.ForeignKey(UpstreamBugWriter, on_delete=models.SET_NULL, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_bug_volumes"
+        ordering = ["id"]
+
+
+BUG_TABLES = (
+    "stochelo_bug_books",
+    "stochelo_bug_authors",
+    "stochelo_bug_volumes",
+    "stochelo_bug_writers",
+    "stochelo_bug_publishers",
+)
+
+BUG1_AUTHOR_ROWS = [
+    {"id": 1, "name": "Ada", "country": "UK"},
+    {"id": 2, "name": "Bob", "country": None},
+]
+BUG1_BOOK_ROWS = [
+    {"id": 1, "title": "B1", "author_id": 1},
+    {"id": 2, "title": "B2", "author_id": 2},
+    {"id": 3, "title": "B3", "author_id": None},
+]
+
+BUG2_PUBLISHER_ROWS = [
+    {"id": 1, "name": "P1"},
+    {"id": 2, "name": "P2"},
+]
+BUG2_WRITER_ROWS = [
+    {"id": 1, "name": "W1", "publisher_id": 1},
+    {"id": 2, "name": "W2", "publisher_id": 2},
+]
+BUG2_VOLUME_ROWS = [
+    {"id": 1, "title": "V1", "writer_id": 1},
+    {"id": 2, "title": "V2", "writer_id": 2},
+    {"id": 3, "title": "V3", "writer_id": None},
+]
+
+
+def _drop_bug_tables(db_alias: str) -> None:
+    conn = connections[db_alias]
+    suffix = " CASCADE" if conn.vendor == "postgresql" else ""
+    with conn.cursor() as cursor:
+        for table in BUG_TABLES:
+            cursor.execute(f'DROP TABLE IF EXISTS "{table}"{suffix}')
+
+
+def _setup_db(db_alias: str) -> None:
+    conn = connections[db_alias]
+    _drop_bug_tables(db_alias)
+    with conn.schema_editor() as editor:
+        editor.create_model(UpstreamBugAuthor)
+        editor.create_model(UpstreamBugBook)
+        editor.create_model(UpstreamBugPublisher)
+        editor.create_model(UpstreamBugWriter)
+        editor.create_model(UpstreamBugVolume)
+
+    UpstreamBugAuthor.objects.using(db_alias).bulk_create(
+        [UpstreamBugAuthor(**row) for row in BUG1_AUTHOR_ROWS]
+    )
+    UpstreamBugBook.objects.using(db_alias).bulk_create(
+        [UpstreamBugBook(**row) for row in BUG1_BOOK_ROWS]
+    )
+    UpstreamBugPublisher.objects.using(db_alias).bulk_create(
+        [UpstreamBugPublisher(**row) for row in BUG2_PUBLISHER_ROWS]
+    )
+    UpstreamBugWriter.objects.using(db_alias).bulk_create(
+        [UpstreamBugWriter(**row) for row in BUG2_WRITER_ROWS]
+    )
+    UpstreamBugVolume.objects.using(db_alias).bulk_create(
+        [UpstreamBugVolume(**row) for row in BUG2_VOLUME_ROWS]
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_bug_tables():
+    assert ORACLE_BIN.exists(), f"Lean oracle binary missing at {ORACLE_BIN}"
+    try:
+        for alias in (SQLITE_ALIAS, POSTGRES_ALIAS):
+            _setup_db(alias)
+        yield
+    finally:
+        for alias in (SQLITE_ALIAS, POSTGRES_ALIAS):
+            _drop_bug_tables(alias)
+
+
+def _run_lean_oracle(payload: dict) -> dict:
+    proc = subprocess.run(
+        [str(ORACLE_BIN)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def _dialect_for(db_alias: str) -> str:
+    return "postgres" if connections[db_alias].vendor == "postgresql" else "sqlite"
+
+
+def _lean_bug1_eval(filter_ir: dict, dialect: str) -> dict:
+    return _run_lean_oracle(
+        {
+            "op": "join_select",
+            "dialect": dialect,
+            "table": UpstreamBugBook._meta.db_table,
+            "columns": [
+                {"name": "id", "nullable": False},
+                {"name": "title", "nullable": False},
+                {"name": "author_id", "nullable": True},
+            ],
+            "joins": [
+                {
+                    "fk_col": "author_id",
+                    "target_table": UpstreamBugAuthor._meta.db_table,
+                    "target_alias": "j1",
+                    "target_pk_col": "id",
+                    "fk_nullable": True,
+                    "target_columns": [
+                        {"name": "id", "nullable": False},
+                        {"name": "name", "nullable": False},
+                        {"name": "country", "nullable": True},
+                    ],
+                }
+            ],
+            "filter": filter_ir,
+            "select_refs": [
+                {"col": "id", "join_idx": None},
+                {"col": "title", "join_idx": None},
+            ],
+            "rows": BUG1_BOOK_ROWS,
+            "target_rows": [BUG1_AUTHOR_ROWS],
+        }
+    )
+
+
+def _lean_bug2_eval(filter_ir: dict, dialect: str) -> dict:
+    return _run_lean_oracle(
+        {
+            "op": "join_select",
+            "dialect": dialect,
+            "table": UpstreamBugVolume._meta.db_table,
+            "columns": [
+                {"name": "id", "nullable": False},
+                {"name": "title", "nullable": False},
+                {"name": "writer_id", "nullable": True},
+            ],
+            "joins": [
+                {
+                    "fk_col": "writer_id",
+                    "target_table": UpstreamBugWriter._meta.db_table,
+                    "target_alias": "j1",
+                    "target_pk_col": "id",
+                    "fk_nullable": True,
+                    "target_columns": [
+                        {"name": "id", "nullable": False},
+                        {"name": "name", "nullable": False},
+                        {"name": "publisher_id", "nullable": False},
+                    ],
+                }
+            ],
+            "filter": filter_ir,
+            "select_refs": [
+                {"col": "id", "join_idx": None},
+                {"col": "title", "join_idx": None},
+            ],
+            "rows": BUG2_VOLUME_ROWS,
+            "target_rows": [BUG2_WRITER_ROWS],
+        }
+    )
+
+
+def _lean_multihop_eval(filter_ir: dict, dialect: str) -> dict:
+    return _run_lean_oracle(
+        {
+            "op": "multihop_select",
+            "dialect": dialect,
+            "table": UpstreamBugVolume._meta.db_table,
+            "columns": [
+                {"name": "id", "nullable": False},
+                {"name": "title", "nullable": False},
+                {"name": "writer_id", "nullable": True},
+            ],
+            "edges": [
+                {
+                    "parent_idx": None,
+                    "fk_col": "writer_id",
+                    "target_table": UpstreamBugWriter._meta.db_table,
+                    "target_alias": "j1",
+                    "target_pk_col": "id",
+                    "fk_nullable": True,
+                    "is_multi_valued": False,
+                    "target_columns": [
+                        {"name": "id", "nullable": False},
+                        {"name": "name", "nullable": False},
+                        {"name": "publisher_id", "nullable": False},
+                    ],
+                },
+                {
+                    "parent_idx": 0,
+                    "fk_col": "publisher_id",
+                    "target_table": UpstreamBugPublisher._meta.db_table,
+                    "target_alias": "j2",
+                    "target_pk_col": "id",
+                    "fk_nullable": False,
+                    "is_multi_valued": False,
+                    "target_columns": [
+                        {"name": "id", "nullable": False},
+                        {"name": "name", "nullable": False},
+                    ],
+                },
+            ],
+            "filter": filter_ir,
+            "select_refs": [
+                {"col": "id", "join_idx": None},
+                {"col": "title", "join_idx": None},
+            ],
+            "rows": BUG2_VOLUME_ROWS,
+            "target_rows": [BUG2_WRITER_ROWS, BUG2_PUBLISHER_ROWS],
+        }
+    )
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bug1_stock_django_or_non_commutative(db_alias):
+    qs_a = (
+        UpstreamBugBook.objects.using(db_alias)
+        .filter(~Q(author__country=None) | ~Q(author__name="Ada"))
+        .order_by("id")
+    )
+    qs_b = (
+        UpstreamBugBook.objects.using(db_alias)
+        .filter(~Q(author__name="Ada") | ~Q(author__country=None))
+        .order_by("id")
+    )
+
+    sql_a = str(qs_a.query)
+    sql_b = str(qs_b.query)
+    assert "LEFT OUTER JOIN" in sql_a
+    assert "IS NOT NULL" not in sql_a
+    assert "LEFT OUTER JOIN" in sql_b
+    assert "IS NOT NULL" in sql_b
+
+    rows_a = [b.title for b in qs_a]
+    rows_b = [b.title for b in qs_b]
+    assert rows_a == ["B1", "B2"]
+    assert rows_b == ["B1", "B2", "B3"]
+    assert rows_a != rows_b
+    assert (
+        UpstreamBugBook.objects.using(db_alias)
+        .filter(~Q(author__country=None) | ~Q(author__name="Ada"))
+        .count()
+        == 2
+    )
+    assert (
+        UpstreamBugBook.objects.using(db_alias)
+        .filter(~Q(author__name="Ada") | ~Q(author__country=None))
+        .count()
+        == 3
+    )
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bug1_stochelo_commutative_and_matches_lean_oracle(db_alias):
+    dialect = _dialect_for(db_alias)
+    atom_country_null = {
+        "kind": "atom",
+        "col": "country",
+        "join_idx": 0,
+        "op": "exact",
+        "value": None,
+    }
+    atom_name_ada = {
+        "kind": "atom",
+        "col": "name",
+        "join_idx": 0,
+        "op": "exact",
+        "value": "Ada",
+    }
+    ir_a = {
+        "kind": "or",
+        "left": {"kind": "not", "inner": atom_country_null},
+        "right": {"kind": "not", "inner": atom_name_ada},
+    }
+    ir_b = {
+        "kind": "or",
+        "left": {"kind": "not", "inner": atom_name_ada},
+        "right": {"kind": "not", "inner": atom_country_null},
+    }
+
+    lean_a = _lean_bug1_eval(ir_a, dialect)
+    lean_b = _lean_bug1_eval(ir_b, dialect)
+    assert lean_a["django_sql_agree"] is True
+    assert lean_b["django_sql_agree"] is True
+    assert lean_a["rows"] == lean_b["rows"] == [[1, "B1"], [2, "B2"], [3, "B3"]]
+    assert lean_a["count"] == lean_b["count"] == 3
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        q_a = ~Q(author__country=None) | ~Q(author__name="Ada")
+        q_b = ~Q(author__name="Ada") | ~Q(author__country=None)
+        native_a = [
+            [b.id, b.title]
+            for b in UpstreamBugBook.objects.using(db_alias)
+            .filter(q_a)
+            .order_by("id")
+        ]
+        native_b = [
+            [b.id, b.title]
+            for b in UpstreamBugBook.objects.using(db_alias)
+            .filter(q_b)
+            .order_by("id")
+        ]
+        count_a = UpstreamBugBook.objects.using(db_alias).filter(q_a).count()
+        count_b = UpstreamBugBook.objects.using(db_alias).filter(q_b).count()
+        snap = stochelo.get_telemetry()
+
+    assert native_a == native_b == lean_a["rows"] == [[1, "B1"], [2, "B2"], [3, "B3"]]
+    assert count_a == count_b == lean_a["count"] == 3
+    assert snap.native_executions == 4
+    assert snap.fallback_executions == 0
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bug1_nested_conjunction_or_variant(db_alias):
+    dialect = _dialect_for(db_alias)
+    q_left = (Q(author__country="UK") & Q(title="B1")) | ~Q(author__name="Ada")
+    q_right = ~Q(author__name="Ada") | (Q(author__country="UK") & Q(title="B1"))
+
+    stock_left = [
+        b.title
+        for b in UpstreamBugBook.objects.using(db_alias).filter(q_left).order_by("id")
+    ]
+    stock_right = [
+        b.title
+        for b in UpstreamBugBook.objects.using(db_alias).filter(q_right).order_by("id")
+    ]
+    assert stock_left == ["B1", "B2"]
+    assert stock_right == ["B1", "B2", "B3"]
+
+    conj_ir = {
+        "kind": "and",
+        "left": {
+            "kind": "atom",
+            "col": "country",
+            "join_idx": 0,
+            "op": "exact",
+            "value": "UK",
+        },
+        "right": {
+            "kind": "atom",
+            "col": "title",
+            "join_idx": None,
+            "op": "exact",
+            "value": "B1",
+        },
+    }
+    neg_ada_ir = {
+        "kind": "not",
+        "inner": {
+            "kind": "atom",
+            "col": "name",
+            "join_idx": 0,
+            "op": "exact",
+            "value": "Ada",
+        },
+    }
+    lean_left = _lean_bug1_eval(
+        {"kind": "or", "left": conj_ir, "right": neg_ada_ir}, dialect
+    )
+    lean_right = _lean_bug1_eval(
+        {"kind": "or", "left": neg_ada_ir, "right": conj_ir}, dialect
+    )
+    assert lean_left["rows"] == lean_right["rows"] == [[1, "B1"], [2, "B2"], [3, "B3"]]
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_left = [
+            [b.id, b.title]
+            for b in UpstreamBugBook.objects.using(db_alias)
+            .filter(q_left)
+            .order_by("id")
+        ]
+        native_right = [
+            [b.id, b.title]
+            for b in UpstreamBugBook.objects.using(db_alias)
+            .filter(q_right)
+            .order_by("id")
+        ]
+        snap = stochelo.get_telemetry()
+
+    assert native_left == native_right == lean_left["rows"]
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bug2_stock_django_demorgan_tautology_drops_null_fk(db_alias):
+    qs_a = (
+        UpstreamBugVolume.objects.using(db_alias)
+        .filter(~Q(~Q(writer__name="W1") & Q(writer__name="W1")))
+        .order_by("id")
+    )
+    qs_b = (
+        UpstreamBugVolume.objects.using(db_alias)
+        .filter(Q(writer__name="W1") | ~Q(writer__name="W1"))
+        .order_by("id")
+    )
+    qs_swapped = (
+        UpstreamBugVolume.objects.using(db_alias)
+        .filter(~Q(Q(writer__name="W1") & ~Q(writer__name="W1")))
+        .order_by("id")
+    )
+
+    sql_a = str(qs_a.query)
+    sql_b = str(qs_b.query)
+    assert "LEFT OUTER JOIN" in sql_a
+    assert "IS NOT NULL" not in sql_a
+    assert "LEFT OUTER JOIN" in sql_b
+    assert "IS NOT NULL" in sql_b
+
+    rows_a = [v.title for v in qs_a]
+    rows_b = [v.title for v in qs_b]
+    rows_swapped = [v.title for v in qs_swapped]
+    assert rows_a == ["V1", "V2"]
+    assert rows_b == ["V1", "V2", "V3"]
+    assert rows_swapped == ["V1", "V2", "V3"]
+    assert (
+        UpstreamBugVolume.objects.using(db_alias)
+        .filter(~Q(~Q(writer__name="W1") & Q(writer__name="W1")))
+        .count()
+        == 2
+    )
+    assert (
+        UpstreamBugVolume.objects.using(db_alias)
+        .filter(Q(writer__name="W1") | ~Q(writer__name="W1"))
+        .count()
+        == 3
+    )
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bug2_stochelo_tautology_and_demorgan_matches_lean_oracle(db_alias):
+    dialect = _dialect_for(db_alias)
+    atom_w1 = {
+        "kind": "atom",
+        "col": "name",
+        "join_idx": 0,
+        "op": "exact",
+        "value": "W1",
+    }
+    ir_a = {
+        "kind": "not",
+        "inner": {
+            "kind": "and",
+            "left": {"kind": "not", "inner": atom_w1},
+            "right": atom_w1,
+        },
+    }
+    ir_b = {
+        "kind": "or",
+        "left": atom_w1,
+        "right": {"kind": "not", "inner": atom_w1},
+    }
+    ir_swapped = {
+        "kind": "not",
+        "inner": {
+            "kind": "and",
+            "left": atom_w1,
+            "right": {"kind": "not", "inner": atom_w1},
+        },
+    }
+
+    lean_a = _lean_bug2_eval(ir_a, dialect)
+    lean_b = _lean_bug2_eval(ir_b, dialect)
+    lean_swapped = _lean_bug2_eval(ir_swapped, dialect)
+    assert lean_a["django_sql_agree"] is True
+    assert lean_b["django_sql_agree"] is True
+    assert lean_swapped["django_sql_agree"] is True
+    expected = [[1, "V1"], [2, "V2"], [3, "V3"]]
+    assert lean_a["rows"] == lean_b["rows"] == lean_swapped["rows"] == expected
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        q_a = ~Q(~Q(writer__name="W1") & Q(writer__name="W1"))
+        q_b = Q(writer__name="W1") | ~Q(writer__name="W1")
+        q_swapped = ~Q(Q(writer__name="W1") & ~Q(writer__name="W1"))
+        native_a = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_a)
+            .order_by("id")
+        ]
+        native_b = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_b)
+            .order_by("id")
+        ]
+        native_swapped = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_swapped)
+            .order_by("id")
+        ]
+        counts = (
+            UpstreamBugVolume.objects.using(db_alias).filter(q_a).count(),
+            UpstreamBugVolume.objects.using(db_alias).filter(q_b).count(),
+            UpstreamBugVolume.objects.using(db_alias).filter(q_swapped).count(),
+        )
+        snap = stochelo.get_telemetry()
+
+    assert native_a == native_b == native_swapped == expected
+    assert counts == (3, 3, 3)
+    assert snap.native_executions == 6
+    assert snap.fallback_executions == 0
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_multihop_bug1_and_bug2_stochelo_matches_lean_oracle(db_alias):
+    dialect = _dialect_for(db_alias)
+
+    q_mh_or_a = (Q(writer__name="W1") & Q(title="V1")) | ~Q(
+        writer__publisher__name="P1"
+    )
+    q_mh_or_b = ~Q(writer__publisher__name="P1") | (
+        Q(writer__name="W1") & Q(title="V1")
+    )
+    q_mh_taut = ~Q(
+        ~Q(writer__publisher__name="P1") & Q(writer__publisher__name="P1")
+    )
+
+    # Stock Django 6.0.11 drops NULL-FK row V3 on both multi-hop queries.
+    assert [
+        v.title
+        for v in UpstreamBugVolume.objects.using(db_alias)
+        .filter(q_mh_or_a)
+        .order_by("id")
+    ] == ["V1", "V2"]
+    assert [
+        v.title
+        for v in UpstreamBugVolume.objects.using(db_alias)
+        .filter(q_mh_or_b)
+        .order_by("id")
+    ] == ["V1", "V2", "V3"]
+    assert [
+        v.title
+        for v in UpstreamBugVolume.objects.using(db_alias)
+        .filter(q_mh_taut)
+        .order_by("id")
+    ] == ["V1", "V2"]
+
+    atom_pub_p1 = {
+        "kind": "atom",
+        "col": "name",
+        "join_idx": 1,
+        "op": "exact",
+        "value": "P1",
+    }
+    mh_conj = {
+        "kind": "and",
+        "left": {
+            "kind": "atom",
+            "col": "name",
+            "join_idx": 0,
+            "op": "exact",
+            "value": "W1",
+        },
+        "right": {
+            "kind": "atom",
+            "col": "title",
+            "join_idx": None,
+            "op": "exact",
+            "value": "V1",
+        },
+    }
+    lean_mh_or = _lean_multihop_eval(
+        {"kind": "or", "left": mh_conj, "right": {"kind": "not", "inner": atom_pub_p1}},
+        dialect,
+    )
+    lean_mh_taut = _lean_multihop_eval(
+        {
+            "kind": "not",
+            "inner": {
+                "kind": "and",
+                "left": {"kind": "not", "inner": atom_pub_p1},
+                "right": atom_pub_p1,
+            },
+        },
+        dialect,
+    )
+    expected = [[1, "V1"], [2, "V2"], [3, "V3"]]
+    assert lean_mh_or["django_sql_agree"] is True
+    assert lean_mh_taut["django_sql_agree"] is True
+    assert lean_mh_or["rows"] == lean_mh_taut["rows"] == expected
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_mh_or_a = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_mh_or_a)
+            .order_by("id")
+        ]
+        native_mh_or_b = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_mh_or_b)
+            .order_by("id")
+        ]
+        native_mh_taut = [
+            [v.id, v.title]
+            for v in UpstreamBugVolume.objects.using(db_alias)
+            .filter(q_mh_taut)
+            .order_by("id")
+        ]
+        snap = stochelo.get_telemetry()
+
+    assert native_mh_or_a == native_mh_or_b == native_mh_taut == expected
+    assert snap.native_executions == 3
+    assert snap.fallback_executions == 0
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    [
+        "repro_bug1_or_commutativity.py",
+        "repro_bug2_demorgan_tautology.py",
+    ],
+)
+@pytest.mark.parametrize("database", ["sqlite", "postgres"])
+def test_standalone_reproducer_scripts(script_name, database):
+    script = REPRO_DIR / script_name
+    assert script.exists()
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "--database", database],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "STATUS: BUG REPRODUCED" in proc.stdout
+
+    proc_assert = subprocess.run(
+        [sys.executable, str(script), "--database", database, "--assert-fixed"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_assert.returncode == 1
+    assert "STATUS: BUG REPRODUCED" in proc_assert.stdout
