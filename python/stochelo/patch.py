@@ -5,7 +5,7 @@ import keyword
 from typing import Any, Iterator
 from weakref import WeakSet
 
-from django.db import NotSupportedError, connections, transaction
+from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import F, Q, sql
 from django.db.models.base import ModelState
 from django.db.models.expressions import BaseExpression, Combinable, Exists, Subquery
@@ -73,10 +73,20 @@ from stochelo.telemetry import (
     record_fallback_execution,
     record_native_execution,
 )
+from stochelo.upserts import (
+    native_bulk_create_with_conflicts,
+    native_bulk_update,
+    native_get_or_create,
+    native_model_refresh_from_db,
+    native_model_save,
+    native_update_or_create,
+    suppress_nested_fallback_telemetry,
+)
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 
 _ORIG_METHODS: dict[str, Any] = {}
+_ORIG_MODEL_METHODS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
@@ -2019,26 +2029,30 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         schema = get_native_schema(self.model)
     if schema is None:
         record_fallback_execution("model_inheritance_or_proxy")
-        return _ORIG_METHODS["create"](self, **kwargs)
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
 
     ok_create, reason = can_native_create(schema)
     if not ok_create:
         record_fallback_execution(reason or "custom_save_or_init")
-        return _ORIG_METHODS["create"](self, **kwargs)
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
 
     self._for_write = True
     db_alias = self.db
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         record_fallback_execution("unsupported_vendor")
-        return _ORIG_METHODS["create"](self, **kwargs)
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
 
     ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
         prepare_create_payload(schema, kwargs)
     )
     if not ok_payload or db_params is None or all_values is None:
         record_fallback_execution(payload_reason or "unsupported_filter_or_value")
-        return _ORIG_METHODS["create"](self, **kwargs)
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
 
     sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
     returning_pk = (not include_pk) and schema.pk_is_auto
@@ -2087,8 +2101,7 @@ def _patched_bulk_create(
         raise ValueError("Batch size must be a positive integer.")
 
     if ignore_conflicts or update_conflicts or update_fields is not None or unique_fields is not None:
-        record_fallback_execution("unsupported_write_option")
-        return _ORIG_METHODS["bulk_create"](
+        return native_bulk_create_with_conflicts(
             self,
             objs,
             batch_size=batch_size,
@@ -2096,6 +2109,7 @@ def _patched_bulk_create(
             update_conflicts=update_conflicts,
             update_fields=update_fields,
             unique_fields=unique_fields,
+            orig_bulk_create=_ORIG_METHODS["bulk_create"],
         )
 
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
@@ -2295,6 +2309,64 @@ def _patched_bulk_create(
 
     record_native_execution(empty_short_circuit=False)
     return objs_list
+
+
+def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
+    return native_bulk_update(self, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
+
+
+def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
+    return native_get_or_create(
+        self, defaults, _ORIG_METHODS["get_or_create"], _ORIG_METHODS["create"], kwargs
+    )
+
+
+def _patched_update_or_create(
+    self: QuerySet, defaults=None, create_defaults=None, **kwargs
+) -> tuple[Any, bool]:
+    orig_save = _ORIG_MODEL_METHODS.get("save", models.Model.save)
+    return native_update_or_create(
+        self,
+        defaults,
+        create_defaults,
+        _ORIG_METHODS["update_or_create"],
+        _ORIG_METHODS["create"],
+        orig_save,
+        kwargs,
+    )
+
+
+def _patched_model_save(
+    self: models.Model,
+    *,
+    force_insert=False,
+    force_update=False,
+    using=None,
+    update_fields=None,
+) -> None:
+    native_model_save(
+        self,
+        force_insert=force_insert,
+        force_update=force_update,
+        using=using,
+        update_fields=update_fields,
+        orig_save=_ORIG_MODEL_METHODS["save"],
+    )
+
+
+def _patched_model_refresh_from_db(
+    self: models.Model,
+    using=None,
+    fields=None,
+    from_queryset=None,
+) -> None:
+    native_model_refresh_from_db(
+        self,
+        using=using,
+        fields=fields,
+        from_queryset=from_queryset,
+        orig_refresh=_ORIG_MODEL_METHODS["refresh_from_db"],
+    )
 
 
 def _patched_update(self: QuerySet, **kwargs) -> int:
@@ -2595,6 +2667,9 @@ def install() -> None:
         "latest": _patched_latest,
         "create": _patched_create,
         "bulk_create": _patched_bulk_create,
+        "bulk_update": _patched_bulk_update,
+        "get_or_create": _patched_get_or_create,
+        "update_or_create": _patched_update_or_create,
         "update": _patched_update,
         "delete": _patched_delete,
     }
@@ -2603,6 +2678,15 @@ def install() -> None:
         orig = QuerySet.__dict__[name]
         _ORIG_METHODS[name] = orig
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
+
+    model_targets = {
+        "save": _patched_model_save,
+        "refresh_from_db": _patched_model_refresh_from_db,
+    }
+    for name, replacement in model_targets.items():
+        orig = models.Model.__dict__[name]
+        _ORIG_MODEL_METHODS[name] = orig
+        setattr(models.Model, name, _copy_method_metadata(orig, replacement))
 
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"] = Subquery.__dict__["__init__"]
     _ORIG_SUBQUERY_METHODS["Subquery.copy"] = Subquery.__dict__["copy"]
@@ -2639,6 +2723,10 @@ def uninstall() -> None:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
     _ORIG_SUBQUERY_METHODS.clear()
+
+    for name, original in _ORIG_MODEL_METHODS.items():
+        setattr(models.Model, name, original)
+    _ORIG_MODEL_METHODS.clear()
 
     for name, original in _ORIG_METHODS.items():
         setattr(QuerySet, name, original)

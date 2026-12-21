@@ -2,6 +2,7 @@ pub mod compiler;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
+pub mod writes_ext;
 
 #[cfg(feature = "python")]
 mod py_bindings {
@@ -1411,6 +1412,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(extract_bulk_insert_columnar, m)?)?;
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
+        crate::writes_ext::register_writes_ext(m)?;
         Ok(())
     }
 }

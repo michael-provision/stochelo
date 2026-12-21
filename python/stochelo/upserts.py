@@ -1,0 +1,1337 @@
+from contextlib import contextmanager
+from dataclasses import dataclass
+import threading
+from typing import Any, Iterator
+from weakref import WeakKeyDictionary
+
+from django.db import IntegrityError, connections, models, router, transaction
+from django.db.models.base import ModelState
+from django.db.models.constants import OnConflict
+from django.db.models.query import MAX_GET_RESULTS, PROHIBITED_FILTER_KWARGS, QuerySet
+from django.db.models.signals import post_save, pre_save
+from django.db.models.utils import resolve_callables
+
+from stochelo._native import (
+    apply_refresh_row,
+    compile_bulk_update,
+    compile_exact_lookup,
+    compile_pg_unnest_upsert,
+    compile_pk_update,
+    compile_upsert,
+    extract_bulk_insert_columnar,
+    extract_bulk_insert_params,
+    extract_bulk_update_batches,
+    extract_instance_field_params,
+    finalize_bulk_insert_objs,
+    hydrate_models,
+    hydrate_single_model,
+)
+from stochelo.bridge import (
+    _prep_write_scalar,
+    apply_row_converters,
+    prepare_create_payload,
+)
+from stochelo.schema import (
+    FieldSpec,
+    ModelNativeSchema,
+    can_hydrate_model_natively,
+    can_native_bulk_create,
+    can_native_create,
+    get_native_schema,
+    resolve_colref_converters,
+)
+from stochelo.telemetry import (
+    record_fallback_execution,
+    record_native_execution,
+)
+
+SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
+
+_FALLBACK_GUARD = threading.local()
+
+
+@contextmanager
+def suppress_nested_fallback_telemetry() -> Iterator[None]:
+    depth = getattr(_FALLBACK_GUARD, "depth", 0)
+    _FALLBACK_GUARD.depth = depth + 1
+    try:
+        yield
+    finally:
+        _FALLBACK_GUARD.depth = depth
+
+
+def _is_nested_fallback() -> bool:
+    return getattr(_FALLBACK_GUARD, "depth", 0) > 0
+
+
+@dataclass(frozen=True)
+class _ModelWriteMeta:
+    schema: ModelNativeSchema
+    non_pk_fields: tuple[FieldSpec, ...]
+    non_pk_attnames: tuple[str, ...]
+    non_pk_columns: tuple[str, ...]
+    non_pk_type_tags: tuple[int, ...]
+    full_update_attnames: tuple[str, ...]
+    full_update_type_tags: tuple[int, ...]
+    full_update_sql: str
+    full_refresh_sql: str
+    all_fields_fast: bool
+    sqlite_bool_mask: tuple[bool, ...]
+    pg_bool_mask: tuple[bool, ...]
+    pk_has_default: bool
+    has_private_relations: bool
+    select_on_save: bool
+    auto_created: bool
+    standard_save_internals: bool
+    standard_base_manager: bool
+    standard_returning_fields: bool
+
+
+_WRITE_META_CACHE: WeakKeyDictionary[type[models.Model], _ModelWriteMeta] = WeakKeyDictionary()
+_PK_UPDATE_SQL_CACHE: dict[tuple[str, str, tuple[str, ...]], str] = {}
+_UPDATE_FIELDS_PLAN_CACHE: dict[
+    tuple[type[models.Model], frozenset[str]], tuple[tuple[str, ...], list[int], str]
+] = {}
+_EXACT_LOOKUP_SQL_CACHE: dict[
+    tuple[str, tuple[str, ...], tuple[tuple[str, bool], ...], int | None, bool], str
+] = {}
+
+
+def _is_standard_base_manager(model: type[models.Model]) -> bool:
+    mgr = getattr(model, "_base_manager", None)
+    if mgr is None:
+        return False
+    mgr_cls = type(mgr)
+    if mgr_cls is models.Manager:
+        return True
+    return mgr_cls.__name__ == "StocheloManager" and mgr_cls.__module__ == "stochelo.queryset"
+
+
+def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
+    model = schema.model
+    cached = _WRITE_META_CACHE.get(model)
+    if cached is not None:
+        return cached
+
+    opts = model._meta
+    pk_attname = schema.pk_spec.attname
+    non_pk_fields = tuple(s for s in schema.concrete_fields if s.attname != pk_attname)
+    non_pk_attnames = tuple(s.attname for s in non_pk_fields)
+    non_pk_columns = tuple(s.column for s in non_pk_fields)
+    non_pk_type_tags = tuple(s.fast_type_tag for s in non_pk_fields)
+    full_update_attnames = non_pk_attnames + (pk_attname,)
+    full_update_type_tags = non_pk_type_tags + (schema.pk_spec.fast_type_tag,)
+    full_update_sql = (
+        compile_pk_update(schema.table, schema.pk_column, list(non_pk_columns))
+        if non_pk_columns
+        else ""
+    )
+    full_refresh_sql = compile_exact_lookup(
+        schema.table,
+        list(schema.columns),
+        [(schema.pk_column, False)],
+        2,
+        False,
+    )
+    all_fields_fast = all(s.fast_type_tag != 0 for s in schema.concrete_fields)
+    sqlite_bool_mask = tuple(s.is_boolean for s in schema.concrete_fields)
+    pg_bool_mask = tuple(False for _ in schema.concrete_fields)
+    pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
+    has_private_relations = any(getattr(f, "is_relation", False) for f in opts.private_fields)
+    standard_save_internals = (
+        model.save_base is models.Model.save_base
+        and model._save_table is models.Model._save_table
+        and model._do_update is models.Model._do_update
+        and model._do_insert is models.Model._do_insert
+    )
+    standard_returning_fields = not opts.db_returning_fields or (
+        len(opts.db_returning_fields) == 1 and opts.db_returning_fields[0] == opts.pk
+    )
+
+    meta = _ModelWriteMeta(
+        schema=schema,
+        non_pk_fields=non_pk_fields,
+        non_pk_attnames=non_pk_attnames,
+        non_pk_columns=non_pk_columns,
+        non_pk_type_tags=non_pk_type_tags,
+        full_update_attnames=full_update_attnames,
+        full_update_type_tags=full_update_type_tags,
+        full_update_sql=full_update_sql,
+        full_refresh_sql=full_refresh_sql,
+        all_fields_fast=all_fields_fast,
+        sqlite_bool_mask=sqlite_bool_mask,
+        pg_bool_mask=pg_bool_mask,
+        pk_has_default=pk_has_default,
+        has_private_relations=has_private_relations,
+        select_on_save=bool(opts.select_on_save),
+        auto_created=bool(opts.auto_created),
+        standard_save_internals=standard_save_internals,
+        standard_base_manager=_is_standard_base_manager(model),
+        standard_returning_fields=standard_returning_fields,
+    )
+    _WRITE_META_CACHE[model] = meta
+    return meta
+
+
+def _get_pk_update_sql(table: str, pk_col: str, update_cols: tuple[str, ...]) -> str:
+    key = (table, pk_col, update_cols)
+    sql = _PK_UPDATE_SQL_CACHE.get(key)
+    if sql is None:
+        sql = compile_pk_update(table, pk_col, list(update_cols))
+        if len(_PK_UPDATE_SQL_CACHE) < 4096:
+            _PK_UPDATE_SQL_CACHE[key] = sql
+    return sql
+
+
+def _get_exact_lookup_sql(
+    table: str,
+    select_cols: tuple[str, ...],
+    filter_terms: tuple[tuple[str, bool], ...],
+    limit: int | None,
+    for_update: bool,
+) -> str:
+    key = (table, select_cols, filter_terms, limit, for_update)
+    sql = _EXACT_LOOKUP_SQL_CACHE.get(key)
+    if sql is None:
+        sql = compile_exact_lookup(table, list(select_cols), list(filter_terms), limit, for_update)
+        if len(_EXACT_LOOKUP_SQL_CACHE) < 4096:
+            _EXACT_LOOKUP_SQL_CACHE[key] = sql
+    return sql
+
+
+def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) -> list[str]:
+    types: list[str] = []
+    for s in specs:
+        target = s.field.target_field if s.is_foreign_key else s.field
+        types.append(target.cast_db_type(conn))
+    return types
+
+
+def native_bulk_update(
+    qs: QuerySet,
+    objs: Any,
+    fields: Any,
+    batch_size: int | None,
+    orig_bulk_update: Any,
+) -> int:
+    if batch_size is not None and batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer.")
+    if not fields:
+        raise ValueError("Field names must be given to bulk_update().")
+    objs_tuple = tuple(objs)
+    if not all(obj._is_pk_set() for obj in objs_tuple):
+        raise ValueError("All bulk_update() objects must have a primary key set.")
+
+    opts = qs.model._meta
+    field_objs = [opts.get_field(name) for name in fields]
+    if any(not f.concrete for f in field_objs):
+        raise ValueError("bulk_update() can only be used with concrete fields.")
+    all_pk_fields = set(opts.pk_fields)
+    for parent in opts.all_parents:
+        all_pk_fields.update(parent._meta.pk_fields)
+    if any(f in all_pk_fields for f in field_objs):
+        raise ValueError("bulk_update() cannot be used with primary key fields.")
+
+    if not objs_tuple:
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
+    def _fallback(reason: str) -> int:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            return orig_bulk_update(qs, objs_tuple, [f.name for f in field_objs], batch_size=batch_size)
+
+    plan = getattr(qs, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    if schema is None:
+        schema = get_native_schema(qs.model)
+    if schema is None:
+        return _fallback("model_inheritance_or_proxy")
+
+    if (
+        plan is None
+        or getattr(qs, "_query", None) is not None
+        or getattr(qs, "_native_ops", ())
+        or plan.has_joins()
+        or plan.has_group_by()
+        or plan.is_sliced()
+        or getattr(qs, "_native_annotations", None)
+    ):
+        return _fallback("direct_query_access")
+
+    if schema.pk_spec.fast_type_tag == 0:
+        return _fallback("unsupported_filter_or_value")
+
+    field_specs: list[FieldSpec] = []
+    seen_attnames: set[str] = set()
+    for f in field_objs:
+        if getattr(f, "generated", False):
+            return _fallback("custom_field_presave_or_default")
+        spec = schema.fields_by_lookup_name.get(f.attname)
+        if spec is None or spec.fast_type_tag == 0:
+            return _fallback("unsupported_filter_or_value")
+        if spec.attname not in seen_attnames:
+            seen_attnames.add(spec.attname)
+            field_specs.append(spec)
+
+    model_cls = qs.model
+    objs_list = list(objs_tuple)
+    any_fk = any(spec.is_foreign_key for spec in field_specs)
+    has_private_rels = bool(opts.private_fields)
+
+    for obj in objs_list:
+        if type(obj) is not model_cls:
+            return _fallback("unsupported_filter_or_value")
+        if (any_fk or has_private_rels) and obj._state.fields_cache:
+            obj._prepare_related_fields_for_save(operation_name="bulk_update", fields=field_objs)
+
+    qs._for_write = True
+    db_alias = qs.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor")
+
+    max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
+    effective_batch = max(min(batch_size, max_batch_size) if batch_size else max_batch_size, 1)
+
+    field_attnames = tuple(spec.attname for spec in field_specs)
+    field_type_tags = [spec.fast_type_tag for spec in field_specs]
+    batches_params = extract_bulk_update_batches(
+        objs_list,
+        schema.pk_spec.attname,
+        schema.pk_spec.fast_type_tag,
+        field_attnames,
+        field_type_tags,
+        effective_batch,
+    )
+    if batches_params is None:
+        return _fallback("unsupported_filter_or_value")
+
+    field_columns = [spec.column for spec in field_specs]
+    pg_cast = _pg_cast_types(field_specs, conn) if conn.vendor == "postgresql" else None
+    sql_by_chunk_len: dict[int, str] = {}
+
+    rows_updated = 0
+    with transaction.atomic(using=db_alias, savepoint=False):
+        with conn.cursor() as cursor:
+            start = 0
+            total = len(objs_list)
+            for batch_params in batches_params:
+                end = min(start + effective_batch, total)
+                chunk_len = end - start
+                sql_str = sql_by_chunk_len.get(chunk_len)
+                if sql_str is None:
+                    sql_str = compile_bulk_update(
+                        schema.table,
+                        schema.pk_column,
+                        field_columns,
+                        chunk_len,
+                        pg_cast,
+                    )
+                    sql_by_chunk_len[chunk_len] = sql_str
+                cursor.execute(sql_str, batch_params)
+                if cursor.rowcount and cursor.rowcount > 0:
+                    rows_updated += int(cursor.rowcount)
+                start = end
+
+    record_native_execution(empty_short_circuit=False)
+    return rows_updated
+
+
+def native_bulk_create_with_conflicts(
+    qs: QuerySet,
+    objs: Any,
+    *,
+    batch_size: int | None,
+    ignore_conflicts: bool,
+    update_conflicts: bool,
+    update_fields: Any,
+    unique_fields: Any,
+    orig_bulk_create: Any,
+) -> list[Any]:
+    if batch_size is not None and batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer.")
+
+    for parent in qs.model._meta.all_parents:
+        if parent._meta.concrete_model is not qs.model._meta.concrete_model:
+            raise ValueError("Can't bulk create a multi-table inherited model")
+
+    if not objs:
+        return objs
+
+    opts = qs.model._meta
+    resolved_unique_fields = (
+        [opts.get_field(opts.pk.name if name == "pk" else name) for name in unique_fields]
+        if unique_fields
+        else None
+    )
+    resolved_update_fields = (
+        [opts.get_field(name) for name in update_fields]
+        if update_fields
+        else None
+    )
+
+    on_conflict = qs._check_bulk_create_options(
+        ignore_conflicts,
+        update_conflicts,
+        resolved_update_fields,
+        resolved_unique_fields,
+    )
+
+    objs_list = list(objs)
+    if not objs_list:
+        return objs_list
+
+    def _fallback(reason: str) -> list[Any]:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            return orig_bulk_create(
+                qs,
+                objs_list,
+                batch_size=batch_size,
+                ignore_conflicts=ignore_conflicts,
+                update_conflicts=update_conflicts,
+                update_fields=update_fields,
+                unique_fields=unique_fields,
+            )
+
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    if schema is None:
+        schema = get_native_schema(qs.model)
+    if schema is None:
+        return _fallback("model_inheritance_or_proxy")
+
+    ok_bulk, reason = can_native_bulk_create(schema)
+    if not ok_bulk:
+        return _fallback(reason or "custom_field_presave_or_default")
+
+    qs._for_write = True
+    db_alias = qs.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor")
+
+    can_return = bool(conn.features.can_return_rows_from_bulk_insert)
+    if on_conflict is None and not can_return:
+        return _fallback("unsupported_vendor")
+
+    model_cls = qs.model
+    pk_attname = schema.pk_spec.attname
+    objs_with_pk: list[Any] = []
+    objs_without_pk: list[Any] = []
+
+    for obj in objs_list:
+        if type(obj) is not model_cls:
+            return _fallback("unsupported_filter_or_value")
+        if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
+            objs_without_pk.append(obj)
+        else:
+            objs_with_pk.append(obj)
+
+    if objs_without_pk and not schema.insert_columns_without_pk:
+        return _fallback("unsupported_write_option")
+
+    use_pg_unnest = conn.vendor == "postgresql"
+
+    params_with_pk = None
+    if objs_with_pk:
+        extractor = (
+            extract_bulk_insert_columnar
+            if (use_pg_unnest and len(objs_with_pk) > 1)
+            else extract_bulk_insert_params
+        )
+        params_with_pk = extractor(
+            objs_with_pk,
+            schema.insert_attnames_with_pk,
+            list(schema.insert_type_tags_with_pk),
+            schema.has_foreign_keys,
+        )
+        if params_with_pk is None:
+            return _fallback("unsupported_filter_or_value")
+
+    params_without_pk = None
+    if objs_without_pk:
+        extractor = (
+            extract_bulk_insert_columnar
+            if (use_pg_unnest and len(objs_without_pk) > 1)
+            else extract_bulk_insert_params
+        )
+        params_without_pk = extractor(
+            objs_without_pk,
+            schema.insert_attnames_without_pk,
+            list(schema.insert_type_tags_without_pk),
+            schema.has_foreign_keys,
+        )
+        if params_without_pk is None:
+            return _fallback("unsupported_filter_or_value")
+
+    conflict_mode = (
+        "ignore"
+        if on_conflict == OnConflict.IGNORE
+        else ("update" if on_conflict == OnConflict.UPDATE else "")
+    )
+    unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
+    update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
+
+    step_with_pk = 1
+    if objs_with_pk:
+        max_batch_with = conn.ops.bulk_batch_size(
+            [s.field for s in schema.insert_fields_with_pk], objs_with_pk
+        )
+        step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
+
+    step_without_pk = 1
+    if objs_without_pk:
+        max_batch_without = conn.ops.bulk_batch_size(
+            [s.field for s in schema.insert_fields_without_pk], objs_without_pk
+        )
+        step_without_pk = max(
+            min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
+        )
+
+    batches_with = (len(objs_with_pk) + step_with_pk - 1) // step_with_pk if objs_with_pk else 0
+    batches_without = (
+        (len(objs_without_pk) + step_without_pk - 1) // step_without_pk if objs_without_pk else 0
+    )
+    total_batches = batches_with + batches_without
+
+    outer_ctx = (
+        transaction.atomic(using=db_alias, savepoint=False)
+        if total_batches > 1
+        else transaction.mark_for_rollback_on_error(using=db_alias)
+    )
+
+    want_returning_without_pk = (
+        can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
+    )
+
+    with outer_ctx:
+        if objs_with_pk and params_with_pk is not None:
+            cols = list(schema.insert_columns_with_pk)
+            col_count = len(cols)
+            columnar_with = use_pg_unnest and len(objs_with_pk) > 1
+            unnest_sql = (
+                compile_pg_unnest_upsert(
+                    schema.table,
+                    cols,
+                    _pg_cast_types(schema.insert_fields_with_pk, conn),
+                    conflict_mode,
+                    unique_cols,
+                    update_cols,
+                    None,
+                )
+                if columnar_with
+                else None
+            )
+            with conn.cursor() as cursor:
+                for start in range(0, len(objs_with_pk), step_with_pk):
+                    end = min(start + step_with_pk, len(objs_with_pk))
+                    chunk_len = end - start
+                    if columnar_with and unnest_sql is not None:
+                        chunk_params = (
+                            params_with_pk
+                            if (start == 0 and end == len(objs_with_pk))
+                            else tuple(col_arr[start:end] for col_arr in params_with_pk)
+                        )
+                        cursor.execute(unnest_sql, chunk_params)
+                    else:
+                        sql_str = compile_upsert(
+                            schema.table,
+                            cols,
+                            chunk_len,
+                            conflict_mode,
+                            unique_cols,
+                            update_cols,
+                            None,
+                        )
+                        chunk_params = params_with_pk[start * col_count : end * col_count]
+                        cursor.execute(sql_str, chunk_params)
+            finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
+
+        if objs_without_pk and params_without_pk is not None:
+            cols = list(schema.insert_columns_without_pk)
+            col_count = len(cols)
+            ret_col = schema.pk_column if want_returning_without_pk else None
+            columnar_without = use_pg_unnest and len(objs_without_pk) > 1
+            unnest_sql = (
+                compile_pg_unnest_upsert(
+                    schema.table,
+                    cols,
+                    _pg_cast_types(schema.insert_fields_without_pk, conn),
+                    conflict_mode,
+                    unique_cols,
+                    update_cols,
+                    ret_col,
+                )
+                if columnar_without
+                else None
+            )
+            returned_rows: list[Any] = []
+            with conn.cursor() as cursor:
+                for start in range(0, len(objs_without_pk), step_without_pk):
+                    end = min(start + step_without_pk, len(objs_without_pk))
+                    chunk_len = end - start
+                    if columnar_without and unnest_sql is not None:
+                        chunk_params = (
+                            params_without_pk
+                            if (start == 0 and end == len(objs_without_pk))
+                            else tuple(col_arr[start:end] for col_arr in params_without_pk)
+                        )
+                        cursor.execute(unnest_sql, chunk_params)
+                    else:
+                        sql_str = compile_upsert(
+                            schema.table,
+                            cols,
+                            chunk_len,
+                            conflict_mode,
+                            unique_cols,
+                            update_cols,
+                            ret_col,
+                        )
+                        chunk_params = params_without_pk[start * col_count : end * col_count]
+                        cursor.execute(sql_str, chunk_params)
+                    if want_returning_without_pk:
+                        returned_rows.extend(cursor.fetchall())
+            if want_returning_without_pk:
+                finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+
+    record_native_execution(empty_short_circuit=False)
+    return objs_list
+
+
+def _prepare_exact_lookup_kwargs(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> tuple[bool, tuple[tuple[str, bool], ...] | None, tuple[Any, ...] | None]:
+    if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
+        return False, None, None
+    terms: list[tuple[str, bool]] = []
+    params: list[Any] = []
+    seen_cols: set[str] = set()
+
+    for key, val in kwargs.items():
+        if "__" in key:
+            return False, None, None
+        spec = schema.fields_by_lookup_name.get(key)
+        if spec is None or spec.column in seen_cols:
+            return False, None, None
+        seen_cols.add(spec.column)
+
+        if spec.is_foreign_key and key == spec.name:
+            if val is None:
+                terms.append((spec.column, True))
+                continue
+            fk = spec.field
+            if not isinstance(val, fk.related_model):
+                return False, None, None
+            pk_val = getattr(val, fk.target_field.attname)
+            if pk_val is None:
+                return False, None, None
+            ok, prepped = _prep_write_scalar(spec, pk_val)
+            if not ok:
+                return False, None, None
+            terms.append((spec.column, False))
+            params.append(prepped)
+            continue
+
+        if val is None:
+            terms.append((spec.column, True))
+            continue
+
+        ok, prepped = _prep_write_scalar(spec, val)
+        if not ok:
+            return False, None, None
+        terms.append((spec.column, False))
+        params.append(prepped)
+
+    return True, tuple(terms), tuple(params)
+
+
+def _hydrate_fetched_rows(
+    schema: ModelNativeSchema,
+    write_meta: _ModelWriteMeta,
+    db_alias: str,
+    conn: Any,
+    rows: list[tuple[Any, ...]],
+) -> list[Any]:
+    if write_meta.all_fields_fast:
+        bool_mask = (
+            list(write_meta.sqlite_bool_mask)
+            if conn.vendor == "sqlite"
+            else list(write_meta.pg_bool_mask)
+        )
+    else:
+        refs = tuple((None, col) for col in schema.columns)
+        bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+        bool_mask = list(bool_mask_t)
+        if converters:
+            rows = apply_row_converters(rows, converters, conn)
+    return hydrate_models(
+        schema.model,
+        ModelState,
+        db_alias,
+        schema.attnames,
+        bool_mask,
+        rows,
+    )
+
+
+def _execute_native_insert(
+    schema: ModelNativeSchema,
+    db_alias: str,
+    conn: Any,
+    db_params: tuple[Any, ...],
+    all_values: tuple[Any, ...],
+    fields_cache: dict[str, Any] | None,
+    include_pk: bool,
+) -> Any:
+    sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+    returning_pk = (not include_pk) and schema.pk_is_auto
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, db_params)
+        if returning_pk:
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError("INSERT RETURNING did not return generated primary key")
+            values_list = list(all_values)
+            values_list[schema.pk_index] = row[0]
+            final_values = tuple(values_list)
+        else:
+            final_values = all_values
+
+    instance = hydrate_single_model(
+        schema.model,
+        ModelState,
+        db_alias,
+        schema.attnames,
+        final_values,
+        fields_cache if fields_cache else None,
+    )
+    if fields_cache:
+        for fk_name, rel_obj in fields_cache.items():
+            if rel_obj is not None:
+                fk_spec = schema.forward_fks_by_name.get(fk_name)
+                if fk_spec is not None and fk_spec.reverse_cache_name is not None:
+                    rel_obj._state.fields_cache[fk_spec.reverse_cache_name] = instance
+    return instance
+
+
+def _raise_multiple_objects(model: type[models.Model], count: int) -> None:
+    returned_desc = count if count < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
+    raise model.MultipleObjectsReturned(
+        f"get() returned more than one {model._meta.object_name} -- "
+        f"it returned {returned_desc}!"
+    )
+
+
+def native_get_or_create(
+    qs: QuerySet,
+    defaults: dict[str, Any] | None,
+    orig_get_or_create: Any,
+    orig_create: Any,
+    kwargs: dict[str, Any],
+) -> tuple[Any, bool]:
+    plan = getattr(qs, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+
+    def _fallback(reason: str) -> tuple[Any, bool]:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            return orig_get_or_create(qs, defaults=defaults, **kwargs)
+
+    if plan is None or schema is None or getattr(qs, "_query", None) is not None:
+        return _fallback(getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+
+    if (
+        getattr(qs, "_native_ops", ())
+        or plan.has_joins()
+        or plan.has_group_by()
+        or plan.is_sliced()
+        or plan.is_distinct()
+        or getattr(qs, "_native_annotations", None)
+        or getattr(qs, "_native_has_outer_ref", False)
+    ):
+        return _fallback("direct_query_access")
+
+    if not can_hydrate_model_natively(schema):
+        return _fallback("has_custom_init_or_signals")
+
+    ok_create, create_reason = can_native_create(schema)
+    if not ok_create:
+        return _fallback(create_reason or "custom_save_or_init")
+
+    ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
+    if not ok_lookup or filter_terms is None or filter_params is None:
+        return _fallback("unsupported_filter_or_value")
+
+    qs._for_write = True
+    db_alias = qs.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor")
+
+    write_meta = _get_write_meta(schema)
+    sql_sel = _get_exact_lookup_sql(
+        schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, False
+    )
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_sel, filter_params)
+        rows = cursor.fetchall()
+
+    if len(rows) == 1:
+        hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)
+        record_native_execution(empty_short_circuit=False)
+        return hydrated[0], False
+    if len(rows) > 1:
+        _raise_multiple_objects(qs.model, len(rows))
+
+    params = qs._extract_model_params(defaults, **kwargs)
+    try:
+        with transaction.atomic(using=db_alias):
+            resolved = dict(resolve_callables(params))
+            ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
+                prepare_create_payload(schema, resolved)
+            )
+            if not ok_payload or db_params is None or all_values is None:
+                record_fallback_execution(payload_reason or "unsupported_filter_or_value")
+                with suppress_nested_fallback_telemetry():
+                    return orig_create(qs, **resolved), True
+            instance = _execute_native_insert(
+                schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
+            )
+            record_native_execution(empty_short_circuit=False)
+            return instance, True
+    except IntegrityError:
+        with conn.cursor() as cursor:
+            cursor.execute(sql_sel, filter_params)
+            retry_rows = cursor.fetchall()
+        if len(retry_rows) == 1:
+            hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
+            record_native_execution(empty_short_circuit=False)
+            return hydrated[0], False
+        if len(retry_rows) > 1:
+            _raise_multiple_objects(qs.model, len(retry_rows))
+        raise
+
+
+def native_update_or_create(
+    qs: QuerySet,
+    defaults: dict[str, Any] | None,
+    create_defaults: dict[str, Any] | None,
+    orig_update_or_create: Any,
+    orig_create: Any,
+    orig_model_save: Any,
+    kwargs: dict[str, Any],
+) -> tuple[Any, bool]:
+    update_defaults = defaults or {}
+    effective_create_defaults = update_defaults if create_defaults is None else create_defaults
+
+    plan = getattr(qs, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+
+    def _fallback(reason: str) -> tuple[Any, bool]:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            return orig_update_or_create(
+                qs, defaults=defaults, create_defaults=create_defaults, **kwargs
+            )
+
+    if plan is None or schema is None or getattr(qs, "_query", None) is not None:
+        return _fallback(getattr(qs, "_native_fallback_reason", None) or "direct_query_access")
+
+    if (
+        getattr(qs, "_native_ops", ())
+        or plan.has_joins()
+        or plan.has_group_by()
+        or plan.is_sliced()
+        or plan.is_distinct()
+        or getattr(qs, "_native_annotations", None)
+        or getattr(qs, "_native_has_outer_ref", False)
+    ):
+        return _fallback("direct_query_access")
+
+    if not can_hydrate_model_natively(schema):
+        return _fallback("has_custom_init_or_signals")
+
+    ok_create, create_reason = can_native_create(schema)
+    if not ok_create:
+        return _fallback(create_reason or "custom_save_or_init")
+
+    write_meta = _get_write_meta(schema)
+    if (
+        not write_meta.standard_save_internals
+        or not write_meta.standard_base_manager
+        or write_meta.select_on_save
+        or not write_meta.standard_returning_fields
+    ):
+        return _fallback("custom_save_or_init")
+
+    concrete_non_pk_names = qs.model._meta._non_pk_concrete_field_names
+    if update_defaults and not concrete_non_pk_names.issuperset(update_defaults):
+        return _fallback("unsupported_write_option")
+
+    ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
+    if not ok_lookup or filter_terms is None or filter_params is None:
+        return _fallback("unsupported_filter_or_value")
+
+    qs._for_write = True
+    db_alias = qs.db
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor")
+
+    use_for_update = bool(conn.features.has_select_for_update)
+    sql_sel = _get_exact_lookup_sql(
+        schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, use_for_update
+    )
+
+    with transaction.atomic(using=db_alias):
+        with conn.cursor() as cursor:
+            cursor.execute(sql_sel, filter_params)
+            rows = cursor.fetchall()
+
+        obj = None
+        if len(rows) == 1:
+            obj = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)[0]
+        elif len(rows) > 1:
+            _raise_multiple_objects(qs.model, len(rows))
+        else:
+            params = qs._extract_model_params(effective_create_defaults, **kwargs)
+            try:
+                with transaction.atomic(using=db_alias):
+                    resolved = dict(resolve_callables(params))
+                    ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
+                        prepare_create_payload(schema, resolved)
+                    )
+                    if not ok_payload or db_params is None or all_values is None:
+                        record_fallback_execution(payload_reason or "unsupported_filter_or_value")
+                        with suppress_nested_fallback_telemetry():
+                            return orig_create(qs, **resolved), True
+                    instance = _execute_native_insert(
+                        schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
+                    )
+                    record_native_execution(empty_short_circuit=False)
+                    return instance, True
+            except IntegrityError:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_sel, filter_params)
+                    retry_rows = cursor.fetchall()
+                if len(retry_rows) == 1:
+                    obj = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)[0]
+                elif len(retry_rows) > 1:
+                    _raise_multiple_objects(qs.model, len(retry_rows))
+                else:
+                    raise
+
+        if not update_defaults:
+            record_native_execution(empty_short_circuit=False)
+            return obj, False
+
+        for k, v in resolve_callables(update_defaults):
+            setattr(obj, k, v)
+
+        update_specs: list[FieldSpec] = []
+        seen_cols: set[str] = set()
+        for key in update_defaults:
+            spec = schema.fields_by_lookup_name.get(key)
+            if spec is not None and spec.column not in seen_cols:
+                seen_cols.add(spec.column)
+                update_specs.append(spec)
+
+        if (schema.has_foreign_keys or write_meta.has_private_relations) and obj._state.fields_cache:
+            obj._prepare_related_fields_for_save(operation_name="save")
+
+        upd_attnames = tuple(s.attname for s in update_specs) + (schema.pk_spec.attname,)
+        upd_tags = [s.fast_type_tag for s in update_specs] + [schema.pk_spec.fast_type_tag]
+        upd_params = extract_instance_field_params(obj, upd_attnames, upd_tags)
+        if upd_params is None or upd_params[-1] is None:
+            record_fallback_execution("unsupported_filter_or_value")
+            with suppress_nested_fallback_telemetry():
+                orig_model_save(obj, using=db_alias, update_fields=set(update_defaults))
+            return obj, False
+
+        upd_cols = tuple(s.column for s in update_specs)
+        sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
+        with conn.cursor() as cursor:
+            cursor.execute(sql_upd, upd_params)
+            if not (cursor.rowcount and cursor.rowcount > 0):
+                raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+
+        obj._state.db = db_alias
+        obj._state.adding = False
+        record_native_execution(empty_short_circuit=False)
+        return obj, False
+
+
+def native_model_save(
+    instance: models.Model,
+    *,
+    force_insert: Any,
+    force_update: bool,
+    using: str | None,
+    update_fields: Any,
+    orig_save: Any,
+) -> None:
+    if _is_nested_fallback():
+        return orig_save(
+            instance,
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
+
+    cls = instance.__class__
+
+    def _fallback(reason: str, *, resolved_update_fields: Any = update_fields) -> None:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            orig_save(
+                instance,
+                force_insert=force_insert,
+                force_update=force_update,
+                using=using,
+                update_fields=resolved_update_fields,
+            )
+
+    if cls.save is not models.Model.save:
+        return _fallback("custom_save_or_init")
+
+    schema = get_native_schema(cls)
+    if schema is None:
+        return _fallback("model_inheritance_or_proxy")
+
+    if not schema.standard_insert_fields:
+        return _fallback("custom_field_presave_or_default")
+
+    write_meta = _get_write_meta(schema)
+    if (
+        not write_meta.standard_save_internals
+        or not write_meta.standard_base_manager
+        or not write_meta.standard_returning_fields
+    ):
+        return _fallback("custom_save_or_init")
+
+    if write_meta.select_on_save:
+        return _fallback("unsupported_write_option")
+
+    if type(force_insert) is not bool:
+        return _fallback("unsupported_write_option")
+
+    if not write_meta.auto_created and (
+        pre_save.has_listeners(cls) or post_save.has_listeners(cls)
+    ):
+        return _fallback("has_signals")
+
+    if (schema.has_foreign_keys or write_meta.has_private_relations) and instance._state.fields_cache:
+        instance._prepare_related_fields_for_save(operation_name="save")
+
+    db_alias = using or router.db_for_write(cls, instance=instance)
+    if force_insert and (force_update or update_fields):
+        raise ValueError("Cannot force both insert and updating in model saving.")
+
+    update_fields_set: frozenset[str] | None = None
+    if update_fields is not None:
+        if not update_fields:
+            record_native_execution(empty_short_circuit=True)
+            return
+        update_fields_set = frozenset(update_fields)
+        not_updatable = update_fields_set.difference(cls._meta._non_pk_concrete_field_names)
+        if not_updatable:
+            raise ValueError(
+                "The following fields do not exist in this model, are m2m "
+                "fields, primary keys, or are non-concrete fields: %s"
+                % ", ".join(not_updatable)
+            )
+
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor", resolved_update_fields=update_fields_set)
+
+    pk_attname = schema.pk_spec.attname
+    pk_val = instance.__dict__.get(pk_attname)
+    pk_set = pk_val is not None
+    if not pk_set:
+        auto_pk = cls._meta.pk.get_pk_value_on_save(instance)
+        if auto_pk is not None:
+            setattr(instance, pk_attname, auto_pk)
+            pk_val = instance.__dict__.get(pk_attname)
+            pk_set = pk_val is not None
+
+    if not pk_set and (force_update or update_fields_set):
+        raise ValueError("Cannot force an update in save() with no primary key.")
+
+    effective_force_insert = force_insert
+    if (
+        not effective_force_insert
+        and not force_update
+        and instance._state.adding
+        and write_meta.pk_has_default
+    ):
+        effective_force_insert = True
+
+    updated = False
+    if pk_set and not effective_force_insert:
+        if update_fields_set is not None:
+            plan_key = (cls, update_fields_set)
+            cached_plan = _UPDATE_FIELDS_PLAN_CACHE.get(plan_key)
+            if cached_plan is not None:
+                upd_attnames, upd_tags, sql_upd = cached_plan
+            else:
+                target_specs = [
+                    s
+                    for s in write_meta.non_pk_fields
+                    if s.name in update_fields_set or s.attname in update_fields_set
+                ]
+                if not target_specs:
+                    return _fallback(
+                        "unsupported_write_option", resolved_update_fields=update_fields_set
+                    )
+                upd_attnames = tuple(s.attname for s in target_specs) + (pk_attname,)
+                upd_tags = [s.fast_type_tag for s in target_specs] + [schema.pk_spec.fast_type_tag]
+                sql_upd = _get_pk_update_sql(
+                    schema.table, schema.pk_column, tuple(s.column for s in target_specs)
+                )
+                if len(_UPDATE_FIELDS_PLAN_CACHE) < 4096:
+                    _UPDATE_FIELDS_PLAN_CACHE[plan_key] = (upd_attnames, upd_tags, sql_upd)
+        else:
+            if not write_meta.non_pk_fields:
+                return _fallback(
+                    "unsupported_write_option", resolved_update_fields=update_fields_set
+                )
+            upd_attnames = write_meta.full_update_attnames
+            upd_tags = list(write_meta.full_update_type_tags)
+            sql_upd = write_meta.full_update_sql
+
+        upd_params = extract_instance_field_params(instance, upd_attnames, upd_tags)
+        if upd_params is None or upd_params[-1] is None:
+            return _fallback("unsupported_filter_or_value", resolved_update_fields=update_fields_set)
+
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            with conn.cursor() as cursor:
+                cursor.execute(sql_upd, upd_params)
+                updated = bool(cursor.rowcount and cursor.rowcount > 0)
+
+        if updated:
+            instance._state.db = db_alias
+            instance._state.adding = False
+            record_native_execution(empty_short_circuit=False)
+            return
+        if force_update:
+            raise instance.NotUpdated("Forced update did not affect any rows.")
+        if update_fields_set:
+            raise instance.NotUpdated("Save with update_fields did not affect any rows.")
+
+    if not updated:
+        include_pk = pk_set or (not schema.pk_is_auto)
+        insert_attnames = (
+            schema.insert_attnames_with_pk if include_pk else schema.insert_attnames_without_pk
+        )
+        insert_tags = (
+            list(schema.insert_type_tags_with_pk)
+            if include_pk
+            else list(schema.insert_type_tags_without_pk)
+        )
+        ins_params = extract_instance_field_params(instance, insert_attnames, insert_tags)
+        if ins_params is None:
+            return _fallback("unsupported_filter_or_value", resolved_update_fields=update_fields_set)
+
+        sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+        returning_pk = (not include_pk) and schema.pk_is_auto
+
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            with conn.cursor() as cursor:
+                cursor.execute(sql_ins, ins_params)
+                if returning_pk:
+                    row = cursor.fetchone()
+                    if row is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    instance.__dict__[pk_attname] = row[0]
+
+        instance._state.db = db_alias
+        instance._state.adding = False
+        record_native_execution(empty_short_circuit=False)
+
+
+def native_model_refresh_from_db(
+    instance: models.Model,
+    using: str | None,
+    fields: Any,
+    from_queryset: Any,
+    orig_refresh: Any,
+) -> None:
+    if _is_nested_fallback():
+        return orig_refresh(instance, using=using, fields=fields, from_queryset=from_queryset)
+
+    def _fallback(reason: str) -> None:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            orig_refresh(instance, using=using, fields=fields, from_queryset=from_queryset)
+
+    if from_queryset is not None:
+        return _fallback("unsupported_write_option")
+
+    cls = instance.__class__
+    if cls.refresh_from_db is not models.Model.refresh_from_db:
+        return _fallback("custom_save_or_init")
+
+    schema = get_native_schema(cls)
+    if schema is None:
+        return _fallback("model_inheritance_or_proxy")
+
+    if not can_hydrate_model_natively(schema):
+        return _fallback("has_custom_init_or_signals")
+
+    write_meta = _get_write_meta(schema)
+    if not write_meta.standard_base_manager:
+        return _fallback("custom_save_or_init")
+
+    pk_val = instance.__dict__.get(schema.pk_spec.attname)
+    if pk_val is None:
+        return _fallback("unsupported_filter_or_value")
+    ok_pk, prepped_pk = _prep_write_scalar(schema.pk_spec, pk_val)
+    if not ok_pk:
+        return _fallback("unsupported_filter_or_value")
+
+    db_alias = using or router.db_for_read(cls, instance=instance)
+    conn = connections[db_alias]
+    if conn.vendor not in SUPPORTED_VENDORS:
+        return _fallback("unsupported_vendor")
+
+    inst_dict = instance.__dict__
+    deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
+
+    if fields is None:
+        if deferred_fields:
+            deferred_set = set(deferred_fields)
+            target_specs = tuple(
+                s for s in schema.concrete_fields if s.attname not in deferred_set
+            )
+            if not target_specs:
+                return _fallback("unsupported_write_option")
+        else:
+            target_specs = schema.concrete_fields
+        fields_set: set[str] | None = None
+    else:
+        fields_list = list(fields)
+        fields_set = set(fields_list)
+        prefetched_cache = getattr(instance, "_prefetched_objects_cache", None)
+        prefetched_hits: list[str] = []
+        if prefetched_cache:
+            for fld in list(fields_set):
+                if fld in prefetched_cache:
+                    prefetched_hits.append(fld)
+                    fields_set.remove(fld)
+        if not fields_set:
+            if prefetched_cache:
+                for fld in prefetched_hits:
+                    prefetched_cache.pop(fld, None)
+            record_native_execution(empty_short_circuit=True)
+            return
+        if any("__" in f for f in fields_set):
+            if prefetched_cache:
+                for fld in prefetched_hits:
+                    prefetched_cache.pop(fld, None)
+            raise ValueError(
+                'Found "__" in fields argument. Relations and transforms '
+                "are not allowed in fields."
+            )
+        resolved_specs: list[FieldSpec] = []
+        seen_att: set[str] = set()
+        for fname in fields_set:
+            spec = schema.fields_by_lookup_name.get(fname)
+            if spec is None:
+                record_fallback_execution("unsupported_write_option")
+                with suppress_nested_fallback_telemetry():
+                    orig_refresh(instance, using=using, fields=fields_list, from_queryset=from_queryset)
+                return
+            if spec.attname not in seen_att:
+                seen_att.add(spec.attname)
+                resolved_specs.append(spec)
+        if prefetched_cache:
+            for fld in prefetched_hits:
+                prefetched_cache.pop(fld, None)
+        target_specs = tuple(resolved_specs)
+
+    is_full_refresh = fields is None and not deferred_fields
+    if is_full_refresh:
+        sql_str = write_meta.full_refresh_sql
+        target_attnames = schema.attnames
+        if write_meta.all_fields_fast:
+            bool_mask = (
+                list(write_meta.sqlite_bool_mask)
+                if conn.vendor == "sqlite"
+                else list(write_meta.pg_bool_mask)
+            )
+            converters: list[tuple[int, Any, list[Any]]] = []
+        else:
+            refs = tuple((None, col) for col in schema.columns)
+            bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+            bool_mask = list(bool_mask_t)
+    else:
+        target_cols = tuple(s.column for s in target_specs)
+        target_attnames = tuple(s.attname for s in target_specs)
+        sql_str = _get_exact_lookup_sql(
+            schema.table, target_cols, ((schema.pk_column, False),), 2, False
+        )
+        if all(s.fast_type_tag != 0 for s in target_specs):
+            bool_mask = (
+                [s.is_boolean for s in target_specs]
+                if conn.vendor == "sqlite"
+                else [False] * len(target_specs)
+            )
+            converters = []
+        else:
+            refs = tuple((None, col) for col in target_cols)
+            bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+            bool_mask = list(bool_mask_t)
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, (prepped_pk,))
+        rows = cursor.fetchall()
+
+    if not rows:
+        raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")
+    if len(rows) > 1:
+        _raise_multiple_objects(cls, len(rows))
+
+    row = rows[0]
+    if converters:
+        row = apply_row_converters([row], converters, conn)[0]
+
+    apply_refresh_row(instance, target_attnames, bool_mask, row, db_alias)
+
+    if fields is None:
+        instance._prefetched_objects_cache = {}
+        fields_cache = instance._state.fields_cache
+        if fields_cache:
+            if not deferred_fields:
+                fields_cache.clear()
+            else:
+                refreshed_att = set(target_attnames)
+                for spec in schema.concrete_fields:
+                    if spec.is_foreign_key and spec.attname in refreshed_att:
+                        fields_cache.pop(spec.name, None)
+                for rel in cls._meta.related_objects:
+                    if rel.is_cached(instance):
+                        rel.delete_cached_value(instance)
+                for fld in cls._meta.private_fields:
+                    if fld.is_relation and fld.is_cached(instance):
+                        fld.delete_cached_value(instance)
+    else:
+        fields_cache = instance._state.fields_cache
+        if fields_cache:
+            for spec in target_specs:
+                if spec.is_foreign_key:
+                    fields_cache.pop(spec.name, None)
+            if fields_set:
+                for rel in cls._meta.related_objects:
+                    if rel.name in fields_set and rel.is_cached(instance):
+                        rel.delete_cached_value(instance)
+                for fld in cls._meta.private_fields:
+                    if fld.name in fields_set and fld.is_relation and fld.is_cached(instance):
+                        fld.delete_cached_value(instance)
+
+    record_native_execution(empty_short_circuit=False)

@@ -14,6 +14,8 @@ import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
 import Stochelo.RichTypes
 import Stochelo.RichTypesProofs
+import Stochelo.Upserts
+import Stochelo.UpsertsProofs
 
 open Lean (Json)
 open Stochelo
@@ -646,6 +648,114 @@ private def evalRichTypes (j : Json) : Except String Json := do
     ("for_update_status", Json.str lockStatus)
   ]
 
+private def projectRows (selectCols : List String) (rows : List Row) : Json :=
+  Json.arr (rows.map (fun r =>
+    Json.arr (selectCols.map (fun col => valToJson (r col))).toArray)).toArray
+
+private def projectRow (selectCols : List String) (r : Row) : Json :=
+  Json.arr (selectCols.map (fun col => valToJson (r col))).toArray
+
+private def parseKvList (j : Json) : Except String (List (String × Val)) := do
+  let obj ← j.getObj?
+  let mut out : List (String × Val) := []
+  for (k, v) in obj.toList do
+    out := out ++ [(k, ← jsonToVal v)]
+  return out
+
+private def evalUpserts (j : Json) : Except String Json := do
+  let mode ← j.getObjValAs? String "mode"
+  if mode == "model_save" then
+    let req : ModelSaveRequest := {
+      forceInsert := ← j.getObjValAs? Bool "force_insert"
+      forceUpdate := ← j.getObjValAs? Bool "force_update"
+      updateFieldsNonEmpty := ← j.getObjValAs? Bool "update_fields_non_empty"
+      pkSet := ← j.getObjValAs? Bool "pk_set"
+      stateAdding := ← j.getObjValAs? Bool "state_adding"
+      pkHasDefault := ← j.getObjValAs? Bool "pk_has_default"
+      rowExistsInDb := ← j.getObjValAs? Bool "row_exists_in_db"
+    }
+    let outcomeStr :=
+      match planModelSave req with
+      | .errorInvalidForce => "error_invalid_force"
+      | .errorNoPkForUpdate => "error_no_pk_for_update"
+      | .errorNotUpdated => "error_not_updated"
+      | .updated => "updated"
+      | .inserted => "inserted"
+    return Json.mkObj [("outcome", Json.str outcomeStr)]
+
+  let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rowEntries ← rowsJson.toList.mapM parseRow
+  let rows := rowEntries.map lookupRow
+
+  if mode == "bulk_update" then
+    let pkCol ← j.getObjValAs? String "pk_col"
+    let itemsJson ← (← j.getObjVal? "items").getArr?
+    let mut items : List BulkUpdateItem := []
+    for it in itemsJson.toList do
+      let pkVal ← jsonToVal (← it.getObjVal? "pk")
+      let assigns ← parseKvList (← it.getObjVal? "assignments")
+      items := items ++ [(pkVal, assigns)]
+    let (caseRows, affected) := applyBulkUpdateCase pkCol items rows
+    let seqRows := applyBulkUpdateSeq pkCol items rows
+    let projCase := projectRows selectCols caseRows
+    let projSeq := projectRows selectCols seqRows
+    return Json.mkObj [
+      ("rows", projCase),
+      ("affected", Json.num affected),
+      ("batched_seq_agree", Json.bool (projCase == projSeq))
+    ]
+
+  if mode == "insert_ignore" then
+    let conflictCols ← ((← j.getObjVal? "conflict_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+    let incJson ← (← j.getObjVal? "incoming").getArr?
+    let incEntries ← incJson.toList.mapM parseRow
+    let incoming := incEntries.map lookupRow
+    let outRows := applyInsertIgnore conflictCols incoming rows
+    return Json.mkObj [
+      ("rows", projectRows selectCols outRows)
+    ]
+
+  if mode == "upsert" then
+    let conflictCols ← ((← j.getObjVal? "conflict_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+    let updateCols ← ((← j.getObjVal? "update_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+    let incJson ← (← j.getObjVal? "incoming").getArr?
+    let incEntries ← incJson.toList.mapM parseRow
+    let incoming := incEntries.map lookupRow
+    let outRows := applyUpsert conflictCols updateCols incoming rows
+    return Json.mkObj [
+      ("rows", projectRows selectCols outRows)
+    ]
+
+  if mode == "get_or_create" then
+    let matchKvs ← parseKvList (← j.getObjVal? "match")
+    let newEntries ← parseRow (← j.getObjVal? "new_row")
+    let newRow := lookupRow newEntries
+    let matchPred : Row → Bool := fun r => matchKvs.all (fun (c, v) => r c == v)
+    let (outRows, resRow, created) := applyGetOrCreate matchPred newRow rows
+    let (_, _, secondCreated) := applyGetOrCreate matchPred newRow outRows
+    return Json.mkObj [
+      ("rows", projectRows selectCols outRows),
+      ("row", projectRow selectCols resRow),
+      ("created", Json.bool created),
+      ("second_created", Json.bool secondCreated)
+    ]
+
+  if mode == "update_or_create" then
+    let matchKvs ← parseKvList (← j.getObjVal? "match")
+    let updateDefaults ← parseKvList (← j.getObjVal? "update_defaults")
+    let createEntries ← parseRow (← j.getObjVal? "create_row")
+    let createRow := lookupRow createEntries
+    let matchPred : Row → Bool := fun r => matchKvs.all (fun (c, v) => r c == v)
+    let (outRows, resRow, created) := applyUpdateOrCreate matchPred updateDefaults createRow rows
+    return Json.mkObj [
+      ("rows", projectRows selectCols outRows),
+      ("row", projectRow selectCols resRow),
+      ("created", Json.bool created)
+    ]
+
+  throw s!"unknown upserts mode: {mode}"
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -663,6 +773,8 @@ private def evalRequest (j : Json) : Except String Json := do
     return ← evalAdvExprAndSubquery j
   if op == "rich_types" then
     return ← evalRichTypes j
+  if op == "upserts" then
+    return ← evalUpserts j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

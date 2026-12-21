@@ -13,3 +13,5 @@ import Stochelo.AdvancedExprs
 import Stochelo.AdvancedExprProofs
 import Stochelo.RichTypes
 import Stochelo.RichTypesProofs
+import Stochelo.Upserts
+import Stochelo.UpsertsProofs
