@@ -70,6 +70,17 @@ class FieldSpec:
     fast_type_tag: int
 
 
+@dataclass(frozen=True)
+class ForwardFkSpec:
+    fk_name: str
+    fk_col: str
+    nullable: bool
+    is_one_to_one: bool
+    reverse_cache_name: str | None
+    target_model: type[models.Model]
+    target_join_col: str
+
+
 @dataclass
 class ModelNativeSchema:
     model: type[models.Model]
@@ -79,13 +90,14 @@ class ModelNativeSchema:
     pk_index: int
     pk_is_auto: bool
     has_foreign_keys: bool
+    forward_fks_by_name: dict[str, ForwardFkSpec]
     concrete_fields: tuple[FieldSpec, ...]
     attnames: tuple[str, ...]
     columns: tuple[str, ...]
     bool_mask: tuple[bool, ...]
     fields_by_lookup_name: dict[str, FieldSpec]
     fields_by_column: dict[str, FieldSpec]
-    default_ordering: tuple[tuple[str, bool], ...]
+    default_ordering: tuple[tuple[str | None, str, bool], ...]
     has_unsupported_default_ordering: bool
     standard_model_methods: bool
     standard_save_methods: bool
@@ -189,6 +201,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     specs: list[FieldSpec] = []
     by_lookup: dict[str, FieldSpec] = {}
     by_column: dict[str, FieldSpec] = {}
+    forward_fks_by_name: dict[str, ForwardFkSpec] = {}
 
     for field in meta.concrete_fields:
         if getattr(field, "column", None) is None:
@@ -198,6 +211,20 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         by_lookup[field.name] = spec
         by_lookup[field.attname] = spec
         by_column[field.column] = spec
+        if isinstance(field, models.ForeignKey) and getattr(field, "related_model", None) is not None:
+            target_field = getattr(field, "target_field", None)
+            if target_field is not None and getattr(target_field, "column", None) is not None:
+                is_o2o = isinstance(field, models.OneToOneField)
+                rev_cache = field.remote_field.cache_name if is_o2o else None
+                forward_fks_by_name[field.name] = ForwardFkSpec(
+                    fk_name=field.name,
+                    fk_col=field.column,
+                    nullable=bool(field.null),
+                    is_one_to_one=is_o2o,
+                    reverse_cache_name=rev_cache,
+                    target_model=field.related_model,
+                    target_join_col=target_field.column,
+                )
 
     pk_spec = by_lookup.get(pk.name)
     if pk_spec is None:
@@ -205,7 +232,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
     by_lookup["pk"] = pk_spec
 
-    default_ordering: list[tuple[str, bool]] = []
+    default_ordering: list[tuple[str | None, str, bool]] = []
     has_unsupported_default_ordering = False
     for item in meta.ordering or ():
         if not isinstance(item, str) or item == "?" or "__" in item:
@@ -221,7 +248,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             has_unsupported_default_ordering = True
             default_ordering = []
             break
-        default_ordering.append((order_spec.column, descending))
+        default_ordering.append((None, order_spec.column, descending))
 
     pk_is_auto = isinstance(pk, models.AutoField)
     standard_insert_fields = meta.order_with_respect_to is None and all(
@@ -261,6 +288,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         pk_index=pk_index,
         pk_is_auto=pk_is_auto,
         has_foreign_keys=any(spec.is_foreign_key for spec in specs),
+        forward_fks_by_name=forward_fks_by_name,
         concrete_fields=tuple(specs),
         attnames=tuple(spec.attname for spec in specs),
         columns=tuple(spec.column for spec in specs),
@@ -348,23 +376,25 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     return True, None
 
 
-def resolve_column_converters(
-    schema: ModelNativeSchema,
-    columns: tuple[str, ...],
+def resolve_colref_converters(
+    base_schema: ModelNativeSchema,
+    col_refs: tuple[tuple[str | None, str], ...],
+    joins_by_fk: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
     connection: Any,
 ) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
     is_sqlite = connection.vendor == "sqlite"
     bool_mask: list[bool] = []
     converters: list[tuple[int, Any, list[Any]]] = []
 
-    for idx, column in enumerate(columns):
-        spec = schema.fields_by_column[column]
+    for idx, (join_key, column) in enumerate(col_refs):
+        target_schema = base_schema if join_key is None else joins_by_fk[join_key][1]
+        spec = target_schema.fields_by_column[column]
         if is_sqlite and spec.is_boolean and _is_standard_field_class(spec.field):
             bool_mask.append(True)
             continue
 
         bool_mask.append(False)
-        col_expr = spec.field.get_col(schema.table)
+        col_expr = spec.field.get_col(target_schema.table)
         field_convs = spec.field.get_db_converters(connection)
         ops_convs = connection.ops.get_db_converters(col_expr)
         combined = field_convs + ops_convs
@@ -372,3 +402,12 @@ def resolve_column_converters(
             converters.append((idx, col_expr, combined))
 
     return tuple(bool_mask), converters
+
+
+def resolve_column_converters(
+    schema: ModelNativeSchema,
+    columns: tuple[str, ...],
+    connection: Any,
+) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
+    refs = tuple((None, col) for col in columns)
+    return resolve_colref_converters(schema, refs, {}, connection)

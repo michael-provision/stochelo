@@ -21,6 +21,7 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("filter", QuerySet.filter)
             patch._ORIG_METHODS.setdefault("exclude", QuerySet.exclude)
             patch._ORIG_METHODS.setdefault("order_by", QuerySet.order_by)
+            patch._ORIG_METHODS.setdefault("select_related", QuerySet.select_related)
             patch._ORIG_METHODS.setdefault("reverse", QuerySet.reverse)
             patch._ORIG_METHODS.setdefault("distinct", QuerySet.distinct)
             patch._ORIG_METHODS.setdefault("none", QuerySet.none)
@@ -65,6 +66,9 @@ class StocheloQuerySet(QuerySet):
 
     def order_by(self, *field_names):
         return patch._patched_order_by(self, *field_names)
+
+    def select_related(self, *fields):
+        return patch._patched_select_related(self, *fields)
 
     def reverse(self):
         return patch._patched_reverse(self)

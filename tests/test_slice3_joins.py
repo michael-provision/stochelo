@@ -1,0 +1,299 @@
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={
+            "default": {
+                "ENGINE": "django.db.backends.sqlite3",
+                "NAME": ":memory:",
+            }
+        },
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+    )
+    django.setup()
+
+from django.db import connection, models
+from django.db.models import Q
+from django.db.models.signals import post_init
+from django.test.utils import CaptureQueriesContext
+import pytest
+
+import stochelo
+
+
+class Studio(models.Model):
+    city = models.CharField(max_length=80)
+
+    class Meta:
+        app_label = "contenttypes"
+
+
+class Musician(models.Model):
+    name = models.CharField(max_length=100)
+    country = models.CharField(max_length=50, null=True)
+    rating = models.IntegerField(null=True)
+    studio = models.ForeignKey(Studio, on_delete=models.CASCADE, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["-name"]
+
+
+class Label(models.Model):
+    title = models.CharField(max_length=100)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+
+
+class Album(models.Model):
+    title = models.CharField(max_length=100)
+    lead = models.ForeignKey(
+        Musician, on_delete=models.SET_NULL, null=True, related_name="lead_albums"
+    )
+    guest = models.ForeignKey(
+        Musician, on_delete=models.SET_NULL, null=True, related_name="guest_albums"
+    )
+    label = models.ForeignKey(Label, on_delete=models.CASCADE, null=False)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class Passport(models.Model):
+    code = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+
+
+class Traveler(models.Model):
+    name = models.CharField(max_length=64)
+    passport = models.OneToOneField(Passport, on_delete=models.CASCADE, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class TreeNode(models.Model):
+    name = models.CharField(max_length=64)
+    parent = models.ForeignKey("self", on_delete=models.CASCADE, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class OptInAlbum(models.Model):
+    title = models.CharField(max_length=100)
+    label = models.ForeignKey(Label, on_delete=models.CASCADE, null=False)
+    objects = stochelo.StocheloManager()
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_join_tables():
+    with connection.schema_editor() as editor:
+        for model in (Studio, Musician, Label, Album, Passport, Traveler, TreeNode, OptInAlbum):
+            editor.create_model(model)
+
+    s1 = Studio.objects.create(city="Paris")
+    s2 = Studio.objects.create(city="Amsterdam")
+    m1 = Musician.objects.create(name="Django", country="BE", rating=10, studio=s1)
+    m2 = Musician.objects.create(name="Stochelo", country="NL", rating=10, studio=s2)
+    m3 = Musician.objects.create(name="Mystery", country=None, rating=None, studio=None)
+
+    l1 = Label.objects.create(title="HotClub", active=True)
+    l2 = Label.objects.create(title="Swing", active=False)
+
+    Album.objects.bulk_create(
+        [
+            Album(title="Nuages", lead=m1, guest=m2, label=l1),
+            Album(title="Seresta", lead=m2, guest=m1, label=l1),
+            Album(title="Solo", lead=m3, guest=None, label=l2),
+            Album(title="Orphan", lead=None, guest=None, label=l2),
+        ]
+    )
+
+    p1 = Passport.objects.create(code="NL-001")
+    Traveler.objects.create(name="T1", passport=p1)
+    Traveler.objects.create(name="T2", passport=None)
+
+    root = TreeNode.objects.create(name="root", parent=None)
+    child = TreeNode.objects.create(name="child", parent=root)
+    TreeNode.objects.create(name="leaf", parent=child)
+
+    OptInAlbum.objects.create(title="Opt1", label=l1)
+    OptInAlbum.objects.create(title="Opt2", label=l2)
+
+
+def _assert_same_titles(build_qs, *, expect_native: bool = True):
+    stock = list(build_qs().values_list("title", flat=True))
+    stock_count = build_qs().count()
+    stock_exists = build_qs().exists()
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_objs = list(build_qs())
+        native_count = build_qs().count()
+        native_exists = build_qs().exists()
+        snap = stochelo.get_telemetry()
+
+    assert [o.title for o in native_objs] == stock
+    assert native_count == stock_count
+    assert native_exists == stock_exists
+    if expect_native:
+        assert snap.native_executions == 3, snap
+        assert snap.fallback_executions == 0, snap
+    else:
+        assert snap.fallback_executions >= 1, snap
+
+
+@pytest.mark.parametrize(
+    "build_qs",
+    [
+        lambda: Album.objects.filter(lead__name="Django"),
+        lambda: Album.objects.exclude(lead__name="Django"),
+        lambda: Album.objects.filter(~Q(lead__name="Django")),
+        lambda: Album.objects.exclude(lead__country="BE"),
+        lambda: Album.objects.filter(Q(lead__name="Django") | Q(title="Orphan")),
+        lambda: Album.objects.filter(lead__country__isnull=True),
+        lambda: Album.objects.filter(lead__name__isnull=True),
+        lambda: Album.objects.filter(lead__name__icontains="stoch"),
+        lambda: Album.objects.filter(lead__rating__gte=10),
+        lambda: Album.objects.filter(lead__country__in=["BE", None]),
+        lambda: Album.objects.filter(lead__name="Django", guest__name="Stochelo"),
+        lambda: Album.objects.exclude(label__title="HotClub"),
+        lambda: Album.objects.filter(label__active=True),
+        lambda: Album.objects.order_by("lead__name", "id"),
+        lambda: Album.objects.order_by("-lead__name", "id"),
+        lambda: Album.objects.order_by("lead", "id"),
+        lambda: Album.objects.order_by("-lead", "id"),
+        lambda: Album.objects.select_related("lead", "label").order_by("id"),
+        lambda: Album.objects.select_related("lead").select_related("guest").order_by("id"),
+        lambda: Album.objects.select_related("lead").select_related(None).order_by("id"),
+        lambda: Album.objects.select_related().order_by("id"),
+    ],
+)
+def test_slice3_join_queries_parity(build_qs):
+    _assert_same_titles(build_qs, expect_native=True)
+
+
+def test_select_related_hydration_zero_extra_queries_and_null_cache():
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            albums = list(Album.objects.select_related("lead", "guest", "label").order_by("id"))
+            summary = [
+                (
+                    a.title,
+                    a.lead.name if a.lead is not None else None,
+                    a.guest.name if a.guest is not None else None,
+                    a.label.title,
+                    type(a.label.active),
+                )
+                for a in albums
+            ]
+        assert len(ctx) == 1
+        assert summary == [
+            ("Nuages", "Django", "Stochelo", "HotClub", bool),
+            ("Seresta", "Stochelo", "Django", "HotClub", bool),
+            ("Solo", "Mystery", None, "Swing", bool),
+            ("Orphan", None, None, "Swing", bool),
+        ]
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == 1
+        assert snap.fallback_executions == 0
+
+
+def test_onetoone_select_related_populates_reverse_cache():
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            travelers = list(Traveler.objects.select_related("passport").order_by("id"))
+            assert travelers[0].passport.code == "NL-001"
+            assert travelers[0].passport.traveler is travelers[0]
+            assert travelers[1].passport is None
+        assert len(ctx) == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_self_referential_fk_join_and_select_related():
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            nodes = list(TreeNode.objects.select_related("parent").exclude(parent__name="root"))
+            pairs = [(n.name, n.parent.name if n.parent else None) for n in nodes]
+        assert len(ctx) == 1
+        assert pairs == [("root", None), ("leaf", "child")]
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_joined_values_and_values_list():
+    stock_v = list(Album.objects.order_by("id").values("title", "lead__name", "label__active"))
+    stock_vl = list(Album.objects.order_by("id").values_list("lead__name", flat=True))
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        nat_v = list(Album.objects.order_by("id").values("title", "lead__name", "label__active"))
+        nat_vl = list(Album.objects.order_by("id").values_list("lead__name", flat=True))
+        snap = stochelo.get_telemetry()
+
+    assert nat_v == stock_v
+    assert nat_vl == stock_vl
+    assert all(type(row["label__active"]) is bool for row in nat_v)
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0
+
+
+def test_slice3_guards_and_sound_fallbacks():
+    # Two-hop join falls back cleanly
+    _assert_same_titles(
+        lambda: Album.objects.filter(lead__studio__city="Paris"),
+        expect_native=False,
+    )
+
+    with stochelo.patch_django():
+        with pytest.raises(TypeError, match="Cannot call select_related\\(\\) after \\.values"):
+            Album.objects.values("title").select_related("lead")
+
+        # Joined update falls back cleanly
+        stochelo.reset_telemetry()
+        updated = Album.objects.filter(lead__name="Django").update(title="Nuages")
+        assert updated == 1
+        assert stochelo.get_telemetry().fallback_reasons.get("has_joins_or_relations") == 1
+
+        # post_init on target model falls back cleanly for select_related
+        seen: list[str] = []
+
+        def on_target_post_init(sender, instance, **kwargs):
+            seen.append(instance.name)
+
+        post_init.connect(on_target_post_init, sender=Musician)
+        try:
+            stochelo.reset_telemetry()
+            _ = list(Album.objects.select_related("lead"))
+            assert len(seen) >= 3
+            assert stochelo.get_telemetry().fallback_reasons.get("has_custom_init_or_signals") == 1
+        finally:
+            post_init.disconnect(on_target_post_init, sender=Musician)
+
+
+def test_per_model_stochelo_manager_joins():
+    assert not stochelo.is_installed()
+    stochelo.reset_telemetry()
+    with CaptureQueriesContext(connection) as ctx:
+        rows = list(OptInAlbum.objects.select_related("label").filter(label__active=True))
+        assert [(r.title, r.label.title) for r in rows] == [("Opt1", "HotClub")]
+    assert len(ctx) == 1
+    assert stochelo.get_telemetry().native_executions == 1
+    assert stochelo.get_telemetry().fallback_executions == 0

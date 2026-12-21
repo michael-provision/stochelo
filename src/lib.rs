@@ -18,9 +18,12 @@ mod py_bindings {
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
-        hydrate_models, hydrate_single_model, hydrate_values, hydrate_values_list,
+        hydrate_models, hydrate_models_with_relations, hydrate_single_model, hydrate_values,
+        hydrate_values_list,
     };
-    use crate::ir::{Dialect, FilterNode, Lookup, OrderTerm, SliceSpec, SqlParam, TableSchema};
+    use crate::ir::{
+        ColRef, Dialect, FilterNode, JoinSpec, Lookup, OrderTerm, SliceSpec, SqlParam, TableSchema,
+    };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
 
     fn py_to_sql_param(
@@ -94,7 +97,7 @@ mod py_bindings {
         fn new(
             table: String,
             columns: Vec<(String, bool)>,
-            default_ordering: Vec<(String, bool)>,
+            default_ordering: Vec<(Option<String>, String, bool)>,
             pk_column: String,
         ) -> Self {
             let mut nullable_by_col = HashMap::with_capacity(columns.len());
@@ -105,7 +108,10 @@ mod py_bindings {
             }
             let ordering = default_ordering
                 .into_iter()
-                .map(|(col, descending)| OrderTerm { col, descending })
+                .map(|(join_key, col, descending)| OrderTerm {
+                    col_ref: ColRef { join_key, col },
+                    descending,
+                })
                 .collect();
             Self {
                 inner: Arc::new(TableSchema {
@@ -190,7 +196,13 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        fn atom(col: String, op: &str, value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        #[pyo3(signature = (col, op, value, join_key=None))]
+        fn atom(
+            col: String,
+            op: &str,
+            value: &Bound<'_, PyAny>,
+            join_key: Option<String>,
+        ) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
             let lookup = match op {
                 "exact" => Lookup::Exact(py_to_sql_param(value, &mut opaque_values)?),
@@ -227,7 +239,10 @@ mod py_bindings {
                 }
             };
             Ok(Self {
-                node: FilterNode::Atom { col, lookup },
+                node: FilterNode::Atom {
+                    col_ref: ColRef { join_key, col },
+                    lookup,
+                },
                 opaque_values,
             })
         }
@@ -271,7 +286,8 @@ mod py_bindings {
     #[pyclass]
     pub struct NativeQueryPlan {
         schema: Arc<TableSchema>,
-        select_cols: Vec<String>,
+        joins: Vec<JoinSpec>,
+        select_cols: Vec<ColRef>,
         filter: FilterNode,
         opaque_values: Vec<Py<PyAny>>,
         order_by: Vec<OrderTerm>,
@@ -286,6 +302,7 @@ mod py_bindings {
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
                 schema: Arc::clone(&self.schema),
+                joins: self.joins.clone(),
                 select_cols: self.select_cols.clone(),
                 filter: self.filter.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
@@ -311,9 +328,16 @@ mod py_bindings {
     impl NativeQueryPlan {
         #[new]
         fn new(schema: &NativeSchema) -> Self {
+            let select_cols = schema
+                .inner
+                .default_columns
+                .iter()
+                .map(ColRef::base)
+                .collect();
             Self {
                 schema: Arc::clone(&schema.inner),
-                select_cols: schema.inner.default_columns.clone(),
+                joins: Vec::new(),
+                select_cols,
                 filter: FilterNode::AlwaysTrue,
                 opaque_values: Vec::new(),
                 order_by: Vec::new(),
@@ -341,16 +365,52 @@ mod py_bindings {
             self.distinct
         }
 
-        fn effective_order_columns(&self) -> Vec<String> {
+        fn has_joins(&self) -> bool {
+            !self.joins.is_empty()
+        }
+
+        fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {
             self.effective_ordering()
                 .iter()
-                .map(|term| term.col.clone())
+                .map(|term| (term.col_ref.join_key.clone(), term.col_ref.col.clone()))
                 .collect()
         }
 
         fn with_empty(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             next.force_empty = true;
+            next
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn with_join(
+            &self,
+            py: Python<'_>,
+            fk_name: String,
+            fk_col: String,
+            target_table: String,
+            target_pk_col: String,
+            fk_nullable: bool,
+            target_columns: Vec<(String, bool)>,
+        ) -> Self {
+            let mut next = self.clone_with_py(py);
+            if next.joins.iter().any(|j| j.fk_name == fk_name) {
+                return next;
+            }
+            let alias = format!("j{}", next.joins.len() + 1);
+            let mut target_nullable_by_col = HashMap::with_capacity(target_columns.len());
+            for (col, nullable) in target_columns {
+                target_nullable_by_col.insert(col, nullable);
+            }
+            next.joins.push(JoinSpec {
+                fk_name,
+                fk_col,
+                target_table,
+                target_alias: alias,
+                target_pk_col,
+                fk_nullable,
+                target_nullable_by_col,
+            });
             next
         }
 
@@ -372,11 +432,14 @@ mod py_bindings {
             next
         }
 
-        fn with_order_by(&self, py: Python<'_>, terms: Vec<(String, bool)>) -> Self {
+        fn with_order_by(&self, py: Python<'_>, terms: Vec<(Option<String>, String, bool)>) -> Self {
             let mut next = self.clone_with_py(py);
             next.order_by = terms
                 .into_iter()
-                .map(|(col, descending)| OrderTerm { col, descending })
+                .map(|(join_key, col, descending)| OrderTerm {
+                    col_ref: ColRef { join_key, col },
+                    descending,
+                })
                 .collect();
             next.order_by_explicit = true;
             next.reversed = false;
@@ -387,7 +450,7 @@ mod py_bindings {
             let mut next = self.clone_with_py(py);
             if !next.is_ordered() {
                 next.order_by = vec![OrderTerm {
-                    col: next.schema.pk_column.clone(),
+                    col_ref: ColRef::base(next.schema.pk_column.clone()),
                     descending: false,
                 }];
                 next.order_by_explicit = true;
@@ -402,9 +465,12 @@ mod py_bindings {
             next
         }
 
-        fn with_select_columns(&self, py: Python<'_>, columns: Vec<String>) -> Self {
+        fn with_select_columns(&self, py: Python<'_>, columns: Vec<(Option<String>, String)>) -> Self {
             let mut next = self.clone_with_py(py);
-            next.select_cols = columns;
+            next.select_cols = columns
+                .into_iter()
+                .map(|(join_key, col)| ColRef { join_key, col })
+                .collect();
             next
         }
 
@@ -427,6 +493,7 @@ mod py_bindings {
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             let compiled = compile_select(
                 &self.schema,
+                &self.joins,
                 dialect,
                 &self.select_cols,
                 &self.filter,
@@ -448,6 +515,7 @@ mod py_bindings {
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             let compiled = compile_count(
                 &self.schema,
+                &self.joins,
                 dialect,
                 &self.select_cols,
                 &self.filter,
@@ -469,6 +537,7 @@ mod py_bindings {
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             let compiled = compile_exists(
                 &self.schema,
+                &self.joins,
                 dialect,
                 &self.filter,
                 self.effective_ordering(),
@@ -579,6 +648,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(compile_insert, m)?)?;
         m.add_function(wrap_pyfunction!(compile_pg_unnest_insert, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_models_with_relations, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_single_model, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;

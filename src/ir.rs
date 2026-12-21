@@ -16,6 +16,51 @@ impl Dialect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColRef {
+    pub join_key: Option<String>,
+    pub col: String,
+}
+
+impl ColRef {
+    pub fn base(col: impl Into<String>) -> Self {
+        Self {
+            join_key: None,
+            col: col.into(),
+        }
+    }
+
+    pub fn joined(join_key: impl Into<String>, col: impl Into<String>) -> Self {
+        Self {
+            join_key: Some(join_key.into()),
+            col: col.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    LeftOuter,
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinSpec {
+    pub fk_name: String,
+    pub fk_col: String,
+    pub target_table: String,
+    pub target_alias: String,
+    pub target_pk_col: String,
+    pub fk_nullable: bool,
+    pub target_nullable_by_col: HashMap<String, bool>,
+}
+
+impl JoinSpec {
+    pub fn is_target_col_nullable(&self, col: &str) -> bool {
+        self.target_nullable_by_col.get(col).copied().unwrap_or(true)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlParam {
     Null,
@@ -60,11 +105,20 @@ impl Lookup {
             _ => true,
         }
     }
+
+    pub fn rejects_null(&self) -> bool {
+        match self {
+            Self::Exact(SqlParam::Null) | Self::IsNull(true) => false,
+            Self::IsNull(false) => true,
+            Self::InList(vals) => vals.iter().any(|v| !v.is_null()),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterNode {
-    Atom { col: String, lookup: Lookup },
+    Atom { col_ref: ColRef, lookup: Lookup },
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
     Not(Box<FilterNode>),
@@ -79,7 +133,7 @@ impl FilterNode {
                 lookup: Lookup::InList(ref vals),
                 ..
             } if !vals.iter().any(|v| !v.is_null()) => Self::AlwaysFalse,
-            Self::Atom { col, lookup } => Self::Atom { col, lookup },
+            Self::Atom { col_ref, lookup } => Self::Atom { col_ref, lookup },
             Self::And(left, right) => {
                 let l = left.simplify();
                 let r = right.simplify();
@@ -106,6 +160,24 @@ impl FilterNode {
             Self::AlwaysTrue => Self::AlwaysTrue,
             Self::AlwaysFalse => Self::AlwaysFalse,
         }
+    }
+
+    pub fn join_strict(&self, fk_name: &str) -> bool {
+        match self {
+            Self::Atom { col_ref, lookup } => {
+                col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
+            }
+            Self::And(left, right) => left.join_strict(fk_name) || right.join_strict(fk_name),
+            _ => false,
+        }
+    }
+}
+
+pub fn choose_join_kind(spec: &JoinSpec, simplified_filter: &FilterNode) -> JoinKind {
+    if !spec.fk_nullable || simplified_filter.join_strict(&spec.fk_name) {
+        JoinKind::Inner
+    } else {
+        JoinKind::LeftOuter
     }
 }
 
@@ -153,7 +225,7 @@ impl SliceSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderTerm {
-    pub col: String,
+    pub col_ref: ColRef,
     pub descending: bool,
 }
 

@@ -11,7 +11,9 @@ from stochelo._native import NativeFilter
 from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
+    ForwardFkSpec,
     ModelNativeSchema,
+    get_native_schema,
 )
 
 I64_MIN = -(1 << 63)
@@ -95,39 +97,12 @@ def _prep_scalar_value(
     return False, None
 
 
-def _build_atom_filter(
-    schema: ModelNativeSchema,
-    key: str,
+def _build_lookup_atom(
+    spec: FieldSpec,
+    lookup_name: str,
     value: Any,
+    join_key: str | None,
 ) -> tuple[NativeFilter | None, str | None]:
-    if not isinstance(key, str) or not key:
-        return None, "has_unsupported_lookup"
-
-    if isinstance(value, (BaseExpression, Combinable, QuerySet)):
-        return None, "has_annotations_or_expressions"
-
-    if "__" in key:
-        parts = key.split("__")
-        if len(parts) != 2:
-            return None, "has_joins_or_relations"
-        field_name, lookup_name = parts
-    else:
-        field_name, lookup_name = key, "exact"
-
-    spec = schema.fields_by_lookup_name.get(field_name)
-    if spec is None:
-        return None, "has_joins_or_relations"
-
-    if "__" in key and spec.is_foreign_key and field_name == spec.name:
-        related_meta = spec.field.related_model._meta
-        try:
-            related_meta.get_field(lookup_name)
-            return None, "has_joins_or_relations"
-        except Exception:
-            pass
-        if lookup_name == "pk":
-            return None, "has_joins_or_relations"
-
     if lookup_name not in STANDARD_LOOKUP_CLASSES:
         if spec.is_foreign_key:
             return None, "has_joins_or_relations"
@@ -139,15 +114,15 @@ def _build_atom_filter(
     if lookup_name == "isnull":
         if type(value) is not bool:
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, "isnull", value), None
+        return NativeFilter.atom(spec.column, "isnull", value, join_key), None
 
     if lookup_name == "exact":
         if value is None:
-            return NativeFilter.atom(spec.column, "exact", None), None
+            return NativeFilter.atom(spec.column, "exact", None, join_key), None
         ok, prepped = _prep_scalar_value(spec, value, "exact")
         if not ok:
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, "exact", prepped), None
+        return NativeFilter.atom(spec.column, "exact", prepped, join_key), None
 
     if lookup_name in ("gt", "gte", "lt", "lte"):
         if value is None:
@@ -155,14 +130,14 @@ def _build_atom_filter(
         ok, prepped = _prep_scalar_value(spec, value, lookup_name)
         if not ok:
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, lookup_name, prepped), None
+        return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
         if type(value) is not str:
             return None, "has_unsupported_lookup"
         if not spec.is_fast_str:
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, lookup_name, value), None
+        return NativeFilter.atom(spec.column, lookup_name, value, join_key), None
 
     if lookup_name == "in":
         if not isinstance(value, (list, tuple, set, frozenset)):
@@ -176,7 +151,7 @@ def _build_atom_filter(
             if not ok:
                 return None, "has_unsupported_lookup"
             prepped_items.append(prepped)
-        return NativeFilter.atom(spec.column, "in", prepped_items), None
+        return NativeFilter.atom(spec.column, "in", prepped_items, join_key), None
 
     if lookup_name == "range":
         if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -188,14 +163,95 @@ def _build_atom_filter(
         ok_hi, hi = _prep_scalar_value(spec, hi_raw, "range")
         if not (ok_lo and ok_hi):
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, "range", (lo, hi)), None
+        return NativeFilter.atom(spec.column, "range", (lo, hi), join_key), None
 
     return None, "has_unsupported_lookup"
+
+
+def _field_name_exists_on_related(spec: FieldSpec, candidate: str) -> bool:
+    if not spec.is_foreign_key:
+        return False
+    if candidate == "pk":
+        return True
+    try:
+        spec.field.related_model._meta.get_field(candidate)
+        return True
+    except Exception:
+        return False
+
+
+def _build_atom_filter(
+    schema: ModelNativeSchema,
+    key: str,
+    value: Any,
+    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+) -> tuple[NativeFilter | None, str | None]:
+    if not isinstance(key, str) or not key:
+        return None, "has_unsupported_lookup"
+
+    if isinstance(value, (BaseExpression, Combinable, QuerySet)):
+        return None, "has_annotations_or_expressions"
+
+    parts = key.split("__")
+    if len(parts) == 1:
+        spec = schema.fields_by_lookup_name.get(parts[0])
+        if spec is None:
+            return None, "has_joins_or_relations"
+        return _build_lookup_atom(spec, "exact", value, None)
+
+    if len(parts) == 2:
+        part0, part1 = parts
+        fk_spec = schema.forward_fks_by_name.get(part0)
+        if fk_spec is not None:
+            target_schema = get_native_schema(fk_spec.target_model)
+            if target_schema is not None and part1 in target_schema.fields_by_lookup_name:
+                target_spec = target_schema.fields_by_lookup_name[part1]
+                atom_filter, reason = _build_lookup_atom(
+                    target_spec, "exact", value, fk_spec.fk_name
+                )
+                if reason is not None:
+                    return None, reason
+                required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+                return atom_filter, None
+            base_fk_field_spec = schema.fields_by_lookup_name[part0]
+            if _field_name_exists_on_related(base_fk_field_spec, part1):
+                return None, "has_joins_or_relations"
+            return _build_lookup_atom(base_fk_field_spec, part1, value, None)
+
+        spec = schema.fields_by_lookup_name.get(part0)
+        if spec is None:
+            return None, "has_joins_or_relations"
+        return _build_lookup_atom(spec, part1, value, None)
+
+    if len(parts) == 3:
+        fk_name, target_field_name, lookup_name = parts
+        fk_spec = schema.forward_fks_by_name.get(fk_name)
+        if fk_spec is None:
+            return None, "has_joins_or_relations"
+        target_schema = get_native_schema(fk_spec.target_model)
+        if target_schema is None:
+            return None, "model_inheritance_or_proxy"
+        target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
+        if target_spec is None:
+            return None, "has_joins_or_relations"
+        if target_spec.is_foreign_key and target_field_name == target_spec.name:
+            if _field_name_exists_on_related(target_spec, lookup_name):
+                return None, "has_joins_or_relations"
+        atom_filter, reason = _build_lookup_atom(
+            target_spec, lookup_name, value, fk_spec.fk_name
+        )
+        if reason is not None:
+            return None, reason
+        required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+        return atom_filter, None
+
+    return None, "has_joins_or_relations"
 
 
 def _build_q_filter(
     schema: ModelNativeSchema,
     q_obj: Q,
+    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
 ) -> tuple[NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, "has_annotations_or_expressions", False
@@ -205,14 +261,14 @@ def _build_q_filter(
     child_filters: list[NativeFilter] = []
     for child in q_obj.children:
         if isinstance(child, Q):
-            sub_filter, reason, is_empty = _build_q_filter(schema, child)
+            sub_filter, reason, is_empty = _build_q_filter(schema, child, required_joins)
             if reason is not None:
                 return None, reason, False
             if not is_empty and sub_filter is not None:
                 child_filters.append(sub_filter)
         elif isinstance(child, tuple) and len(child) == 2:
             key, val = child
-            atom_filter, reason = _build_atom_filter(schema, key, val)
+            atom_filter, reason = _build_atom_filter(schema, key, val, required_joins)
             if reason is not None:
                 return None, reason, False
             if atom_filter is not None:
@@ -240,76 +296,149 @@ def build_native_filter(
     schema: ModelNativeSchema,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> tuple[NativeFilter | None, str | None, bool]:
+) -> tuple[
+    NativeFilter | None,
+    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    str | None,
+    bool,
+]:
     parts: list[NativeFilter] = []
+    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
 
     for arg in args:
         if isinstance(arg, Q):
-            sub_filter, reason, is_empty = _build_q_filter(schema, arg)
+            sub_filter, reason, is_empty = _build_q_filter(schema, arg, required_joins)
             if reason is not None:
-                return None, reason, False
+                return None, {}, reason, False
             if not is_empty and sub_filter is not None:
                 parts.append(sub_filter)
         else:
-            return None, "has_annotations_or_expressions", False
+            return None, {}, "has_annotations_or_expressions", False
 
     for key, val in kwargs.items():
-        atom_filter, reason = _build_atom_filter(schema, key, val)
+        atom_filter, reason = _build_atom_filter(schema, key, val, required_joins)
         if reason is not None:
-            return None, reason, False
+            return None, {}, reason, False
         if atom_filter is not None:
             parts.append(atom_filter)
 
     if not parts:
-        return None, None, True
+        return None, {}, None, True
 
     combined = parts[0]
     for nxt in parts[1:]:
         combined = NativeFilter.combine_and(combined, nxt)
 
-    return combined, None, False
+    return combined, required_joins, None, False
 
 
 def build_native_order_by(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
-) -> tuple[list[tuple[str, bool]] | None, str | None]:
-    terms: list[tuple[str, bool]] = []
+) -> tuple[
+    list[tuple[str | None, str, bool]] | None,
+    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    str | None,
+]:
+    terms: list[tuple[str | None, str, bool]] = []
+    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
+
     for item in field_names:
-        if not isinstance(item, str) or item == "?" or "__" in item:
-            return None, "has_annotations_or_expressions"
+        if not isinstance(item, str) or item == "?":
+            return None, {}, "has_annotations_or_expressions"
         descending = item.startswith("-")
         raw = item[1:] if descending else item
         if raw.startswith("+"):
             raw = raw[1:]
+
+        if "__" in raw:
+            parts = raw.split("__")
+            if len(parts) != 2:
+                return None, {}, "has_joins_or_relations"
+            fk_name, target_field_name = parts
+            fk_spec = schema.forward_fks_by_name.get(fk_name)
+            if fk_spec is None:
+                return None, {}, "has_joins_or_relations"
+            target_schema = get_native_schema(fk_spec.target_model)
+            if target_schema is None:
+                return None, {}, "model_inheritance_or_proxy"
+            target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
+            if target_spec is None or (
+                target_spec.is_foreign_key and target_field_name == target_spec.name
+            ):
+                return None, {}, "has_joins_or_relations"
+            required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+            terms.append((fk_spec.fk_name, target_spec.column, descending))
+            continue
+
+        fk_spec = schema.forward_fks_by_name.get(raw)
+        if fk_spec is not None:
+            target_schema = get_native_schema(fk_spec.target_model)
+            if target_schema is None or target_schema.has_unsupported_default_ordering:
+                return None, {}, "has_joins_or_relations"
+            if not target_schema.default_ordering:
+                terms.append((None, fk_spec.fk_col, descending))
+            else:
+                required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+                for _, t_col, t_desc in target_schema.default_ordering:
+                    terms.append((fk_spec.fk_name, t_col, t_desc ^ descending))
+            continue
+
         spec = schema.fields_by_lookup_name.get(raw)
-        if spec is None or (spec.is_foreign_key and raw == spec.name):
-            return None, "has_joins_or_relations"
-        terms.append((spec.column, descending))
-    return terms, None
+        if spec is None:
+            return None, {}, "has_joins_or_relations"
+        terms.append((None, spec.column, descending))
+
+    return terms, required_joins, None
 
 
 def build_native_select_fields(
     schema: ModelNativeSchema,
     fields: tuple[Any, ...],
-) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None, str | None]:
+) -> tuple[
+    tuple[str, ...] | None,
+    tuple[tuple[str | None, str], ...] | None,
+    dict[str, tuple[ForwardFkSpec, ModelNativeSchema]],
+    str | None,
+]:
     if not fields:
         attnames = schema.attnames
-        columns = schema.columns
-        return attnames, columns, None
+        col_refs = tuple((None, col) for col in schema.columns)
+        return attnames, col_refs, {}, None
 
     out_keys: list[str] = []
-    out_cols: list[str] = []
+    out_refs: list[tuple[str | None, str]] = []
+    required_joins: dict[str, tuple[ForwardFkSpec, ModelNativeSchema]] = {}
+
     for item in fields:
-        if not isinstance(item, str) or "__" in item:
-            return None, None, "has_joins_or_relations"
+        if not isinstance(item, str):
+            return None, None, {}, "has_annotations_or_expressions"
+        if "__" in item:
+            parts = item.split("__")
+            if len(parts) != 2:
+                return None, None, {}, "has_joins_or_relations"
+            fk_name, target_field_name = parts
+            fk_spec = schema.forward_fks_by_name.get(fk_name)
+            if fk_spec is None:
+                return None, None, {}, "has_joins_or_relations"
+            target_schema = get_native_schema(fk_spec.target_model)
+            if target_schema is None:
+                return None, None, {}, "model_inheritance_or_proxy"
+            target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
+            if target_spec is None:
+                return None, None, {}, "has_joins_or_relations"
+            required_joins[fk_spec.fk_name] = (fk_spec, target_schema)
+            out_keys.append(item)
+            out_refs.append((fk_spec.fk_name, target_spec.column))
+            continue
+
         spec = schema.fields_by_lookup_name.get(item)
         if spec is None:
-            return None, None, "has_joins_or_relations"
+            return None, None, {}, "has_joins_or_relations"
         out_keys.append(item)
-        out_cols.append(spec.column)
+        out_refs.append((None, spec.column))
 
-    return tuple(out_keys), tuple(out_cols), None
+    return tuple(out_keys), tuple(out_refs), required_joins, None
 
 
 def apply_row_converters(

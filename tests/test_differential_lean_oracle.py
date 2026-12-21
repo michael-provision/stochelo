@@ -356,3 +356,177 @@ def test_three_way_differential_delete_lean_rust_django(filter_ir):
     assert len(native_rows) + native_deleted == len(SEED_ROWS)
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
+
+
+class DiffAuthor(models.Model):
+    name = models.CharField(max_length=64)
+    country = models.CharField(max_length=32, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class DiffBook(models.Model):
+    title = models.CharField(max_length=64)
+    author = models.ForeignKey(DiffAuthor, on_delete=models.CASCADE, null=True)
+    rating = models.IntegerField(null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+JOIN_AUTHOR_ROWS = [
+    {"id": 1, "name": "Ada", "country": "UK"},
+    {"id": 2, "name": "Bob", "country": None},
+    {"id": 3, "name": "Cy%_\\", "country": "NL"},
+]
+
+JOIN_BOOK_ROWS = [
+    {"id": 1, "title": "B1", "author_id": 1, "rating": 10},
+    {"id": 2, "title": "B2", "author_id": 2, "rating": 20},
+    {"id": 3, "title": "B3", "author_id": None, "rating": 30},
+    {"id": 4, "title": "B4", "author_id": 3, "rating": None},
+    {"id": 5, "title": "B5", "author_id": None, "rating": None},
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_join_diff_tables():
+    with connection.schema_editor() as editor:
+        editor.create_model(DiffAuthor)
+        editor.create_model(DiffBook)
+    DiffAuthor.objects.bulk_create([DiffAuthor(**r) for r in JOIN_AUTHOR_ROWS])
+    DiffBook.objects.bulk_create([DiffBook(**r) for r in JOIN_BOOK_ROWS])
+
+
+join_atom_strategy = st.one_of(
+    st.builds(
+        lambda v: {"kind": "atom", "col": "title", "join_idx": None, "op": "exact", "value": v},
+        st.sampled_from(["B1", "B2", "B3", "B5", "missing"]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "rating", "join_idx": None, "op": "exact", "value": v},
+        st.sampled_from([10, 20, 30, None]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "name", "join_idx": 0, "op": "exact", "value": v},
+        st.sampled_from(["Ada", "Bob", "Cy%_\\", "missing"]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "country", "join_idx": 0, "op": "exact", "value": v},
+        st.sampled_from(["UK", "NL", "FR", None]),
+    ),
+    st.builds(
+        lambda col, f: {"kind": "atom", "col": col, "join_idx": 0, "op": "isnull", "value": f},
+        st.sampled_from(["name", "country"]),
+        st.booleans(),
+    ),
+    st.builds(
+        lambda vals: {"kind": "atom", "col": "country", "join_idx": 0, "op": "in", "value": vals},
+        st.lists(st.sampled_from(["UK", "NL", None]), max_size=3),
+    ),
+    st.builds(
+        lambda op, s: {"kind": "atom", "col": "name", "join_idx": 0, "op": op, "value": s},
+        st.sampled_from(["iexact", "icontains", "istartswith"]),
+        st.sampled_from(["ada", "bob", "%_", "missing"]),
+    ),
+)
+
+join_filter_strategy = st.recursive(
+    join_atom_strategy,
+    lambda children: st.one_of(
+        st.builds(lambda l, r: {"kind": "and", "left": l, "right": r}, children, children),
+        st.builds(lambda l, r: {"kind": "or", "left": l, "right": r}, children, children),
+        st.builds(lambda inner: {"kind": "not", "inner": inner}, children),
+    ),
+    max_leaves=5,
+)
+
+
+def join_ir_to_q(node: dict) -> Q:
+    kind = node["kind"]
+    if kind == "atom":
+        col = node["col"]
+        op = node["op"]
+        val = node["value"]
+        prefix = f"author__{col}" if node.get("join_idx") == 0 else col
+        key = prefix if op == "exact" else f"{prefix}__{op}"
+        return Q(**{key: val})
+    if kind == "and":
+        return join_ir_to_q(node["left"]) & join_ir_to_q(node["right"])
+    if kind == "or":
+        return join_ir_to_q(node["left"]) | join_ir_to_q(node["right"])
+    if kind == "not":
+        return ~join_ir_to_q(node["inner"])
+    raise ValueError(kind)
+
+
+@hyp_settings(max_examples=60, deadline=None)
+@given(filter_ir=join_filter_strategy)
+def test_three_way_differential_join_select_lean_rust_django(filter_ir):
+    payload = {
+        "op": "join_select",
+        "dialect": "sqlite",
+        "table": DiffBook._meta.db_table,
+        "columns": [
+            {"name": "id", "nullable": False},
+            {"name": "title", "nullable": False},
+            {"name": "author_id", "nullable": True},
+            {"name": "rating", "nullable": True},
+        ],
+        "joins": [
+            {
+                "fk_col": "author_id",
+                "target_table": DiffAuthor._meta.db_table,
+                "target_alias": "j1",
+                "target_pk_col": "id",
+                "fk_nullable": True,
+                "target_columns": [
+                    {"name": "id", "nullable": False},
+                    {"name": "name", "nullable": False},
+                    {"name": "country", "nullable": True},
+                ],
+            }
+        ],
+        "filter": filter_ir,
+        "select_refs": [
+            {"col": "id", "join_idx": None},
+            {"col": "title", "join_idx": None},
+            {"col": "name", "join_idx": 0},
+        ],
+        "rows": JOIN_BOOK_ROWS,
+        "target_rows": [JOIN_AUTHOR_ROWS],
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert lean_out["django_sql_agree"] is True
+
+    q_obj = join_ir_to_q(filter_ir)
+    stock_rows = [
+        [b.id, b.title, b.author.name if b.author else None]
+        for b in DiffBook.objects.select_related("author").filter(q_obj).order_by("id")
+    ]
+    stock_count = DiffBook.objects.filter(q_obj).count()
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_rows = [
+            [b.id, b.title, b.author.name if b.author else None]
+            for b in DiffBook.objects.select_related("author").filter(q_obj).order_by("id")
+        ]
+        native_count = DiffBook.objects.filter(q_obj).count()
+        snap = stochelo.get_telemetry()
+
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert lean_out["count"] == stock_count == native_count
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0

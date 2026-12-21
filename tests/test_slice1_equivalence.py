@@ -335,10 +335,10 @@ def test_transaction_atomic_visibility_between_django_and_native():
 
 
 def test_sound_fallbacks_preserve_exact_django_behavior():
-    # Joins, annotations, F(), custom __init__, post_init signal, direct .query access
+    # Single-hop FK join is now native (Slice 3); F(), annotations, custom __init__, signals, direct .query fall back
     _assert_same_queryset(
         lambda: Article.objects.filter(publisher__name="AlphaPress"),
-        expect_native=False,
+        expect_native=True,
     )
     _assert_same_queryset(
         lambda: Article.objects.filter(score=F("id") * 10),

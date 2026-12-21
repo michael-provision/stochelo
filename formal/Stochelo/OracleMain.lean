@@ -4,6 +4,8 @@ import Stochelo.Compiler
 import Stochelo.Proofs
 import Stochelo.Writes
 import Stochelo.WriteProofs
+import Stochelo.Joins
+import Stochelo.JoinProofs
 
 open Lean (Json)
 open Stochelo
@@ -147,11 +149,120 @@ private def applyRowEntriesUpdate (assignments : List (String × Val))
     | some (_, newV) => (k, newV)
     | none => (k, v))
 
+private partial def parseJoinFilter (j : Json) : Except String JoinFilterNode := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "always_true" => return .alwaysTrue
+  | "always_false" => return .alwaysFalse
+  | "atom" =>
+    let col ← j.getObjValAs? String "col"
+    let op ← j.getObjValAs? String "op"
+    let valJson ← j.getObjVal? "value"
+    let lk ← parseLookup op valJson
+    let cref : ColRef ←
+      match j.getObjVal? "join_idx" with
+      | .ok .null => pure (.base col)
+      | .ok idxJson => pure (.joined (← idxJson.getNat?) col)
+      | .error _ => pure (.base col)
+    return .atom cref lk
+  | "and" =>
+    let l ← parseJoinFilter (← j.getObjVal? "left")
+    let r ← parseJoinFilter (← j.getObjVal? "right")
+    return .and l r
+  | "or" =>
+    let l ← parseJoinFilter (← j.getObjVal? "left")
+    let r ← parseJoinFilter (← j.getObjVal? "right")
+    return .or l r
+  | "not" =>
+    let inner ← parseJoinFilter (← j.getObjVal? "inner")
+    return .not inner
+  | other => throw s!"unknown join filter kind: {other}"
+
+private def parseJoinSpec (j : Json) : Except String JoinSpec := do
+  let fkCol ← j.getObjValAs? String "fk_col"
+  let targetTable ← j.getObjValAs? String "target_table"
+  let targetAlias ← j.getObjValAs? String "target_alias"
+  let targetPkCol ← j.getObjValAs? String "target_pk_col"
+  let fkNullable ← j.getObjValAs? Bool "fk_nullable"
+  let colsJson ← (← j.getObjVal? "target_columns").getArr?
+  let targetCols ← colsJson.toList.mapM parseColumn
+  return {
+    fkCol, targetTable, targetAlias, targetPkCol, fkNullable,
+    targetSchema := { table := targetTable, columns := targetCols }
+  }
+
+private def evalJoinSelect (j : Json) : Except String Json := do
+  let dialect ← parseDialect (← j.getObjValAs? String "dialect")
+  let table ← j.getObjValAs? String "table"
+  let colsJson ← (← j.getObjVal? "columns").getArr?
+  let columns ← colsJson.toList.mapM parseColumn
+  let baseSchema : TableSchema := { table, columns }
+  let joinsJson ← (← j.getObjVal? "joins").getArr?
+  let joinSpecs ← joinsJson.toList.mapM parseJoinSpec
+  let filterNode ← parseJoinFilter (← j.getObjVal? "filter")
+  let baseRowsJson ← (← j.getObjVal? "rows").getArr?
+  let baseRows ← baseRowsJson.toList.mapM parseRow
+  let targetTablesJson ← (← j.getObjVal? "target_rows").getArr?
+  let targetTables ← targetTablesJson.toList.mapM (fun arrJ => do
+    let arr ← arrJ.getArr?
+    arr.toList.mapM parseRow)
+  let selectSpecsJson ← (← j.getObjVal? "select_refs").getArr?
+  let selectRefs ← selectSpecsJson.toList.mapM (fun sJ => do
+    let col ← sJ.getObjValAs? String "col"
+    match sJ.getObjVal? "join_idx" with
+    | .ok .null => pure (ColRef.base col)
+    | .ok idxJ => pure (ColRef.joined (← idxJ.getNat?) col)
+    | .error _ => pure (ColRef.base col))
+
+  let joinsWithKind : List (JoinSpec × JoinKind) :=
+    joinSpecs.zipIdx.map (fun (spec, idx) =>
+      (spec, chooseJoinKind spec.fkNullable idx filterNode))
+  let js : JoinedSchema := { baseSchema, joins := joinsWithKind }
+
+  let lookupTargetRow (idx : Nat) (fkVal : Val) : Option (List (String × Val)) :=
+    if fkVal.isNull then none
+    else
+      match joinSpecs[idx]?, targetTables[idx]? with
+      | some spec, some tRows =>
+        tRows.find? (fun tr => lookupRow tr spec.targetPkCol == fkVal)
+      | _, _ => none
+
+  let buildEnv (baseEntries : List (String × Val)) : JoinedEnv :=
+    let bRow := lookupRow baseEntries
+    let jFn (idx : Nat) : Option Row :=
+      match joinSpecs[idx]? with
+      | some spec =>
+        (lookupTargetRow idx (bRow spec.fkCol)).map lookupRow
+      | none => none
+    (bRow, jFn)
+
+  let envs := baseRows.map buildEnv
+  let compiledExpr := compileJoinFilter js false filterNode
+  let (whereSql, params) := materializeSql (renderJoinExprTokens dialect js compiledExpr)
+
+  let matchedDjango := envs.filter (fun env => evalJoinFilterDjango filterNode env)
+  let matchedSql := envs.filter (fun env => (evalJoinSqlExpr compiledExpr env).isTrue)
+  let projected := matchedDjango.map (fun env =>
+    Json.arr (selectRefs.map (fun cref => valToJson (evalColRef env cref))).toArray)
+  let joinKindStrs := joinsWithKind.map (fun (_, k) =>
+    Json.str (match k with | .inner => "INNER" | .leftOuter => "LEFT OUTER"))
+
+  return Json.mkObj [
+    ("where_sql", Json.str whereSql),
+    ("params", Json.arr (params.map valToJson).toArray),
+    ("join_kinds", Json.arr joinKindStrs.toArray),
+    ("django_sql_agree", Json.bool (matchedDjango.length == matchedSql.length)),
+    ("rows", Json.arr projected.toArray),
+    ("count", Json.num matchedDjango.length)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
     | .ok s => s
     | .error _ => "select"
+  if op == "join_select" then
+    return ← evalJoinSelect j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

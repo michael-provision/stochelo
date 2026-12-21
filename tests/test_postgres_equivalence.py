@@ -32,6 +32,26 @@ import stochelo
 ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "stochelo_oracle"
 
 
+class PgAuthor(models.Model):
+    name = models.CharField(max_length=100)
+    country = models.CharField(max_length=50, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_pg_test_authors"
+        ordering = ["-name"]
+
+
+class PgBook(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(PgAuthor, on_delete=models.CASCADE, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_pg_test_books"
+        ordering = ["id"]
+
+
 class PgItem(models.Model):
     name = models.CharField(max_length=100)
     tag = models.CharField(max_length=100, null=True)
@@ -50,10 +70,23 @@ class PgItem(models.Model):
 @pytest.fixture(scope="module", autouse=True)
 def setup_pg_table():
     with connection.cursor() as cursor:
+        cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_books" CASCADE')
+        cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_authors" CASCADE')
         cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_items" CASCADE')
     with connection.schema_editor() as editor:
+        editor.create_model(PgAuthor)
+        editor.create_model(PgBook)
         editor.create_model(PgItem)
     try:
+        a1 = PgAuthor.objects.create(name="Ada", country="UK")
+        a2 = PgAuthor.objects.create(name="Stochelo", country=None)
+        PgBook.objects.bulk_create(
+            [
+                PgBook(title="B1", author=a1),
+                PgBook(title="B2", author=a2),
+                PgBook(title="B3", author=None),
+            ]
+        )
         PgItem.objects.bulk_create(
             [
                 PgItem(
@@ -97,6 +130,8 @@ def setup_pg_table():
         yield
     finally:
         with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_books" CASCADE')
+            cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_authors" CASCADE')
             cursor.execute('DROP TABLE IF EXISTS "stochelo_pg_test_items" CASCADE')
 
 
@@ -246,3 +281,39 @@ def test_postgres_slice2_native_writes_and_lean_oracle():
         except RuntimeError:
             pass
         assert PgItem.objects.filter(name__startswith="Pg").count() == 0
+
+
+def test_postgres_slice3_single_hop_joins_and_select_related():
+    stock_excl = [b.title for b in PgBook.objects.exclude(author__name="Ada").order_by("id")]
+    stock_or = [
+        b.title for b in PgBook.objects.filter(Q(author__name="Ada") | Q(title="B3")).order_by("id")
+    ]
+    stock_ord = [b.title for b in PgBook.objects.order_by("author", "id")]
+    stock_vals = list(PgBook.objects.order_by("id").values("title", "author__name"))
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        nat_excl = [b.title for b in PgBook.objects.exclude(author__name="Ada").order_by("id")]
+        nat_or = [
+            b.title
+            for b in PgBook.objects.filter(Q(author__name="Ada") | Q(title="B3")).order_by("id")
+        ]
+        nat_ord = [b.title for b in PgBook.objects.order_by("author", "id")]
+        nat_vals = list(PgBook.objects.order_by("id").values("title", "author__name"))
+
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as ctx:
+            books = list(PgBook.objects.select_related("author").order_by("id"))
+            sr_pairs = [(b.title, b.author.name if b.author else None) for b in books]
+        assert len(ctx) == 1
+        assert sr_pairs == [("B1", "Ada"), ("B2", "Stochelo"), ("B3", None)]
+
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == 5
+        assert snap.fallback_executions == 0
+
+    assert nat_excl == stock_excl == ["B2", "B3"]
+    assert nat_or == stock_or == ["B1", "B3"]
+    assert nat_ord == stock_ord
+    assert nat_vals == stock_vals

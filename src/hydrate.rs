@@ -519,3 +519,193 @@ pub fn finalize_bulk_insert_objs<'py>(
 
     Ok(())
 }
+
+#[cfg(feature = "python")]
+struct RelationHydrateSpec<'py> {
+    fk_name_ptr: *mut ffi::PyObject,
+    model_cls: Bound<'py, PyAny>,
+    model_new: Bound<'py, PyAny>,
+    attname_ptrs: Vec<*mut ffi::PyObject>,
+    bool_mask: Vec<bool>,
+    col_start: usize,
+    pk_col_offset: usize,
+    reverse_cache_name_ptr: Option<*mut ffi::PyObject>,
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn hydrate_models_with_relations<'py>(
+    py: Python<'py>,
+    model_cls: &Bound<'py, PyAny>,
+    state_cls: &Bound<'py, PyAny>,
+    db_alias: &Bound<'py, PyString>,
+    base_attnames: &Bound<'py, PyTuple>,
+    base_bool_mask: Vec<bool>,
+    relations: &Bound<'py, PyList>,
+    rows: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let row_count = rows.len();
+    let base_count = base_attnames.len();
+    let result = PyList::empty(py);
+
+    let key_state = PyString::intern(py, "_state");
+    let key_db = PyString::intern(py, "db");
+    let key_adding = PyString::intern(py, "adding");
+    let key_fields_cache = PyString::intern(py, "fields_cache");
+    let py_true = true.into_pyobject(py)?.to_owned();
+    let py_false = false.into_pyobject(py)?.to_owned();
+    let py_none = py.None();
+
+    let base_new = model_cls.getattr("__new__")?;
+    let state_new = state_cls.getattr("__new__")?;
+
+    let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
+    for idx in 0..base_count {
+        base_attname_ptrs.push(base_attnames.get_item(idx)?.as_ptr());
+    }
+
+    let mut rel_specs: Vec<RelationHydrateSpec<'py>> = Vec::with_capacity(relations.len());
+    for rel_item in relations.iter() {
+        let tup = rel_item.cast::<PyTuple>()?;
+        let fk_name_obj = tup.get_item(0)?;
+        let rel_cls = tup.get_item(1)?;
+        let rel_attnames_obj = tup.get_item(2)?;
+        let rel_attnames = rel_attnames_obj.cast::<PyTuple>()?;
+        let rel_bool_mask: Vec<bool> = tup.get_item(3)?.extract()?;
+        let col_start: usize = tup.get_item(4)?.extract()?;
+        let pk_col_offset: usize = tup.get_item(5)?.extract()?;
+        let rev_name_obj = tup.get_item(6)?;
+        let reverse_cache_name_ptr = if rev_name_obj.is_none() {
+            None
+        } else {
+            Some(rev_name_obj.as_ptr())
+        };
+
+        let rel_new = rel_cls.getattr("__new__")?;
+        let mut attname_ptrs = Vec::with_capacity(rel_attnames.len());
+        for idx in 0..rel_attnames.len() {
+            attname_ptrs.push(rel_attnames.get_item(idx)?.as_ptr());
+        }
+        rel_specs.push(RelationHydrateSpec {
+            fk_name_ptr: fk_name_obj.as_ptr(),
+            model_cls: rel_cls,
+            model_new: rel_new,
+            attname_ptrs,
+            bool_mask: rel_bool_mask,
+            col_start,
+            pk_col_offset,
+            reverse_cache_name_ptr,
+        });
+    }
+
+    for row_idx in 0..row_count {
+        let row = rows.get_item(row_idx)?;
+        let row_tuple = row.cast::<PyTuple>()?;
+
+        let base_inst = base_new.call1((model_cls,))?;
+        let base_state = state_new.call1((state_cls,))?;
+        let base_fields_cache = PyDict::new(py);
+
+        unsafe {
+            let state_dict = ffi::PyObject_GenericGetDict(base_state.as_ptr(), std::ptr::null_mut());
+            if state_dict.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            ffi::PyDict_SetItem(state_dict, key_db.as_ptr(), db_alias.as_ptr());
+            ffi::PyDict_SetItem(state_dict, key_adding.as_ptr(), py_false.as_ptr());
+            ffi::PyDict_SetItem(state_dict, key_fields_cache.as_ptr(), base_fields_cache.as_ptr());
+            ffi::Py_DECREF(state_dict);
+
+            let inst_dict = ffi::PyObject_GenericGetDict(base_inst.as_ptr(), std::ptr::null_mut());
+            if inst_dict.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), base_state.as_ptr());
+            for col_idx in 0..base_count {
+                let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
+                let is_bool = base_bool_mask.get(col_idx).copied().unwrap_or(false);
+                let val_ptr = maybe_convert_bool_ptr(
+                    raw_ptr,
+                    is_bool,
+                    py_true.as_ptr(),
+                    py_false.as_ptr(),
+                    py_none.as_ptr(),
+                );
+                ffi::PyDict_SetItem(inst_dict, base_attname_ptrs[col_idx], val_ptr);
+            }
+            ffi::Py_DECREF(inst_dict);
+        }
+
+        for rel in &rel_specs {
+            let pk_ptr = unsafe {
+                ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), rel.pk_col_offset as isize)
+            };
+            if pk_ptr == py_none.as_ptr() {
+                unsafe {
+                    ffi::PyDict_SetItem(
+                        base_fields_cache.as_ptr(),
+                        rel.fk_name_ptr,
+                        py_none.as_ptr(),
+                    );
+                }
+                continue;
+            }
+
+            let rel_inst = rel.model_new.call1((&rel.model_cls,))?;
+            let rel_state = state_new.call1((state_cls,))?;
+            unsafe {
+                let r_state_dict =
+                    ffi::PyObject_GenericGetDict(rel_state.as_ptr(), std::ptr::null_mut());
+                if r_state_dict.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                ffi::PyDict_SetItem(r_state_dict, key_db.as_ptr(), db_alias.as_ptr());
+                ffi::PyDict_SetItem(r_state_dict, key_adding.as_ptr(), py_false.as_ptr());
+                if let Some(rev_ptr) = rel.reverse_cache_name_ptr {
+                    let rev_cache = PyDict::new(py);
+                    ffi::PyDict_SetItem(rev_cache.as_ptr(), rev_ptr, base_inst.as_ptr());
+                    ffi::PyDict_SetItem(
+                        r_state_dict,
+                        key_fields_cache.as_ptr(),
+                        rev_cache.as_ptr(),
+                    );
+                }
+                ffi::Py_DECREF(r_state_dict);
+
+                let r_inst_dict =
+                    ffi::PyObject_GenericGetDict(rel_inst.as_ptr(), std::ptr::null_mut());
+                if r_inst_dict.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                ffi::PyDict_SetItem(r_inst_dict, key_state.as_ptr(), rel_state.as_ptr());
+                for (local_idx, &att_ptr) in rel.attname_ptrs.iter().enumerate() {
+                    let raw_ptr = ffi::PyTuple_GET_ITEM(
+                        row_tuple.as_ptr(),
+                        (rel.col_start + local_idx) as isize,
+                    );
+                    let is_bool = rel.bool_mask.get(local_idx).copied().unwrap_or(false);
+                    let val_ptr = maybe_convert_bool_ptr(
+                        raw_ptr,
+                        is_bool,
+                        py_true.as_ptr(),
+                        py_false.as_ptr(),
+                        py_none.as_ptr(),
+                    );
+                    ffi::PyDict_SetItem(r_inst_dict, att_ptr, val_ptr);
+                }
+                ffi::Py_DECREF(r_inst_dict);
+
+                ffi::PyDict_SetItem(
+                    base_fields_cache.as_ptr(),
+                    rel.fk_name_ptr,
+                    rel_inst.as_ptr(),
+                );
+            }
+        }
+
+        result.append(base_inst)?;
+    }
+
+    Ok(result)
+}
