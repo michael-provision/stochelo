@@ -1,0 +1,84 @@
+{
+  "compile_select": {
+    "django_python": {
+      "median_us": 120.713,
+      "min_us": 119.873,
+      "ops_per_sec": 8284.1
+    },
+    "go_cgo_json": {
+      "median_us": 9.958,
+      "min_us": 9.896,
+      "ops_per_sec": 100421.7
+    },
+    "go_cgo_flat_abi": {
+      "median_us": 2.075,
+      "min_us": 2.062,
+      "ops_per_sec": 481924.8
+    },
+    "rust_pyo3": {
+      "median_us": 0.781,
+      "min_us": 0.779,
+      "ops_per_sec": 1280778.7
+    }
+  },
+  "e2e_100_rows_sqlite": {
+    "django_python": {
+      "median_us": 352.786,
+      "min_us": 351.157,
+      "ops_per_sec": 2834.6
+    },
+    "go_cgo_flat_plus_python_hydrate": {
+      "median_us": 189.489,
+      "min_us": 187.779,
+      "ops_per_sec": 5277.4
+    },
+    "rust_pyo3_compile_and_hydrate": {
+      "median_us": 101.614,
+      "min_us": 101.168,
+      "ops_per_sec": 9841.2
+    }
+  },
+  "hydrate_100_rows_only": {
+    "django_from_db_100_rows": {
+      "median_us": 101.315,
+      "min_us": 101.103,
+      "ops_per_sec": 9870.2
+    },
+    "rust_pyo3_hydrate_100_rows": {
+      "median_us": 19.701,
+      "min_us": 19.46,
+      "ops_per_sec": 50760.0
+    }
+  },
+  "footprint": {
+    "baseline_python": {
+      "load_ms": 0.0,
+      "rss_mb": 16.12,
+      "os_threads": 1
+    },
+    "rust_pyo3": {
+      "load_ms": 0.521,
+      "rss_mb": 16.33,
+      "os_threads": 1,
+      "binary_size_kb": 459.3
+    },
+    "go_c_shared": {
+      "load_ms": 2.662,
+      "rss_mb": 19.77,
+      "os_threads": 7,
+      "binary_size_kb": 2625.2
+    }
+  },
+  "fork_safety": {
+    "rust_pyo3": {
+      "fork_safe": true,
+      "status": "PASS",
+      "elapsed_ms": 18.8
+    },
+    "go_c_shared": {
+      "fork_safe": true,
+      "status": "PASS",
+      "elapsed_ms": 23.4
+    }
+  }
+}

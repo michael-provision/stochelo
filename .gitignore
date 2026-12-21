@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.dylib
+*.h
+*.egg-info/
+target/
+dist/
+build/
+.pytest_cache/
+.hypothesis/
+formal/.lake/
+vendor/django/
+.DS_Store

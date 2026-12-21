@@ -1,0 +1,254 @@
+import json
+from pathlib import Path
+import subprocess
+
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={
+            "default": {
+                "ENGINE": "django.db.backends.sqlite3",
+                "NAME": ":memory:",
+            }
+        },
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+    )
+    django.setup()
+
+from django.db import connection, models
+from django.db.models import Q
+from hypothesis import given, settings as hyp_settings, strategies as st
+import pytest
+
+import manouche
+
+ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "manouche_oracle"
+
+
+class DiffRow(models.Model):
+    name = models.CharField(max_length=64)
+    tag = models.CharField(max_length=64, null=True)
+    score = models.IntegerField(null=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+SEED_ROWS = [
+    {"id": 1, "name": "Alpha", "tag": "x", "score": 10, "active": True},
+    {"id": 2, "name": "beta", "tag": None, "score": 20, "active": False},
+    {"id": 3, "name": "Gamma%_\\", "tag": "y", "score": None, "active": True},
+    {"id": 4, "name": "alpha_two", "tag": "x", "score": 0, "active": False},
+    {"id": 5, "name": "DELTA", "tag": None, "score": None, "active": True},
+    {"id": 6, "name": "omega", "tag": "z", "score": -5, "active": True},
+]
+
+TABLE_COLUMNS = [
+    {"name": "id", "nullable": False},
+    {"name": "name", "nullable": False},
+    {"name": "tag", "nullable": True},
+    {"name": "score", "nullable": True},
+    {"name": "active", "nullable": False},
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_diff_table():
+    assert ORACLE_BIN.exists(), f"Lean oracle binary missing at {ORACLE_BIN}; run `lake build` in formal/"
+    with connection.schema_editor() as editor:
+        editor.create_model(DiffRow)
+    DiffRow.objects.bulk_create([DiffRow(**row) for row in SEED_ROWS])
+
+
+def run_lean_oracle(
+    filter_ir: dict,
+    order_by: list[dict],
+    slice_start: int,
+    slice_stop: int | None,
+    dialect: str = "sqlite",
+) -> dict:
+    payload = {
+        "dialect": dialect,
+        "table": DiffRow._meta.db_table,
+        "columns": TABLE_COLUMNS,
+        "select_cols": ["id", "name", "tag", "score", "active"],
+        "filter": filter_ir,
+        "order_by": order_by,
+        "slice_start": slice_start,
+        "slice_stop": slice_stop,
+        "rows": SEED_ROWS,
+    }
+    proc = subprocess.run(
+        [str(ORACLE_BIN)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def ir_to_q(node: dict) -> Q | None:
+    kind = node["kind"]
+    if kind == "always_true":
+        return None
+    if kind == "always_false":
+        return Q(id__in=[])
+    if kind == "atom":
+        col = node["col"]
+        op = node["op"]
+        val = node["value"]
+        key = col if op == "exact" else f"{col}__{op}"
+        return Q(**{key: val})
+    if kind == "and":
+        l = ir_to_q(node["left"])
+        r = ir_to_q(node["right"])
+        if l is None:
+            return r
+        if r is None:
+            return l
+        return l & r
+    if kind == "or":
+        l = ir_to_q(node["left"])
+        r = ir_to_q(node["right"])
+        if l is None or r is None:
+            return None
+        return l | r
+    if kind == "not":
+        inner = ir_to_q(node["inner"])
+        if inner is None:
+            return Q(id__in=[])
+        return ~inner
+    raise ValueError(f"Unknown node kind: {kind}")
+
+
+def build_django_qs(filter_ir: dict, order_by: list[dict], slice_start: int, slice_stop: int | None):
+    qs = DiffRow.objects.all()
+    q_obj = ir_to_q(filter_ir)
+    if q_obj is not None:
+        qs = qs.filter(q_obj)
+    order_args = [f"-{t['col']}" if t["descending"] else t["col"] for t in order_by]
+    qs = qs.order_by(*order_args)
+    if slice_start > 0 or slice_stop is not None:
+        qs = qs[slice_start:slice_stop]
+    return qs
+
+
+def normalize_rows(objs: list[DiffRow]) -> list[list]:
+    return [[o.id, o.name, o.tag, o.score, o.active] for o in objs]
+
+
+atom_strategy = st.one_of(
+    st.builds(
+        lambda v: {"kind": "atom", "col": "tag", "op": "exact", "value": v},
+        st.sampled_from(["x", "y", "z", "missing", None]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "score", "op": "exact", "value": v},
+        st.sampled_from([-5, 0, 10, 20, 99, None]),
+    ),
+    st.builds(
+        lambda op, v: {"kind": "atom", "col": "score", "op": op, "value": v},
+        st.sampled_from(["gt", "gte", "lt", "lte"]),
+        st.sampled_from([-10, -5, 0, 10, 20, 25]),
+    ),
+    st.builds(
+        lambda v: {"kind": "atom", "col": "active", "op": "exact", "value": v},
+        st.booleans(),
+    ),
+    st.builds(
+        lambda col, f: {"kind": "atom", "col": col, "op": "isnull", "value": f},
+        st.sampled_from(["tag", "score", "name"]),
+        st.booleans(),
+    ),
+    st.builds(
+        lambda vals: {"kind": "atom", "col": "tag", "op": "in", "value": vals},
+        st.lists(st.sampled_from(["x", "y", "z", None]), max_size=4),
+    ),
+    st.builds(
+        lambda vals: {"kind": "atom", "col": "score", "op": "in", "value": vals},
+        st.lists(st.sampled_from([-5, 0, 10, 20, None]), max_size=4),
+    ),
+    st.builds(
+        lambda lo, hi: {"kind": "atom", "col": "score", "op": "range", "value": [lo, hi]},
+        st.sampled_from([-10, -5, 0, 10]),
+        st.sampled_from([0, 10, 20, 30]),
+    ),
+    st.builds(
+        lambda op, s: {"kind": "atom", "col": "name", "op": op, "value": s},
+        st.sampled_from(["iexact", "icontains", "istartswith", "iendswith"]),
+        st.sampled_from(["alpha", "beta", "%_", "\\", "two", "delta", "missing"]),
+    ),
+)
+
+filter_strategy = st.recursive(
+    atom_strategy,
+    lambda children: st.one_of(
+        st.builds(lambda l, r: {"kind": "and", "left": l, "right": r}, children, children),
+        st.builds(lambda l, r: {"kind": "or", "left": l, "right": r}, children, children),
+        st.builds(lambda inner: {"kind": "not", "inner": inner}, children),
+    ),
+    max_leaves=6,
+)
+
+
+@hyp_settings(max_examples=80, deadline=None)
+@given(
+    filter_ir=filter_strategy,
+    desc=st.booleans(),
+    slice_start=st.integers(min_value=0, max_value=5),
+    slice_stop=st.one_of(st.none(), st.integers(min_value=0, max_value=8)),
+)
+def test_three_way_differential_lean_rust_django(filter_ir, desc, slice_start, slice_stop):
+    order_by = [{"col": "id", "descending": desc}]
+
+    lean_out = run_lean_oracle(filter_ir, order_by, slice_start, slice_stop, dialect="sqlite")
+    assert lean_out["django_sql_agree"] is True
+
+    stock_rows = normalize_rows(list(build_django_qs(filter_ir, order_by, slice_start, slice_stop)))
+    stock_count = build_django_qs(filter_ir, order_by, 0, None).count()
+    stock_exists = build_django_qs(filter_ir, order_by, 0, None).exists()
+
+    with manouche.patch_django():
+        manouche.reset_telemetry()
+        native_rows = normalize_rows(list(build_django_qs(filter_ir, order_by, slice_start, slice_stop)))
+        native_count = build_django_qs(filter_ir, order_by, 0, None).count()
+        native_exists = build_django_qs(filter_ir, order_by, 0, None).exists()
+        snap = manouche.get_telemetry()
+
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert lean_out["count"] == stock_count == native_count
+    assert lean_out["exists"] == stock_exists == native_exists
+    assert snap.native_executions == 3
+    assert snap.fallback_executions == 0
+
+
+def test_chained_slice_three_way_with_null_order_and_exclude():
+    # Specific tricky case: exclude(tag='x' | score=20) with chained slices [1:5][1:3]
+    filter_ir = {
+        "kind": "not",
+        "inner": {
+            "kind": "or",
+            "left": {"kind": "atom", "col": "tag", "op": "exact", "value": "x"},
+            "right": {"kind": "atom", "col": "score", "op": "exact", "value": 20},
+        },
+    }
+    order_by = [{"col": "id", "descending": False}]
+    lean_out = run_lean_oracle(filter_ir, order_by, 2, 4, dialect="sqlite")
+
+    def build_chained():
+        return DiffRow.objects.exclude(Q(tag="x") | Q(score=20)).order_by("id")[1:5][1:3]
+
+    stock_rows = normalize_rows(list(build_chained()))
+    with manouche.patch_django():
+        manouche.reset_telemetry()
+        native_rows = normalize_rows(list(build_chained()))
+        snap = manouche.get_telemetry()
+
+    assert lean_out["rows"] == stock_rows == native_rows
+    assert snap.native_executions == 1
+    assert snap.fallback_executions == 0

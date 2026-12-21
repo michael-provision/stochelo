@@ -1,0 +1,192 @@
+import Lean.Data.Json
+import Manouche.Semantics
+import Manouche.Compiler
+import Manouche.Proofs
+
+open Lean (Json)
+open Manouche
+
+namespace Oracle
+
+private def jsonToVal (j : Json) : Except String Val :=
+  match j with
+  | .null => .ok .null
+  | .bool b => .ok (.bool b)
+  | .str s => .ok (.str s)
+  | .num n =>
+    if n.exponent == 0 then .ok (.int n.mantissa)
+    else .error s!"non-integer number not supported in oracle: {n}"
+  | _ => .error s!"unsupported value JSON: {j}"
+
+private def valToJson : Val → Json
+  | .null => .null
+  | .bool b => .bool b
+  | .str s => .str s
+  | .int n => Json.num n
+
+private def parseDialect (s : String) : Except String Dialect :=
+  match s with
+  | "sqlite" => .ok .sqlite
+  | "postgres" => .ok .postgres
+  | other => .error s!"unknown dialect: {other}"
+
+private def parseColumn (j : Json) : Except String ColumnSchema := do
+  let name ← j.getObjValAs? String "name"
+  let nullable ← j.getObjValAs? Bool "nullable"
+  return { name, nullable }
+
+private def parseLookup (op : String) (valJson : Json) : Except String Lookup := do
+  match op with
+  | "exact" => return .exact (← jsonToVal valJson)
+  | "iexact" => return .iexact (← valJson.getStr?)
+  | "gt" => return .gt (← jsonToVal valJson)
+  | "gte" => return .gte (← jsonToVal valJson)
+  | "lt" => return .lt (← jsonToVal valJson)
+  | "lte" => return .lte (← jsonToVal valJson)
+  | "in" =>
+    let arr ← valJson.getArr?
+    let vals ← arr.toList.mapM jsonToVal
+    return .inList vals
+  | "isnull" => return .isNull (← valJson.getBool?)
+  | "range" =>
+    let arr ← valJson.getArr?
+    match arr.toList with
+    | [lo, hi] => return .range (← jsonToVal lo) (← jsonToVal hi)
+    | _ => throw "range requires 2 elements"
+  | "contains" => return .contains (← valJson.getStr?)
+  | "icontains" => return .icontains (← valJson.getStr?)
+  | "startswith" => return .startswith (← valJson.getStr?)
+  | "istartswith" => return .istartswith (← valJson.getStr?)
+  | "endswith" => return .endswith (← valJson.getStr?)
+  | "iendswith" => return .iendswith (← valJson.getStr?)
+  | other => throw s!"unknown lookup: {other}"
+
+private partial def parseFilter (j : Json) : Except String FilterNode := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "always_true" => return .alwaysTrue
+  | "always_false" => return .alwaysFalse
+  | "atom" =>
+    let col ← j.getObjValAs? String "col"
+    let op ← j.getObjValAs? String "op"
+    let valJson ← j.getObjVal? "value"
+    let lk ← parseLookup op valJson
+    return .atom col lk
+  | "and" =>
+    let l ← parseFilter (← j.getObjVal? "left")
+    let r ← parseFilter (← j.getObjVal? "right")
+    return .and l r
+  | "or" =>
+    let l ← parseFilter (← j.getObjVal? "left")
+    let r ← parseFilter (← j.getObjVal? "right")
+    return .or l r
+  | "not" =>
+    let inner ← parseFilter (← j.getObjVal? "inner")
+    return .not inner
+  | other => throw s!"unknown filter kind: {other}"
+
+private def parseOrderTerm (j : Json) : Except String OrderTerm := do
+  let col ← j.getObjValAs? String "col"
+  let descending ← j.getObjValAs? Bool "descending"
+  return { col, descending }
+
+private def parseRow (j : Json) : Except String (List (String × Val)) := do
+  let obj ← j.getObj?
+  let mut entries : List (String × Val) := []
+  for (k, v) in obj.toList do
+    entries := (k, ← jsonToVal v) :: entries
+  return entries
+
+private def lookupRow (entries : List (String × Val)) (col : String) : Val :=
+  match entries.find? (fun p => p.1 == col) with
+  | some (_, v) => v
+  | none => .null
+
+private def compareVals (dialect : Dialect) (descending : Bool) (a b : Val) : Ordering :=
+  let ord :=
+    match a, b with
+    | .null, .null => .eq
+    | .null, _ =>
+      match dialect with
+      | .sqlite => if descending then .gt else .lt
+      | .postgres => if descending then .lt else .gt
+    | _, .null =>
+      match dialect with
+      | .sqlite => if descending then .lt else .gt
+      | .postgres => if descending then .gt else .lt
+    | _, _ =>
+      let base := (Val.cmpNonNull a b).getD .eq
+      if descending then
+        match base with
+        | .lt => .gt
+        | .gt => .lt
+        | .eq => .eq
+      else base
+  ord
+
+private def compareRows (dialect : Dialect) (terms : List OrderTerm)
+    (r1 r2 : List (String × Val)) : Ordering :=
+  match terms with
+  | [] => .eq
+  | t :: rest =>
+    match compareVals dialect t.descending (lookupRow r1 t.col) (lookupRow r2 t.col) with
+    | .eq => compareRows dialect rest r1 r2
+    | other => other
+
+private def sortRows (dialect : Dialect) (terms : List OrderTerm)
+    (rows : List (List (String × Val))) : List (List (String × Val)) :=
+  if terms.isEmpty then rows
+  else (rows.toArray.qsort (fun a b => compareRows dialect terms a b == .lt)).toList
+
+private def evalRequest (j : Json) : Except String Json := do
+  let dialect ← parseDialect (← j.getObjValAs? String "dialect")
+  let table ← j.getObjValAs? String "table"
+  let colsJson ← (← j.getObjVal? "columns").getArr?
+  let columns ← colsJson.toList.mapM parseColumn
+  let schema : TableSchema := { table, columns }
+  let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
+  let filterNode ← parseFilter (← j.getObjVal? "filter")
+  let orderTerms ← ((← j.getObjVal? "order_by").getArr?).bind (·.toList.mapM parseOrderTerm)
+  let sliceStart ← j.getObjValAs? Nat "slice_start"
+  let sliceStop : Option Nat ←
+    match j.getObjVal? "slice_stop" with
+    | .ok .null => pure none
+    | .ok other => pure (some (← other.getNat?))
+    | .error _ => pure none
+  let slice : SliceSpec := { start := sliceStart, stop := sliceStop }
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rows ← rowsJson.toList.mapM parseRow
+
+  let compiledExpr := compileFilter schema false filterNode
+  let tokens := renderExprTokens dialect table compiledExpr
+  let (whereSql, params) := materializeSql tokens
+
+  let filtered := rows.filter (fun entries =>
+    evalFilterDjango filterNode (lookupRow entries))
+  let sqlFiltered := rows.filter (fun entries =>
+    (evalSqlExpr compiledExpr (lookupRow entries)).isTrue)
+
+  let sorted := sortRows dialect orderTerms filtered
+  let sliced := applySlice slice sorted
+  let projected := sliced.map (fun entries =>
+    Json.arr (selectCols.map (fun col => valToJson (lookupRow entries col))).toArray)
+
+  return Json.mkObj [
+    ("where_sql", Json.str whereSql),
+    ("params", Json.arr (params.map valToJson).toArray),
+    ("django_sql_agree", Json.bool (filtered == sqlFiltered)),
+    ("rows", Json.arr projected.toArray),
+    ("count", Json.num filtered.length),
+    ("exists", Json.bool (!filtered.isEmpty))
+  ]
+
+end Oracle
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let input ← stdin.readToEnd
+  match Json.parse input >>= Oracle.evalRequest with
+  | .ok out => IO.println out.compress
+  | .error err =>
+    IO.eprintln s!"oracle error: {err}"
+    IO.Process.exit 1

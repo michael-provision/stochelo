@@ -1,0 +1,71 @@
+{
+  "backend": "sqlite",
+  "workloads": {
+    "filter_exclude_order_100_models": {
+      "django_stock": {
+        "median_us": 359.89,
+        "ops_per_sec": 2778.7
+      },
+      "strangler_native": {
+        "median_us": 120.47,
+        "ops_per_sec": 8301.0
+      },
+      "speedup_x": 2.99
+    },
+    "complex_q_values_list_flat_100": {
+      "django_stock": {
+        "median_us": 161.38,
+        "ops_per_sec": 6196.6
+      },
+      "strangler_native": {
+        "median_us": 45.12,
+        "ops_per_sec": 22164.4
+      },
+      "speedup_x": 3.58
+    },
+    "get_by_pk_single_model": {
+      "django_stock": {
+        "median_us": 72.07,
+        "ops_per_sec": 13875.2
+      },
+      "strangler_native": {
+        "median_us": 18.99,
+        "ops_per_sec": 52654.6
+      },
+      "speedup_x": 3.8
+    },
+    "count_filtered": {
+      "django_stock": {
+        "median_us": 144.25,
+        "ops_per_sec": 6932.3
+      },
+      "strangler_native": {
+        "median_us": 29.92,
+        "ops_per_sec": 33421.0
+      },
+      "speedup_x": 4.82
+    },
+    "exists_filtered": {
+      "django_stock": {
+        "median_us": 81.12,
+        "ops_per_sec": 12327.4
+      },
+      "strangler_native": {
+        "median_us": 13.91,
+        "ops_per_sec": 71874.2
+      },
+      "speedup_x": 5.83
+    },
+    "empty_in_short_circuit": {
+      "django_stock": {
+        "median_us": 50.56,
+        "ops_per_sec": 19776.7
+      },
+      "strangler_native": {
+        "median_us": 5.33,
+        "ops_per_sec": 187614.3
+      },
+      "speedup_x": 9.49
+    }
+  }
+}

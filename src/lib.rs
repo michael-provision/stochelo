@@ -1,0 +1,518 @@
+pub mod compiler;
+pub mod hydrate;
+pub mod ir;
+pub mod router;
+
+#[cfg(feature = "python")]
+mod py_bindings {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use pyo3::exceptions::PyValueError;
+    use pyo3::prelude::*;
+    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+
+    use crate::compiler::{compile_count, compile_exists, compile_select, CompiledQuery};
+    use crate::hydrate::{hydrate_models, hydrate_values, hydrate_values_list};
+    use crate::ir::{Dialect, FilterNode, Lookup, OrderTerm, SliceSpec, SqlParam, TableSchema};
+    use crate::router::{route_query, RouteDecision, StranglerRequest};
+
+    fn py_to_sql_param(
+        obj: &Bound<'_, PyAny>,
+        opaque_values: &mut Vec<Py<PyAny>>,
+    ) -> PyResult<SqlParam> {
+        if obj.is_none() {
+            Ok(SqlParam::Null)
+        } else if obj.is_instance_of::<PyBool>() {
+            Ok(SqlParam::Bool(obj.extract::<bool>()?))
+        } else if obj.is_instance_of::<PyInt>() {
+            match obj.extract::<i64>() {
+                Ok(n) => Ok(SqlParam::Int(n)),
+                Err(_) => {
+                    let idx = opaque_values.len();
+                    opaque_values.push(obj.clone().unbind());
+                    Ok(SqlParam::OpaqueIndex(idx))
+                }
+            }
+        } else if obj.is_instance_of::<PyFloat>() {
+            Ok(SqlParam::Float(obj.extract::<f64>()?))
+        } else if obj.is_instance_of::<PyString>() {
+            Ok(SqlParam::Str(obj.extract::<String>()?))
+        } else if obj.is_instance_of::<PyBytes>() {
+            Ok(SqlParam::Bytes(obj.extract::<Vec<u8>>()?))
+        } else {
+            let idx = opaque_values.len();
+            opaque_values.push(obj.clone().unbind());
+            Ok(SqlParam::OpaqueIndex(idx))
+        }
+    }
+
+    fn sql_param_to_py<'py>(
+        py: Python<'py>,
+        param: &SqlParam,
+        opaque_values: &[Py<PyAny>],
+    ) -> PyResult<Py<PyAny>> {
+        match param {
+            SqlParam::Null => Ok(py.None()),
+            SqlParam::Int(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
+            SqlParam::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
+            SqlParam::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
+            SqlParam::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
+            SqlParam::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
+            SqlParam::OpaqueIndex(idx) => Ok(opaque_values[*idx].clone_ref(py)),
+        }
+    }
+
+    fn compiled_to_py<'py>(
+        py: Python<'py>,
+        compiled: CompiledQuery,
+        opaque_values: &[Py<PyAny>],
+    ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+        let mut py_params: Vec<Py<PyAny>> = Vec::with_capacity(compiled.params.len());
+        for p in &compiled.params {
+            py_params.push(sql_param_to_py(py, p, opaque_values)?);
+        }
+        let tuple = PyTuple::new(py, py_params)?;
+        Ok((compiled.empty_result_set, compiled.sql, tuple))
+    }
+
+    #[pyclass(frozen, skip_from_py_object)]
+    #[derive(Clone)]
+    pub struct NativeSchema {
+        inner: Arc<TableSchema>,
+    }
+
+    #[pymethods]
+    impl NativeSchema {
+        #[new]
+        fn new(
+            table: String,
+            columns: Vec<(String, bool)>,
+            default_ordering: Vec<(String, bool)>,
+            pk_column: String,
+        ) -> Self {
+            let mut nullable_by_col = HashMap::with_capacity(columns.len());
+            let mut default_columns = Vec::with_capacity(columns.len());
+            for (col, nullable) in columns {
+                nullable_by_col.insert(col.clone(), nullable);
+                default_columns.push(col);
+            }
+            let ordering = default_ordering
+                .into_iter()
+                .map(|(col, descending)| OrderTerm { col, descending })
+                .collect();
+            Self {
+                inner: Arc::new(TableSchema {
+                    table,
+                    nullable_by_col,
+                    default_columns,
+                    default_ordering: ordering,
+                    pk_column,
+                }),
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct NativeFilter {
+        node: FilterNode,
+        opaque_values: Vec<Py<PyAny>>,
+    }
+
+    impl NativeFilter {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                node: self.node.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            }
+        }
+    }
+
+    fn rebase_opaque_param(param: &mut SqlParam, offset: usize) {
+        if let SqlParam::OpaqueIndex(idx) = param {
+            *idx += offset;
+        }
+    }
+
+    fn rebase_opaque_node(node: &mut FilterNode, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        match node {
+            FilterNode::Atom { lookup, .. } => match lookup {
+                Lookup::Exact(p)
+                | Lookup::Gt(p)
+                | Lookup::Gte(p)
+                | Lookup::Lt(p)
+                | Lookup::Lte(p) => rebase_opaque_param(p, offset),
+                Lookup::InList(vals) => {
+                    for p in vals {
+                        rebase_opaque_param(p, offset);
+                    }
+                }
+                Lookup::Range(lo, hi) => {
+                    rebase_opaque_param(lo, offset);
+                    rebase_opaque_param(hi, offset);
+                }
+                _ => {}
+            },
+            FilterNode::And(l, r) | FilterNode::Or(l, r) => {
+                rebase_opaque_node(l, offset);
+                rebase_opaque_node(r, offset);
+            }
+            FilterNode::Not(inner) => rebase_opaque_node(inner, offset),
+            FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
+        }
+    }
+
+    #[pymethods]
+    impl NativeFilter {
+        #[staticmethod]
+        fn always_true() -> Self {
+            Self {
+                node: FilterNode::AlwaysTrue,
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        fn always_false() -> Self {
+            Self {
+                node: FilterNode::AlwaysFalse,
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        fn atom(col: String, op: &str, value: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let lookup = match op {
+                "exact" => Lookup::Exact(py_to_sql_param(value, &mut opaque_values)?),
+                "iexact" => Lookup::IExact(value.extract::<String>()?),
+                "gt" => Lookup::Gt(py_to_sql_param(value, &mut opaque_values)?),
+                "gte" => Lookup::Gte(py_to_sql_param(value, &mut opaque_values)?),
+                "lt" => Lookup::Lt(py_to_sql_param(value, &mut opaque_values)?),
+                "lte" => Lookup::Lte(py_to_sql_param(value, &mut opaque_values)?),
+                "in" => {
+                    let items: Vec<Bound<'_, PyAny>> = value.extract()?;
+                    let mut params = Vec::with_capacity(items.len());
+                    for item in items {
+                        params.push(py_to_sql_param(&item, &mut opaque_values)?);
+                    }
+                    Lookup::InList(params)
+                }
+                "isnull" => Lookup::IsNull(value.extract::<bool>()?),
+                "range" => {
+                    let pair: (Bound<'_, PyAny>, Bound<'_, PyAny>) = value.extract()?;
+                    let lo = py_to_sql_param(&pair.0, &mut opaque_values)?;
+                    let hi = py_to_sql_param(&pair.1, &mut opaque_values)?;
+                    Lookup::Range(lo, hi)
+                }
+                "contains" => Lookup::Contains(value.extract::<String>()?),
+                "icontains" => Lookup::IContains(value.extract::<String>()?),
+                "startswith" => Lookup::StartsWith(value.extract::<String>()?),
+                "istartswith" => Lookup::IStartsWith(value.extract::<String>()?),
+                "endswith" => Lookup::EndsWith(value.extract::<String>()?),
+                "iendswith" => Lookup::IEndsWith(value.extract::<String>()?),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported lookup: {other}"
+                    )))
+                }
+            };
+            Ok(Self {
+                node: FilterNode::Atom { col, lookup },
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn combine_and(py: Python<'_>, left: &Self, right: &Self) -> Self {
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_node(&mut r.node, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Self {
+                node: FilterNode::And(Box::new(l.node), Box::new(r.node)),
+                opaque_values: l.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn combine_or(py: Python<'_>, left: &Self, right: &Self) -> Self {
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_node(&mut r.node, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Self {
+                node: FilterNode::Or(Box::new(l.node), Box::new(r.node)),
+                opaque_values: l.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn negate(py: Python<'_>, inner: &Self) -> Self {
+            let cloned = inner.clone_with_py(py);
+            Self {
+                node: FilterNode::Not(Box::new(cloned.node)),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct NativeQueryPlan {
+        schema: Arc<TableSchema>,
+        select_cols: Vec<String>,
+        filter: FilterNode,
+        opaque_values: Vec<Py<PyAny>>,
+        order_by: Vec<OrderTerm>,
+        order_by_explicit: bool,
+        reversed: bool,
+        distinct: bool,
+        slice: SliceSpec,
+        force_empty: bool,
+    }
+
+    impl NativeQueryPlan {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                schema: Arc::clone(&self.schema),
+                select_cols: self.select_cols.clone(),
+                filter: self.filter.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+                order_by: self.order_by.clone(),
+                order_by_explicit: self.order_by_explicit,
+                reversed: self.reversed,
+                distinct: self.distinct,
+                slice: self.slice,
+                force_empty: self.force_empty,
+            }
+        }
+
+        fn effective_ordering(&self) -> &[OrderTerm] {
+            if self.order_by_explicit {
+                &self.order_by
+            } else {
+                &self.schema.default_ordering
+            }
+        }
+    }
+
+    #[pymethods]
+    impl NativeQueryPlan {
+        #[new]
+        fn new(schema: &NativeSchema) -> Self {
+            Self {
+                schema: Arc::clone(&schema.inner),
+                select_cols: schema.inner.default_columns.clone(),
+                filter: FilterNode::AlwaysTrue,
+                opaque_values: Vec::new(),
+                order_by: Vec::new(),
+                order_by_explicit: false,
+                reversed: false,
+                distinct: false,
+                slice: SliceSpec::default(),
+                force_empty: false,
+            }
+        }
+
+        fn clone_plan(&self, py: Python<'_>) -> Self {
+            self.clone_with_py(py)
+        }
+
+        fn is_sliced(&self) -> bool {
+            self.slice.is_sliced()
+        }
+
+        fn is_ordered(&self) -> bool {
+            self.force_empty || !self.effective_ordering().is_empty()
+        }
+
+        fn is_distinct(&self) -> bool {
+            self.distinct
+        }
+
+        fn effective_order_columns(&self) -> Vec<String> {
+            self.effective_ordering()
+                .iter()
+                .map(|term| term.col.clone())
+                .collect()
+        }
+
+        fn with_empty(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.force_empty = true;
+            next
+        }
+
+        fn with_filter(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
+            let mut next = self.clone_with_py(py);
+            let mut added = expr.clone_with_py(py);
+            let offset = next.opaque_values.len();
+            rebase_opaque_node(&mut added.node, offset);
+            next.opaque_values.extend(added.opaque_values);
+            let node = if negate {
+                FilterNode::Not(Box::new(added.node))
+            } else {
+                added.node
+            };
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            next
+        }
+
+        fn with_order_by(&self, py: Python<'_>, terms: Vec<(String, bool)>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.order_by = terms
+                .into_iter()
+                .map(|(col, descending)| OrderTerm { col, descending })
+                .collect();
+            next.order_by_explicit = true;
+            next.reversed = false;
+            next
+        }
+
+        fn with_reversed(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            if !next.is_ordered() {
+                next.order_by = vec![OrderTerm {
+                    col: next.schema.pk_column.clone(),
+                    descending: false,
+                }];
+                next.order_by_explicit = true;
+            }
+            next.reversed = !next.reversed;
+            next
+        }
+
+        fn with_distinct(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.distinct = true;
+            next
+        }
+
+        fn with_select_columns(&self, py: Python<'_>, columns: Vec<String>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.select_cols = columns;
+            next
+        }
+
+        fn with_slice(&self, py: Python<'_>, start: Option<usize>, stop: Option<usize>) -> Self {
+            let mut next = self.clone_with_py(py);
+            let inner = SliceSpec {
+                start: start.unwrap_or(0),
+                stop,
+            };
+            next.slice = next.slice.compose(inner);
+            next
+        }
+
+        fn compile_select<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let compiled = compile_select(
+                &self.schema,
+                dialect,
+                &self.select_cols,
+                &self.filter,
+                self.effective_ordering(),
+                self.reversed,
+                self.distinct,
+                self.slice,
+                self.force_empty,
+            );
+            compiled_to_py(py, compiled, &self.opaque_values)
+        }
+
+        fn compile_count<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let compiled = compile_count(
+                &self.schema,
+                dialect,
+                &self.select_cols,
+                &self.filter,
+                self.effective_ordering(),
+                self.reversed,
+                self.distinct,
+                self.slice,
+                self.force_empty,
+            );
+            compiled_to_py(py, compiled, &self.opaque_values)
+        }
+
+        fn compile_exists<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let compiled = compile_exists(
+                &self.schema,
+                dialect,
+                &self.filter,
+                self.effective_ordering(),
+                self.reversed,
+                self.slice,
+                self.force_empty,
+            );
+            compiled_to_py(py, compiled, &self.opaque_values)
+        }
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_route(
+        supported_vendor: bool,
+        concrete_non_proxy_model: bool,
+        single_table_only: bool,
+        standard_lookups_only: bool,
+        no_annotations_or_expressions: bool,
+        standard_model_hydration: bool,
+        no_extra_or_raw: bool,
+        no_distinct_on_fields: bool,
+        no_direct_query_access: bool,
+    ) -> Option<&'static str> {
+        let req = StranglerRequest {
+            supported_vendor,
+            concrete_non_proxy_model,
+            single_table_only,
+            standard_lookups_only,
+            no_annotations_or_expressions,
+            standard_model_hydration,
+            no_extra_or_raw,
+            no_distinct_on_fields,
+            no_direct_query_access,
+        };
+        match route_query(req) {
+            RouteDecision::Native => None,
+            RouteDecision::FallbackDjango(reason) => Some(reason.as_str()),
+        }
+    }
+
+    #[pymodule]
+    fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<NativeSchema>()?;
+        m.add_class::<NativeFilter>()?;
+        m.add_class::<NativeQueryPlan>()?;
+        m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
+        m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
+        Ok(())
+    }
+}

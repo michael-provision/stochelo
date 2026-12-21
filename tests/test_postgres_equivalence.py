@@ -1,0 +1,213 @@
+import datetime
+from decimal import Decimal
+import json
+from pathlib import Path
+import subprocess
+import uuid
+
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={
+            "default": {
+                "ENGINE": "django.db.backends.postgresql",
+                "NAME": "postgres",
+                "HOST": "localhost",
+                "PORT": "5432",
+            }
+        },
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=False,
+    )
+    django.setup()
+
+from django.db import connection, models, transaction
+from django.db.models import Q
+import pytest
+
+import manouche
+
+ORACLE_BIN = Path(__file__).resolve().parent.parent / "formal" / ".lake" / "build" / "bin" / "manouche_oracle"
+
+
+class PgItem(models.Model):
+    name = models.CharField(max_length=100)
+    tag = models.CharField(max_length=100, null=True)
+    score = models.IntegerField(null=True)
+    active = models.BooleanField(default=True)
+    created_on = models.DateField(null=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    ext_id = models.UUIDField(null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "manouche_pg_test_items"
+        ordering = ["id"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_pg_table():
+    with connection.cursor() as cursor:
+        cursor.execute('DROP TABLE IF EXISTS "manouche_pg_test_items" CASCADE')
+    with connection.schema_editor() as editor:
+        editor.create_model(PgItem)
+    try:
+        PgItem.objects.bulk_create(
+            [
+                PgItem(
+                    name="Alpha",
+                    tag="rust",
+                    score=10,
+                    active=True,
+                    created_on=datetime.date(2026, 1, 1),
+                    amount=Decimal("12.34"),
+                    ext_id=uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                ),
+                PgItem(
+                    name="alpha",
+                    tag=None,
+                    score=20,
+                    active=False,
+                    created_on=None,
+                    amount=None,
+                    ext_id=None,
+                ),
+                PgItem(
+                    name="100%_raw\\path",
+                    tag="pg",
+                    score=None,
+                    active=True,
+                    created_on=datetime.date(2026, 6, 1),
+                    amount=Decimal("99.95"),
+                    ext_id=uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+                ),
+                PgItem(
+                    name="Beta",
+                    tag="rust",
+                    score=30,
+                    active=True,
+                    created_on=datetime.date(2026, 12, 1),
+                    amount=Decimal("0.00"),
+                    ext_id=uuid.UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+                ),
+            ]
+        )
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE IF EXISTS "manouche_pg_test_items" CASCADE')
+
+
+def _snap(obj: PgItem) -> tuple:
+    return (
+        obj.id,
+        obj.name,
+        obj.tag,
+        obj.score,
+        obj.active,
+        type(obj.active),
+        obj.created_on,
+        obj.amount,
+        obj.ext_id,
+    )
+
+
+@pytest.mark.parametrize(
+    "build_qs",
+    [
+        lambda: PgItem.objects.all(),
+        lambda: PgItem.objects.filter(tag="rust"),
+        lambda: PgItem.objects.exclude(tag="rust"),
+        lambda: PgItem.objects.exclude(Q(tag="rust") | Q(score=20)),
+        lambda: PgItem.objects.filter(name__exact="Alpha"),
+        lambda: PgItem.objects.filter(name__iexact="ALPHA"),
+        lambda: PgItem.objects.filter(name__contains="Alpha"),
+        lambda: PgItem.objects.filter(name__icontains="alpha"),
+        lambda: PgItem.objects.filter(name__contains="100%_raw\\"),
+        lambda: PgItem.objects.filter(name__startswith="Alp"),
+        lambda: PgItem.objects.filter(name__istartswith="alp"),
+        lambda: PgItem.objects.filter(name__endswith="\\path"),
+        lambda: PgItem.objects.filter(name__iendswith="PATH"),
+        lambda: PgItem.objects.filter(score__range=(10, 30)),
+        lambda: PgItem.objects.filter(tag__in=["rust", None]),
+        lambda: PgItem.objects.filter(tag__in=[]),
+        lambda: PgItem.objects.exclude(tag__in=[]),
+        lambda: PgItem.objects.order_by("-score", "id")[1:3],
+        lambda: PgItem.objects.order_by("id")[0:4][1:3],
+    ],
+)
+def test_postgres_parity_with_stock_django(build_qs):
+    assert connection.vendor == "postgresql"
+    stock = [_snap(x) for x in build_qs()]
+    stock_count = build_qs().count()
+    stock_exists = build_qs().exists()
+
+    with manouche.patch_django():
+        manouche.reset_telemetry()
+        native = [_snap(x) for x in build_qs()]
+        native_count = build_qs().count()
+        native_exists = build_qs().exists()
+        snap = manouche.get_telemetry()
+
+    assert native == stock
+    assert native_count == stock_count
+    assert native_exists == stock_exists
+    assert snap.native_executions == 3
+    assert snap.fallback_executions == 0
+
+
+def test_postgres_case_sensitive_vs_insensitive_and_lean_oracle():
+    with manouche.patch_django():
+        assert [x.name for x in PgItem.objects.filter(name__contains="Alpha")] == ["Alpha"]
+        assert [x.name for x in PgItem.objects.filter(name__icontains="alpha")] == ["Alpha", "alpha"]
+
+    rows = [
+        {"id": o.id, "name": o.name, "tag": o.tag, "score": o.score, "active": o.active}
+        for o in PgItem.objects.order_by("id")
+    ]
+    payload = {
+        "dialect": "postgres",
+        "table": "manouche_pg_test_items",
+        "columns": [
+            {"name": "id", "nullable": False},
+            {"name": "name", "nullable": False},
+            {"name": "tag", "nullable": True},
+            {"name": "score", "nullable": True},
+            {"name": "active", "nullable": False},
+        ],
+        "select_cols": ["id", "name"],
+        "filter": {
+            "kind": "not",
+            "inner": {"kind": "atom", "col": "tag", "op": "exact", "value": "rust"},
+        },
+        "order_by": [{"col": "id", "descending": False}],
+        "slice_start": 0,
+        "slice_stop": None,
+        "rows": rows,
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    with manouche.patch_django():
+        native = [[o.id, o.name] for o in PgItem.objects.exclude(tag="rust").order_by("id")]
+    assert lean_out["rows"] == native
+
+
+def test_postgres_transaction_atomic_rollback():
+    with manouche.patch_django():
+        try:
+            with transaction.atomic():
+                obj = PgItem.objects.create(name="PgTx", tag="tx", score=77, active=True)
+                assert PgItem.objects.get(pk=obj.pk).name == "PgTx"
+                raise RuntimeError("rollback")
+        except RuntimeError:
+            pass
+        assert PgItem.objects.filter(tag="tx").exists() is False

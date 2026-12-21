@@ -1,0 +1,103 @@
+from typing import Any
+
+from django.db.models.manager import BaseManager
+from django.db.models.query import QuerySet
+
+from manouche import patch
+
+
+class ManoucheQuerySet(QuerySet):
+    """Per-model opt-in QuerySet using the Rust/PyO3 native engine."""
+
+    def __init__(self, model=None, query=None, using=None, hints=None) -> None:
+        if patch.is_installed():
+            super().__init__(model=model, query=query, using=using, hints=hints)
+        else:
+            patch._ORIG_METHODS.setdefault("__init__", QuerySet.__init__)
+            patch._ORIG_METHODS.setdefault("__getstate__", QuerySet.__getstate__)
+            patch._ORIG_METHODS.setdefault("query", QuerySet.__dict__["query"])
+            patch._ORIG_METHODS.setdefault("_clone", QuerySet._clone)
+            patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
+            patch._ORIG_METHODS.setdefault("filter", QuerySet.filter)
+            patch._ORIG_METHODS.setdefault("exclude", QuerySet.exclude)
+            patch._ORIG_METHODS.setdefault("order_by", QuerySet.order_by)
+            patch._ORIG_METHODS.setdefault("reverse", QuerySet.reverse)
+            patch._ORIG_METHODS.setdefault("distinct", QuerySet.distinct)
+            patch._ORIG_METHODS.setdefault("none", QuerySet.none)
+            patch._ORIG_METHODS.setdefault("values", QuerySet.values)
+            patch._ORIG_METHODS.setdefault("values_list", QuerySet.values_list)
+            patch._ORIG_METHODS.setdefault("__getitem__", QuerySet.__getitem__)
+            patch._ORIG_METHODS.setdefault("_fetch_all", QuerySet._fetch_all)
+            patch._ORIG_METHODS.setdefault("count", QuerySet.count)
+            patch._ORIG_METHODS.setdefault("exists", QuerySet.exists)
+            patch._ORIG_METHODS.setdefault("get", QuerySet.get)
+            patch._ORIG_METHODS.setdefault("first", QuerySet.first)
+            patch._ORIG_METHODS.setdefault("last", QuerySet.last)
+            patch._patched_init(self, model=model, query=query, using=using, hints=hints)
+
+    @property
+    def query(self):
+        return patch._patched_query_get(self)
+
+    @query.setter
+    def query(self, value) -> None:
+        patch._patched_query_set(self, value)
+
+    @property
+    def ordered(self) -> bool:
+        return patch._patched_ordered_get(self)
+
+    def __getstate__(self):
+        return patch._patched_getstate(self)
+
+    def _clone(self):
+        return patch._patched_clone(self)
+
+    def filter(self, *args, **kwargs):
+        return patch._patched_filter(self, *args, **kwargs)
+
+    def exclude(self, *args, **kwargs):
+        return patch._patched_exclude(self, *args, **kwargs)
+
+    def order_by(self, *field_names):
+        return patch._patched_order_by(self, *field_names)
+
+    def reverse(self):
+        return patch._patched_reverse(self)
+
+    def distinct(self, *field_names):
+        return patch._patched_distinct(self, *field_names)
+
+    def none(self):
+        return patch._patched_none(self)
+
+    def values(self, *fields, **expressions):
+        return patch._patched_values(self, *fields, **expressions)
+
+    def values_list(self, *fields, flat: bool = False, named: bool = False):
+        return patch._patched_values_list(self, *fields, flat=flat, named=named)
+
+    def __getitem__(self, k: Any):
+        return patch._patched_getitem(self, k)
+
+    def _fetch_all(self) -> None:
+        patch._patched_fetch_all(self)
+
+    def count(self) -> int:
+        return patch._patched_count(self)
+
+    def exists(self) -> bool:
+        return patch._patched_exists(self)
+
+    def get(self, *args, **kwargs):
+        return patch._patched_get(self, *args, **kwargs)
+
+    def first(self):
+        return patch._patched_first(self)
+
+    def last(self):
+        return patch._patched_last(self)
+
+
+class ManoucheManager(BaseManager.from_queryset(ManoucheQuerySet)):
+    """Per-model drop-in Django Manager backed by ManoucheQuerySet."""
