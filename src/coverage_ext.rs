@@ -161,6 +161,13 @@ impl CoverageExtExpr {
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
     }
+
+    pub fn contains_agg(&self) -> bool {
+        match self {
+            Self::DateExtract { expr, .. } | Self::TruncDate { expr } => expr.contains_agg(),
+            Self::BoolFilter(_) => false,
+        }
+    }
 }
 
 impl CoverageExtFilter {

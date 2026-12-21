@@ -42,3 +42,5 @@ import Stochelo.WireRichTypes
 import Stochelo.WireRichTypesProofs
 import Stochelo.DbDefaultNowFileField
 import Stochelo.DbDefaultNowFileFieldProofs
+import Stochelo.ExprWrappedAggs
+import Stochelo.ExprWrappedAggsProofs

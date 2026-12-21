@@ -45,6 +45,7 @@ from stochelo.bridge import (
     RICH_VALUE_KINDS,
     SUPPORTED_AGG_TYPES,
     AggMeta,
+    AggregateItemMeta,
     AnnotationMeta,
     apply_row_coercions,
     apply_row_converters,
@@ -55,6 +56,7 @@ from stochelo.bridge import (
     build_native_scalar_expr,
     build_native_select_fields,
     coerce_output_value,
+    expr_empty_result_set_value,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -802,7 +804,12 @@ def _apply_native_annotate(
             added_has_agg = True
         else:
             scalar_meta, reason = build_native_scalar_expr(
-                schema, expr, merged_annotations, required_joins, allow_multi_valued=False
+                schema,
+                expr,
+                merged_annotations,
+                required_joins,
+                allow_multi_valued=False,
+                allow_aggregates=True,
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -811,9 +818,12 @@ def _apply_native_annotate(
                     clone._native_has_outer_ref = True
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
+            is_expr_agg = scalar_meta.contains_agg
             merged_annotations[alias] = AnnotationMeta(
-                alias=alias, is_agg=False, scalar=scalar_meta, selected=select
+                alias=alias, is_agg=is_expr_agg, scalar=scalar_meta, selected=select
             )
+            if is_expr_agg:
+                added_has_agg = True
 
     next_has_agg = self._native_has_agg_annotations or added_has_agg
     existing_mv: frozenset[str] = getattr(self, "_native_multi_valued_joins", frozenset())
@@ -847,9 +857,15 @@ def _apply_native_annotate(
             group_cols: list[tuple[str | None, str]] = []
             for kind, payload in items_list:
                 if kind == "col":
-                    group_cols.append(payload)
+                    if payload not in group_cols:
+                        group_cols.append(payload)
                 elif kind == "expr":
-                    return _fallback("has_annotations_or_expressions")
+                    _, expr_meta = payload
+                    if not expr_meta.contains_agg:
+                        return _fallback("has_annotations_or_expressions")
+                    for u_ref in expr_meta.ungrouped_col_refs:
+                        if u_ref not in group_cols:
+                            group_cols.append(u_ref)
             if not group_cols:
                 return _fallback("has_annotations_or_expressions")
             next_plan = next_plan.with_group_by(group_cols)
@@ -863,8 +879,16 @@ def _apply_native_annotate(
         base_group_cols = list(schema.select_refs)
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
-            if ann.selected and ann.agg is not None:
+            if ann.is_agg and ann.scalar is not None:
+                for u_ref in ann.scalar.ungrouped_col_refs:
+                    if u_ref not in base_group_cols:
+                        base_group_cols.append(u_ref)
+            if not ann.selected:
+                continue
+            if ann.agg is not None:
                 model_items.append(("agg", ann.agg))
+            elif ann.scalar is not None and ann.is_agg:
+                model_items.append(("expr", (alias, ann.scalar)))
         next_plan = next_plan.with_group_by(base_group_cols).with_select_items(
             _to_rust_select_items(tuple(model_items))
         )
@@ -893,11 +917,16 @@ def _execute_native_aggregate(
     conn: Any,
     plan: NativeQueryPlan,
     required_joins: dict[str, JoinEdge],
-    agg_metas: list[AggMeta],
+    agg_metas: list[AggregateItemMeta],
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
-    is_empty, sql_str, params = exec_plan.compile_aggregate(
-        conn.vendor, [m.native_agg for m in agg_metas]
+    elide_empty = all(m.elidable for m in agg_metas)
+    rust_items: list[tuple[str, Any]] = [
+        ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
+        for m in agg_metas
+    ]
+    is_empty, sql_str, params = exec_plan.compile_aggregate_items(
+        conn.vendor, rust_items, elide_empty
     )
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -974,18 +1003,77 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
         k: v for k, v in getattr(self, "_native_annotations", {}).items() if v.selected
     }
     required_joins: dict[str, JoinEdge] = {}
-    agg_metas: list[AggMeta] = []
+    agg_metas: list[AggregateItemMeta] = []
     for alias, expr in agg_kwargs.items():
         if not _is_safe_native_alias(alias):
             record_fallback_execution("has_annotations_or_expressions")
             return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        agg_meta, agg_reason = build_native_agg(
-            schema, alias, expr, annotations, required_joins, allow_multi_valued=True
-        )
-        if agg_reason is not None or agg_meta is None:
-            record_fallback_execution(agg_reason or "has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        agg_metas.append(agg_meta)
+        if type(expr) in SUPPORTED_AGG_TYPES:
+            agg_meta, agg_reason = build_native_agg(
+                schema, alias, expr, annotations, required_joins, allow_multi_valued=True
+            )
+            if agg_reason is not None or agg_meta is None:
+                record_fallback_execution(agg_reason or "has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=agg_meta.alias,
+                    kind="agg",
+                    native_agg=agg_meta.native_agg,
+                    native_expr=None,
+                    coerce_kind=agg_meta.coerce_kind,
+                    empty_default=agg_meta.empty_default,
+                    nullable=agg_meta.nullable,
+                    value_kind=agg_meta.value_kind,
+                    elidable=True,
+                )
+            )
+        else:
+            scalar_meta, agg_reason = build_native_scalar_expr(
+                schema,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=False,
+                allow_aggregates=True,
+            )
+            if (
+                agg_reason is not None
+                or scalar_meta is None
+                or not scalar_meta.contains_agg
+                or scalar_meta.contains_window
+                or scalar_meta.ungrouped_col_refs
+                or scalar_meta.value_kind in ("other", "null")
+            ):
+                record_fallback_execution(agg_reason or "has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            empty_val = expr_empty_result_set_value(expr)
+            elidable = empty_val is not NotImplemented
+            if scalar_meta.coerce_kind is not None:
+                eff_coerce = scalar_meta.coerce_kind
+            elif scalar_meta.value_kind == "float":
+                eff_coerce = "float"
+            elif scalar_meta.value_kind == "int":
+                eff_coerce = "int"
+            elif scalar_meta.value_kind == "bool":
+                eff_coerce = "bool_sqlite"
+            elif scalar_meta.value_kind in RICH_VALUE_KINDS:
+                eff_coerce = scalar_meta.value_kind
+            else:
+                eff_coerce = "none"
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=alias,
+                    kind="expr",
+                    native_agg=None,
+                    native_expr=scalar_meta.native_expr,
+                    coerce_kind=eff_coerce,
+                    empty_default=empty_val if elidable else None,
+                    nullable=scalar_meta.nullable,
+                    value_kind=scalar_meta.value_kind,
+                    elidable=elidable,
+                )
+            )
 
     if _shadow._SHADOW_ENABLED:
         action = _shadow.decide_shadow_action()
@@ -1053,9 +1141,9 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         )
     else:
         selected_agg_aliases = frozenset(
-            payload.alias
+            payload.alias if kind == "agg" else payload[0]
             for kind, payload in getattr(self, "_native_select_items", ())
-            if kind == "agg"
+            if kind == "agg" or (kind == "expr" and payload[1].contains_agg)
         )
     order_items, required_joins, reason, has_non_col = build_native_order_by(
         self._native_schema, field_names, annotations, selected_agg_aliases

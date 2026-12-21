@@ -170,6 +170,30 @@ impl ExtFuncExpr {
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
     }
+
+    pub fn contains_agg(&self) -> bool {
+        match self {
+            Self::Cast { expr, .. }
+            | Self::Abs(expr)
+            | Self::Trim(expr)
+            | Self::LTrim(expr)
+            | Self::RTrim(expr) => expr.contains_agg(),
+            Self::Greatest(args) | Self::Least(args) => args.iter().any(ScalarExpr::contains_agg),
+            Self::Left { expr, length } | Self::Right { expr, length } => {
+                expr.contains_agg() || length.contains_agg()
+            }
+            Self::Substr { expr, pos, length } => {
+                expr.contains_agg()
+                    || pos.contains_agg()
+                    || length.as_ref().is_some_and(|l| l.contains_agg())
+            }
+            Self::Replace {
+                expr,
+                text,
+                replacement,
+            } => expr.contains_agg() || text.contains_agg() || replacement.contains_agg(),
+        }
+    }
 }
 
 fn merge_flags(a: (bool, bool, bool), b: (bool, bool, bool)) -> (bool, bool, bool) {
@@ -229,6 +253,8 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtExpr::TruncDate { expr } => scalar_window_flags(expr),
             crate::coverage_ext::CoverageExtExpr::BoolFilter(node) => filter_window_flags(node),
         },
+        ScalarExpr::Agg(agg) => agg_window_flags(agg),
+        ScalarExpr::Neg(inner) => scalar_window_flags(inner),
         ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } | ScalarExpr::Lit(_) => (false, false, false),
     }
 }
