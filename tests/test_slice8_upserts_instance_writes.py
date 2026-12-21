@@ -279,15 +279,17 @@ def test_native_bulk_update_basic_batches_nulls_fk_and_errors():
             S8Item.objects.bulk_update([items[0], items[1]], ["code"], batch_size=1)
         assert S8Item.objects.filter(code="unique_ok").count() == 0
 
-        # Expression and DateField fall back cleanly
+        # Expression falls back cleanly while DateField bulk_update executes natively (v0.1.1)
         stochelo.reset_telemetry()
         items[2].score = F("score")
         S8Item.objects.bulk_update([items[2]], ["score"])
+        assert stochelo.get_telemetry().fallback_executions == 1
         d = S8Dated.objects.create(code="d1", day=datetime.date(2025, 1, 1), score=1)
         d.day = datetime.date(2026, 6, 15)
         S8Dated.objects.bulk_update([d], ["day"])
         assert S8Dated.objects.get(pk=d.pk).day == datetime.date(2026, 6, 15)
-        assert stochelo.get_telemetry().fallback_executions >= 2
+        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions >= 3
 
 
 def test_native_bulk_create_ignore_and_update_conflicts():

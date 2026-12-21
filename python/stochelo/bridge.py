@@ -1,3 +1,4 @@
+from collections.abc import KeysView, ValuesView
 from dataclasses import dataclass
 import datetime
 from decimal import Context as DecimalContext, Decimal
@@ -15,6 +16,7 @@ from django.db.models.expressions import (
     Case,
     Combinable,
     CombinedExpression,
+    DatabaseDefault,
     Exists,
     ExpressionWrapper,
     NegatedExpression,
@@ -46,10 +48,12 @@ from stochelo.schema import (
     FieldSpec,
     JoinEdge,
     ModelNativeSchema,
+    compute_auto_now_value,
     get_m2m_rels_by_query_name,
     get_native_schema,
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
+    resolve_const_db_default,
 )
 from stochelo.windows import (
     _merge_win_flags,
@@ -277,18 +281,25 @@ def _prep_kind_value(kind: str, value: Any) -> tuple[bool, Any]:
     if isinstance(value, (BaseExpression, Combinable, QuerySet)):
         return False, None
     if kind == "int":
-        if type(value) is int and I64_MIN <= value <= I64_MAX:
-            return True, value
+        if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
+            iv = value if type(value) is int else int(value)
+            if I64_MIN <= iv <= I64_MAX:
+                return True, iv
+            return False, None
         if type(value) is float and math.isfinite(value):
             return True, value
         return False, None
     if kind == "float":
-        if type(value) in (float, int) and math.isfinite(float(value)):
+        if (type(value) in (float, int) or (isinstance(value, int) and not isinstance(value, bool))) and math.isfinite(float(value)):
             return True, float(value)
         return False, None
     if kind == "str":
         if type(value) is str:
             return True, value
+        if isinstance(value, str):
+            return True, str(value)
+        if isinstance(value, uuid.UUID) or type(value) is int:
+            return True, str(value)
         return False, None
     if kind == "bool":
         if type(value) is bool:
@@ -373,6 +384,9 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
     return val
 
 
+_LOOKUP_SUBCLASS_CACHE: dict[tuple[type, type], bool] = {}
+
+
 def _lookup_class_is_standard(field: models.Field, lookup_name: str) -> bool:
     expected = STANDARD_LOOKUP_CLASSES.get(lookup_name)
     if expected is None:
@@ -382,12 +396,17 @@ def _lookup_class_is_standard(field: models.Field, lookup_name: str) -> bool:
         return False
     if actual is expected:
         return True
-    if issubclass(actual, expected) and actual.__module__ in (
+    cache_key = (actual, expected)
+    cached = _LOOKUP_SUBCLASS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ok = issubclass(actual, expected) and actual.__module__ in (
         "django.db.models.lookups",
         "django.db.models.fields.related_lookups",
-    ):
-        return True
-    return False
+    )
+    if len(_LOOKUP_SUBCLASS_CACHE) < 1024:
+        _LOOKUP_SUBCLASS_CACHE[cache_key] = ok
+    return ok
 
 
 def _prep_scalar_value(
@@ -413,17 +432,23 @@ def _prep_scalar_value(
             value = pk_val
 
     if spec.is_fast_int:
-        if type(value) is int and I64_MIN <= value <= I64_MAX:
-            if spec.int_min is not None and value < spec.int_min:
-                return False, None
-            if spec.int_max is not None and value > spec.int_max:
-                return False, None
-            return True, value
+        if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
+            iv = value if type(value) is int else int(value)
+            if I64_MIN <= iv <= I64_MAX:
+                if spec.int_min is not None and iv < spec.int_min:
+                    return False, None
+                if spec.int_max is not None and iv > spec.int_max:
+                    return False, None
+                return True, iv
         return False, None
 
     if spec.is_fast_str:
         if type(value) is str:
             return True, value
+        if isinstance(value, str):
+            return True, str(value)
+        if isinstance(value, uuid.UUID) or type(value) is int:
+            return True, str(value)
         return False, None
 
     if spec.is_boolean:
@@ -465,6 +490,12 @@ def _prep_scalar_value(
     if spec.is_uuid:
         if isinstance(value, uuid.UUID):
             return True, DeferredDbPrep(target, value, lookup_name)
+        if isinstance(value, str):
+            try:
+                parsed_uuid = uuid.UUID(value)
+            except (ValueError, AttributeError):
+                return False, None
+            return True, DeferredDbPrep(target, parsed_uuid, lookup_name)
         return False, None
 
     return False, None
@@ -2202,14 +2233,15 @@ def _build_lookup_atom(
         return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
-        if type(value) is not str:
+        if not isinstance(value, str):
             return None, "has_unsupported_lookup"
         if not spec.is_fast_str:
             return None, "has_unsupported_lookup"
-        return NativeFilter.atom(spec.column, lookup_name, value, join_key), None
+        val_str = value if type(value) is str else str(value)
+        return NativeFilter.atom(spec.column, lookup_name, val_str, join_key), None
 
     if lookup_name == "in":
-        if not isinstance(value, (list, tuple, set, frozenset)):
+        if not isinstance(value, (list, tuple, set, frozenset, dict, KeysView, ValuesView)):
             return None, "has_unsupported_lookup"
         prepped_items: list[Any] = []
         for item in value:
@@ -3408,12 +3440,18 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
     if value is None:
         return True, None, None
     if spec.is_fast_int:
-        if type(value) is int and I64_MIN <= value <= I64_MAX:
-            return True, value, value
+        if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
+            iv = value if type(value) is int else int(value)
+            if I64_MIN <= iv <= I64_MAX:
+                return True, iv, value
         return False, None, None
     if spec.is_fast_str:
         if type(value) is str:
             return True, value, value
+        if isinstance(value, str):
+            return True, str(value), value
+        if isinstance(value, uuid.UUID) or type(value) is int:
+            return True, str(value), value
         return False, None, None
     if spec.is_boolean:
         if type(value) is bool:
@@ -3422,6 +3460,8 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
     if spec.is_fast_float:
         if type(value) is float and math.isfinite(value):
             return True, value, value
+        if type(value) is int and math.isfinite(float(value)):
+            return True, float(value), value
         return False, None, None
     target = spec.field.target_field if spec.is_foreign_key else spec.field
     if spec.is_decimal:
@@ -3448,6 +3488,12 @@ def _prep_write_scalar(spec: FieldSpec, value: Any) -> tuple[bool, Any, Any]:
     if spec.is_uuid:
         if isinstance(value, uuid.UUID):
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if isinstance(value, str):
+            try:
+                parsed_uuid = uuid.UUID(value)
+            except (ValueError, AttributeError):
+                return False, None, None
+            return True, DeferredDbPrep(target, parsed_uuid, "save", for_save=True), value
         return False, None, None
     if spec.is_json:
         if _is_valid_json_value(value):
@@ -3482,6 +3528,11 @@ def prepare_bulk_create_rich_params(
             if spec.attname not in obj_dict:
                 return None
             raw_val = obj_dict[spec.attname]
+            if isinstance(raw_val, DatabaseDefault):
+                if not spec.has_const_db_default:
+                    return None
+                raw_val = resolve_const_db_default(spec)
+                obj_dict[spec.attname] = raw_val
             ok, db_param, _ = _prep_write_scalar(spec, raw_val)
             if not ok:
                 return None
@@ -3569,7 +3620,12 @@ def prepare_create_payload(
     all_values: list[Any] = []
 
     for spec in schema.concrete_fields:
-        if spec.attname in provided_py_by_attname:
+        if spec.auto_now or spec.auto_now_add:
+            auto_val = compute_auto_now_value(spec)
+            ok, db_val, py_val = _prep_write_scalar(spec, auto_val)
+            if not ok:
+                return False, None, None, None, False, "custom_field_presave_or_default"
+        elif spec.attname in provided_py_by_attname:
             py_val = provided_py_by_attname[spec.attname]
             db_val = provided_db_by_attname[spec.attname]
         elif spec.attname == pk_attname and not include_pk:
@@ -3577,6 +3633,10 @@ def prepare_create_payload(
             db_val = None
         else:
             def_val = spec.field.get_default()
+            if isinstance(def_val, DatabaseDefault):
+                if not spec.has_const_db_default:
+                    return False, None, None, None, False, "custom_field_presave_or_default"
+                def_val = resolve_const_db_default(spec)
             if def_val is not None:
                 ok, db_val, py_val = _prep_write_scalar(spec, def_val)
                 if not ok:

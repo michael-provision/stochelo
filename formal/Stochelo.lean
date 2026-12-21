@@ -28,3 +28,5 @@ import Stochelo.ShadowModeProofs
 import Stochelo.DjangoBugsProofs
 import Stochelo.CoverageExt
 import Stochelo.CoverageExtProofs
+import Stochelo.AutoNowCoercion
+import Stochelo.AutoNowCoercionProofs

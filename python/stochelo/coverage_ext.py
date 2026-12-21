@@ -29,6 +29,7 @@ from django.db.models.query import (
     ValuesListIterable,
     create_namedtuple_class,
 )
+from django.utils import timezone
 
 from stochelo._native import (
     NativeExpr,
@@ -79,6 +80,15 @@ _SQLITE_WIRE_UNSAFE_MARKERS = (
 )
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
+
+
+def _is_datetime_tz_safe() -> bool:
+    if not settings.USE_TZ:
+        return True
+    return (
+        getattr(settings, "TIME_ZONE", None) == "UTC"
+        and timezone.get_current_timezone_name() == "UTC"
+    )
 
 
 def is_slice12_expr(expr: Any) -> bool:
@@ -226,7 +236,7 @@ def build_slice12_scalar_expr(
                 return None, "has_annotations_or_expressions"
             source_kind = "date"
         elif arg_meta.value_kind == "datetime":
-            if settings.USE_TZ:
+            if not _is_datetime_tz_safe():
                 return None, "has_annotations_or_expressions"
             source_kind = "datetime"
         else:
@@ -248,7 +258,7 @@ def build_slice12_scalar_expr(
 
     if expr_type is TruncDate:
         if (
-            settings.USE_TZ
+            not _is_datetime_tz_safe()
             or getattr(expr, "extra", None)
             or expr.template != TruncDate.template
             or getattr(expr, "tzinfo", None) is not None
@@ -380,7 +390,7 @@ def build_datetime_transform_filter(
             return None, "has_unsupported_lookup"
         source_kind = "date"
     elif spec.is_datetime:
-        if settings.USE_TZ or transform_name not in DATETIME_TRANSFORM_PARTS:
+        if not _is_datetime_tz_safe() or transform_name not in DATETIME_TRANSFORM_PARTS:
             return None, "has_unsupported_lookup"
         source_kind = "datetime"
     else:
@@ -403,11 +413,12 @@ def build_datetime_transform_filter(
             start_v = bridge.DeferredDbPrep(target, datetime.date(value, 1, 1), lookup_name)
             finish_v = bridge.DeferredDbPrep(target, datetime.date(value, 12, 31), lookup_name)
         else:
+            tz = datetime.timezone.utc if settings.USE_TZ else None
             start_v = bridge.DeferredDbPrep(
-                target, datetime.datetime(value, 1, 1, 0, 0, 0), lookup_name
+                target, datetime.datetime(value, 1, 1, 0, 0, 0, tzinfo=tz), lookup_name
             )
             finish_v = bridge.DeferredDbPrep(
-                target, datetime.datetime(value, 12, 31, 23, 59, 59, 999999), lookup_name
+                target, datetime.datetime(value, 12, 31, 23, 59, 59, 999999, tzinfo=tz), lookup_name
             )
         if lookup_name == "exact":
             return NativeFilter.atom(spec.column, "range", (start_v, finish_v), join_key), None

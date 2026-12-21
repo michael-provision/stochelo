@@ -9,6 +9,8 @@ from stochelo import patch
 class StocheloQuerySet(QuerySet):
     """Per-model opt-in QuerySet using the Rust/PyO3 native engine."""
 
+    locals().update(patch._QUERYSET_CLASS_DEFAULTS)
+
     def __init__(self, model=None, query=None, using=None, hints=None) -> None:
         if patch.is_installed():
             super().__init__(model=model, query=query, using=using, hints=hints)
@@ -18,6 +20,9 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("__deepcopy__", QuerySet.__deepcopy__)
             patch._ORIG_METHODS.setdefault("query", QuerySet.__dict__["query"])
             patch._ORIG_METHODS.setdefault("_clone", QuerySet._clone)
+            patch._ORIG_METHODS.setdefault(
+                "_not_support_combined_queries", QuerySet._not_support_combined_queries
+            )
             patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
             patch._ORIG_METHODS.setdefault(
                 "_filter_or_exclude_inplace", QuerySet._filter_or_exclude_inplace

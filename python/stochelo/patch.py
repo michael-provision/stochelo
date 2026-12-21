@@ -9,7 +9,7 @@ from weakref import WeakSet
 from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import F, Q, sql
 from django.db.models.base import ModelState
-from django.db.models.expressions import BaseExpression, Combinable, Exists, Subquery
+from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Exists, Subquery
 from django.db.models.query import (
     FlatValuesListIterable,
     MAX_GET_RESULTS,
@@ -90,8 +90,11 @@ from stochelo.schema import (
     can_native_bulk_create,
     can_native_create,
     can_native_delete,
+    compute_auto_now_value,
     get_native_schema,
     resolve_colref_converters,
+    resolve_const_db_default,
+    resolve_field_converter,
 )
 from stochelo.telemetry import (
     record_fallback_execution,
@@ -128,6 +131,34 @@ _ORIG_MODEL_METHODS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
+_EMPTY_DICT: dict[str, Any] = {}
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+_DEFAULT_DEFERRED: tuple[frozenset[str], bool] = (_EMPTY_FROZENSET, True)
+_QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
+    "_native_plan": None,
+    "_native_ops": (),
+    "_native_schema": None,
+    "_native_select_keys": None,
+    "_native_select_refs": None,
+    "_native_select_items": (),
+    "_native_joins": _EMPTY_DICT,
+    "_native_multi_valued_joins": _EMPTY_FROZENSET,
+    "_native_select_related": (),
+    "_native_annotations": _EMPTY_DICT,
+    "_native_has_agg_annotations": False,
+    "_native_has_expr_order": False,
+    "_native_has_outer_ref": False,
+    "_native_order_explicit": False,
+    "_native_deferred": _DEFAULT_DEFERRED,
+    "_native_for_update": None,
+    "_native_distinct_fields": (),
+    "_native_fallback_reason": None,
+    "_native_combinator_plan": None,
+    "_native_combinator_op": None,
+    "_native_combinator_all": False,
+    "_native_combinator_branches": (),
+    "_native_combinator_ops": (),
+}
 
 
 def _is_safe_native_alias(alias: Any) -> bool:
@@ -179,20 +210,11 @@ def _init_native_qs_shell(
     qs._native_schema = schema
     qs._native_select_keys = schema.attnames
     qs._native_select_refs = schema.select_refs
-    qs._native_select_items = tuple(("col", ref) for ref in schema.select_refs)
-    qs._native_joins = {e.join_key: e for e in schema.parent_joins}
-    qs._native_multi_valued_joins = frozenset()
-    qs._native_select_related = ()
-    qs._native_annotations = {}
-    qs._native_has_agg_annotations = False
-    qs._native_has_expr_order = False
-    qs._native_has_outer_ref = False
-    qs._native_order_explicit = order_explicit
-    qs._native_deferred = (frozenset(), True)
-    qs._native_for_update = None
-    qs._native_distinct_fields = ()
-    qs._native_fallback_reason = None
-    clear_combinator_attrs(qs)
+    qs._native_select_items = schema.default_select_items
+    if schema.parent_joins:
+        qs._native_joins = {e.join_key: e for e in schema.parent_joins}
+    if order_explicit:
+        qs._native_order_explicit = True
     return qs
 
 
@@ -334,19 +356,28 @@ def _clone_native_queryset(qs: QuerySet, next_plan: NativeQueryPlan, next_ops: t
     clone._native_select_keys = qs._native_select_keys
     clone._native_select_refs = qs._native_select_refs
     clone._native_select_items = qs._native_select_items
-    clone._native_joins = dict(qs._native_joins)
-    clone._native_multi_valued_joins = qs._native_multi_valued_joins
-    clone._native_select_related = qs._native_select_related
-    clone._native_annotations = dict(qs._native_annotations)
-    clone._native_has_agg_annotations = qs._native_has_agg_annotations
-    clone._native_has_expr_order = qs._native_has_expr_order
-    clone._native_has_outer_ref = getattr(qs, "_native_has_outer_ref", False)
-    clone._native_order_explicit = qs._native_order_explicit
-    clone._native_deferred = getattr(qs, "_native_deferred", (frozenset(), True))
-    clone._native_for_update = getattr(qs, "_native_for_update", None)
-    clone._native_distinct_fields = getattr(qs, "_native_distinct_fields", ())
-    clone._native_fallback_reason = None
-    clear_combinator_attrs(clone)
+    if qs._native_joins:
+        clone._native_joins = dict(qs._native_joins)
+    if qs._native_multi_valued_joins:
+        clone._native_multi_valued_joins = qs._native_multi_valued_joins
+    if qs._native_select_related:
+        clone._native_select_related = qs._native_select_related
+    if qs._native_annotations:
+        clone._native_annotations = dict(qs._native_annotations)
+    if qs._native_has_agg_annotations:
+        clone._native_has_agg_annotations = True
+    if qs._native_has_expr_order:
+        clone._native_has_expr_order = True
+    if qs._native_has_outer_ref:
+        clone._native_has_outer_ref = True
+    if qs._native_order_explicit:
+        clone._native_order_explicit = True
+    if qs._native_deferred is not _DEFAULT_DEFERRED:
+        clone._native_deferred = qs._native_deferred
+    if qs._native_for_update is not None:
+        clone._native_for_update = qs._native_for_update
+    if qs._native_distinct_fields:
+        clone._native_distinct_fields = qs._native_distinct_fields
     return clone
 
 
@@ -411,47 +442,19 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._fields = None
             self._defer_next_filter = False
             self._deferred_filter = None
-            init_plan, init_joins = make_initial_plan(schema)
-            self._native_plan = init_plan
-            self._native_ops = ()
+            if schema.is_mti:
+                init_plan, init_joins = make_initial_plan(schema)
+                self._native_plan = init_plan
+                self._native_joins = init_joins
+            else:
+                self._native_plan = NativeQueryPlan(schema.native_schema)
             self._native_schema = schema
             self._native_select_keys = schema.attnames
             self._native_select_refs = schema.select_refs
-            self._native_select_items = tuple(("col", ref) for ref in schema.select_refs)
-            self._native_joins = init_joins
-            self._native_multi_valued_joins = frozenset()
-            self._native_select_related = ()
-            self._native_annotations = {}
-            self._native_has_agg_annotations = False
-            self._native_has_expr_order = False
-            self._native_has_outer_ref = False
-            self._native_order_explicit = False
-            self._native_deferred = (frozenset(), True)
-            self._native_for_update = None
-            self._native_distinct_fields = ()
-            self._native_fallback_reason = None
-            clear_combinator_attrs(self)
+            self._native_select_items = schema.default_select_items
             return
 
     _ORIG_METHODS["__init__"](self, model=model, query=query, using=using, hints=hints)
-    self._native_plan = None
-    self._native_ops = ()
-    self._native_schema = None
-    self._native_select_keys = None
-    self._native_select_refs = None
-    self._native_select_items = ()
-    self._native_joins = {}
-    self._native_multi_valued_joins = frozenset()
-    self._native_select_related = ()
-    self._native_annotations = {}
-    self._native_has_agg_annotations = False
-    self._native_has_expr_order = False
-    self._native_has_outer_ref = False
-    self._native_order_explicit = False
-    self._native_deferred = (frozenset(), True)
-    self._native_for_update = None
-    self._native_distinct_fields = ()
-    clear_combinator_attrs(self)
     self._native_fallback_reason = (
         "model_inheritance_or_proxy" if query is None and model is not None else "direct_query_access"
     )
@@ -472,33 +475,22 @@ def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
 
 
 def _patched_clone(self: QuerySet) -> QuerySet:
-    comb_plan = getattr(self, "_native_combinator_plan", None)
+    comb_plan = self._native_combinator_plan
     if comb_plan is not None:
         return clone_combinator_queryset(self, comb_plan.clone_plan(), self._native_combinator_ops)
-    plan = getattr(self, "_native_plan", None)
+    plan = self._native_plan
     if plan is not None and not self._deferred_filter:
         return _clone_native_queryset(self, plan.clone_plan(), self._native_ops)
     clone = _ORIG_METHODS["_clone"](self)
-    clone._native_plan = None
-    clone._native_ops = ()
-    clone._native_schema = None
-    clone._native_select_keys = None
-    clone._native_select_refs = None
-    clone._native_select_items = ()
-    clone._native_joins = {}
-    clone._native_multi_valued_joins = frozenset()
-    clone._native_select_related = ()
-    clone._native_annotations = {}
-    clone._native_has_agg_annotations = False
-    clone._native_has_expr_order = False
-    clone._native_has_outer_ref = False
-    clone._native_order_explicit = False
-    clone._native_deferred = (frozenset(), True)
-    clone._native_for_update = None
-    clone._native_distinct_fields = ()
-    clear_combinator_attrs(clone)
-    clone._native_fallback_reason = getattr(self, "_native_fallback_reason", "direct_query_access")
+    clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
     return clone
+
+
+def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -> None:
+    if self._query is None:
+        check_not_supported_on_combinator(self, operation_name)
+        return
+    _ORIG_METHODS["_not_support_combined_queries"](self, operation_name)
 
 
 def _patched_ordered_get(self: QuerySet) -> bool:
@@ -1428,14 +1420,10 @@ def _resolve_items_converters(
         if kind == "col":
             join_key, col = payload
             target_schema = schema if join_key is None else joins_by_key[join_key].target_schema
-            spec = target_schema.local_fields_by_column[col]
-            if is_sqlite and spec.is_boolean and type(spec.field).__module__.startswith("django.db.models.fields"):
-                bool_mask.append(True)
-                continue
-            bool_mask.append(False)
-            col_expr = spec.field.get_col(target_schema.table)
-            combined = spec.field.get_db_converters(conn) + conn.ops.get_db_converters(col_expr)
-            if combined:
+            is_bool, conv_entry = resolve_field_converter(target_schema, col, conn)
+            bool_mask.append(is_bool)
+            if conv_entry is not None:
+                col_expr, combined = conv_entry
                 converters.append((idx, col_expr, combined))
         elif kind == "expr":
             _, scalar_meta = payload
@@ -2757,6 +2745,9 @@ def _patched_bulk_create(
     objs_with_pk: list[Any] = []
     objs_without_pk: list[Any] = []
 
+    auto_fields = schema.auto_now_or_add_fields
+    db_def_fields = schema.const_db_default_fields
+
     for obj in objs_list:
         if type(obj) is not model_cls:
             record_fallback_execution("unsupported_filter_or_value")
@@ -2765,6 +2756,14 @@ def _patched_bulk_create(
             )
         if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
+        if auto_fields:
+            for spec in auto_fields:
+                setattr(obj, spec.attname, compute_auto_now_value(spec))
+        if db_def_fields:
+            obj_dict = obj.__dict__
+            for spec in db_def_fields:
+                if isinstance(obj_dict.get(spec.attname), DatabaseDefault):
+                    obj_dict[spec.attname] = resolve_const_db_default(spec)
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -2789,7 +2788,7 @@ def _patched_bulk_create(
     params_with_pk = None
     if objs_with_pk:
         want_columnar = use_pg_unnest and len(objs_with_pk) > 1
-        if all(tag != 0 for tag in schema.insert_type_tags_with_pk):
+        if schema.all_fields_with_pk_fast:
             extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
             params_with_pk = extractor(
                 objs_with_pk,
@@ -2797,7 +2796,7 @@ def _patched_bulk_create(
                 list(schema.insert_type_tags_with_pk),
                 schema.has_foreign_keys,
             )
-        elif all(s.fast_type_tag != 0 or s.is_rich for s in schema.insert_fields_with_pk):
+        if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
             params_with_pk = prepare_bulk_create_rich_params(
                 objs_with_pk,
                 schema.insert_fields_with_pk,
@@ -2814,7 +2813,7 @@ def _patched_bulk_create(
     params_without_pk = None
     if objs_without_pk:
         want_columnar = use_pg_unnest and len(objs_without_pk) > 1
-        if all(tag != 0 for tag in schema.insert_type_tags_without_pk):
+        if schema.all_fields_without_pk_fast:
             extractor = extract_bulk_insert_columnar if want_columnar else extract_bulk_insert_params
             params_without_pk = extractor(
                 objs_without_pk,
@@ -2822,7 +2821,7 @@ def _patched_bulk_create(
                 list(schema.insert_type_tags_without_pk),
                 schema.has_foreign_keys,
             )
-        elif all(s.fast_type_tag != 0 or s.is_rich for s in schema.insert_fields_without_pk):
+        if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
             params_without_pk = prepare_bulk_create_rich_params(
                 objs_without_pk,
                 schema.insert_fields_without_pk,
@@ -3199,24 +3198,6 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
             obj.__dict__[k] = None
         else:
             obj.__dict__[k] = copy.deepcopy(v, memo)
-    obj._native_plan = None
-    obj._native_ops = ()
-    obj._native_schema = None
-    obj._native_select_keys = None
-    obj._native_select_refs = None
-    obj._native_select_items = ()
-    obj._native_joins = {}
-    obj._native_multi_valued_joins = frozenset()
-    obj._native_select_related = ()
-    obj._native_annotations = {}
-    obj._native_has_agg_annotations = False
-    obj._native_has_expr_order = False
-    obj._native_has_outer_ref = False
-    obj._native_order_explicit = False
-    obj._native_deferred = (frozenset(), True)
-    obj._native_for_update = None
-    obj._native_distinct_fields = ()
-    clear_combinator_attrs(obj)
     obj._native_fallback_reason = "direct_query_access"
     return obj
 
@@ -3328,12 +3309,16 @@ def install() -> None:
     if _INSTALLED:
         return
 
+    for attr, default_val in _QUERYSET_CLASS_DEFAULTS.items():
+        setattr(QuerySet, attr, default_val)
+
     targets = {
         "__init__": _patched_init,
         "__getstate__": _patched_getstate,
         "__deepcopy__": _patched_deepcopy,
         "query": property(_patched_query_get, _patched_query_set),
         "_clone": _patched_clone,
+        "_not_support_combined_queries": _patched_not_support_combined_queries,
         "ordered": property(_patched_ordered_get),
         "_filter_or_exclude_inplace": _patched_filter_or_exclude_inplace,
         "filter": _patched_filter,
@@ -3438,6 +3423,10 @@ def uninstall() -> None:
 
     for name, original in _ORIG_METHODS.items():
         setattr(QuerySet, name, original)
+
+    for attr in _QUERYSET_CLASS_DEFAULTS:
+        if hasattr(QuerySet, attr):
+            delattr(QuerySet, attr)
 
     _ORIG_METHODS.clear()
     _INSTALLED = False

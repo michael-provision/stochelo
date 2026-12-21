@@ -1,10 +1,18 @@
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, field
+import datetime
+from decimal import Decimal
+import math
 from typing import Any
+import uuid
+import weakref
 from weakref import WeakKeyDictionary
 
+from django.conf import settings
 from django.db import models
 from django.db.models import lookups as django_lookups
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
+from django.db.models.expressions import BaseExpression, Combinable
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.signals import (
     post_delete,
@@ -14,6 +22,7 @@ from django.db.models.signals import (
     pre_init,
     pre_save,
 )
+from django.utils import timezone
 
 from stochelo._native import NativeSchema, compile_insert
 
@@ -81,6 +90,11 @@ class FieldSpec:
     int_min: int | None = None
     int_max: int | None = None
     parent_join_key: str | None = None
+    auto_now: bool = False
+    auto_now_add: bool = False
+    has_const_db_default: bool = False
+    const_db_default: Any = None
+    const_db_default_mutable: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,8 +197,24 @@ class ModelNativeSchema:
     local_concrete_fields: tuple[FieldSpec, ...] = ()
     local_fields_by_column: dict[str, FieldSpec] = None  # type: ignore[assignment]
     parent_join_key_by_model: dict[type[models.Model], str | None] = None  # type: ignore[assignment]
+    default_select_items: tuple[tuple[str, Any], ...] = ()
+    auto_now_fields: tuple[FieldSpec, ...] = ()
+    auto_now_or_add_fields: tuple[FieldSpec, ...] = ()
+    const_db_default_fields: tuple[FieldSpec, ...] = ()
+    const_db_default_field_objs: frozenset[Any] = frozenset()
+    all_fields_with_pk_fast: bool = False
+    all_fields_without_pk_fast: bool = False
+    all_fields_with_pk_rich_ok: bool = False
+    all_fields_without_pk_rich_ok: bool = False
+    _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
+        default_factory=dict
+    )
+    _full_conv_cache: dict[
+        tuple[str, type, bool], tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]
+    ] = field(default_factory=dict)
 
 
+_SCHEMA_BY_ID: dict[int, tuple[weakref.ref[type[models.Model]], ModelNativeSchema | None]] = {}
 _SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
     WeakKeyDictionary()
 )
@@ -220,6 +250,86 @@ def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None
     return None, None
 
 
+def _is_valid_const_json(value: Any) -> bool:
+    if value is None or type(value) in (bool, int, str):
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    if type(value) is list:
+        return all(_is_valid_const_json(item) for item in value)
+    if type(value) is dict:
+        return all(type(k) is str and _is_valid_const_json(v) for k, v in value.items())
+    return False
+
+
+def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
+    db_def = getattr(field, "db_default", models.NOT_PROVIDED)
+    if db_def is models.NOT_PROVIDED:
+        return False, None, False
+    if field.primary_key or isinstance(field, models.ForeignKey):
+        return False, None, False
+    if isinstance(db_def, (BaseExpression, Combinable)):
+        return False, None, False
+    if db_def is None:
+        return (bool(field.null), None, False)
+    if isinstance(field, models.BooleanField):
+        return (type(db_def) is bool, db_def, False)
+    if isinstance(field, FAST_INT_FIELD_TYPES):
+        return (type(db_def) is int, db_def, False)
+    if isinstance(field, FAST_STR_FIELD_TYPES):
+        if isinstance(db_def, str):
+            return (True, str(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.FloatField):
+        if type(db_def) in (float, int) and math.isfinite(float(db_def)):
+            return (True, float(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.DecimalField):
+        if isinstance(db_def, Decimal) and db_def.is_finite():
+            return (True, db_def, False)
+        if type(db_def) is int:
+            return (True, Decimal(db_def), False)
+        return (False, None, False)
+    if isinstance(field, models.DateTimeField):
+        if type(db_def) is datetime.datetime:
+            if settings.USE_TZ and timezone.is_naive(db_def):
+                return (False, None, False)
+            return (True, db_def, False)
+        return (False, None, False)
+    if isinstance(field, models.DateField):
+        return (type(db_def) is datetime.date, db_def, False)
+    if isinstance(field, models.TimeField):
+        return (type(db_def) is datetime.time and db_def.tzinfo is None, db_def, False)
+    if isinstance(field, models.UUIDField):
+        if isinstance(db_def, uuid.UUID):
+            return (True, db_def, False)
+        if isinstance(db_def, str):
+            try:
+                return (True, uuid.UUID(db_def), False)
+            except (ValueError, AttributeError):
+                return (False, None, False)
+        return (False, None, False)
+    if isinstance(field, models.JSONField):
+        if _is_valid_const_json(db_def):
+            return (True, db_def, isinstance(db_def, (dict, list)))
+        return (False, None, False)
+    return (False, None, False)
+
+
+def compute_auto_now_value(spec: FieldSpec) -> Any:
+    if spec.is_datetime:
+        return timezone.now()
+    if spec.is_date:
+        return datetime.date.today()
+    return datetime.datetime.now().time()
+
+
+def resolve_const_db_default(spec: FieldSpec) -> Any:
+    if spec.const_db_default_mutable:
+        return copy.deepcopy(spec.const_db_default)
+    return spec.const_db_default
+
+
 def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field.target_field if is_fk else field
@@ -236,6 +346,9 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_json = isinstance(target, models.JSONField) and std
     is_rich = is_decimal or is_date or is_datetime or is_time or is_uuid or is_json
     int_min, int_max = _int_field_safe_bounds(target) if is_fast_int else (None, None)
+    auto_now = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now", False))
+    auto_now_add = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now_add", False))
+    has_const_db_default, const_db_default, const_db_default_mutable = _extract_const_db_default(field)
     if is_fast_int:
         fast_type_tag = 1
     elif is_fast_str:
@@ -268,6 +381,11 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         int_min=int_min,
         int_max=int_max,
         parent_join_key=parent_join_key,
+        auto_now=auto_now,
+        auto_now_add=auto_now_add,
+        has_const_db_default=has_const_db_default,
+        const_db_default=const_db_default,
+        const_db_default_mutable=const_db_default_mutable,
     )
 
 
@@ -301,17 +419,15 @@ def _field_supports_native_insert(field: models.Field) -> bool:
     if getattr(field, "generated", False):
         return False
     if getattr(field, "db_default", models.NOT_PROVIDED) is not models.NOT_PROVIDED:
-        return False
+        ok_const, _, _ = _extract_const_db_default(field)
+        if not ok_const:
+            return False
     if isinstance(field, models.FileField):
         return False
     if type(field).pre_save is models.Field.pre_save:
         return _is_standard_field_class(field)
     if isinstance(field, (models.DateField, models.DateTimeField, models.TimeField)):
-        return (
-            _is_standard_field_class(field)
-            and not getattr(field, "auto_now", False)
-            and not getattr(field, "auto_now_add", False)
-        )
+        return _is_standard_field_class(field)
     return False
 
 
@@ -436,6 +552,19 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         )
 
     select_refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
+    default_select_items = tuple(("col", ref) for ref in select_refs)
+    auto_now_fields = tuple(spec for spec in specs if spec.auto_now)
+    auto_now_or_add_fields = tuple(spec for spec in specs if spec.auto_now or spec.auto_now_add)
+    const_db_default_fields = tuple(spec for spec in specs if spec.has_const_db_default)
+    const_db_default_field_objs = frozenset(spec.field for spec in const_db_default_fields)
+    all_fields_with_pk_fast = all(spec.fast_type_tag != 0 for spec in insert_fields_with_pk)
+    all_fields_without_pk_fast = all(spec.fast_type_tag != 0 for spec in insert_fields_without_pk)
+    all_fields_with_pk_rich_ok = all(
+        spec.fast_type_tag != 0 or spec.is_rich for spec in insert_fields_with_pk
+    )
+    all_fields_without_pk_rich_ok = all(
+        spec.fast_type_tag != 0 or spec.is_rich for spec in insert_fields_without_pk
+    )
     native_schema = NativeSchema(
         meta.db_table,
         [(spec.column, spec.nullable) for spec in local_specs],
@@ -479,15 +608,35 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         local_concrete_fields=tuple(local_specs),
         local_fields_by_column=local_by_column,
         parent_join_key_by_model=parent_join_key_by_model,
+        default_select_items=default_select_items,
+        auto_now_fields=auto_now_fields,
+        auto_now_or_add_fields=auto_now_or_add_fields,
+        const_db_default_fields=const_db_default_fields,
+        const_db_default_field_objs=const_db_default_field_objs,
+        all_fields_with_pk_fast=all_fields_with_pk_fast,
+        all_fields_without_pk_fast=all_fields_without_pk_fast,
+        all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
+        all_fields_without_pk_rich_ok=all_fields_without_pk_rich_ok,
     )
 
 
 def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | None:
-    if model is None or not isinstance(model, type) or not issubclass(model, models.Model):
+    if model is None:
         return None
-    if model in _SCHEMA_CACHE:
-        return _SCHEMA_CACHE[model]
+    mid = id(model)
+    entry = _SCHEMA_BY_ID.get(mid)
+    if entry is not None and entry[0]() is model:
+        return entry[1]
+    if not isinstance(model, type) or not issubclass(model, models.Model):
+        return None
     schema = _build_model_schema(model)
+
+    def _evict(ref: weakref.ref[type[models.Model]], key: int = mid) -> None:
+        cur = _SCHEMA_BY_ID.get(key)
+        if cur is not None and cur[0] is ref:
+            _SCHEMA_BY_ID.pop(key, None)
+
+    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema)
     _SCHEMA_CACHE[model] = schema
     return schema
 
@@ -728,10 +877,11 @@ def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]
     if not schema.standard_insert_fields:
         return False, "custom_field_presave_or_default"
     opts = schema.model._meta
-    if opts.db_returning_fields and not (
-        len(opts.db_returning_fields) == 1 and opts.db_returning_fields[0] == opts.pk
-    ):
-        return False, "custom_field_presave_or_default"
+    if opts.db_returning_fields:
+        allowed = schema.const_db_default_field_objs
+        for f in opts.db_returning_fields:
+            if f != opts.pk and f not in allowed:
+                return False, "custom_field_presave_or_default"
     return True, None
 
 
@@ -754,32 +904,61 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     return True, None
 
 
+def resolve_field_converter(
+    target_schema: ModelNativeSchema,
+    column: str,
+    connection: Any,
+) -> tuple[bool, tuple[Any, list[Any]] | None]:
+    vendor = connection.vendor
+    ops_cls = type(connection.ops)
+    use_tz = bool(settings.USE_TZ)
+    cache_key = (column, vendor, ops_cls, use_tz)
+    cached = target_schema._col_conv_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    spec = target_schema.local_fields_by_column[column]
+    if vendor == "sqlite" and spec.is_boolean and _is_standard_field_class(spec.field):
+        res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
+    else:
+        col_expr = spec.field.get_col(target_schema.table)
+        combined = spec.field.get_db_converters(connection) + connection.ops.get_db_converters(
+            col_expr
+        )
+        res = (False, (col_expr, combined) if combined else None)
+    target_schema._col_conv_cache[cache_key] = res
+    return res
+
+
 def resolve_colref_converters(
     base_schema: ModelNativeSchema,
     col_refs: tuple[tuple[str | None, str], ...],
     joins_by_key: dict[str, JoinEdge],
     connection: Any,
 ) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
-    is_sqlite = connection.vendor == "sqlite"
+    if col_refs is base_schema.select_refs:
+        full_key = (connection.vendor, type(connection.ops), bool(settings.USE_TZ))
+        cached_full = base_schema._full_conv_cache.get(full_key)
+        if cached_full is not None:
+            return cached_full
+
     bool_mask: list[bool] = []
     converters: list[tuple[int, Any, list[Any]]] = []
 
     for idx, (join_key, column) in enumerate(col_refs):
         target_schema = base_schema if join_key is None else joins_by_key[join_key].target_schema
-        spec = target_schema.local_fields_by_column[column]
-        if is_sqlite and spec.is_boolean and _is_standard_field_class(spec.field):
-            bool_mask.append(True)
-            continue
-
-        bool_mask.append(False)
-        col_expr = spec.field.get_col(target_schema.table)
-        field_convs = spec.field.get_db_converters(connection)
-        ops_convs = connection.ops.get_db_converters(col_expr)
-        combined = field_convs + ops_convs
-        if combined:
+        is_bool, conv_entry = resolve_field_converter(target_schema, column, connection)
+        bool_mask.append(is_bool)
+        if conv_entry is not None:
+            col_expr, combined = conv_entry
             converters.append((idx, col_expr, combined))
 
-    return tuple(bool_mask), converters
+    result = (tuple(bool_mask), converters)
+    if col_refs is base_schema.select_refs:
+        base_schema._full_conv_cache[
+            (connection.vendor, type(connection.ops), bool(settings.USE_TZ))
+        ] = result
+    return result
 
 
 def resolve_column_converters(
