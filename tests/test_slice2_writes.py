@@ -262,7 +262,9 @@ def test_write_fallbacks_for_custom_save_and_signals():
         stochelo.reset_telemetry()
         c = CustomSaveWidget.objects.create(name="hello")
         assert c.name == "HELLO"
-        assert stochelo.get_telemetry().fallback_executions == 1
+        snap_custom = stochelo.get_telemetry()
+        assert snap_custom.native_executions == 1
+        assert snap_custom.fallback_executions == 0
 
         events: list[str] = []
 
@@ -287,7 +289,9 @@ def test_write_fallbacks_for_custom_save_and_signals():
                 "post_save:sig_obj:True",
                 "post_delete:sig_obj",
             ]
-            assert stochelo.get_telemetry().fallback_reasons.get("has_signals") == 2
+            snap_sig = stochelo.get_telemetry()
+            assert snap_sig.native_executions == 1
+            assert snap_sig.fallback_reasons.get("has_signals") == 1
         finally:
             pre_save.disconnect(on_pre_save, sender=LeafWidget)
             post_save.disconnect(on_post_save, sender=LeafWidget)

@@ -447,7 +447,7 @@ def test_proxy_models_native_hydration_writes_and_multitable_fallback():
         except RuntimeError:
             pass
 
-        # Signal connected to proxy model falls back cleanly and fires signal
+        # Signal connected to proxy model executes natively and fires signal
         seen = []
 
         def on_proxy_save(sender, instance, **kwargs):
@@ -459,7 +459,9 @@ def test_proxy_models_native_hydration_writes_and_multitable_fallback():
                 stochelo.reset_telemetry()
                 S9WidgetProxy.objects.create(name="sig_px", num=600, other_num=0)
                 assert seen == [(S9WidgetProxy, "sig_px")]
-                assert stochelo.get_telemetry().fallback_executions == 1
+                snap_px = stochelo.get_telemetry()
+                assert snap_px.native_executions == 1
+                assert snap_px.fallback_executions == 0
                 raise RuntimeError("rollback_proxy_sig")
         except RuntimeError:
             pass
