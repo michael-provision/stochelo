@@ -678,7 +678,10 @@ mod tests {
                 Box::new(FilterNode::ExprCmp {
                     lhs: ScalarExpr::Col(ColRef::base("parent_id")),
                     op: ExprCmpOp::Eq,
-                    rhs: Some(ScalarExpr::OuterCol(ColRef::base("id"))),
+                    rhs: Some(ScalarExpr::OuterCol {
+                        col_ref: ColRef::base("id"),
+                        depth: 1,
+                    }),
                 }),
                 Box::new(FilterNode::Atom {
                     col_ref: ColRef::base("score"),

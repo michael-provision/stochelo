@@ -151,21 +151,29 @@ pub enum CoverageExtSqlExpr {
 }
 
 impl CoverageExtExpr {
-    pub fn contains_subquery(&self) -> bool {
+    pub fn subquery_depth(&self) -> usize {
         match self {
-            Self::DateExtract { expr, .. } | Self::TruncDate { expr } => expr.contains_subquery(),
-            Self::BoolFilter(node) => node.contains_subquery(),
+            Self::DateExtract { expr, .. } | Self::TruncDate { expr } => expr.subquery_depth(),
+            Self::BoolFilter(node) => node.subquery_depth(),
         }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 }
 
 impl CoverageExtFilter {
-    pub fn contains_subquery(&self) -> bool {
+    pub fn subquery_depth(&self) -> usize {
         match self {
-            Self::ExprInList { lhs, .. } | Self::ExprRange { lhs, .. } => lhs.contains_subquery(),
-            Self::JsonLookup { .. } => false,
-            Self::DecimalAggCmp { agg, .. } => agg.contains_subquery(),
+            Self::ExprInList { lhs, .. } | Self::ExprRange { lhs, .. } => lhs.subquery_depth(),
+            Self::JsonLookup { .. } => 0,
+            Self::DecimalAggCmp { agg, .. } => agg.subquery_depth(),
         }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.subquery_depth() > 0
     }
 }
 
@@ -441,6 +449,7 @@ pub(crate) fn render_coverage_ext_expr(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     expr: &CoverageExtExpr,
 ) {
     match expr {
@@ -461,6 +470,7 @@ pub(crate) fn render_coverage_ext_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         inner,
                     );
                     out.push(')');
@@ -476,6 +486,7 @@ pub(crate) fn render_coverage_ext_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         inner,
                     );
                     out.push_str(", %s, %s)");
@@ -495,6 +506,7 @@ pub(crate) fn render_coverage_ext_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         inner,
                     );
                     out.push_str("))");
@@ -510,6 +522,7 @@ pub(crate) fn render_coverage_ext_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         inner,
                     );
                     out.push(')');
@@ -527,6 +540,7 @@ pub(crate) fn render_coverage_ext_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     inner,
                 );
                 out.push_str(", %s, %s)");
@@ -543,6 +557,7 @@ pub(crate) fn render_coverage_ext_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     inner,
                 );
                 out.push_str(")::date");
@@ -560,6 +575,7 @@ pub(crate) fn render_coverage_ext_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 &compiled,
             );
             out.push(')');
@@ -576,6 +592,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
     outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
     expr: &CoverageExtSqlExpr,
 ) {
     match expr {
@@ -588,6 +605,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 lhs,
             );
             out.push_str(" IN (");
@@ -609,6 +627,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                 base_qualifier,
                 joins,
                 outer_ctx,
+                subq_counter,
                 lhs,
             );
             out.push_str(" BETWEEN %s AND %s");
@@ -730,6 +749,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         agg,
                     );
                     push_cmp_op(out, *op);
@@ -743,6 +763,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         base_qualifier,
                         joins,
                         outer_ctx,
+                        subq_counter,
                         agg,
                     );
                     out.push_str(" AS NUMERIC)");
@@ -766,6 +787,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                     base_qualifier,
                     joins,
                     outer_ctx,
+                    subq_counter,
                     agg,
                 );
                 push_cmp_op(out, *op);

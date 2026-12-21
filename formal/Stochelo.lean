@@ -36,3 +36,5 @@ import Stochelo.RichWritesBulk
 import Stochelo.RichWritesBulkProofs
 import Stochelo.RelFiltersDelete
 import Stochelo.RelFiltersDeleteProofs
+import Stochelo.SubqueryCastReplace
+import Stochelo.SubqueryCastReplaceProofs
