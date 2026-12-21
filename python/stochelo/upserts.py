@@ -155,7 +155,7 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
     has_private_relations = any(getattr(f, "is_relation", False) for f in opts.private_fields)
     standard_save_internals = has_standard_save_internals(model)
-    allowed_ret = schema.const_db_default_field_objs | schema.now_db_default_field_objs
+    allowed_ret = schema.allowed_db_returning_field_objs
     standard_returning_fields = not concrete_opts.db_returning_fields or all(
         f == concrete_opts.pk or f in allowed_ret for f in concrete_opts.db_returning_fields
     )
@@ -607,7 +607,11 @@ def native_bulk_update(
     ):
         return _fallback("direct_query_access")
 
-    if schema.pk_spec.fast_type_tag == 0 and not schema.pk_spec.is_rich:
+    if (
+        schema.pk_spec.fast_type_tag == 0
+        and not schema.pk_spec.is_rich
+        and not schema.pk_spec.is_custom_presave_ok
+    ):
         return _fallback("unsupported_filter_or_value")
 
     field_specs: list[FieldSpec] = []
@@ -616,7 +620,9 @@ def native_bulk_update(
         if getattr(f, "generated", False):
             return _fallback("custom_field_presave_or_default")
         spec = schema.fields_by_lookup_name.get(f.attname)
-        if spec is None or (spec.fast_type_tag == 0 and not spec.is_rich):
+        if spec is None or (
+            spec.fast_type_tag == 0 and not spec.is_rich and not spec.is_custom_presave_ok
+        ):
             return _fallback("unsupported_filter_or_value")
         if spec.attname not in seen_attnames:
             seen_attnames.add(spec.attname)
@@ -667,6 +673,8 @@ def native_bulk_update(
 
     field_columns = [spec.column for spec in field_specs]
     pg_cast = _pg_cast_types(field_specs, conn) if conn.vendor == "postgresql" else None
+    if pg_cast is not None and any(not t for t in pg_cast):
+        return _fallback("unsupported_filter_or_value")
     sql_by_chunk_len: dict[int, str] = {}
 
     rows_updated = 0
@@ -806,7 +814,9 @@ def native_bulk_create_with_conflicts(
     if objs_without_pk and not schema.insert_columns_without_pk:
         return _fallback("unsupported_write_option")
 
-    has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
+    has_non_unnest_field = any(
+        s.is_json or s.is_binary or s.is_custom_presave_ok for s in schema.concrete_fields
+    )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     want_returning_without_pk = (

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import datetime
 from decimal import Decimal
 from itertools import chain
+import sys
 from typing import Any
 import uuid
 from weakref import WeakKeyDictionary
@@ -53,9 +54,21 @@ class CascadeEdge:
     fk_col: str
     fk_nullable: bool
     parent_target_spec: FieldSpec
-    action: str  # "cascade" | "set_null" | "set_default" | "set_value" | "set_callable" | "protect" | "restrict"
+    action: str  # "cascade" | "generic_cascade" | "set_null" | "set_default" | "set_value" | "set_callable" | "protect" | "restrict"
     default_val: Any = None
     set_callable: Any = None
+    generic_ct_field: models.Field | None = None
+    generic_ct_col: str | None = None
+    generic_oid_field: models.Field | None = None
+    generic_owner_model: type[models.Model] | None = None
+    generic_for_concrete_model: bool = True
+
+
+def _get_generic_relation_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.fields")
+    if mod is None:
+        return None
+    return getattr(mod, "GenericRelation", None)
 
 
 @dataclass(frozen=True)
@@ -419,11 +432,11 @@ def _build_static_cascade_graph(
     queue: deque[type[models.Model]] = deque([root_model])
     visited: set[type[models.Model]] = {root_model}
 
+    generic_rel_cls = _get_generic_relation_cls()
+
     while queue:
         model = queue.popleft()
         opts = model._meta
-        if any(hasattr(f, "bulk_related_objects") for f in opts.private_fields):
-            return None, "has_cascade_or_private_relations"
         if not _has_standard_base_manager(model):
             return None, "has_cascade_or_private_relations"
 
@@ -512,6 +525,79 @@ def _build_static_cascade_graph(
                     action=action,
                     default_val=def_val,
                     set_callable=set_callable,
+                )
+            )
+
+        for priv_f in opts.private_fields:
+            if not hasattr(priv_f, "bulk_related_objects"):
+                continue
+            if (
+                generic_rel_cls is None
+                or not isinstance(priv_f, generic_rel_cls)
+                or type(priv_f).bulk_related_objects is not generic_rel_cls.bulk_related_objects
+                or priv_f.model is not model
+            ):
+                return None, "has_cascade_or_private_relations"
+            child_model = priv_f.remote_field.model
+            if not isinstance(child_model, type) or not issubclass(child_model, models.Model):
+                return None, "has_cascade_or_private_relations"
+            child_schema = get_native_schema(child_model)
+            if (
+                child_schema is None
+                or child_schema.is_mti
+                or child_model._meta.proxy
+                or not _pk_is_supported_scalar(child_schema)
+            ):
+                return None, "has_cascade_or_private_relations"
+            if not _has_standard_base_manager(child_model):
+                return None, "has_cascade_or_private_relations"
+            try:
+                ct_field = child_model._meta.get_field(priv_f.content_type_field_name)
+                oid_field = child_model._meta.get_field(priv_f.object_id_field_name)
+            except Exception:
+                return None, "has_cascade_or_private_relations"
+            if not isinstance(ct_field, models.ForeignKey):
+                return None, "has_cascade_or_private_relations"
+            ct_target = getattr(ct_field, "target_field", None)
+            if (
+                ct_target is None
+                or ct_field.related_model is None
+                or ct_target is not ct_field.related_model._meta.pk
+            ):
+                return None, "has_cascade_or_private_relations"
+            ct_col = getattr(ct_field, "column", None)
+            oid_col = getattr(oid_field, "column", None)
+            if ct_col is None or oid_col is None:
+                return None, "has_cascade_or_private_relations"
+            ct_spec = child_schema.local_fields_by_column.get(ct_col)
+            oid_spec = child_schema.local_fields_by_column.get(oid_col)
+            if (
+                ct_spec is None
+                or oid_spec is None
+                or not _field_is_supported_scalar(ct_spec)
+                or not _field_is_supported_scalar(oid_spec)
+            ):
+                return None, "has_cascade_or_private_relations"
+            schemas_by_model[child_model] = child_schema
+            full_cascade_adj[model].add(child_model)
+            if child_model not in visited:
+                visited.add(child_model)
+                queue.append(child_model)
+            model_edges.append(
+                CascadeEdge(
+                    parent_model=model,
+                    child_model=child_model,
+                    child_schema=child_schema,
+                    field=priv_f,
+                    fk_col=oid_col,
+                    fk_nullable=True,
+                    parent_target_spec=parent_schema.pk_spec,
+                    action="generic_cascade",
+                    generic_ct_field=ct_field,
+                    generic_ct_col=ct_col,
+                    generic_oid_field=oid_field,
+                    generic_owner_model=priv_f.model,
+                    generic_for_concrete_model=bool(priv_f.for_concrete_model),
                 )
             )
 
@@ -709,6 +795,80 @@ def _fetch_instances_by_fk(
     return _hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_rows)
 
 
+def _fetch_referenced_cols_by_generic(
+    cursor: Any,
+    conn: Any,
+    child_schema: ModelNativeSchema,
+    ref_specs: tuple[FieldSpec, ...],
+    ct_col: str,
+    ct_param: Any,
+    oid_col: str,
+    oid_field: models.Field,
+    parent_pks: list[Any],
+    batch_size: int,
+) -> tuple[list[Any], dict[str, dict[Any, Any]]]:
+    qn = conn.ops.quote_name
+    table_q = qn(child_schema.table)
+    cols_q = ", ".join(f"{table_q}.{qn(s.column)}" for s in ref_specs)
+    ct_q = f"{table_q}.{qn(ct_col)}"
+    oid_q = f"{table_q}.{qn(oid_col)}"
+    raw_rows: list[tuple[Any, ...]] = []
+    for start in range(0, len(parent_pks), batch_size):
+        batch = parent_pks[start : start + batch_size]
+        oid_params = [oid_field.get_db_prep_value(pk, connection=conn, prepared=False) for pk in batch]
+        placeholders = ", ".join(["%s"] * len(oid_params))
+        sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {ct_q} = %s AND {oid_q} IN ({placeholders})"
+        cursor.execute(sql_str, [ct_param, *oid_params])
+        raw_rows.extend(cursor.fetchall())
+    if not raw_rows:
+        return [], {}
+    pk_idx = next(i for i, s in enumerate(ref_specs) if s.column == child_schema.pk_column)
+    converted_cols: list[list[Any]] = [
+        _convert_field_values(child_schema, spec, [r[i] for r in raw_rows], conn)
+        for i, spec in enumerate(ref_specs)
+    ]
+    child_pks = converted_cols[pk_idx]
+    extra_by_col: dict[str, dict[Any, Any]] = {}
+    for i, spec in enumerate(ref_specs):
+        if i == pk_idx:
+            continue
+        col_map: dict[Any, Any] = {}
+        for pk_v, col_v in zip(child_pks, converted_cols[i]):
+            if col_v is not None:
+                col_map[pk_v] = col_v
+        extra_by_col[spec.column] = col_map
+    return child_pks, extra_by_col
+
+
+def _fetch_instances_by_generic(
+    cursor: Any,
+    conn: Any,
+    db_alias: str,
+    child_model: type[models.Model],
+    child_schema: ModelNativeSchema,
+    ct_col: str,
+    ct_param: Any,
+    oid_col: str,
+    oid_field: models.Field,
+    parent_pks: list[Any],
+    batch_size: int,
+) -> list[models.Model]:
+    qn = conn.ops.quote_name
+    table_q = qn(child_schema.table)
+    cols_q = ", ".join(f"{table_q}.{qn(c)}" for c in child_schema.columns)
+    ct_q = f"{table_q}.{qn(ct_col)}"
+    oid_q = f"{table_q}.{qn(oid_col)}"
+    raw_rows: list[tuple[Any, ...]] = []
+    for start in range(0, len(parent_pks), batch_size):
+        batch = parent_pks[start : start + batch_size]
+        oid_params = [oid_field.get_db_prep_value(pk, connection=conn, prepared=False) for pk in batch]
+        placeholders = ", ".join(["%s"] * len(oid_params))
+        sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {ct_q} = %s AND {oid_q} IN ({placeholders})"
+        cursor.execute(sql_str, [ct_param, *oid_params])
+        raw_rows.extend(cursor.fetchall())
+    return _hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_rows)
+
+
 def _topological_delete_order(
     models_to_delete: list[type[models.Model]],
     dependencies: dict[type[models.Model], set[type[models.Model]]],
@@ -755,14 +915,10 @@ def _execute_cascade_delete_core(
     collected_instances: dict[type[models.Model], dict[Any, models.Model]] = {}
     prefetched_target_vals: dict[tuple[type[models.Model], str], dict[Any, Any]] = defaultdict(dict)
     dependencies: dict[type[models.Model], set[type[models.Model]]] = defaultdict(set)
-    # Fast-deletes: (child_model, child_schema, tuple_of_(fk_col, parent_target_spec, parent_vals))
-    fast_deletes: list[
-        tuple[
-            type[models.Model],
-            ModelNativeSchema,
-            tuple[tuple[str, FieldSpec, list[Any]], ...],
-        ]
-    ] = []
+    # Fast-deletes:
+    # ("fk", child_model, child_schema, tuple_of_(fk_col, parent_target_spec, parent_vals))
+    # ("generic", child_model, child_schema, ct_col, ct_param, oid_col, oid_field, parent_pks)
+    fast_deletes: list[tuple[Any, ...]] = []
     # Field updates: (child_schema, field, fk_col, new_value, parent_pk_spec, parent_pks_list)
     field_updates: list[
         tuple[ModelNativeSchema, models.Field, str, Any, FieldSpec, list[Any]]
@@ -835,8 +991,12 @@ def _execute_cascade_delete_core(
             type[models.Model], list[tuple[str, FieldSpec, list[Any]]]
         ] = defaultdict(list)
         protected_by_key: dict[str, list[Any]] = defaultdict(list)
+        generic_edges: list[CascadeEdge] = []
 
         for edge in edges:
+            if edge.action == "generic_cascade":
+                generic_edges.append(edge)
+                continue
             target_spec = edge.parent_target_spec
             join_vals = _get_parent_join_vals(target_spec)
             if not join_vals:
@@ -1015,11 +1175,91 @@ def _execute_cascade_delete_core(
         for child_model, clauses in model_fast_deletes.items():
             fast_deletes.append(
                 (
+                    "fk",
                     child_model,
                     graph.schemas_by_model[child_model],
                     tuple(clauses),
                 )
             )
+
+        if generic_edges:
+            from django.contrib.contenttypes.models import ContentType
+
+            for edge in generic_edges:
+                assert edge.generic_ct_field is not None
+                assert edge.generic_ct_col is not None
+                assert edge.generic_oid_field is not None
+                assert edge.generic_owner_model is not None
+                ct_pk = (
+                    ContentType.objects.db_manager(db_alias)
+                    .get_for_model(
+                        edge.generic_owner_model,
+                        for_concrete_model=edge.generic_for_concrete_model,
+                    )
+                    .pk
+                )
+                ct_param = edge.generic_ct_field.get_db_prep_value(
+                    ct_pk, connection=conn, prepared=False
+                )
+                if edge.child_model in effective_fast_leaves:
+                    fast_deletes.append(
+                        (
+                            "generic",
+                            edge.child_model,
+                            edge.child_schema,
+                            edge.generic_ct_col,
+                            ct_param,
+                            edge.fk_col,
+                            edge.generic_oid_field,
+                            new_pks,
+                        )
+                    )
+                    continue
+                bs = max(_batch_size_for([edge.generic_oid_field], len(new_pks)) - 1, 1)
+                child_inst_map = None
+                if edge.child_model in signal_models:
+                    child_objs = _fetch_instances_by_generic(
+                        cur,
+                        conn,
+                        db_alias,
+                        edge.child_model,
+                        edge.child_schema,
+                        edge.generic_ct_col,
+                        ct_param,
+                        edge.fk_col,
+                        edge.generic_oid_field,
+                        new_pks,
+                        bs,
+                    )
+                    child_inst_map = {}
+                    child_pks = []
+                    c_pk_spec = edge.child_schema.pk_spec
+                    c_pk_att = c_pk_spec.attname
+                    for obj in child_objs:
+                        c_pk = _normalize_instance_pk(c_pk_spec, getattr(obj, c_pk_att))
+                        if c_pk not in child_inst_map:
+                            child_inst_map[c_pk] = obj
+                            child_pks.append(c_pk)
+                else:
+                    child_ref_specs = graph.referenced_specs_by_model.get(
+                        edge.child_model, (edge.child_schema.pk_spec,)
+                    )
+                    child_pks, extra_col_maps = _fetch_referenced_cols_by_generic(
+                        cur,
+                        conn,
+                        edge.child_schema,
+                        child_ref_specs,
+                        edge.generic_ct_col,
+                        ct_param,
+                        edge.fk_col,
+                        edge.generic_oid_field,
+                        new_pks,
+                        bs,
+                    )
+                    for extra_col, col_map in extra_col_maps.items():
+                        prefetched_target_vals[(edge.child_model, extra_col)].update(col_map)
+                if child_pks:
+                    _collect(cur, edge.child_model, child_pks, child_inst_map)
 
     def _run_discovery(cur: Any) -> None:
         _collect(cur, root_schema.model, root_pks, root_instances_by_pk)
@@ -1077,9 +1317,47 @@ def _execute_cascade_delete_core(
 
         if fast_deletes or field_updates:
             with conn.cursor() as del_cursor:
-                # 1. Execute leaf CASCADE fast-deletes (includes auto-created M2M through tables).
+                # 1. Execute leaf CASCADE fast-deletes (includes auto-created M2M through tables and GenericRelation leaves).
                 max_query_params = conn.features.max_query_params
-                for child_model, child_schema, clauses in fast_deletes:
+                for fd_entry in fast_deletes:
+                    if fd_entry[0] == "generic":
+                        (
+                            _,
+                            child_model,
+                            child_schema,
+                            ct_col,
+                            ct_param,
+                            oid_col,
+                            oid_field,
+                            parent_pks,
+                        ) = fd_entry
+                        table_q = qn(child_schema.table)
+                        ct_q = qn(ct_col)
+                        oid_q = qn(oid_col)
+                        bs = max(_batch_size_for([oid_field], len(parent_pks)) - 1, 1)
+                        for start in range(0, len(parent_pks), bs):
+                            batch_pks = parent_pks[start : start + bs]
+                            oid_params = [
+                                oid_field.get_db_prep_value(pk, connection=conn, prepared=False)
+                                for pk in batch_pks
+                            ]
+                            placeholders = ", ".join(["%s"] * len(oid_params))
+                            sql_str = (
+                                f"DELETE FROM {table_q} WHERE {ct_q} = %s "
+                                f"AND {oid_q} IN ({placeholders})"
+                            )
+                            del_cursor.execute(sql_str, [ct_param, *oid_params])
+                            rc = (
+                                int(del_cursor.rowcount)
+                                if del_cursor.rowcount and del_cursor.rowcount > 0
+                                else 0
+                            )
+                            if rc:
+                                label = child_model._meta.label
+                                deleted_counter[label] = deleted_counter.get(label, 0) + rc
+                        continue
+
+                    _, child_model, child_schema, clauses = fd_entry
                     table_q = qn(child_schema.table)
                     total_params = sum(len(vals) for _, _, vals in clauses)
                     if len(clauses) > 1 and (max_query_params is None or total_params <= max_query_params):

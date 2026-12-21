@@ -717,14 +717,15 @@ def test_native_cascade_protect_restrict_and_sound_fallbacks():
         }
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # Sound fallback 1: GenericRelation
+        # Native GenericRelation cascade delete
         gp = S10GenericParent.objects.create(name="gp")
         S10GenericNote.objects.create(content_object=gp, text="hello")
         stochelo.reset_telemetry()
         g_tot, _ = S10GenericParent.objects.filter(pk=gp.pk).delete()
         assert g_tot == 2
         assert S10GenericNote.objects.count() == 0
-        assert stochelo.get_telemetry().fallback_reasons.get("has_cascade_or_private_relations") == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert stochelo.get_telemetry().native_executions >= 1
 
         # Native signal-bearing cascade delete: signal receiver on descendant child model
         org = S10Org.objects.create(name="sig_org")
