@@ -6,6 +6,8 @@ import Stochelo.Writes
 import Stochelo.WriteProofs
 import Stochelo.Joins
 import Stochelo.JoinProofs
+import Stochelo.Expressions
+import Stochelo.ExprProofs
 
 open Lean (Json)
 open Stochelo
@@ -256,6 +258,120 @@ private def evalJoinSelect (j : Json) : Except String Json := do
     ("count", Json.num matchedDjango.length)
   ]
 
+private partial def parseScalarExpr (j : Json) : Except String ScalarExpr := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "col" =>
+    let col ← j.getObjValAs? String "col"
+    let cref : ColRef ←
+      match j.getObjVal? "join_idx" with
+      | .ok .null => pure (.base col)
+      | .ok idxJ => pure (.joined (← idxJ.getNat?) col)
+      | .error _ => pure (.base col)
+    return .col cref
+  | "lit" =>
+    let v ← jsonToVal (← j.getObjVal? "value")
+    return .lit v
+  | "bin_op" =>
+    let opStr ← j.getObjValAs? String "op"
+    let op ← match opStr with
+      | "+" => pure ArithOp.add
+      | "-" => pure ArithOp.sub
+      | "*" => pure ArithOp.mul
+      | other => throw s!"unknown arith op: {other}"
+    let l ← parseScalarExpr (← j.getObjVal? "left")
+    let r ← parseScalarExpr (← j.getObjVal? "right")
+    return .binOp op l r
+  | "coalesce" =>
+    let arr ← (← j.getObjVal? "args").getArr?
+    let args ← arr.toList.mapM parseScalarExpr
+    return .coalesce args
+  | other => throw s!"unknown scalar expr kind: {other}"
+
+private partial def parseExprFilter (j : Json) : Except String ExprFilterNode := do
+  let kind ← j.getObjValAs? String "kind"
+  match kind with
+  | "always_true" => return .alwaysTrue
+  | "always_false" => return .alwaysFalse
+  | "cmp" =>
+    let opStr ← j.getObjValAs? String "op"
+    let op ← match opStr with
+      | "exact" => pure CmpOp.eq
+      | "gt" => pure CmpOp.gt
+      | "gte" => pure CmpOp.gte
+      | "lt" => pure CmpOp.lt
+      | "lte" => pure CmpOp.lte
+      | other => throw s!"unknown cmp op: {other}"
+    let l ← parseScalarExpr (← j.getObjVal? "left")
+    let r ← parseScalarExpr (← j.getObjVal? "right")
+    return .cmp op l r
+  | "isnull" =>
+    let e ← parseScalarExpr (← j.getObjVal? "expr")
+    let flag ← j.getObjValAs? Bool "flag"
+    return .isNull e flag
+  | "and" =>
+    let l ← parseExprFilter (← j.getObjVal? "left")
+    let r ← parseExprFilter (← j.getObjVal? "right")
+    return .and l r
+  | "or" =>
+    let l ← parseExprFilter (← j.getObjVal? "left")
+    let r ← parseExprFilter (← j.getObjVal? "right")
+    return .or l r
+  | "not" =>
+    let inner ← parseExprFilter (← j.getObjVal? "inner")
+    return .not inner
+  | other => throw s!"unknown expr filter kind: {other}"
+
+private def parseAggSpec (j : Json) : Except String (String × AggFunc × Option Val) := do
+  let alias ← j.getObjValAs? String "alias"
+  let funcStr ← j.getObjValAs? String "func"
+  let defaultVal : Option Val ←
+    match j.getObjVal? "default" with
+    | .ok .null => pure none
+    | .ok other => pure (some (← jsonToVal other))
+    | .error _ => pure none
+  let agg ← match funcStr with
+    | "count_star" => pure AggFunc.countStar
+    | "count" =>
+      let e ← parseScalarExpr (← j.getObjVal? "expr")
+      let distinct := match j.getObjValAs? Bool "distinct" with | .ok b => b | .error _ => false
+      pure (.countCol e distinct)
+    | "sum" => pure (.sum (← parseScalarExpr (← j.getObjVal? "expr")))
+    | "min" => pure (.min (← parseScalarExpr (← j.getObjVal? "expr")))
+    | "max" => pure (.max (← parseScalarExpr (← j.getObjVal? "expr")))
+    | other => throw s!"unknown agg func: {other}"
+  return (alias, agg, defaultVal)
+
+private def evalExprAndAgg (j : Json) : Except String Json := do
+  let table ← j.getObjValAs? String "table"
+  let colsJson ← (← j.getObjVal? "columns").getArr?
+  let columns ← colsJson.toList.mapM parseColumn
+  let baseSchema : TableSchema := { table, columns }
+  let js : JoinedSchema := { baseSchema, joins := [] }
+  let filterNode ← parseExprFilter (← j.getObjVal? "filter")
+  let aggsJson ← (← j.getObjVal? "aggregates").getArr?
+  let aggSpecs ← aggsJson.toList.mapM parseAggSpec
+  let rowsJson ← (← j.getObjVal? "rows").getArr?
+  let rows ← rowsJson.toList.mapM parseRow
+
+  let envs : List JoinedEnv := rows.map (fun entries => (lookupRow entries, fun _ => none))
+  let compiled := compileExprFilter js false filterNode
+  let (whereSql, params) := materializeSql (renderExprSqlTokens js compiled)
+
+  let matchedDjango := envs.filter (fun env => evalExprFilterDjango filterNode env)
+  let matchedSql := envs.filter (fun env => (evalExprSql compiled env).isTrue)
+  let aggPairs := aggSpecs.map (fun (alias, agg, defVal) =>
+    (alias, valToJson (evalAggWithDefault agg defVal matchedDjango)))
+  let ids := matchedDjango.map (fun env => valToJson (env.1 "id"))
+
+  return Json.mkObj [
+    ("where_sql", Json.str whereSql),
+    ("params", Json.arr (params.map valToJson).toArray),
+    ("django_sql_agree", Json.bool (matchedDjango.length == matchedSql.length)),
+    ("matched_ids", Json.arr ids.toArray),
+    ("aggregates", Json.mkObj aggPairs)
+  ]
+
 private def evalRequest (j : Json) : Except String Json := do
   let op : String :=
     match j.getObjValAs? String "op" with
@@ -263,6 +379,8 @@ private def evalRequest (j : Json) : Except String Json := do
     | .error _ => "select"
   if op == "join_select" then
     return ← evalJoinSelect j
+  if op == "expr_agg" then
+    return ← evalExprAndAgg j
   let dialect ← parseDialect (← j.getObjValAs? String "dialect")
   let table ← j.getObjValAs? String "table"
   let colsJson ← (← j.getObjVal? "columns").getArr?

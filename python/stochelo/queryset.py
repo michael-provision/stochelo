@@ -20,6 +20,8 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("ordered", QuerySet.__dict__["ordered"])
             patch._ORIG_METHODS.setdefault("filter", QuerySet.filter)
             patch._ORIG_METHODS.setdefault("exclude", QuerySet.exclude)
+            patch._ORIG_METHODS.setdefault("annotate", QuerySet.annotate)
+            patch._ORIG_METHODS.setdefault("aggregate", QuerySet.aggregate)
             patch._ORIG_METHODS.setdefault("order_by", QuerySet.order_by)
             patch._ORIG_METHODS.setdefault("select_related", QuerySet.select_related)
             patch._ORIG_METHODS.setdefault("reverse", QuerySet.reverse)
@@ -63,6 +65,12 @@ class StocheloQuerySet(QuerySet):
 
     def exclude(self, *args, **kwargs):
         return patch._patched_exclude(self, *args, **kwargs)
+
+    def annotate(self, *args, **kwargs):
+        return patch._patched_annotate(self, *args, **kwargs)
+
+    def aggregate(self, *args, **kwargs):
+        return patch._patched_aggregate(self, *args, **kwargs)
 
     def order_by(self, *field_names):
         return patch._patched_order_by(self, *field_names)

@@ -187,11 +187,23 @@ def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
         with pytest.raises(FieldDoesNotExist):
             LeafWidget.objects.all().update(nonexistent=1)
 
-        # F() expression cleanly falls back
+        # F() arithmetic expression runs natively in Slice 4
         stochelo.reset_telemetry()
         cnt = LeafWidget.objects.filter(name="u1").update(score=F("score") + 5)
         assert cnt == 1
         assert LeafWidget.objects.get(name="u1").score == 15
+        assert stochelo.get_telemetry().native_executions == 2
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+        # Unsupported conditional expression cleanly falls back
+        from django.db.models import Case, Value, When
+
+        stochelo.reset_telemetry()
+        cnt2 = LeafWidget.objects.filter(name="u1").update(
+            score=Case(When(score__gt=10, then=Value(99)), default=Value(0))
+        )
+        assert cnt2 == 1
+        assert LeafWidget.objects.get(name="u1").score == 99
         assert stochelo.get_telemetry().fallback_executions == 1
 
 

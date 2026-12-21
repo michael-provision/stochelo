@@ -10,10 +10,10 @@ mod py_bindings {
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyTuple};
 
     use crate::compiler::{
-        compile_count, compile_delete, compile_exists, compile_insert_sql,
+        compile_aggregate, compile_count, compile_delete, compile_exists, compile_insert_sql,
         compile_pg_unnest_insert_sql, compile_select, compile_update, CompiledQuery,
     };
     use crate::hydrate::{
@@ -22,7 +22,9 @@ mod py_bindings {
         hydrate_values_list,
     };
     use crate::ir::{
-        ColRef, Dialect, FilterNode, JoinSpec, Lookup, OrderTerm, SliceSpec, SqlParam, TableSchema,
+        AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinSpec, Lookup,
+        OrderTarget, OrderTerm, ScalarExpr, SelectItem, SliceSpec, SqlParam, TableSchema,
+        UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
 
@@ -45,8 +47,8 @@ mod py_bindings {
             }
         } else if obj.is_instance_of::<PyFloat>() {
             Ok(SqlParam::Float(obj.extract::<f64>()?))
-        } else if obj.is_instance_of::<PyString>() {
-            Ok(SqlParam::Str(obj.extract::<String>()?))
+        } else if let Ok(s) = obj.extract::<String>() {
+            Ok(SqlParam::Str(s))
         } else if obj.is_instance_of::<PyBytes>() {
             Ok(SqlParam::Bytes(obj.extract::<Vec<u8>>()?))
         } else {
@@ -85,64 +87,48 @@ mod py_bindings {
         Ok((compiled.empty_result_set, compiled.sql, tuple))
     }
 
-    #[pyclass(frozen, skip_from_py_object)]
-    #[derive(Clone)]
-    pub struct NativeSchema {
-        inner: Arc<TableSchema>,
-    }
-
-    #[pymethods]
-    impl NativeSchema {
-        #[new]
-        fn new(
-            table: String,
-            columns: Vec<(String, bool)>,
-            default_ordering: Vec<(Option<String>, String, bool)>,
-            pk_column: String,
-        ) -> Self {
-            let mut nullable_by_col = HashMap::with_capacity(columns.len());
-            let mut default_columns = Vec::with_capacity(columns.len());
-            for (col, nullable) in columns {
-                nullable_by_col.insert(col.clone(), nullable);
-                default_columns.push(col);
-            }
-            let ordering = default_ordering
-                .into_iter()
-                .map(|(join_key, col, descending)| OrderTerm {
-                    col_ref: ColRef { join_key, col },
-                    descending,
-                })
-                .collect();
-            Self {
-                inner: Arc::new(TableSchema {
-                    table,
-                    nullable_by_col,
-                    default_columns,
-                    default_ordering: ordering,
-                    pk_column,
-                }),
-            }
-        }
-    }
-
-    #[pyclass]
-    pub struct NativeFilter {
-        node: FilterNode,
-        opaque_values: Vec<Py<PyAny>>,
-    }
-
-    impl NativeFilter {
-        fn clone_with_py(&self, py: Python<'_>) -> Self {
-            Self {
-                node: self.node.clone(),
-                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
-            }
-        }
-    }
-
     fn rebase_opaque_param(param: &mut SqlParam, offset: usize) {
         if let SqlParam::OpaqueIndex(idx) = param {
             *idx += offset;
+        }
+    }
+
+    fn rebase_opaque_scalar(expr: &mut ScalarExpr, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        match expr {
+            ScalarExpr::Col(_) => {}
+            ScalarExpr::Lit(p) => rebase_opaque_param(p, offset),
+            ScalarExpr::BinOp { left, right, .. } => {
+                rebase_opaque_scalar(left, offset);
+                rebase_opaque_scalar(right, offset);
+            }
+            ScalarExpr::Coalesce(args) => {
+                for a in args {
+                    rebase_opaque_scalar(a, offset);
+                }
+            }
+        }
+    }
+
+    fn rebase_opaque_agg(agg: &mut AggSpec, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        match &mut agg.func {
+            AggFunc::CountStar => {}
+            AggFunc::Count { expr, .. }
+            | AggFunc::Sum(expr)
+            | AggFunc::Min(expr)
+            | AggFunc::Max(expr)
+            | AggFunc::Avg(expr) => rebase_opaque_scalar(expr, offset),
+        }
+        if let Some(p) = &mut agg.default_val {
+            rebase_opaque_param(p, offset);
+        }
+        if let Some(flt) = &mut agg.filter {
+            rebase_opaque_node(flt, offset);
         }
     }
 
@@ -168,12 +154,265 @@ mod py_bindings {
                 }
                 _ => {}
             },
+            FilterNode::ExprCmp { lhs, rhs, .. } => {
+                rebase_opaque_scalar(lhs, offset);
+                if let Some(r) = rhs {
+                    rebase_opaque_scalar(r, offset);
+                }
+            }
+            FilterNode::AggCmp { agg, rhs, .. } => {
+                rebase_opaque_agg(agg, offset);
+                if let Some(p) = rhs {
+                    rebase_opaque_param(p, offset);
+                }
+            }
             FilterNode::And(l, r) | FilterNode::Or(l, r) => {
                 rebase_opaque_node(l, offset);
                 rebase_opaque_node(r, offset);
             }
             FilterNode::Not(inner) => rebase_opaque_node(inner, offset),
             FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
+        }
+    }
+
+    fn parse_cmp_op(op: &str) -> PyResult<ExprCmpOp> {
+        match op {
+            "exact" => Ok(ExprCmpOp::Eq),
+            "gt" => Ok(ExprCmpOp::Gt),
+            "gte" => Ok(ExprCmpOp::Gte),
+            "lt" => Ok(ExprCmpOp::Lt),
+            "lte" => Ok(ExprCmpOp::Lte),
+            "isnull_true" => Ok(ExprCmpOp::IsNull(true)),
+            "isnull_false" => Ok(ExprCmpOp::IsNull(false)),
+            other => Err(PyValueError::new_err(format!("unsupported cmp op: {other}"))),
+        }
+    }
+
+    #[pyclass(frozen, skip_from_py_object)]
+    #[derive(Clone)]
+    pub struct NativeSchema {
+        inner: Arc<TableSchema>,
+    }
+
+    #[pymethods]
+    impl NativeSchema {
+        #[new]
+        fn new(
+            table: String,
+            columns: Vec<(String, bool)>,
+            default_ordering: Vec<(Option<String>, String, bool)>,
+            pk_column: String,
+        ) -> Self {
+            let mut nullable_by_col = HashMap::with_capacity(columns.len());
+            let mut default_columns = Vec::with_capacity(columns.len());
+            for (col, nullable) in columns {
+                nullable_by_col.insert(col.clone(), nullable);
+                default_columns.push(col);
+            }
+            let ordering = default_ordering
+                .into_iter()
+                .map(|(join_key, col, descending)| OrderTerm {
+                    target: OrderTarget::Col(ColRef { join_key, col }),
+                    descending,
+                })
+                .collect();
+            Self {
+                inner: Arc::new(TableSchema {
+                    table,
+                    nullable_by_col,
+                    default_columns,
+                    default_ordering: ordering,
+                    pk_column,
+                }),
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct NativeExpr {
+        expr: ScalarExpr,
+        opaque_values: Vec<Py<PyAny>>,
+    }
+
+    impl NativeExpr {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                expr: self.expr.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            }
+        }
+    }
+
+    #[pymethods]
+    impl NativeExpr {
+        #[staticmethod]
+        #[pyo3(signature = (col, join_key=None))]
+        fn col(col: String, join_key: Option<String>) -> Self {
+            Self {
+                expr: ScalarExpr::Col(ColRef { join_key, col }),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        fn lit(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let param = py_to_sql_param(value, &mut opaque_values)?;
+            Ok(Self {
+                expr: ScalarExpr::Lit(param),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn bin_op(py: Python<'_>, op: &str, left: &Self, right: &Self) -> PyResult<Self> {
+            let arith = match op {
+                "+" => ArithOp::Add,
+                "-" => ArithOp::Sub,
+                "*" => ArithOp::Mul,
+                "/" => ArithOp::Div,
+                other => return Err(PyValueError::new_err(format!("unsupported op: {other}"))),
+            };
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::BinOp {
+                    op: arith,
+                    left: Box::new(l.expr),
+                    right: Box::new(r.expr),
+                },
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn coalesce(py: Python<'_>, args: Vec<PyRef<'_, Self>>) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                let mut cloned = a.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed.push(cloned.expr);
+            }
+            Self {
+                expr: ScalarExpr::Coalesce(parsed),
+                opaque_values,
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct NativeAgg {
+        spec: AggSpec,
+        opaque_values: Vec<Py<PyAny>>,
+    }
+
+    impl NativeAgg {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                spec: self.spec.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            }
+        }
+    }
+
+    #[pymethods]
+    impl NativeAgg {
+        #[staticmethod]
+        #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None))]
+        fn make(
+            py: Python<'_>,
+            alias: String,
+            func: &str,
+            expr: Option<&NativeExpr>,
+            distinct: bool,
+            default_val: Option<&Bound<'_, PyAny>>,
+            filter: Option<&NativeFilter>,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let agg_func = match func {
+                "count_star" => AggFunc::CountStar,
+                "count" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("count requires expr"))?;
+                    let cloned = e.clone_with_py(py);
+                    opaque_values.extend(cloned.opaque_values);
+                    AggFunc::Count {
+                        expr: cloned.expr,
+                        distinct,
+                    }
+                }
+                "sum" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("sum requires expr"))?;
+                    let cloned = e.clone_with_py(py);
+                    opaque_values.extend(cloned.opaque_values);
+                    AggFunc::Sum(cloned.expr)
+                }
+                "min" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("min requires expr"))?;
+                    let cloned = e.clone_with_py(py);
+                    opaque_values.extend(cloned.opaque_values);
+                    AggFunc::Min(cloned.expr)
+                }
+                "max" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("max requires expr"))?;
+                    let cloned = e.clone_with_py(py);
+                    opaque_values.extend(cloned.opaque_values);
+                    AggFunc::Max(cloned.expr)
+                }
+                "avg" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("avg requires expr"))?;
+                    let cloned = e.clone_with_py(py);
+                    opaque_values.extend(cloned.opaque_values);
+                    AggFunc::Avg(cloned.expr)
+                }
+                other => return Err(PyValueError::new_err(format!("unsupported agg: {other}"))),
+            };
+
+            let def_param = match default_val {
+                Some(v) => Some(py_to_sql_param(v, &mut opaque_values)?),
+                None => None,
+            };
+
+            let filter_node = match filter {
+                Some(f) => {
+                    let mut cloned = f.clone_with_py(py);
+                    let offset = opaque_values.len();
+                    rebase_opaque_node(&mut cloned.node, offset);
+                    opaque_values.extend(cloned.opaque_values);
+                    Some(Box::new(cloned.node))
+                }
+                None => None,
+            };
+
+            Ok(Self {
+                spec: AggSpec {
+                    alias,
+                    func: agg_func,
+                    default_val: def_param,
+                    filter: filter_node,
+                },
+                opaque_values,
+            })
+        }
+    }
+
+    #[pyclass]
+    pub struct NativeFilter {
+        node: FilterNode,
+        opaque_values: Vec<Py<PyAny>>,
+    }
+
+    impl NativeFilter {
+        fn clone_with_py(&self, py: Python<'_>) -> Self {
+            Self {
+                node: self.node.clone(),
+                opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            }
         }
     }
 
@@ -248,6 +487,60 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (lhs, op, rhs=None))]
+        fn expr_cmp(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            op: &str,
+            rhs: Option<&NativeExpr>,
+        ) -> PyResult<Self> {
+            let cmp = parse_cmp_op(op)?;
+            let mut l = lhs.clone_with_py(py);
+            let r_expr = match rhs {
+                Some(r) => {
+                    let mut r_cloned = r.clone_with_py(py);
+                    let offset = l.opaque_values.len();
+                    rebase_opaque_scalar(&mut r_cloned.expr, offset);
+                    l.opaque_values.extend(r_cloned.opaque_values);
+                    Some(r_cloned.expr)
+                }
+                None => None,
+            };
+            Ok(Self {
+                node: FilterNode::ExprCmp {
+                    lhs: l.expr,
+                    op: cmp,
+                    rhs: r_expr,
+                },
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (agg, op, rhs=None))]
+        fn agg_cmp(
+            py: Python<'_>,
+            agg: &NativeAgg,
+            op: &str,
+            rhs: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let cmp = parse_cmp_op(op)?;
+            let mut a = agg.clone_with_py(py);
+            let r_param = match rhs {
+                Some(v) => Some(py_to_sql_param(v, &mut a.opaque_values)?),
+                None => None,
+            };
+            Ok(Self {
+                node: FilterNode::AggCmp {
+                    agg: a.spec,
+                    op: cmp,
+                    rhs: r_param,
+                },
+                opaque_values: a.opaque_values,
+            })
+        }
+
+        #[staticmethod]
         fn combine_and(py: Python<'_>, left: &Self, right: &Self) -> Self {
             let mut l = left.clone_with_py(py);
             let mut r = right.clone_with_py(py);
@@ -287,8 +580,10 @@ mod py_bindings {
     pub struct NativeQueryPlan {
         schema: Arc<TableSchema>,
         joins: Vec<JoinSpec>,
-        select_cols: Vec<ColRef>,
+        select_items: Vec<SelectItem>,
         filter: FilterNode,
+        group_by: Vec<ColRef>,
+        having: FilterNode,
         opaque_values: Vec<Py<PyAny>>,
         order_by: Vec<OrderTerm>,
         order_by_explicit: bool,
@@ -303,8 +598,10 @@ mod py_bindings {
             Self {
                 schema: Arc::clone(&self.schema),
                 joins: self.joins.clone(),
-                select_cols: self.select_cols.clone(),
+                select_items: self.select_items.clone(),
                 filter: self.filter.clone(),
+                group_by: self.group_by.clone(),
+                having: self.having.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
                 order_by: self.order_by.clone(),
                 order_by_explicit: self.order_by_explicit,
@@ -318,6 +615,8 @@ mod py_bindings {
         fn effective_ordering(&self) -> &[OrderTerm] {
             if self.order_by_explicit {
                 &self.order_by
+            } else if !self.group_by.is_empty() {
+                &[]
             } else {
                 &self.schema.default_ordering
             }
@@ -328,17 +627,19 @@ mod py_bindings {
     impl NativeQueryPlan {
         #[new]
         fn new(schema: &NativeSchema) -> Self {
-            let select_cols = schema
+            let select_items = schema
                 .inner
                 .default_columns
                 .iter()
-                .map(ColRef::base)
+                .map(|c| SelectItem::Col(ColRef::base(c)))
                 .collect();
             Self {
                 schema: Arc::clone(&schema.inner),
                 joins: Vec::new(),
-                select_cols,
+                select_items,
                 filter: FilterNode::AlwaysTrue,
+                group_by: Vec::new(),
+                having: FilterNode::AlwaysTrue,
                 opaque_values: Vec::new(),
                 order_by: Vec::new(),
                 order_by_explicit: false,
@@ -369,10 +670,18 @@ mod py_bindings {
             !self.joins.is_empty()
         }
 
+        fn has_group_by(&self) -> bool {
+            !self.group_by.is_empty()
+        }
+
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {
             self.effective_ordering()
                 .iter()
-                .map(|term| (term.col_ref.join_key.clone(), term.col_ref.col.clone()))
+                .filter_map(|term| match &term.target {
+                    OrderTarget::Col(cref) => Some((cref.join_key.clone(), cref.col.clone())),
+                    OrderTarget::Alias(a) => Some((None, a.clone())),
+                    OrderTarget::Expr(_) => None,
+                })
                 .collect()
         }
 
@@ -432,12 +741,39 @@ mod py_bindings {
             next
         }
 
+        fn with_having(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
+            let mut next = self.clone_with_py(py);
+            let mut added = expr.clone_with_py(py);
+            let offset = next.opaque_values.len();
+            rebase_opaque_node(&mut added.node, offset);
+            next.opaque_values.extend(added.opaque_values);
+            let node = if negate {
+                FilterNode::Not(Box::new(added.node))
+            } else {
+                added.node
+            };
+            next.having = match next.having {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            next
+        }
+
+        fn with_group_by(&self, py: Python<'_>, cols: Vec<(Option<String>, String)>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.group_by = cols
+                .into_iter()
+                .map(|(join_key, col)| ColRef { join_key, col })
+                .collect();
+            next
+        }
+
         fn with_order_by(&self, py: Python<'_>, terms: Vec<(Option<String>, String, bool)>) -> Self {
             let mut next = self.clone_with_py(py);
             next.order_by = terms
                 .into_iter()
                 .map(|(join_key, col, descending)| OrderTerm {
-                    col_ref: ColRef { join_key, col },
+                    target: OrderTarget::Col(ColRef { join_key, col }),
                     descending,
                 })
                 .collect();
@@ -446,11 +782,47 @@ mod py_bindings {
             next
         }
 
+        fn with_order_by_items(
+            &self,
+            py: Python<'_>,
+            items: Vec<(String, Bound<'_, PyAny>, bool)>,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let mut terms = Vec::with_capacity(items.len());
+            for (kind, payload, descending) in items {
+                let target = match kind.as_str() {
+                    "col" => {
+                        let (jk, col): (Option<String>, String) = payload.extract()?;
+                        OrderTarget::Col(ColRef { join_key: jk, col })
+                    }
+                    "alias" => OrderTarget::Alias(payload.extract::<String>()?),
+                    "expr" => {
+                        let e_ref: PyRef<'_, NativeExpr> = payload.extract()?;
+                        let mut cloned = e_ref.clone_with_py(py);
+                        let offset = next.opaque_values.len();
+                        rebase_opaque_scalar(&mut cloned.expr, offset);
+                        next.opaque_values.extend(cloned.opaque_values);
+                        OrderTarget::Expr(cloned.expr)
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported order target: {other}"
+                        )))
+                    }
+                };
+                terms.push(OrderTerm { target, descending });
+            }
+            next.order_by = terms;
+            next.order_by_explicit = true;
+            next.reversed = false;
+            Ok(next)
+        }
+
         fn with_reversed(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             if !next.is_ordered() {
                 next.order_by = vec![OrderTerm {
-                    col_ref: ColRef::base(next.schema.pk_column.clone()),
+                    target: OrderTarget::Col(ColRef::base(next.schema.pk_column.clone())),
                     descending: false,
                 }];
                 next.order_by_explicit = true;
@@ -467,11 +839,56 @@ mod py_bindings {
 
         fn with_select_columns(&self, py: Python<'_>, columns: Vec<(Option<String>, String)>) -> Self {
             let mut next = self.clone_with_py(py);
-            next.select_cols = columns
+            next.select_items = columns
                 .into_iter()
-                .map(|(join_key, col)| ColRef { join_key, col })
+                .map(|(join_key, col)| SelectItem::Col(ColRef { join_key, col }))
                 .collect();
             next
+        }
+
+        fn with_select_items(
+            &self,
+            py: Python<'_>,
+            items: Vec<(String, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let mut parsed = Vec::with_capacity(items.len());
+            for (kind, payload) in items {
+                match kind.as_str() {
+                    "col" => {
+                        let (jk, col): (Option<String>, String) = payload.extract()?;
+                        parsed.push(SelectItem::Col(ColRef { join_key: jk, col }));
+                    }
+                    "expr" => {
+                        let tup = payload.cast::<PyTuple>()?;
+                        let alias: String = tup.get_item(0)?.extract()?;
+                        let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
+                        let mut cloned = expr_ref.clone_with_py(py);
+                        let offset = next.opaque_values.len();
+                        rebase_opaque_scalar(&mut cloned.expr, offset);
+                        next.opaque_values.extend(cloned.opaque_values);
+                        parsed.push(SelectItem::Expr {
+                            alias,
+                            expr: cloned.expr,
+                        });
+                    }
+                    "agg" => {
+                        let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                        let mut cloned = agg_ref.clone_with_py(py);
+                        let offset = next.opaque_values.len();
+                        rebase_opaque_agg(&mut cloned.spec, offset);
+                        next.opaque_values.extend(cloned.opaque_values);
+                        parsed.push(SelectItem::Agg(cloned.spec));
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported select item kind: {other}"
+                        )))
+                    }
+                }
+            }
+            next.select_items = parsed;
+            Ok(next)
         }
 
         fn with_slice(&self, py: Python<'_>, start: Option<usize>, stop: Option<usize>) -> Self {
@@ -495,8 +912,10 @@ mod py_bindings {
                 &self.schema,
                 &self.joins,
                 dialect,
-                &self.select_cols,
+                &self.select_items,
                 &self.filter,
+                &self.group_by,
+                &self.having,
                 self.effective_ordering(),
                 self.reversed,
                 self.distinct,
@@ -504,6 +923,38 @@ mod py_bindings {
                 self.force_empty,
             );
             compiled_to_py(py, compiled, &self.opaque_values)
+        }
+
+        fn compile_aggregate<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+            aggs: Vec<PyRef<'_, NativeAgg>>,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let mut opaque = self
+                .opaque_values
+                .iter()
+                .map(|v| v.clone_ref(py))
+                .collect::<Vec<_>>();
+            let mut specs = Vec::with_capacity(aggs.len());
+            for agg in aggs {
+                let mut cloned = agg.clone_with_py(py);
+                let offset = opaque.len();
+                rebase_opaque_agg(&mut cloned.spec, offset);
+                opaque.extend(cloned.opaque_values);
+                specs.push(cloned.spec);
+            }
+            let compiled = compile_aggregate(
+                &self.schema,
+                &self.joins,
+                dialect,
+                &specs,
+                &self.filter,
+                self.force_empty,
+            );
+            compiled_to_py(py, compiled, &opaque)
         }
 
         fn compile_count<'py>(
@@ -517,8 +968,10 @@ mod py_bindings {
                 &self.schema,
                 &self.joins,
                 dialect,
-                &self.select_cols,
+                &self.select_items,
                 &self.filter,
+                &self.group_by,
+                &self.having,
                 self.effective_ordering(),
                 self.reversed,
                 self.distinct,
@@ -540,6 +993,8 @@ mod py_bindings {
                 &self.joins,
                 dialect,
                 &self.filter,
+                &self.group_by,
+                &self.having,
                 self.effective_ordering(),
                 self.reversed,
                 self.slice,
@@ -563,8 +1018,16 @@ mod py_bindings {
                 .collect::<Vec<_>>();
             let mut parsed = Vec::with_capacity(assignments.len());
             for (col, val) in assignments {
-                let param = py_to_sql_param(&val, &mut opaque)?;
-                parsed.push((col, param));
+                if let Ok(expr_ref) = val.extract::<PyRef<'_, NativeExpr>>() {
+                    let mut cloned = expr_ref.clone_with_py(py);
+                    let offset = opaque.len();
+                    rebase_opaque_scalar(&mut cloned.expr, offset);
+                    opaque.extend(cloned.opaque_values);
+                    parsed.push((col, UpdateValue::Expr(cloned.expr)));
+                } else {
+                    let param = py_to_sql_param(&val, &mut opaque)?;
+                    parsed.push((col, UpdateValue::Literal(param)));
+                }
             }
             let compiled = compile_update(
                 &self.schema,
@@ -643,6 +1106,8 @@ mod py_bindings {
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<NativeSchema>()?;
+        m.add_class::<NativeExpr>()?;
+        m.add_class::<NativeAgg>()?;
         m.add_class::<NativeFilter>()?;
         m.add_class::<NativeQueryPlan>()?;
         m.add_function(wrap_pyfunction!(compile_insert, m)?)?;

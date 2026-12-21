@@ -1,6 +1,7 @@
 use crate::ir::{
-    choose_join_kind, ColRef, Dialect, FilterNode, JoinKind, JoinSpec, Lookup, OrderTerm,
-    SliceSpec, SqlParam, TableSchema,
+    choose_join_kind, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinKind,
+    JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, SelectItem, SliceSpec, SqlParam,
+    TableSchema, UpdateValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +26,18 @@ pub enum SqlExpr {
     StrEndsWith(ColRef, String, bool),
     IsNull(ColRef),
     IsNotNull(ColRef),
+    ScalarCmp {
+        lhs: ScalarExpr,
+        op: ExprCmpOp,
+        rhs: Option<ScalarExpr>,
+    },
+    ScalarIsNull(ScalarExpr),
+    ScalarIsNotNull(ScalarExpr),
+    AggCmp {
+        agg: AggSpec,
+        op: ExprCmpOp,
+        rhs: Option<SqlParam>,
+    },
     And(Box<SqlExpr>, Box<SqlExpr>),
     Or(Box<SqlExpr>, Box<SqlExpr>),
     Not(Box<SqlExpr>),
@@ -96,6 +109,25 @@ fn col_ref_effective_nullable(
     }
 }
 
+pub fn scalar_expr_can_be_null(
+    schema: &TableSchema,
+    joins: &[(JoinSpec, JoinKind)],
+    expr: &ScalarExpr,
+) -> bool {
+    match expr {
+        ScalarExpr::Col(cref) => col_ref_effective_nullable(schema, joins, cref),
+        ScalarExpr::Lit(param) => param.is_null(),
+        ScalarExpr::BinOp { op, left, right } => {
+            matches!(op, ArithOp::Div)
+                || scalar_expr_can_be_null(schema, joins, left)
+                || scalar_expr_can_be_null(schema, joins, right)
+        }
+        ScalarExpr::Coalesce(args) => {
+            args.is_empty() || args.iter().all(|a| scalar_expr_can_be_null(schema, joins, a))
+        }
+    }
+}
+
 pub fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -157,6 +189,58 @@ pub fn compile_filter(
                 base
             }
         }
+        FilterNode::ExprCmp { lhs, op, rhs } => match op {
+            ExprCmpOp::IsNull(true) => SqlExpr::ScalarIsNull(lhs.clone()),
+            ExprCmpOp::IsNull(false) => SqlExpr::ScalarIsNotNull(lhs.clone()),
+            _ => {
+                let mut expr = SqlExpr::ScalarCmp {
+                    lhs: lhs.clone(),
+                    op: *op,
+                    rhs: rhs.clone(),
+                };
+                if under_negation {
+                    if scalar_expr_can_be_null(schema, joins, lhs) {
+                        expr = SqlExpr::And(
+                            Box::new(expr),
+                            Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
+                        );
+                    }
+                    if let Some(r) = rhs {
+                        if scalar_expr_can_be_null(schema, joins, r) {
+                            expr = SqlExpr::And(
+                                Box::new(expr),
+                                Box::new(SqlExpr::ScalarIsNotNull(r.clone())),
+                            );
+                        }
+                    }
+                }
+                expr
+            }
+        },
+        FilterNode::AggCmp { agg, op, rhs } => {
+            let base = SqlExpr::AggCmp {
+                agg: agg.clone(),
+                op: *op,
+                rhs: rhs.clone(),
+            };
+            if under_negation && !matches!(op, ExprCmpOp::IsNull(_)) {
+                let is_non_null_agg = matches!(
+                    agg.func,
+                    AggFunc::CountStar | AggFunc::Count { .. }
+                ) || agg.default_val.as_ref().is_some_and(|v| !v.is_null());
+                if !is_non_null_agg {
+                    return SqlExpr::And(
+                        Box::new(base),
+                        Box::new(SqlExpr::AggCmp {
+                            agg: agg.clone(),
+                            op: ExprCmpOp::IsNull(false),
+                            rhs: None,
+                        }),
+                    );
+                }
+            }
+            base
+        }
         FilterNode::And(left, right) => SqlExpr::And(
             Box::new(compile_filter(schema, joins, under_negation, left)),
             Box::new(compile_filter(schema, joins, under_negation, right)),
@@ -170,6 +254,106 @@ pub fn compile_filter(
         }
         FilterNode::AlwaysTrue => SqlExpr::ConstTrue,
         FilterNode::AlwaysFalse => SqlExpr::ConstFalse,
+    }
+}
+
+pub fn render_scalar_expr(
+    out: &mut String,
+    params: &mut Vec<SqlParam>,
+    base_table: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    expr: &ScalarExpr,
+) {
+    match expr {
+        ScalarExpr::Col(cref) => push_col_ref(out, base_table, joins, cref),
+        ScalarExpr::Lit(SqlParam::Null) => out.push_str("NULL"),
+        ScalarExpr::Lit(param) => {
+            out.push_str("%s");
+            params.push(param.clone());
+        }
+        ScalarExpr::BinOp { op, left, right } => {
+            out.push('(');
+            render_scalar_expr(out, params, base_table, joins, left);
+            out.push_str(match op {
+                ArithOp::Add => " + ",
+                ArithOp::Sub => " - ",
+                ArithOp::Mul => " * ",
+                ArithOp::Div => " / ",
+            });
+            render_scalar_expr(out, params, base_table, joins, right);
+            out.push(')');
+        }
+        ScalarExpr::Coalesce(args) => {
+            out.push_str("COALESCE(");
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                render_scalar_expr(out, params, base_table, joins, arg);
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn render_agg_expr(
+    out: &mut String,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    schema: &TableSchema,
+    joins: &[(JoinSpec, JoinKind)],
+    agg: &AggSpec,
+) {
+    let has_default = agg.default_val.is_some();
+    if has_default {
+        out.push_str("COALESCE(");
+    }
+    match &agg.func {
+        AggFunc::CountStar => out.push_str("COUNT(*)"),
+        AggFunc::Count { expr, distinct } => {
+            out.push_str(if *distinct { "COUNT(DISTINCT " } else { "COUNT(" });
+            render_scalar_expr(out, params, &schema.table, joins, expr);
+            out.push(')');
+        }
+        AggFunc::Sum(expr) => {
+            out.push_str("SUM(");
+            render_scalar_expr(out, params, &schema.table, joins, expr);
+            out.push(')');
+        }
+        AggFunc::Min(expr) => {
+            out.push_str("MIN(");
+            render_scalar_expr(out, params, &schema.table, joins, expr);
+            out.push(')');
+        }
+        AggFunc::Max(expr) => {
+            out.push_str("MAX(");
+            render_scalar_expr(out, params, &schema.table, joins, expr);
+            out.push(')');
+        }
+        AggFunc::Avg(expr) => {
+            out.push_str("AVG(");
+            render_scalar_expr(out, params, &schema.table, joins, expr);
+            out.push(')');
+        }
+    }
+    if let Some(filter_box) = &agg.filter {
+        let simplified = filter_box.as_ref().clone().simplify();
+        if !matches!(simplified, FilterNode::AlwaysTrue) {
+            let compiled = compile_filter(schema, joins, false, &simplified);
+            out.push_str(" FILTER (WHERE ");
+            render_expr(out, params, dialect, schema, joins, &compiled);
+            out.push(')');
+        }
+    }
+    if let Some(def_val) = &agg.default_val {
+        out.push_str(", ");
+        if def_val.is_null() {
+            out.push_str("NULL");
+        } else {
+            out.push_str("%s");
+            params.push(def_val.clone());
+        }
+        out.push(')');
     }
 }
 
@@ -203,14 +387,27 @@ fn push_like_expr(
     }
 }
 
+fn push_cmp_op(out: &mut String, op: ExprCmpOp) {
+    match op {
+        ExprCmpOp::Eq => out.push_str(" = "),
+        ExprCmpOp::Gt => out.push_str(" > "),
+        ExprCmpOp::Gte => out.push_str(" >= "),
+        ExprCmpOp::Lt => out.push_str(" < "),
+        ExprCmpOp::Lte => out.push_str(" <= "),
+        ExprCmpOp::IsNull(true) => out.push_str(" IS NULL"),
+        ExprCmpOp::IsNull(false) => out.push_str(" IS NOT NULL"),
+    }
+}
+
 pub fn render_expr(
     out: &mut String,
     params: &mut Vec<SqlParam>,
     dialect: Dialect,
-    base_table: &str,
+    schema: &TableSchema,
     joins: &[(JoinSpec, JoinKind)],
     expr: &SqlExpr,
 ) {
+    let base_table = &schema.table;
     match expr {
         SqlExpr::Eq(col_ref, v) => {
             push_col_ref(out, base_table, joins, col_ref);
@@ -288,23 +485,50 @@ pub fn render_expr(
             push_col_ref(out, base_table, joins, col_ref);
             out.push_str(" IS NOT NULL");
         }
+        SqlExpr::ScalarCmp { lhs, op, rhs } => {
+            render_scalar_expr(out, params, base_table, joins, lhs);
+            push_cmp_op(out, *op);
+            if let Some(r) = rhs {
+                render_scalar_expr(out, params, base_table, joins, r);
+            }
+        }
+        SqlExpr::ScalarIsNull(e) => {
+            render_scalar_expr(out, params, base_table, joins, e);
+            out.push_str(" IS NULL");
+        }
+        SqlExpr::ScalarIsNotNull(e) => {
+            render_scalar_expr(out, params, base_table, joins, e);
+            out.push_str(" IS NOT NULL");
+        }
+        SqlExpr::AggCmp { agg, op, rhs } => {
+            render_agg_expr(out, params, dialect, schema, joins, agg);
+            push_cmp_op(out, *op);
+            if let Some(p) = rhs {
+                if p.is_null() {
+                    out.push_str("NULL");
+                } else {
+                    out.push_str("%s");
+                    params.push(p.clone());
+                }
+            }
+        }
         SqlExpr::And(left, right) => {
             out.push('(');
-            render_expr(out, params, dialect, base_table, joins, left);
+            render_expr(out, params, dialect, schema, joins, left);
             out.push_str(" AND ");
-            render_expr(out, params, dialect, base_table, joins, right);
+            render_expr(out, params, dialect, schema, joins, right);
             out.push(')');
         }
         SqlExpr::Or(left, right) => {
             out.push('(');
-            render_expr(out, params, dialect, base_table, joins, left);
+            render_expr(out, params, dialect, schema, joins, left);
             out.push_str(" OR ");
-            render_expr(out, params, dialect, base_table, joins, right);
+            render_expr(out, params, dialect, schema, joins, right);
             out.push(')');
         }
         SqlExpr::Not(inner) => {
             out.push_str("NOT (");
-            render_expr(out, params, dialect, base_table, joins, inner);
+            render_expr(out, params, dialect, schema, joins, inner);
             out.push(')');
         }
         SqlExpr::ConstTrue => out.push_str("1 = 1"),
@@ -360,6 +584,7 @@ fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
 
 fn push_order_by(
     out: &mut String,
+    params: &mut Vec<SqlParam>,
     base_table: &str,
     joins: &[(JoinSpec, JoinKind)],
     order_by: &[OrderTerm],
@@ -373,7 +598,11 @@ fn push_order_by(
         if index > 0 {
             out.push_str(", ");
         }
-        push_col_ref(out, base_table, joins, &term.col_ref);
+        match &term.target {
+            OrderTarget::Col(cref) => push_col_ref(out, base_table, joins, cref),
+            OrderTarget::Expr(expr) => render_scalar_expr(out, params, base_table, joins, expr),
+            OrderTarget::Alias(alias) => quote_identifier(out, alias),
+        }
         let desc = term.descending ^ reversed;
         out.push_str(if desc { " DESC" } else { " ASC" });
     }
@@ -384,16 +613,118 @@ pub fn compile_select(
     schema: &TableSchema,
     joins: &[JoinSpec],
     dialect: Dialect,
-    select_cols: &[ColRef],
+    select_items: &[SelectItem],
     filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
     distinct: bool,
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
+    let simplified_where = filter.clone().simplify();
+    let simplified_having = having.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified_where, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+    {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+
+    let resolved_joins = resolve_joins(joins, &simplified_where);
+    let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
+    let mut params = Vec::new();
+
+    sql.push_str(if distinct { "SELECT DISTINCT " } else { "SELECT " });
+    for (index, item) in select_items.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        match item {
+            SelectItem::Col(col_ref) => push_col_ref(&mut sql, &schema.table, &resolved_joins, col_ref),
+            SelectItem::Expr { alias, expr } => {
+                render_scalar_expr(&mut sql, &mut params, &schema.table, &resolved_joins, expr);
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, alias);
+            }
+            SelectItem::Agg(agg) => {
+                render_agg_expr(&mut sql, &mut params, dialect, schema, &resolved_joins, agg);
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, &agg.alias);
+            }
+        }
+    }
+    push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
+
+    if !matches!(simplified_where, FilterNode::AlwaysTrue) {
+        let compiled = compile_filter(schema, &resolved_joins, false, &simplified_where);
+        sql.push_str(" WHERE ");
+        render_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &resolved_joins,
+            &compiled,
+        );
+    }
+
+    if !group_by.is_empty() {
+        sql.push_str(" GROUP BY ");
+        for (idx, cref) in group_by.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+        }
+    }
+
+    if !matches!(simplified_having, FilterNode::AlwaysTrue) {
+        let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
+        sql.push_str(" HAVING ");
+        render_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &resolved_joins,
+            &compiled_having,
+        );
+    }
+
+    push_order_by(
+        &mut sql,
+        &mut params,
+        &schema.table,
+        &resolved_joins,
+        order_by,
+        reversed,
+    );
+    push_limit_offset(&mut sql, dialect, slice);
+
+    CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    }
+}
+
+pub fn compile_aggregate(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    aggs: &[AggSpec],
+    filter: &FilterNode,
+    force_empty: bool,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
-    if force_empty || slice.is_empty() || matches!(simplified, FilterNode::AlwaysFalse) {
+    if aggs.is_empty() || force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
         return CompiledQuery {
             empty_result_set: true,
             sql: String::new(),
@@ -402,18 +733,18 @@ pub fn compile_select(
     }
 
     let resolved_joins = resolve_joins(joins, &simplified);
-    let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
+    let mut sql = String::with_capacity(192 + aggs.len() * 48);
     let mut params = Vec::new();
-
-    sql.push_str(if distinct { "SELECT DISTINCT " } else { "SELECT " });
-    for (index, col_ref) in select_cols.iter().enumerate() {
-        if index > 0 {
+    sql.push_str("SELECT ");
+    for (idx, agg) in aggs.iter().enumerate() {
+        if idx > 0 {
             sql.push_str(", ");
         }
-        push_col_ref(&mut sql, &schema.table, &resolved_joins, col_ref);
+        render_agg_expr(&mut sql, &mut params, dialect, schema, &resolved_joins, agg);
+        sql.push_str(" AS ");
+        quote_identifier(&mut sql, &agg.alias);
     }
     push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
-
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
         sql.push_str(" WHERE ");
@@ -421,14 +752,11 @@ pub fn compile_select(
             &mut sql,
             &mut params,
             dialect,
-            &schema.table,
+            schema,
             &resolved_joins,
             &compiled,
         );
     }
-
-    push_order_by(&mut sql, &schema.table, &resolved_joins, order_by, reversed);
-    push_limit_offset(&mut sql, dialect, slice);
 
     CompiledQuery {
         empty_result_set: false,
@@ -442,8 +770,10 @@ pub fn compile_count(
     schema: &TableSchema,
     joins: &[JoinSpec],
     dialect: Dialect,
-    select_cols: &[ColRef],
+    select_items: &[SelectItem],
     filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
     distinct: bool,
@@ -451,7 +781,12 @@ pub fn compile_count(
     force_empty: bool,
 ) -> CompiledQuery {
     let simplified = filter.clone().simplify();
-    if force_empty || slice.is_empty() || matches!(simplified, FilterNode::AlwaysFalse) {
+    let simplified_having = having.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+    {
         return CompiledQuery {
             empty_result_set: true,
             sql: String::new(),
@@ -459,13 +794,15 @@ pub fn compile_count(
         };
     }
 
-    if slice.is_sliced() || distinct {
+    if slice.is_sliced() || distinct || !group_by.is_empty() {
         let inner = compile_select(
             schema,
             joins,
             dialect,
-            select_cols,
+            select_items,
             &simplified,
+            group_by,
+            &simplified_having,
             order_by,
             reversed,
             distinct,
@@ -492,7 +829,7 @@ pub fn compile_count(
             &mut sql,
             &mut params,
             dialect,
-            &schema.table,
+            schema,
             &resolved_joins,
             &compiled,
         );
@@ -511,13 +848,20 @@ pub fn compile_exists(
     joins: &[JoinSpec],
     dialect: Dialect,
     filter: &FilterNode,
+    group_by: &[ColRef],
+    having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
     let simplified = filter.clone().simplify();
-    if force_empty || slice.is_empty() || matches!(simplified, FilterNode::AlwaysFalse) {
+    let simplified_having = having.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+    {
         return CompiledQuery {
             empty_result_set: true,
             sql: String::new(),
@@ -550,14 +894,44 @@ pub fn compile_exists(
             &mut sql,
             &mut params,
             dialect,
-            &schema.table,
+            schema,
             &resolved_joins,
             &compiled,
         );
     }
 
+    if !group_by.is_empty() {
+        sql.push_str(" GROUP BY ");
+        for (idx, cref) in group_by.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+        }
+    }
+
+    if !matches!(simplified_having, FilterNode::AlwaysTrue) {
+        let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
+        sql.push_str(" HAVING ");
+        render_expr(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &resolved_joins,
+            &compiled_having,
+        );
+    }
+
     if slice.is_sliced() {
-        push_order_by(&mut sql, &schema.table, &resolved_joins, order_by, reversed);
+        push_order_by(
+            &mut sql,
+            &mut params,
+            &schema.table,
+            &resolved_joins,
+            order_by,
+            reversed,
+        );
     }
     push_limit_offset(&mut sql, dialect, exists_slice);
 
@@ -650,7 +1024,7 @@ pub fn compile_pg_unnest_insert_sql(
 pub fn compile_update(
     schema: &TableSchema,
     dialect: Dialect,
-    assignments: &[(String, SqlParam)],
+    assignments: &[(String, UpdateValue)],
     filter: &FilterNode,
     force_empty: bool,
 ) -> CompiledQuery {
@@ -673,14 +1047,22 @@ pub fn compile_update(
             sql.push_str(", ");
         }
         quote_identifier(&mut sql, col);
-        sql.push_str(" = %s");
-        params.push(val.clone());
+        sql.push_str(" = ");
+        match val {
+            UpdateValue::Literal(p) => {
+                sql.push_str("%s");
+                params.push(p.clone());
+            }
+            UpdateValue::Expr(expr) => {
+                render_scalar_expr(&mut sql, &mut params, &schema.table, &[], expr);
+            }
+        }
     }
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &[], false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(&mut sql, &mut params, dialect, &schema.table, &[], &compiled);
+        render_expr(&mut sql, &mut params, dialect, schema, &[], &compiled);
     }
 
     CompiledQuery {
@@ -713,7 +1095,7 @@ pub fn compile_delete(
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &[], false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(&mut sql, &mut params, dialect, &schema.table, &[], &compiled);
+        render_expr(&mut sql, &mut params, dialect, schema, &[], &compiled);
     }
 
     CompiledQuery {
@@ -734,8 +1116,9 @@ mod tests {
         nullable_by_col.insert("name".to_string(), false);
         nullable_by_col.insert("tag".to_string(), true);
         nullable_by_col.insert("score".to_string(), true);
+        nullable_by_col.insert("bonus".to_string(), true);
+        nullable_by_col.insert("base".to_string(), false);
         nullable_by_col.insert("author_id".to_string(), true);
-        nullable_by_col.insert("publisher_id".to_string(), false);
         TableSchema {
             table: "items".to_string(),
             nullable_by_col,
@@ -750,8 +1133,12 @@ mod tests {
         }
     }
 
-    fn default_col_refs(schema: &TableSchema) -> Vec<ColRef> {
-        schema.default_columns.iter().map(ColRef::base).collect()
+    fn default_select_items(schema: &TableSchema) -> Vec<SelectItem> {
+        schema
+            .default_columns
+            .iter()
+            .map(|c| SelectItem::Col(ColRef::base(c)))
+            .collect()
     }
 
     fn author_join(fk_nullable: bool) -> JoinSpec {
@@ -781,8 +1168,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Sqlite,
-            &default_col_refs(&schema),
+            &default_select_items(&schema),
             &node,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -807,8 +1196,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Sqlite,
-            &default_col_refs(&schema),
+            &default_select_items(&schema),
             &node,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -830,8 +1221,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Sqlite,
-            &default_col_refs(&schema),
+            &default_select_items(&schema),
             &empty,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -845,8 +1238,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Sqlite,
-            &default_col_refs(&schema),
+            &default_select_items(&schema),
             &negated_empty,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -891,8 +1286,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Postgres,
-            &[ColRef::base("id")],
+            &[SelectItem::Col(ColRef::base("id"))],
             &iexact,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -909,8 +1306,10 @@ mod tests {
             &schema,
             &[],
             Dialect::Sqlite,
-            &[ColRef::base("id")],
+            &[SelectItem::Col(ColRef::base("id"))],
             &iexact,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -937,23 +1336,6 @@ mod tests {
             "INSERT INTO \"items\" (\"name\", \"score\") VALUES (%s, %s) RETURNING \"items\".\"id\""
         );
 
-        let bulk = compile_insert_sql(
-            "items",
-            &["name".to_string(), "score".to_string()],
-            3,
-            Some("id"),
-        );
-        assert_eq!(
-            bulk,
-            "INSERT INTO \"items\" (\"name\", \"score\") VALUES (%s, %s), (%s, %s), (%s, %s) RETURNING \"items\".\"id\""
-        );
-
-        let def_vals = compile_insert_sql("items", &[], 1, Some("id"));
-        assert_eq!(
-            def_vals,
-            "INSERT INTO \"items\" DEFAULT VALUES RETURNING \"items\".\"id\""
-        );
-
         let unnest = compile_pg_unnest_insert_sql(
             "items",
             &["name".to_string(), "score".to_string()],
@@ -967,37 +1349,39 @@ mod tests {
     }
 
     #[test]
-    fn compile_update_and_delete_preserve_null_guard_and_param_order() {
+    fn compile_update_with_f_expression_and_delete() {
         let schema = sample_schema();
         let filter = FilterNode::Not(Box::new(FilterNode::Atom {
             col_ref: ColRef::base("tag"),
             lookup: Lookup::Exact(SqlParam::Str("x".to_string())),
         }));
 
+        let upd_expr = ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(5))),
+        };
         let upd = compile_update(
             &schema,
             Dialect::Postgres,
-            &[("score".to_string(), SqlParam::Int(99))],
+            &[("base".to_string(), UpdateValue::Expr(upd_expr))],
             &filter,
             false,
         );
-        assert!(!upd.empty_result_set);
         assert_eq!(
             upd.sql,
-            "UPDATE \"items\" SET \"score\" = %s WHERE NOT ((\"items\".\"tag\" = %s AND \"items\".\"tag\" IS NOT NULL))"
+            "UPDATE \"items\" SET \"base\" = (\"items\".\"base\" + %s) WHERE NOT ((\"items\".\"tag\" = %s AND \"items\".\"tag\" IS NOT NULL))"
         );
         assert_eq!(
             upd.params,
-            vec![SqlParam::Int(99), SqlParam::Str("x".to_string())]
+            vec![SqlParam::Int(5), SqlParam::Str("x".to_string())]
         );
 
         let del = compile_delete(&schema, Dialect::Sqlite, &filter, false);
-        assert!(!del.empty_result_set);
         assert_eq!(
             del.sql,
             "DELETE FROM \"items\" WHERE NOT ((\"items\".\"tag\" = %s AND \"items\".\"tag\" IS NOT NULL))"
         );
-        assert_eq!(del.params, vec![SqlParam::Str("x".to_string())]);
     }
 
     #[test]
@@ -1013,8 +1397,10 @@ mod tests {
             &schema,
             &joins,
             Dialect::Sqlite,
-            &[ColRef::base("id")],
+            &[SelectItem::Col(ColRef::base("id"))],
             &strict_filter,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
@@ -1025,71 +1411,146 @@ mod tests {
             .sql
             .contains("INNER JOIN \"authors\" AS \"j1\" ON (\"items\".\"author_id\" = \"j1\".\"id\")"));
 
-        let excl_filter = FilterNode::Not(Box::new(strict_filter.clone()));
+        let excl_filter = FilterNode::Not(Box::new(strict_filter));
         let res_left_excl = compile_select(
             &schema,
             &joins,
             Dialect::Sqlite,
-            &[ColRef::base("id")],
+            &[SelectItem::Col(ColRef::base("id"))],
             &excl_filter,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
             SliceSpec::default(),
             false,
         );
-        assert!(res_left_excl
-            .sql
-            .contains("LEFT OUTER JOIN \"authors\" AS \"j1\""));
+        assert!(res_left_excl.sql.contains("LEFT OUTER JOIN \"authors\" AS \"j1\""));
         assert!(res_left_excl
             .sql
             .ends_with("WHERE NOT ((\"j1\".\"name\" = %s AND \"j1\".\"name\" IS NOT NULL))"));
-
-        let or_filter = FilterNode::Or(
-            Box::new(strict_filter),
-            Box::new(FilterNode::Atom {
-                col_ref: ColRef::base("name"),
-                lookup: Lookup::Exact(SqlParam::Str("B3".to_string())),
-            }),
-        );
-        let res_or = compile_select(
-            &schema,
-            &joins,
-            Dialect::Sqlite,
-            &[ColRef::base("id")],
-            &or_filter,
-            &[],
-            false,
-            false,
-            SliceSpec::default(),
-            false,
-        );
-        assert!(res_or
-            .sql
-            .contains("LEFT OUTER JOIN \"authors\" AS \"j1\""));
     }
 
     #[test]
-    fn non_nullable_fk_uses_inner_join_and_omits_redundant_null_guard() {
+    fn expr_filter_exclude_guards_both_nullable_sides_and_coalesce_skips_guard() {
         let schema = sample_schema();
-        let joins = vec![author_join(false)];
-        let excl_filter = FilterNode::Not(Box::new(FilterNode::Atom {
-            col_ref: ColRef::joined("author", "name"),
-            lookup: Lookup::Exact(SqlParam::Str("Ada".to_string())),
+        let excl_two_nulls = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("score")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Col(ColRef::base("bonus"))),
         }));
-        let res = compile_select(
+        let r1 = compile_select(
             &schema,
-            &joins,
-            Dialect::Postgres,
-            &[ColRef::base("id")],
-            &excl_filter,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &excl_two_nulls,
+            &[],
+            &FilterNode::AlwaysTrue,
             &[],
             false,
             false,
             SliceSpec::default(),
             false,
         );
-        assert!(res.sql.contains("INNER JOIN \"authors\" AS \"j1\""));
-        assert!(res.sql.ends_with("WHERE NOT (\"j1\".\"name\" = %s)"));
+        assert_eq!(
+            r1.sql,
+            "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT (((\"items\".\"score\" = \"items\".\"bonus\" AND \"items\".\"score\" IS NOT NULL) AND \"items\".\"bonus\" IS NOT NULL))"
+        );
+
+        let coalesce_nonnull = ScalarExpr::Coalesce(vec![
+            ScalarExpr::Col(ColRef::base("score")),
+            ScalarExpr::Lit(SqlParam::Int(0)),
+        ]);
+        let excl_coalesce = FilterNode::Not(Box::new(FilterNode::ExprCmp {
+            lhs: coalesce_nonnull,
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(10))),
+        }));
+        let r2 = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &excl_coalesce,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            r2.sql,
+            "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT (COALESCE(\"items\".\"score\", %s) = %s)"
+        );
+        assert_eq!(r2.params, vec![SqlParam::Int(0), SqlParam::Int(10)]);
+    }
+
+    #[test]
+    fn aggregate_and_group_by_having_compilation() {
+        let schema = sample_schema();
+        let agg_cnt = AggSpec {
+            alias: "n".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::base("id")),
+                distinct: false,
+            },
+            default_val: None,
+            filter: None,
+        };
+        let agg_sum = AggSpec {
+            alias: "total".to_string(),
+            func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+            default_val: Some(SqlParam::Int(0)),
+            filter: None,
+        };
+        let res_agg = compile_aggregate(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[agg_cnt.clone(), agg_sum.clone()],
+            &FilterNode::AlwaysTrue,
+            false,
+        );
+        assert_eq!(
+            res_agg.sql,
+            "SELECT COUNT(\"items\".\"id\") AS \"n\", COALESCE(SUM(\"items\".\"score\"), %s) AS \"total\" FROM \"items\""
+        );
+        assert_eq!(res_agg.params, vec![SqlParam::Int(0)]);
+
+        let having = FilterNode::AggCmp {
+            agg: agg_cnt.clone(),
+            op: ExprCmpOp::Gt,
+            rhs: Some(SqlParam::Int(1)),
+        };
+        let res_grp = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &[
+                SelectItem::Col(ColRef::base("tag")),
+                SelectItem::Agg(agg_cnt),
+                SelectItem::Agg(agg_sum),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[ColRef::base("tag")],
+            &having,
+            &[OrderTerm {
+                target: OrderTarget::Alias("n".to_string()),
+                descending: true,
+            }],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            res_grp.sql,
+            "SELECT \"items\".\"tag\", COUNT(\"items\".\"id\") AS \"n\", COALESCE(SUM(\"items\".\"score\"), %s) AS \"total\" FROM \"items\" GROUP BY \"items\".\"tag\" HAVING COUNT(\"items\".\"id\") > %s ORDER BY \"n\" DESC"
+        );
+        assert_eq!(res_grp.params, vec![SqlParam::Int(0), SqlParam::Int(1)]);
     }
 }

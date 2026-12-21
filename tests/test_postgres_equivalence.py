@@ -317,3 +317,92 @@ def test_postgres_slice3_single_hop_joins_and_select_related():
     assert nat_or == stock_or == ["B1", "B3"]
     assert nat_ord == stock_ord
     assert nat_vals == stock_vals
+
+
+def test_postgres_slice4_expressions_aggregations_and_group_by():
+    from django.db.models import Avg, Count, F, Max, Min, Sum, Value
+    from django.db.models.functions import Coalesce
+    from django.test.utils import CaptureQueriesContext
+
+    def run_queries():
+        agg = PgItem.objects.aggregate(
+            n=Count("*"),
+            non_null=Count("score"),
+            distinct_tags=Count("tag", distinct=True),
+            active_n=Count("id", filter=Q(active=True)),
+            total=Sum("score"),
+            total_def=Sum("score", filter=Q(tag="none"), default=0),
+            avg_score=Avg("score"),
+            lo=Min("score"),
+            hi=Max("score"),
+        )
+        grouped = list(
+            PgItem.objects.values("tag")
+            .annotate(
+                n=Count("id"),
+                total=Sum("score"),
+                avg_score=Avg("score"),
+            )
+            .filter(n__gte=1)
+            .order_by("-n", "tag")
+        )
+        grouped_having = list(
+            PgItem.objects.values("tag")
+            .annotate(n=Count("id"), total=Sum("score"))
+            .filter(n__gt=1)
+        )
+        annotated = [
+            (o.name, o.safe_score, o.doubled)
+            for o in PgItem.objects.annotate(
+                safe_score=Coalesce("score", Value(0)),
+                doubled=F("score") * 2,
+            )
+            .filter(safe_score__gte=10)
+            .order_by("id")
+        ]
+        excl_f = [
+            o.name
+            for o in PgItem.objects.exclude(score=Coalesce("score", Value(999))).order_by("id")
+        ]
+        return agg, grouped, grouped_having, annotated, excl_f
+
+    stock = run_queries()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run_queries()
+        snap = stochelo.get_telemetry()
+
+        with CaptureQueriesContext(connection) as ctx:
+            empty_agg = PgItem.objects.none().aggregate(
+                n=Count("id"),
+                s=Sum("score", default=0),
+                a=Avg("score"),
+            )
+        assert len(ctx) == 0
+        assert empty_agg == {"n": 0, "s": 0, "a": None}
+
+        try:
+            with transaction.atomic():
+                stochelo.reset_telemetry()
+                cnt = PgItem.objects.filter(tag="rust").update(score=F("score") + 5)
+                assert cnt == 2
+                vals = list(
+                    PgItem.objects.filter(tag="rust").order_by("id").values_list("score", flat=True)
+                )
+                assert vals == [15, 35]
+                assert stochelo.get_telemetry().native_executions == 2
+                assert stochelo.get_telemetry().fallback_executions == 0
+                raise RuntimeError("rollback_pg_slice4")
+        except RuntimeError:
+            pass
+
+    assert native == stock
+    assert type(native[0]["total"]) is int
+    assert type(native[0]["avg_score"]) is float
+    for row in native[1]:
+        if row["total"] is not None:
+            assert type(row["total"]) is int
+        if row["avg_score"] is not None:
+            assert type(row["avg_score"]) is float
+    assert snap.native_executions == 5
+    assert snap.fallback_executions == 0

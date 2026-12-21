@@ -335,14 +335,15 @@ def test_transaction_atomic_visibility_between_django_and_native():
 
 
 def test_sound_fallbacks_preserve_exact_django_behavior():
-    # Single-hop FK join is now native (Slice 3); F(), annotations, custom __init__, signals, direct .query fall back
+    # Single-hop FK join (Slice 3) and F() arithmetic filter (Slice 4) are native;
+    # Model-level aggregate annotations, custom __init__, signals, direct .query fall back
     _assert_same_queryset(
         lambda: Article.objects.filter(publisher__name="AlphaPress"),
         expect_native=True,
     )
     _assert_same_queryset(
         lambda: Article.objects.filter(score=F("id") * 10),
-        expect_native=False,
+        expect_native=True,
     )
 
     with stochelo.patch_django():

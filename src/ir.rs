@@ -78,6 +78,67 @@ impl SqlParam {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScalarExpr {
+    Col(ColRef),
+    Lit(SqlParam),
+    BinOp {
+        op: ArithOp,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
+    Coalesce(Vec<ScalarExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExprCmpOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    IsNull(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggFunc {
+    CountStar,
+    Count { expr: ScalarExpr, distinct: bool },
+    Sum(ScalarExpr),
+    Min(ScalarExpr),
+    Max(ScalarExpr),
+    Avg(ScalarExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggSpec {
+    pub alias: String,
+    pub func: AggFunc,
+    pub default_val: Option<SqlParam>,
+    pub filter: Option<Box<FilterNode>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Col(ColRef),
+    Expr { alias: String, expr: ScalarExpr },
+    Agg(AggSpec),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateValue {
+    Literal(SqlParam),
+    Expr(ScalarExpr),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
     Exact(SqlParam),
@@ -118,7 +179,20 @@ impl Lookup {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterNode {
-    Atom { col_ref: ColRef, lookup: Lookup },
+    Atom {
+        col_ref: ColRef,
+        lookup: Lookup,
+    },
+    ExprCmp {
+        lhs: ScalarExpr,
+        op: ExprCmpOp,
+        rhs: Option<ScalarExpr>,
+    },
+    AggCmp {
+        agg: AggSpec,
+        op: ExprCmpOp,
+        rhs: Option<SqlParam>,
+    },
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
     Not(Box<FilterNode>),
@@ -134,6 +208,8 @@ impl FilterNode {
                 ..
             } if !vals.iter().any(|v| !v.is_null()) => Self::AlwaysFalse,
             Self::Atom { col_ref, lookup } => Self::Atom { col_ref, lookup },
+            Self::ExprCmp { lhs, op, rhs } => Self::ExprCmp { lhs, op, rhs },
+            Self::AggCmp { agg, op, rhs } => Self::AggCmp { agg, op, rhs },
             Self::And(left, right) => {
                 let l = left.simplify();
                 let r = right.simplify();
@@ -223,9 +299,16 @@ impl SliceSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderTarget {
+    Col(ColRef),
+    Expr(ScalarExpr),
+    Alias(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderTerm {
-    pub col_ref: ColRef,
+    pub target: OrderTarget,
     pub descending: bool,
 }
 

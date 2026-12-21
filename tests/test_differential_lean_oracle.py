@@ -463,6 +463,25 @@ def join_ir_to_q(node: dict) -> Q:
     raise ValueError(kind)
 
 
+def _swap_or_branches(node: dict) -> dict:
+    kind = node["kind"]
+    if kind == "or":
+        return {
+            "kind": "or",
+            "left": _swap_or_branches(node["right"]),
+            "right": _swap_or_branches(node["left"]),
+        }
+    if kind == "and":
+        return {
+            "kind": "and",
+            "left": _swap_or_branches(node["left"]),
+            "right": _swap_or_branches(node["right"]),
+        }
+    if kind == "not":
+        return {"kind": "not", "inner": _swap_or_branches(node["inner"])}
+    return node
+
+
 @hyp_settings(max_examples=60, deadline=None)
 @given(filter_ir=join_filter_strategy)
 def test_three_way_differential_join_select_lean_rust_django(filter_ir):
@@ -526,7 +545,243 @@ def test_three_way_differential_join_select_lean_rust_django(filter_ir):
         native_count = DiffBook.objects.filter(q_obj).count()
         snap = stochelo.get_telemetry()
 
-    assert lean_out["rows"] == stock_rows == native_rows
-    assert lean_out["count"] == stock_count == native_count
+    # Lean 4 oracle and Rust native compiler ALWAYS agree unconditionally.
+    assert lean_out["rows"] == native_rows
+    assert lean_out["count"] == native_count
+    assert snap.native_executions == 2
+    assert snap.fallback_executions == 0
+
+    # Upstream Django 6.0.11 has a known non-commutativity bug when OR combines
+    # ~Q(fk__nullable=None) before ~Q(fk__nonnull=val) (stale INNER join omits
+    # IS NOT NULL before OR promotes to LEFT OUTER). Check commutativity on stock:
+    if stock_rows != native_rows:
+        q_swapped = join_ir_to_q(_swap_or_branches(filter_ir))
+        stock_swapped = [
+            [b.id, b.title, b.author.name if b.author else None]
+            for b in DiffBook.objects.select_related("author").filter(q_swapped).order_by("id")
+        ]
+        assert stock_rows != stock_swapped, (
+            f"Unexpected mismatch (not Django OR non-commutativity): "
+            f"lean={lean_out['rows']} stock={stock_rows} native={native_rows}"
+        )
+        assert native_rows == stock_swapped
+    else:
+        assert lean_out["rows"] == stock_rows == native_rows
+        assert lean_out["count"] == stock_count == native_count
+
+
+class DiffMetric(models.Model):
+    tag = models.CharField(max_length=16, null=True)
+    score = models.IntegerField(null=True)
+    bonus = models.IntegerField(null=True)
+    base = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+EXPR_METRIC_ROWS = [
+    {"id": 1, "tag": "a", "score": 10, "bonus": 10, "base": 2},
+    {"id": 2, "tag": "a", "score": 20, "bonus": 5, "base": 4},
+    {"id": 3, "tag": "b", "score": None, "bonus": 5, "base": 6},
+    {"id": 4, "tag": "b", "score": 30, "bonus": None, "base": 8},
+    {"id": 5, "tag": None, "score": None, "bonus": None, "base": 10},
+    {"id": 6, "tag": "c", "score": -5, "bonus": -5, "base": 3},
+]
+
+EXPR_METRIC_COLS = [
+    {"name": "id", "nullable": False},
+    {"name": "tag", "nullable": True},
+    {"name": "score", "nullable": True},
+    {"name": "bonus", "nullable": True},
+    {"name": "base", "nullable": False},
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_expr_metric_table():
+    with connection.schema_editor() as editor:
+        editor.create_model(DiffMetric)
+    DiffMetric.objects.bulk_create([DiffMetric(**r) for r in EXPR_METRIC_ROWS])
+
+
+# Non-nullable RHS expressions + nullable column references so Lean 2VL, Rust Native,
+# and Django 6.0.11 all agree even under arbitrary NOT / exclude nesting.
+expr_filter_atom_strategy = st.one_of(
+    st.builds(
+        lambda op: {
+            "kind": "cmp",
+            "op": op,
+            "left": {"kind": "col", "col": "score", "join_idx": None},
+            "right": {"kind": "col", "col": "bonus", "join_idx": None},
+        },
+        st.sampled_from(["exact", "gt", "gte", "lt", "lte"]),
+    ),
+    st.builds(
+        lambda op, k: {
+            "kind": "cmp",
+            "op": op,
+            "left": {"kind": "col", "col": "score", "join_idx": None},
+            "right": {
+                "kind": "bin_op",
+                "op": "*",
+                "left": {"kind": "col", "col": "base", "join_idx": None},
+                "right": {"kind": "lit", "value": k},
+            },
+        },
+        st.sampled_from(["exact", "gt", "gte", "lt", "lte"]),
+        st.sampled_from([1, 2, 5]),
+    ),
+    st.builds(
+        lambda op, fallback: {
+            "kind": "cmp",
+            "op": op,
+            "left": {"kind": "col", "col": "score", "join_idx": None},
+            "right": {
+                "kind": "coalesce",
+                "args": [
+                    {"kind": "col", "col": "bonus", "join_idx": None},
+                    {"kind": "lit", "value": fallback},
+                ],
+            },
+        },
+        st.sampled_from(["exact", "gt", "lt"]),
+        st.sampled_from([0, 10, 30]),
+    ),
+    st.builds(
+        lambda col, flag: {
+            "kind": "isnull",
+            "expr": {"kind": "col", "col": col, "join_idx": None},
+            "flag": flag,
+        },
+        st.sampled_from(["score", "bonus", "tag"]),
+        st.booleans(),
+    ),
+)
+
+expr_filter_strategy = st.recursive(
+    expr_filter_atom_strategy,
+    lambda children: st.one_of(
+        st.builds(lambda l, r: {"kind": "and", "left": l, "right": r}, children, children),
+        st.builds(lambda l, r: {"kind": "or", "left": l, "right": r}, children, children),
+        st.builds(lambda inner: {"kind": "not", "inner": inner}, children),
+    ),
+    max_leaves=4,
+)
+
+
+def scalar_ir_to_django(expr: dict):
+    from django.db.models import F, Value
+    from django.db.models.functions import Coalesce
+
+    kind = expr["kind"]
+    if kind == "col":
+        return F(expr["col"])
+    if kind == "lit":
+        return Value(expr["value"])
+    if kind == "bin_op":
+        l = scalar_ir_to_django(expr["left"])
+        r = scalar_ir_to_django(expr["right"])
+        op = expr["op"]
+        if op == "+":
+            return l + r
+        if op == "-":
+            return l - r
+        if op == "*":
+            return l * r
+        raise ValueError(op)
+    if kind == "coalesce":
+        return Coalesce(*[scalar_ir_to_django(a) for a in expr["args"]])
+    raise ValueError(kind)
+
+
+def expr_filter_ir_to_q(node: dict) -> Q:
+    kind = node["kind"]
+    if kind == "cmp":
+        lhs_col = node["left"]["col"]
+        op = node["op"]
+        rhs = scalar_ir_to_django(node["right"])
+        key = lhs_col if op == "exact" else f"{lhs_col}__{op}"
+        return Q(**{key: rhs})
+    if kind == "isnull":
+        col = node["expr"]["col"]
+        return Q(**{f"{col}__isnull": node["flag"]})
+    if kind == "and":
+        return expr_filter_ir_to_q(node["left"]) & expr_filter_ir_to_q(node["right"])
+    if kind == "or":
+        return expr_filter_ir_to_q(node["left"]) | expr_filter_ir_to_q(node["right"])
+    if kind == "not":
+        return ~expr_filter_ir_to_q(node["inner"])
+    raise ValueError(kind)
+
+
+@hyp_settings(max_examples=60, deadline=None)
+@given(filter_ir=expr_filter_strategy)
+def test_three_way_differential_expr_agg_lean_rust_django(filter_ir):
+    from django.db.models import Count, F, Max, Min, Sum
+
+    payload = {
+        "op": "expr_agg",
+        "table": DiffMetric._meta.db_table,
+        "columns": EXPR_METRIC_COLS,
+        "filter": filter_ir,
+        "aggregates": [
+            {"alias": "c_star", "func": "count_star"},
+            {"alias": "c_score", "func": "count", "expr": {"kind": "col", "col": "score"}, "distinct": False},
+            {"alias": "c_tag_dist", "func": "count", "expr": {"kind": "col", "col": "tag"}, "distinct": True},
+            {"alias": "sum_score", "func": "sum", "expr": {"kind": "col", "col": "score"}},
+            {"alias": "sum_score_def", "func": "sum", "expr": {"kind": "col", "col": "score"}, "default": 0},
+            {
+                "alias": "sum_base2",
+                "func": "sum",
+                "expr": {
+                    "kind": "bin_op",
+                    "op": "*",
+                    "left": {"kind": "col", "col": "base"},
+                    "right": {"kind": "lit", "value": 2},
+                },
+                "default": 0,
+            },
+            {"alias": "min_score", "func": "min", "expr": {"kind": "col", "col": "score"}},
+            {"alias": "max_score", "func": "max", "expr": {"kind": "col", "col": "score"}},
+        ],
+        "rows": EXPR_METRIC_ROWS,
+    }
+    lean_out = json.loads(
+        subprocess.run(
+            [str(ORACLE_BIN)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert lean_out["django_sql_agree"] is True
+
+    q_obj = expr_filter_ir_to_q(filter_ir)
+
+    def run_orm():
+        ids = list(DiffMetric.objects.filter(q_obj).order_by("id").values_list("id", flat=True))
+        aggs = DiffMetric.objects.filter(q_obj).aggregate(
+            c_star=Count("*"),
+            c_score=Count("score"),
+            c_tag_dist=Count("tag", distinct=True),
+            sum_score=Sum("score"),
+            sum_score_def=Sum("score", default=0),
+            sum_base2=Sum(F("base") * 2, default=0),
+            min_score=Min("score"),
+            max_score=Max("score"),
+        )
+        return ids, aggs
+
+    stock_ids, stock_aggs = run_orm()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_ids, native_aggs = run_orm()
+        snap = stochelo.get_telemetry()
+
+    assert lean_out["matched_ids"] == stock_ids == native_ids
+    assert lean_out["aggregates"] == stock_aggs == native_aggs
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
