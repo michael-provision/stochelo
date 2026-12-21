@@ -1,0 +1,358 @@
+from collections.abc import Mapping
+import datetime
+from decimal import Decimal
+import getpass
+import json
+import os
+import re
+from typing import Any
+import uuid
+
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.db.backends.postgresql.base import (
+    DatabaseWrapper as DjangoPgDatabaseWrapper,
+)
+from django.db.backends.postgresql.operations import (
+    DatabaseOperations as DjangoPgDatabaseOperations,
+)
+from django.db.backends.postgresql.psycopg_any import IsolationLevel
+from django.db.backends.postgresql.schema import (
+    DatabaseSchemaEditor as DjangoPgDatabaseSchemaEditor,
+)
+from django.db.backends.utils import CursorDebugWrapper as BaseCursorDebugWrapper
+from django.utils.asyncio import async_unsafe
+
+from stochelo._native import RustPgSession
+
+_NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
+
+_ISOLATION_LEVEL_SQL = {
+    IsolationLevel.READ_UNCOMMITTED: "READ UNCOMMITTED",
+    IsolationLevel.READ_COMMITTED: "READ COMMITTED",
+    IsolationLevel.REPEATABLE_READ: "REPEATABLE READ",
+    IsolationLevel.SERIALIZABLE: "SERIALIZABLE",
+}
+
+
+def _quote_pg_dsn_value(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _quote_pg_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, Decimal)):
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"'\\x{bytes(value).hex()}'::bytea"
+    if isinstance(value, datetime.datetime):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, datetime.date):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, datetime.time):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, uuid.UUID):
+        return f"'{value}'::uuid"
+    if hasattr(value, "obj") and hasattr(value, "dumps"):
+        dumped = value.dumps(value.obj) if value.dumps else json.dumps(value.obj)
+        return "'" + dumped.replace("'", "''") + "'::jsonb"
+    if isinstance(value, (list, tuple)):
+        inner = ", ".join(_quote_pg_literal(x) for x in value)
+        return f"ARRAY[{inner}]"
+    s = str(value)
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _compose_pg_sql(sql_str: str, params: Any) -> str:
+    if not params:
+        return sql_str
+    if isinstance(params, Mapping):
+        def _repl_named(m: re.Match[str]) -> str:
+            return _quote_pg_literal(params[m.group(1)])
+
+        return _NAMED_PARAM_RE.sub(_repl_named, sql_str).replace("%%", "%")
+
+    out: list[str] = []
+    i = 0
+    n = len(sql_str)
+    p_idx = 0
+    params_seq = tuple(params)
+    while i < n:
+        ch = sql_str[i]
+        if ch in ("'", '"'):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if sql_str[i] == quote:
+                    if i + 1 < n and sql_str[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            out.append(sql_str[start:i])
+        elif ch == "%" and i + 1 < n:
+            nxt = sql_str[i + 1]
+            if nxt == "s" and p_idx < len(params_seq):
+                out.append(_quote_pg_literal(params_seq[p_idx]))
+                p_idx += 1
+                i += 2
+            elif nxt == "%":
+                out.append("%")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _convert_named_pg_params(sql_str: str, params: Mapping[str, Any]) -> tuple[str, list[Any]]:
+    ordered: list[Any] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        ordered.append(params[m.group(1)])
+        return "%s"
+
+    rewritten = _NAMED_PARAM_RE.sub(_repl, sql_str)
+    return rewritten, ordered
+
+
+class RustPgOperations(DjangoPgDatabaseOperations):
+    def compose_sql(self, sql, params):
+        return _compose_pg_sql(str(sql), params)
+
+    def last_executed_query(self, cursor, sql, params):
+        last_q = getattr(cursor, "last_query", None)
+        if last_q is not None:
+            return last_q
+        return _compose_pg_sql(str(sql), params)
+
+    def adapt_integerfield_value(self, value, internal_type):
+        return value
+
+
+class RustPgSchemaEditor(DjangoPgDatabaseSchemaEditor):
+    def quote_value(self, value):
+        return _quote_pg_literal(value)
+
+
+class _RustPgConnInfo:
+    def __init__(self, session: RustPgSession) -> None:
+        self._session = session
+
+    @property
+    def server_version(self) -> int:
+        return self._session.server_version
+
+    def parameter_status(self, name: str) -> str | None:
+        return self._session.parameter_status(name)
+
+
+class _RustPgDbapiCursor:
+    arraysize = 1
+
+    def __init__(
+        self,
+        conn: "_RustPgDbapiConnection",
+        wrapper: "DatabaseWrapper",
+    ) -> None:
+        self.connection = conn
+        self._session: RustPgSession = conn._session
+        self._wrapper = wrapper
+        self.description: tuple[tuple[Any, ...], ...] | None = None
+        self.rowcount: int = -1
+        self.last_query: str | None = None
+        self.query: bytes | None = None
+        self._rows: list[tuple[Any, ...]] = []
+        self._idx: int = 0
+        self._closed: bool = False
+
+    def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
+        sql_str = str(query)
+        exec_params = params
+        if params is not None and isinstance(params, Mapping):
+            sql_str, exec_params = _convert_named_pg_params(sql_str, params)
+
+        self.last_query = _compose_pg_sql(sql_str, exec_params)
+        self.query = self.last_query.encode("utf-8")
+
+        use_tz = bool(settings.USE_TZ)
+        tz = self._wrapper.timezone if use_tz else None
+        rows, col_meta, rowcount = self._session.dbapi_execute(
+            sql_str,
+            exec_params,
+            use_tz=use_tz,
+            tz=tz,
+        )
+        self.rowcount = rowcount
+        self._idx = 0
+        if col_meta is None:
+            self.description = None
+            self._rows = []
+        else:
+            self.description = tuple(
+                (name, oid, None, None, None, None, None) for name, oid in col_meta
+            )
+            self._rows = rows
+        return self
+
+    def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
+        sql_str = str(query)
+        self.last_query = sql_str
+        self.query = sql_str.encode("utf-8")
+        self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
+        self.description = None
+        self._rows = []
+        self._idx = 0
+        return self
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        n = self.arraysize if size is None else size
+        if n <= 0 or self._idx >= len(self._rows):
+            return []
+        end = min(self._idx + n, len(self._rows))
+        out = self._rows[self._idx : end]
+        self._idx = end
+        return out
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        if self._idx >= len(self._rows):
+            return []
+        out = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return out
+
+    def close(self) -> None:
+        self._closed = True
+        self._rows = []
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
+class _RustPgDbapiConnection:
+    def __init__(self, session: RustPgSession, wrapper: "DatabaseWrapper") -> None:
+        self._session = session
+        self._wrapper = wrapper
+        self.info = _RustPgConnInfo(session)
+
+    @property
+    def autocommit(self) -> bool:
+        return self._session.autocommit
+
+    @autocommit.setter
+    def autocommit(self, val: bool) -> None:
+        self._session.autocommit = bool(val)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._session.in_transaction
+
+    def cursor(self, name: str | None = None, **kwargs: Any) -> _RustPgDbapiCursor:
+        return _RustPgDbapiCursor(self, self._wrapper)
+
+    def commit(self) -> None:
+        self._session.commit()
+
+    def rollback(self) -> None:
+        self._session.rollback()
+
+    def close(self) -> None:
+        self._session.close()
+
+
+class DatabaseWrapper(DjangoPgDatabaseWrapper):
+    ops_class = RustPgOperations
+    SchemaEditorClass = RustPgSchemaEditor
+    _stochelo_is_unified_backend = True
+
+    def __init__(self, settings_dict, alias="default"):
+        self._stochelo_rust_session: RustPgSession | None = None
+        super().__init__(settings_dict, alias=alias)
+
+    def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
+        host = str(conn_params.get("host") or os.environ.get("PGHOST") or "localhost")
+        port = str(conn_params.get("port") or os.environ.get("PGPORT") or "5432")
+        dbname = str(conn_params.get("dbname") or os.environ.get("PGDATABASE") or "postgres")
+        user = str(conn_params.get("user") or os.environ.get("PGUSER") or getpass.getuser())
+        password = str(conn_params.get("password") or os.environ.get("PGPASSWORD") or "")
+        parts = [
+            f"host={_quote_pg_dsn_value(host)}",
+            f"port={_quote_pg_dsn_value(port)}",
+            f"dbname={_quote_pg_dsn_value(dbname)}",
+            f"user={_quote_pg_dsn_value(user)}",
+        ]
+        if password:
+            parts.append(f"password={_quote_pg_dsn_value(password)}")
+        return " ".join(parts)
+
+    @async_unsafe
+    def get_new_connection(self, conn_params):
+        options = self.settings_dict["OPTIONS"]
+        iso_sql: str | None = None
+        try:
+            isolation_level_value = options["isolation_level"]
+        except KeyError:
+            self.isolation_level = IsolationLevel.READ_COMMITTED
+        else:
+            try:
+                self.isolation_level = IsolationLevel(isolation_level_value)
+                iso_sql = _ISOLATION_LEVEL_SQL.get(self.isolation_level)
+            except ValueError as err:
+                raise ImproperlyConfigured(
+                    f"Invalid transaction isolation level {isolation_level_value} "
+                    f"specified. Use one of the psycopg.IsolationLevel values."
+                ) from err
+
+        dsn = self._build_rust_pg_dsn(conn_params)
+        session = RustPgSession(dsn, isolation_level=iso_sql)
+        self._stochelo_rust_session = session
+        return _RustPgDbapiConnection(session, self)
+
+    @async_unsafe
+    def create_cursor(self, name=None):
+        return _RustPgDbapiCursor(self.connection, self)
+
+    def _close(self):
+        try:
+            if self.connection is not None:
+                with self.wrap_database_errors:
+                    self.connection.close()
+        finally:
+            self._stochelo_rust_session = None
+
+    def is_usable(self):
+        if self._stochelo_rust_session is None:
+            return False
+        return self._stochelo_rust_session.ping()
+
+    def make_debug_cursor(self, cursor):
+        return BaseCursorDebugWrapper(cursor, self)

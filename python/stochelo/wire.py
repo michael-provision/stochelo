@@ -1,3 +1,4 @@
+import _thread
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from django.db.models.query import (
 )
 
 from stochelo._native import (
+    async_wire_close_pools,
     wire_close_connections,
     wire_exec_aggregate,
     wire_exec_count,
@@ -114,6 +116,11 @@ def direct_driver() -> Iterator[None]:
 
 def close_direct_connections() -> None:
     wire_close_connections()
+    async_wire_close_pools()
+
+
+def record_external_wire_execution() -> None:
+    _WIRE_TELEMETRY.record_execution()
 
 
 def get_wire_telemetry() -> WireTelemetrySnapshot:
@@ -155,9 +162,90 @@ def evaluate_wire_route(
     )
 
 
+def evaluate_wire_v2_route(
+    *,
+    direct_driver_enabled: bool,
+    supported_vendor: bool,
+    is_unified_rust_backend: bool,
+    not_in_atomic_block: bool,
+    autocommit_enabled: bool,
+    not_memory_sqlite: bool,
+    not_debug_cursor: bool,
+    not_queries_logged: bool,
+    no_execute_wrappers: bool,
+    primitive_columns_only: bool,
+    no_custom_converters: bool,
+    supported_params_only: bool,
+) -> bool:
+    session_ok = is_unified_rust_backend or (
+        not_in_atomic_block and autocommit_enabled and not_memory_sqlite
+    )
+    return (
+        direct_driver_enabled
+        and supported_vendor
+        and session_ok
+        and not_debug_cursor
+        and not_queries_logged
+        and no_execute_wrappers
+        and primitive_columns_only
+        and no_custom_converters
+        and supported_params_only
+    )
+
+
 def _quote_pg_dsn_value(val: str) -> str:
     escaped = val.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
+
+
+def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | None]:
+    options = settings_dict.get("OPTIONS") or {}
+    if options:
+        sslmode = str(options.get("sslmode") or "").lower()
+        if sslmode in _PG_TLS_REQUIRED_MODES:
+            return None, "pg_tls_required"
+        if options.get("options") or options.get("service"):
+            return None, "pg_custom_options"
+
+    host = str(settings_dict.get("HOST") or os.environ.get("PGHOST") or "localhost")
+    port = str(settings_dict.get("PORT") or os.environ.get("PGPORT") or "5432")
+    dbname = str(settings_dict.get("NAME") or os.environ.get("PGDATABASE") or "")
+    user = str(settings_dict.get("USER") or os.environ.get("PGUSER") or getpass.getuser())
+    password = str(settings_dict.get("PASSWORD") or os.environ.get("PGPASSWORD") or "")
+    if not dbname:
+        return None, "missing_dbname"
+
+    cache_key = (host, port, dbname, user, password)
+    dsn = _PG_DSN_CACHE.get(cache_key)
+    if dsn is None:
+        parts = [
+            f"host={_quote_pg_dsn_value(host)}",
+            f"port={_quote_pg_dsn_value(port)}",
+            f"dbname={_quote_pg_dsn_value(dbname)}",
+            f"user={_quote_pg_dsn_value(user)}",
+        ]
+        if password:
+            parts.append(f"password={_quote_pg_dsn_value(password)}")
+        dsn = " ".join(parts)
+        _PG_DSN_CACHE[cache_key] = dsn
+    return dsn, None
+
+
+def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
+    if conn.force_debug_cursor or conn.queries_logged:
+        return None, "debug_cursor_or_queries_logged"
+    if conn.execute_wrappers:
+        return None, "execute_wrappers_active"
+    if conn._thread_ident != _thread.get_ident():
+        conn.validate_thread_sharing()
+    if conn.needs_rollback:
+        conn.validate_no_broken_transaction()
+    if conn.connection is None:
+        conn.ensure_connection()
+    session = conn._stochelo_rust_session
+    if session is None:
+        return None, "missing_unified_session"
+    return session, None
 
 
 def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]:
@@ -197,36 +285,9 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             return None, None, "memory_sqlite"
         return "sqlite", path_str, None
 
-    options = settings_dict.get("OPTIONS") or {}
-    if options:
-        sslmode = str(options.get("sslmode") or "").lower()
-        if sslmode in _PG_TLS_REQUIRED_MODES:
-            return None, None, "pg_tls_required"
-        if options.get("options") or options.get("service"):
-            return None, None, "pg_custom_options"
-
-    host = str(settings_dict.get("HOST") or os.environ.get("PGHOST") or "localhost")
-    port = str(settings_dict.get("PORT") or os.environ.get("PGPORT") or "5432")
-    dbname = str(settings_dict.get("NAME") or os.environ.get("PGDATABASE") or "")
-    user = str(settings_dict.get("USER") or os.environ.get("PGUSER") or getpass.getuser())
-    password = str(settings_dict.get("PASSWORD") or os.environ.get("PGPASSWORD") or "")
-    if not dbname:
-        return None, None, "missing_dbname"
-
-    cache_key = (host, port, dbname, user, password)
-    dsn = _PG_DSN_CACHE.get(cache_key)
-    if dsn is None:
-        parts = [
-            f"host={_quote_pg_dsn_value(host)}",
-            f"port={_quote_pg_dsn_value(port)}",
-            f"dbname={_quote_pg_dsn_value(dbname)}",
-            f"user={_quote_pg_dsn_value(user)}",
-        ]
-        if password:
-            parts.append(f"password={_quote_pg_dsn_value(password)}")
-        dsn = " ".join(parts)
-        _PG_DSN_CACHE[cache_key] = dsn
-
+    dsn, err = resolve_pg_dsn(settings_dict)
+    if err is not None or dsn is None:
+        return None, None, err
     return "postgresql", dsn, None
 
 
@@ -371,10 +432,19 @@ def try_execute_wire_select(
     if not _DIRECT_DRIVER_ENABLED:
         return False, None
 
-    vendor, target, reason = _resolve_wire_target(conn)
-    if reason is not None or vendor is None or target is None:
-        _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return False, None
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
+    if getattr(conn, "_stochelo_is_unified_backend", False):
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, None
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, None
 
     if iterable_cls not in (
         ModelIterable,
@@ -395,18 +465,30 @@ def try_execute_wire_select(
         if not eligible:
             _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
-        result = wire_exec_models(
-            vendor,
-            target,
-            sql_str,
-            params,
-            qs.model,
-            ModelState,
-            qs.db,
-            schema.attnames,
-            coercions_b,
-            use_inline,
-        )
+        if unified_session is not None:
+            result = unified_session.exec_models(
+                sql_str,
+                params,
+                qs.model,
+                ModelState,
+                qs.db,
+                schema.attnames,
+                coercions_b,
+                use_inline,
+            )
+        else:
+            result = wire_exec_models(
+                vendor,
+                target,
+                sql_str,
+                params,
+                qs.model,
+                ModelState,
+                qs.db,
+                schema.attnames,
+                coercions_b,
+                use_inline,
+            )
         if result is None:
             _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
             return False, None
@@ -447,59 +529,108 @@ def try_execute_wire_select(
                         t_use_inline,
                     )
                 )
-            result = wire_exec_models_with_relations(
-                vendor,
-                target,
+            if unified_session is not None:
+                result = unified_session.exec_models_with_relations(
+                    sql_str,
+                    params,
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    base_attnames,
+                    base_coercions_b,
+                    base_use_inline,
+                    rel_payload,
+                )
+            else:
+                result = wire_exec_models_with_relations(
+                    vendor,
+                    target,
+                    sql_str,
+                    params,
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    base_attnames,
+                    base_coercions_b,
+                    base_use_inline,
+                    rel_payload,
+                )
+        else:
+            if unified_session is not None:
+                result = unified_session.exec_models(
+                    sql_str,
+                    params,
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    base_attnames,
+                    coercions_b,
+                    base_use_inline,
+                )
+            else:
+                result = wire_exec_models(
+                    vendor,
+                    target,
+                    sql_str,
+                    params,
+                    qs.model,
+                    ModelState,
+                    qs.db,
+                    base_attnames,
+                    coercions_b,
+                    base_use_inline,
+                )
+    elif iterable_cls is ValuesIterable:
+        if unified_session is not None:
+            result = unified_session.exec_values(
                 sql_str,
                 params,
-                qs.model,
-                ModelState,
-                qs.db,
-                base_attnames,
-                base_coercions_b,
-                base_use_inline,
-                rel_payload,
+                qs._native_select_keys,
+                coercions_b,
             )
         else:
-            result = wire_exec_models(
+            result = wire_exec_values(
                 vendor,
                 target,
                 sql_str,
                 params,
-                qs.model,
-                ModelState,
-                qs.db,
-                base_attnames,
+                qs._native_select_keys,
                 coercions_b,
-                base_use_inline,
             )
-    elif iterable_cls is ValuesIterable:
-        result = wire_exec_values(
-            vendor,
-            target,
-            sql_str,
-            params,
-            qs._native_select_keys,
-            coercions_b,
-        )
     elif iterable_cls is FlatValuesListIterable:
-        result = wire_exec_values_list(
-            vendor,
-            target,
-            sql_str,
-            params,
-            coercions_b,
-            True,
-        )
+        if unified_session is not None:
+            result = unified_session.exec_values_list(
+                sql_str,
+                params,
+                coercions_b,
+                True,
+            )
+        else:
+            result = wire_exec_values_list(
+                vendor,
+                target,
+                sql_str,
+                params,
+                coercions_b,
+                True,
+            )
     else:
-        result = wire_exec_values_list(
-            vendor,
-            target,
-            sql_str,
-            params,
-            coercions_b,
-            False,
-        )
+        if unified_session is not None:
+            result = unified_session.exec_values_list(
+                sql_str,
+                params,
+                coercions_b,
+                False,
+            )
+        else:
+            result = wire_exec_values_list(
+                vendor,
+                target,
+                sql_str,
+                params,
+                coercions_b,
+                False,
+            )
 
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -516,12 +647,19 @@ def try_execute_wire_count(
     if not _DIRECT_DRIVER_ENABLED:
         return False, 0
 
-    vendor, target, reason = _resolve_wire_target(conn)
-    if reason is not None or vendor is None or target is None:
-        _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return False, 0
+    if getattr(conn, "_stochelo_is_unified_backend", False):
+        session, reason = _resolve_unified_session(conn)
+        if reason is not None or session is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, 0
+        result = session.exec_count(sql_str, params)
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, 0
+        result = wire_exec_count(vendor, target, sql_str, params)
 
-    result = wire_exec_count(vendor, target, sql_str, params)
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, 0
@@ -537,12 +675,19 @@ def try_execute_wire_exists(
     if not _DIRECT_DRIVER_ENABLED:
         return False, False
 
-    vendor, target, reason = _resolve_wire_target(conn)
-    if reason is not None or vendor is None or target is None:
-        _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return False, False
+    if getattr(conn, "_stochelo_is_unified_backend", False):
+        session, reason = _resolve_unified_session(conn)
+        if reason is not None or session is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, False
+        result = session.exec_exists(sql_str, params)
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, False
+        result = wire_exec_exists(vendor, target, sql_str, params)
 
-    result = wire_exec_exists(vendor, target, sql_str, params)
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, False
@@ -559,10 +704,20 @@ def try_execute_wire_aggregate(
     if not _DIRECT_DRIVER_ENABLED:
         return False, None
 
-    vendor, target, reason = _resolve_wire_target(conn)
-    if reason is not None or vendor is None or target is None:
-        _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return False, None
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
+    if getattr(conn, "_stochelo_is_unified_backend", False):
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, None
+        vendor = conn.vendor
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+            return False, None
 
     is_sqlite = vendor == "sqlite"
     aliases: list[str] = []
@@ -577,17 +732,46 @@ def try_execute_wire_aggregate(
         coercions.append(tag)
         empty_defaults.append(meta.empty_default)
 
-    result = wire_exec_aggregate(
-        vendor,
-        target,
-        sql_str,
-        params,
-        tuple(aliases),
-        bytes(coercions),
-        tuple(empty_defaults),
-    )
+    if unified_session is not None:
+        result = unified_session.exec_aggregate(
+            sql_str,
+            params,
+            tuple(aliases),
+            bytes(coercions),
+            tuple(empty_defaults),
+        )
+    else:
+        result = wire_exec_aggregate(
+            vendor,
+            target,
+            sql_str,
+            params,
+            tuple(aliases),
+            bytes(coercions),
+            tuple(empty_defaults),
+        )
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
+        return False, None
+    _WIRE_TELEMETRY.record_execution()
+    return True, result
+
+
+def try_execute_wire_write(
+    conn: Any,
+    sql_str: str,
+    params: tuple[Any, ...],
+    *,
+    returning_single: bool = False,
+) -> tuple[bool, tuple[int, Any] | None]:
+    if not _DIRECT_DRIVER_ENABLED or not getattr(conn, "_stochelo_is_unified_backend", False):
+        return False, None
+    session, reason = _resolve_unified_session(conn)
+    if reason is not None or session is None:
+        return False, None
+    with conn.wrap_database_errors:
+        result = session.exec_write(sql_str, params, returning_single)
+    if result is None:
         return False, None
     _WIRE_TELEMETRY.record_execution()
     return True, result

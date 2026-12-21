@@ -584,11 +584,11 @@ pub mod py_wire {
     use rusqlite::types::ValueRef as SqliteValueRef;
     use rusqlite::Row as SqliteRow;
 
-    struct OwnedPyPtr(*mut ffi::PyObject);
+    pub(crate) struct OwnedPyPtr(*mut ffi::PyObject);
 
     impl OwnedPyPtr {
         #[inline]
-        unsafe fn from_new(py: Python<'_>, ptr: *mut ffi::PyObject) -> PyResult<Self> {
+        pub(crate) unsafe fn from_new(py: Python<'_>, ptr: *mut ffi::PyObject) -> PyResult<Self> {
             if ptr.is_null() {
                 Err(PyErr::fetch(py))
             } else {
@@ -597,7 +597,7 @@ pub mod py_wire {
         }
 
         #[inline]
-        unsafe fn incref(ptr: *mut ffi::PyObject) -> Self {
+        pub(crate) unsafe fn incref(ptr: *mut ffi::PyObject) -> Self {
             unsafe {
                 ffi::Py_INCREF(ptr);
             }
@@ -605,12 +605,12 @@ pub mod py_wire {
         }
 
         #[inline]
-        fn as_ptr(&self) -> *mut ffi::PyObject {
+        pub(crate) fn as_ptr(&self) -> *mut ffi::PyObject {
             self.0
         }
 
         #[inline]
-        fn into_raw(self) -> *mut ffi::PyObject {
+        pub(crate) fn into_raw(self) -> *mut ffi::PyObject {
             let ptr = self.0;
             std::mem::forget(self);
             ptr
@@ -769,7 +769,7 @@ pub mod py_wire {
         }
     }
 
-    trait WireRow {
+    pub(crate) trait WireRow {
         fn is_null_at(&self, idx: usize) -> Result<bool, WireError>;
         unsafe fn decode_cell(
             &self,
@@ -970,7 +970,7 @@ pub mod py_wire {
         }
     }
 
-    fn extract_wire_params(params: &Bound<'_, PyTuple>) -> Result<Vec<WireParam>, WireError> {
+    pub(crate) fn extract_wire_params(params: &Bound<'_, PyTuple>) -> Result<Vec<WireParam>, WireError> {
         let len = params.len();
         let mut out = Vec::with_capacity(len);
         for idx in 0..len {
@@ -1007,7 +1007,7 @@ pub mod py_wire {
     }
 
     #[inline]
-    unsafe fn alloc_model_and_state(
+    pub(crate) unsafe fn alloc_model_and_state(
         py: Python<'_>,
         model_new: *mut ffi::PyObject,
         model_cls: *mut ffi::PyObject,
@@ -1035,7 +1035,7 @@ pub mod py_wire {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn populate_model_attrs<R: WireRow>(
+    pub(crate) unsafe fn populate_model_attrs<R: WireRow>(
         py: Python<'_>,
         row: &R,
         instance_ptr: *mut ffi::PyObject,
@@ -1255,22 +1255,22 @@ pub mod py_wire {
         }
     }
 
-    struct WireRelationSpec<'py> {
-        fk_name_ptr: *mut ffi::PyObject,
-        model_cls: Bound<'py, PyAny>,
-        model_new: Bound<'py, PyAny>,
-        attname_ptrs: Vec<*mut ffi::PyObject>,
-        coercions: Vec<u8>,
-        col_start: usize,
-        pk_col_offset: usize,
-        reverse_cache_name_ptr: Option<*mut ffi::PyObject>,
-        parent_rel_idx: Option<usize>,
-        use_inline_setattr: bool,
-        needs_fields_cache: bool,
+    pub(crate) struct WireRelationSpec<'py> {
+        pub(crate) fk_name_ptr: *mut ffi::PyObject,
+        pub(crate) model_cls: Bound<'py, PyAny>,
+        pub(crate) model_new: Bound<'py, PyAny>,
+        pub(crate) attname_ptrs: Vec<*mut ffi::PyObject>,
+        pub(crate) coercions: Vec<u8>,
+        pub(crate) col_start: usize,
+        pub(crate) pk_col_offset: usize,
+        pub(crate) reverse_cache_name_ptr: Option<*mut ffi::PyObject>,
+        pub(crate) parent_rel_idx: Option<usize>,
+        pub(crate) use_inline_setattr: bool,
+        pub(crate) needs_fields_cache: bool,
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn hydrate_row_with_relations<'py, R: WireRow>(
+    pub(crate) unsafe fn hydrate_row_with_relations<'py, R: WireRow>(
         py: Python<'py>,
         row: &R,
         model_new: *mut ffi::PyObject,
