@@ -536,12 +536,14 @@ def test_native_model_save_and_refresh_from_db():
 
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # Sound fallbacks: custom save override, pre_save/post_save signals, post_init signal
+        # Native handling for custom save override, pre_save/post_save signals, and post_init signal
         stochelo.reset_telemetry()
         c = S8CustomSave(name="lower")
         c.save()
         assert c.name == "LOWER"
-        assert stochelo.get_telemetry().fallback_reasons.get("custom_save_or_init") == 1
+        snap_custom = stochelo.get_telemetry()
+        assert snap_custom.native_executions == 1
+        assert snap_custom.fallback_executions == 0
 
         events: list[str] = []
 
@@ -561,7 +563,9 @@ def test_native_model_save_and_refresh_from_db():
             s_obj = S8ManualPk(id=100, name="sig")
             s_obj.save()
             assert events == ["pre_save", "post_save:True"]
-            assert stochelo.get_telemetry().fallback_reasons.get("has_signals") == 1
+            snap_sig = stochelo.get_telemetry()
+            assert snap_sig.native_executions == 1
+            assert snap_sig.fallback_executions == 0
         finally:
             pre_save.disconnect(on_pre_save, sender=S8ManualPk)
             post_save.disconnect(on_post_save, sender=S8ManualPk)
@@ -570,7 +574,10 @@ def test_native_model_save_and_refresh_from_db():
         try:
             stochelo.reset_telemetry()
             m.refresh_from_db()
-            assert stochelo.get_telemetry().fallback_reasons.get("has_custom_init_or_signals", 0) >= 1
+            assert events == ["pre_save", "post_save:True", "post_init"]
+            snap_init = stochelo.get_telemetry()
+            assert snap_init.native_executions == 1
+            assert snap_init.fallback_executions == 0
         finally:
             post_init.disconnect(on_post_init, sender=S8ManualPk)
 

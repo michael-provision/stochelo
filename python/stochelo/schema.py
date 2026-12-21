@@ -401,6 +401,189 @@ def _has_standard_save_methods(model: type[models.Model]) -> bool:
     return model.save is models.Model.save and model.save_base is models.Model.save_base
 
 
+def has_standard_save_internals(model: type[models.Model]) -> bool:
+    return (
+        model.save_base is models.Model.save_base
+        and model._save_table is models.Model._save_table
+        and model._do_update is models.Model._do_update
+        and model._do_insert is models.Model._do_insert
+    )
+
+
+def is_standard_insert_base_manager(model: type[models.Model]) -> bool:
+    mgr = getattr(model, "_base_manager", None)
+    if mgr is None:
+        return False
+    mgr_cls = type(mgr)
+    if mgr_cls is models.Manager:
+        return True
+    if mgr_cls.__name__ == "StocheloManager" and mgr_cls.__module__ == "stochelo.queryset":
+        return True
+    qs_cls = getattr(mgr_cls, "_queryset_class", None)
+    if qs_cls is None or getattr(qs_cls, "_insert", None) is not models.QuerySet._insert:
+        return False
+    mgr_insert = getattr(mgr_cls, "_insert", None)
+    return mgr_insert is not None and getattr(mgr_insert, "__wrapped__", None) is models.QuerySet._insert
+
+
+def is_standard_base_manager(model: type[models.Model]) -> bool:
+    mgr = getattr(model, "_base_manager", None)
+    if mgr is None:
+        return False
+    mgr_cls = type(mgr)
+    if mgr_cls is models.Manager:
+        return True
+    if mgr_cls.__name__ == "StocheloManager" and mgr_cls.__module__ == "stochelo.queryset":
+        return True
+    if mgr_cls.get_queryset is not models.Manager.get_queryset:
+        return False
+    qs_cls = getattr(mgr_cls, "_queryset_class", None)
+    if qs_cls is None:
+        return False
+    if (
+        getattr(qs_cls, "_update", None) is not models.QuerySet._update
+        or getattr(qs_cls, "_insert", None) is not models.QuerySet._insert
+        or getattr(qs_cls, "filter", None) is not models.QuerySet.filter
+        or getattr(qs_cls, "__init__", None) is not models.QuerySet.__init__
+    ):
+        return False
+    mgr_insert = getattr(mgr_cls, "_insert", None)
+    if mgr_insert is None or getattr(mgr_insert, "__wrapped__", None) is not models.QuerySet._insert:
+        return False
+    mgr_using = getattr(mgr_cls, "using", None)
+    if mgr_using is None or getattr(mgr_using, "__wrapped__", None) is not models.QuerySet.using:
+        return False
+    return True
+
+
+def hydrate_models_from_db(
+    model_cls: type[models.Model],
+    db_alias: str,
+    field_attnames: tuple[str, ...],
+    bool_mask: list[bool],
+    rows: list[tuple[Any, ...]],
+    *,
+    ann_aliases: tuple[str, ...] = (),
+    rel_payload: list[
+        tuple[
+            str,
+            type[models.Model],
+            tuple[str, ...],
+            list[bool],
+            int,
+            int,
+            str | None,
+            int | None,
+        ]
+    ]
+    | None = None,
+) -> list[Any]:
+    if not rows:
+        return []
+
+    n_fields = len(field_attnames)
+    field_names_list = list(field_attnames)
+    from_db = model_cls.from_db
+    base_bool_indices = tuple(i for i in range(n_fields) if bool_mask[i])
+
+    ann_entries: tuple[tuple[int, str, bool], ...] = (
+        tuple((n_fields + i, alias, bool_mask[n_fields + i]) for i, alias in enumerate(ann_aliases))
+        if ann_aliases
+        else ()
+    )
+
+    prepared_rels: list[
+        tuple[str, Any, list[str], int, int, int, str | None, int | None, tuple[int, ...]]
+    ] = []
+    if rel_payload:
+        for (
+            cache_name,
+            rel_cls,
+            rel_attnames,
+            rel_bool,
+            col_start,
+            pk_col_offset,
+            rev_cache_name,
+            parent_rel_idx,
+        ) in rel_payload:
+            rel_len = len(rel_attnames)
+            rel_bool_indices = tuple(i for i in range(rel_len) if rel_bool[i])
+            prepared_rels.append(
+                (
+                    cache_name,
+                    rel_cls.from_db,
+                    list(rel_attnames),
+                    col_start,
+                    col_start + rel_len,
+                    pk_col_offset,
+                    rev_cache_name,
+                    parent_rel_idx,
+                    rel_bool_indices,
+                )
+            )
+
+    out: list[Any] = []
+    for row in rows:
+        if base_bool_indices:
+            vals_l = list(row[:n_fields])
+            for bi in base_bool_indices:
+                v = vals_l[bi]
+                if v is not None:
+                    vals_l[bi] = bool(v)
+            base_vals: Any = tuple(vals_l)
+        else:
+            base_vals = row[:n_fields]
+
+        obj = from_db(db_alias, field_names_list, base_vals)
+
+        if prepared_rels:
+            hydrated_rels: list[Any] = []
+            for (
+                cache_name,
+                rel_from_db,
+                rel_field_names,
+                col_start,
+                col_end,
+                pk_offset,
+                rev_cache_name,
+                parent_rel_idx,
+                rel_bool_indices,
+            ) in prepared_rels:
+                parent_obj = obj if parent_rel_idx is None else hydrated_rels[parent_rel_idx]
+                if parent_obj is None:
+                    hydrated_rels.append(None)
+                    continue
+                if row[pk_offset] is None:
+                    parent_obj._state.fields_cache[cache_name] = None
+                    hydrated_rels.append(None)
+                    continue
+                if rel_bool_indices:
+                    rvals_l = list(row[col_start:col_end])
+                    for bi in rel_bool_indices:
+                        v = rvals_l[bi]
+                        if v is not None:
+                            rvals_l[bi] = bool(v)
+                    rel_vals: Any = tuple(rvals_l)
+                else:
+                    rel_vals = row[col_start:col_end]
+                rel_obj = rel_from_db(db_alias, rel_field_names, rel_vals)
+                parent_obj._state.fields_cache[cache_name] = rel_obj
+                if rev_cache_name is not None:
+                    rel_obj._state.fields_cache[rev_cache_name] = parent_obj
+                hydrated_rels.append(rel_obj)
+
+        if ann_entries:
+            for col_idx, alias, is_bool in ann_entries:
+                val = row[col_idx]
+                if is_bool and val is not None:
+                    val = bool(val)
+                setattr(obj, alias, val)
+
+        out.append(obj)
+
+    return out
+
+
 def has_standard_manager(model: type[models.Model]) -> bool:
     for attr in ("_default_manager", "_base_manager"):
         mgr = getattr(model, attr, None)
@@ -848,9 +1031,7 @@ def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
     return True
 
 
-def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
-    if schema.is_mti:
-        return False, "model_inheritance_or_proxy"
+def can_fast_direct_create(schema: ModelNativeSchema) -> bool:
     model = schema.model
     if not (
         schema.standard_model_methods
@@ -858,16 +1039,30 @@ def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
         and _has_standard_model_methods(model)
         and _has_standard_save_methods(model)
     ):
-        return False, "custom_save_or_init"
+        return False
+    if pre_init.has_listeners(model) or post_init.has_listeners(model):
+        return False
+    concrete = model._meta.concrete_model if model._meta.proxy else model
+    if not concrete._meta.auto_created and pre_save.has_listeners(model):
+        return False
+    return True
+
+
+def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
+    if schema.is_mti:
+        return False, "model_inheritance_or_proxy"
     if not schema.standard_insert_fields:
         return False, "custom_field_presave_or_default"
-    if (
-        pre_init.has_listeners(model)
-        or post_init.has_listeners(model)
-        or pre_save.has_listeners(model)
-        or post_save.has_listeners(model)
-    ):
-        return False, "has_signals"
+    model = schema.model
+    concrete = model._meta.concrete_model if model._meta.proxy else model
+    if not has_standard_save_internals(model) or not is_standard_insert_base_manager(concrete):
+        return False, "custom_save_or_init"
+    opts = concrete._meta
+    if opts.db_returning_fields:
+        allowed = schema.const_db_default_field_objs
+        for f in opts.db_returning_fields:
+            if f != opts.pk and f not in allowed:
+                return False, "custom_field_presave_or_default"
     return True, None
 
 
@@ -922,8 +1117,8 @@ def resolve_field_converter(
         res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
     else:
         col_expr = spec.field.get_col(target_schema.table)
-        combined = spec.field.get_db_converters(connection) + connection.ops.get_db_converters(
-            col_expr
+        combined = connection.ops.get_db_converters(col_expr) + spec.field.get_db_converters(
+            connection
         )
         res = (False, (col_expr, combined) if combined else None)
     target_schema._col_conv_cache[cache_key] = res

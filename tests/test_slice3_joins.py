@@ -272,7 +272,7 @@ def test_slice3_guards_and_sound_fallbacks():
         assert updated == 1
         assert stochelo.get_telemetry().fallback_reasons.get("has_joins_or_relations") == 1
 
-        # post_init on target model falls back cleanly for select_related
+        # post_init on target model hydrates natively via from_db for select_related
         seen: list[str] = []
 
         def on_target_post_init(sender, instance, **kwargs):
@@ -283,7 +283,9 @@ def test_slice3_guards_and_sound_fallbacks():
             stochelo.reset_telemetry()
             _ = list(Album.objects.select_related("lead"))
             assert len(seen) >= 3
-            assert stochelo.get_telemetry().fallback_reasons.get("has_custom_init_or_signals") == 1
+            snap_sr = stochelo.get_telemetry()
+            assert snap_sr.native_executions == 1
+            assert snap_sr.fallback_executions == 0
         finally:
             post_init.disconnect(on_target_post_init, sender=Musician)
 

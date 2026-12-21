@@ -38,11 +38,16 @@ from stochelo.bridge import (
 from stochelo.schema import (
     FieldSpec,
     ModelNativeSchema,
+    can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
     can_native_create,
     compute_auto_now_value,
     get_native_schema,
+    has_standard_save_internals,
+    hydrate_models_from_db,
+    is_standard_base_manager,
+    is_standard_insert_base_manager,
     resolve_colref_converters,
     resolve_const_db_default,
 )
@@ -92,6 +97,7 @@ class _ModelWriteMeta:
     standard_save_internals: bool
     standard_base_manager: bool
     standard_returning_fields: bool
+    extra_uoc_update_fields: frozenset[str] = frozenset()
 
 
 _WRITE_META_CACHE: WeakKeyDictionary[type[models.Model], _ModelWriteMeta] = WeakKeyDictionary()
@@ -105,16 +111,6 @@ _EXACT_LOOKUP_SQL_CACHE: dict[
 ] = {}
 
 
-def _is_standard_base_manager(model: type[models.Model]) -> bool:
-    mgr = getattr(model, "_base_manager", None)
-    if mgr is None:
-        return False
-    mgr_cls = type(mgr)
-    if mgr_cls is models.Manager:
-        return True
-    return mgr_cls.__name__ == "StocheloManager" and mgr_cls.__module__ == "stochelo.queryset"
-
-
 def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     model = schema.model
     cached = _WRITE_META_CACHE.get(model)
@@ -122,6 +118,8 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
         return cached
 
     opts = model._meta
+    concrete_cls = opts.concrete_model if opts.proxy else model
+    concrete_opts = concrete_cls._meta
     pk_attname = schema.pk_spec.attname
     non_pk_fields = tuple(s for s in schema.concrete_fields if s.attname != pk_attname)
     non_pk_attnames = tuple(s.attname for s in non_pk_fields)
@@ -147,16 +145,18 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     pg_bool_mask = tuple(False for _ in schema.concrete_fields)
     pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
     has_private_relations = any(getattr(f, "is_relation", False) for f in opts.private_fields)
-    standard_save_internals = (
-        model.save_base is models.Model.save_base
-        and model._save_table is models.Model._save_table
-        and model._do_update is models.Model._do_update
-        and model._do_insert is models.Model._do_insert
-    )
+    standard_save_internals = has_standard_save_internals(model)
     allowed_ret = schema.const_db_default_field_objs
-    standard_returning_fields = not opts.db_returning_fields or all(
-        f == opts.pk or f in allowed_ret for f in opts.db_returning_fields
+    standard_returning_fields = not concrete_opts.db_returning_fields or all(
+        f == concrete_opts.pk or f in allowed_ret for f in concrete_opts.db_returning_fields
     )
+    extra_uoc: set[str] = set()
+    pk_fields_set = set(concrete_opts.pk_fields)
+    for f in concrete_opts.local_concrete_fields:
+        if not (f in pk_fields_set or f.__class__.pre_save is models.Field.pre_save):
+            extra_uoc.add(f.name)
+            if f.name != f.attname:
+                extra_uoc.add(f.attname)
 
     meta = _ModelWriteMeta(
         schema=schema,
@@ -174,11 +174,12 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
         pg_bool_mask=pg_bool_mask,
         pk_has_default=pk_has_default,
         has_private_relations=has_private_relations,
-        select_on_save=bool(opts.select_on_save),
-        auto_created=bool(opts.auto_created),
+        select_on_save=bool(opts.select_on_save or concrete_opts.select_on_save),
+        auto_created=bool(concrete_opts.auto_created),
         standard_save_internals=standard_save_internals,
-        standard_base_manager=_is_standard_base_manager(model),
+        standard_base_manager=is_standard_base_manager(concrete_cls),
         standard_returning_fields=standard_returning_fields,
+        extra_uoc_update_fields=frozenset(extra_uoc),
     )
     _WRITE_META_CACHE[model] = meta
     return meta
@@ -791,9 +792,17 @@ def _hydrate_fetched_rows(
         bool_mask = list(bool_mask_t)
         if converters:
             rows = apply_row_converters(rows, converters, conn)
-    return hydrate_models(
+    if can_hydrate_model_natively(schema):
+        return hydrate_models(
+            schema.model,
+            ModelState,
+            db_alias,
+            schema.attnames,
+            bool_mask,
+            rows,
+        )
+    return hydrate_models_from_db(
         schema.model,
-        ModelState,
         db_alias,
         schema.attnames,
         bool_mask,
@@ -850,12 +859,70 @@ def _raise_multiple_objects(model: type[models.Model], count: int) -> None:
     )
 
 
+def _create_instance_for_upsert(
+    qs: QuerySet,
+    schema: ModelNativeSchema,
+    resolved: dict[str, Any],
+    db_alias: str,
+    conn: Any,
+    orig_create: Any,
+    orig_model_save: Any,
+    *,
+    has_custom_save: bool,
+) -> Any:
+    cls = qs.model
+    concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
+    if can_fast_direct_create(schema):
+        ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
+            prepare_create_payload(schema, resolved)
+        )
+        if not ok_payload or db_params is None or all_values is None:
+            record_fallback_execution(payload_reason or "unsupported_filter_or_value")
+            with suppress_nested_fallback_telemetry():
+                return orig_create(qs, **resolved)
+        instance = _execute_native_insert(
+            schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
+        )
+        record_native_execution(empty_short_circuit=False)
+        if not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
+            post_save.send(
+                sender=cls,
+                instance=instance,
+                created=True,
+                update_fields=None,
+                raw=False,
+                using=db_alias,
+            )
+        return instance
+
+    reverse_o2o = frozenset(resolved).intersection(cls._meta._reverse_one_to_one_field_names)
+    if reverse_o2o:
+        raise ValueError(
+            "The following fields do not exist in this model: %s" % ", ".join(reverse_o2o)
+        )
+    obj = cls(**resolved)
+    if has_custom_save:
+        obj.save(force_insert=True, using=db_alias)
+    else:
+        native_model_save(
+            obj,
+            force_insert=True,
+            force_update=False,
+            using=db_alias,
+            update_fields=None,
+            orig_save=orig_model_save,
+        )
+    return obj
+
+
 def native_get_or_create(
     qs: QuerySet,
     defaults: dict[str, Any] | None,
     orig_get_or_create: Any,
     orig_create: Any,
     kwargs: dict[str, Any],
+    orig_model_save: Any = models.Model.save,
+    model_save_patched: bool = True,
 ) -> tuple[Any, bool]:
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
@@ -883,12 +950,14 @@ def native_get_or_create(
     ):
         return _fallback("direct_query_access")
 
-    if not can_hydrate_model_natively(schema):
-        return _fallback("has_custom_init_or_signals")
-
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
         return _fallback(create_reason or "custom_save_or_init")
+
+    cls = qs.model
+    has_custom_save = cls.save is not models.Model.save
+    if has_custom_save and not model_save_patched:
+        return _fallback("custom_save_or_init")
 
     ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
     if not ok_lookup or filter_terms is None or filter_params is None:
@@ -921,17 +990,16 @@ def native_get_or_create(
     try:
         with transaction.atomic(using=db_alias):
             resolved = dict(resolve_callables(params))
-            ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
-                prepare_create_payload(schema, resolved)
+            instance = _create_instance_for_upsert(
+                qs,
+                schema,
+                resolved,
+                db_alias,
+                conn,
+                orig_create,
+                orig_model_save,
+                has_custom_save=has_custom_save,
             )
-            if not ok_payload or db_params is None or all_values is None:
-                record_fallback_execution(payload_reason or "unsupported_filter_or_value")
-                with suppress_nested_fallback_telemetry():
-                    return orig_create(qs, **resolved), True
-            instance = _execute_native_insert(
-                schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
-            )
-            record_native_execution(empty_short_circuit=False)
             return instance, True
     except IntegrityError:
         with conn.cursor() as cursor:
@@ -954,6 +1022,7 @@ def native_update_or_create(
     orig_create: Any,
     orig_model_save: Any,
     kwargs: dict[str, Any],
+    model_save_patched: bool = True,
 ) -> tuple[Any, bool]:
     update_defaults = defaults or {}
     effective_create_defaults = update_defaults if create_defaults is None else create_defaults
@@ -986,18 +1055,22 @@ def native_update_or_create(
     ):
         return _fallback("direct_query_access")
 
-    if not can_hydrate_model_natively(schema):
-        return _fallback("has_custom_init_or_signals")
-
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
         return _fallback(create_reason or "custom_save_or_init")
 
+    cls = qs.model
+    concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
+    has_custom_save = cls.save is not models.Model.save
+    if has_custom_save and not model_save_patched:
+        return _fallback("custom_save_or_init")
+
     write_meta = _get_write_meta(schema)
     if (
-        not write_meta.standard_save_internals
-        or not write_meta.standard_base_manager
-        or write_meta.select_on_save
+        not has_standard_save_internals(cls)
+        or not is_standard_base_manager(concrete_cls)
+        or cls._meta.select_on_save
+        or concrete_cls._meta.select_on_save
         or not write_meta.standard_returning_fields
     ):
         return _fallback("custom_save_or_init")
@@ -1037,17 +1110,16 @@ def native_update_or_create(
             try:
                 with transaction.atomic(using=db_alias):
                     resolved = dict(resolve_callables(params))
-                    ok_payload, db_params, all_values, fields_cache, include_pk, payload_reason = (
-                        prepare_create_payload(schema, resolved)
+                    instance = _create_instance_for_upsert(
+                        qs,
+                        schema,
+                        resolved,
+                        db_alias,
+                        conn,
+                        orig_create,
+                        orig_model_save,
+                        has_custom_save=has_custom_save,
                     )
-                    if not ok_payload or db_params is None or all_values is None:
-                        record_fallback_execution(payload_reason or "unsupported_filter_or_value")
-                        with suppress_nested_fallback_telemetry():
-                            return orig_create(qs, **resolved), True
-                    instance = _execute_native_insert(
-                        schema, db_alias, conn, db_params, all_values, fields_cache, include_pk
-                    )
-                    record_native_execution(empty_short_circuit=False)
                     return instance, True
             except IntegrityError:
                 with conn.cursor() as cursor:
@@ -1059,6 +1131,29 @@ def native_update_or_create(
                     _raise_multiple_objects(qs.model, len(retry_rows))
                 else:
                     raise
+
+        send_signals = not concrete_cls._meta.auto_created
+        need_save_delegation = has_custom_save or (
+            send_signals and (pre_save.has_listeners(cls) or post_save.has_listeners(cls))
+        )
+        if need_save_delegation:
+            for k, v in resolve_callables(update_defaults):
+                setattr(obj, k, v)
+            uoc_update_fields = set(update_defaults)
+            if write_meta.extra_uoc_update_fields:
+                uoc_update_fields.update(write_meta.extra_uoc_update_fields)
+            if has_custom_save:
+                obj.save(using=db_alias, update_fields=uoc_update_fields)
+            else:
+                native_model_save(
+                    obj,
+                    force_insert=False,
+                    force_update=False,
+                    using=db_alias,
+                    update_fields=uoc_update_fields,
+                    orig_save=orig_model_save,
+                )
+            return obj, False
 
         if not update_defaults and not schema.auto_now_fields:
             record_native_execution(empty_short_circuit=False)
@@ -1134,7 +1229,8 @@ def native_model_save(
             update_fields=update_fields,
         )
 
-    cls = instance.__class__
+    origin = instance.__class__
+    concrete_cls = origin._meta.concrete_model if origin._meta.proxy else origin
 
     def _fallback(reason: str, *, resolved_update_fields: Any = update_fields) -> None:
         record_fallback_execution(reason)
@@ -1147,10 +1243,7 @@ def native_model_save(
                 update_fields=resolved_update_fields,
             )
 
-    if cls.save is not models.Model.save:
-        return _fallback("custom_save_or_init")
-
-    schema = get_native_schema(cls)
+    schema = get_native_schema(origin)
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
@@ -1158,54 +1251,106 @@ def native_model_save(
         return _fallback("custom_field_presave_or_default")
 
     write_meta = _get_write_meta(schema)
-    if (
-        not write_meta.standard_save_internals
-        or not write_meta.standard_base_manager
-        or not write_meta.standard_returning_fields
-    ):
+    if not has_standard_save_internals(origin) or not write_meta.standard_returning_fields:
         return _fallback("custom_save_or_init")
 
-    if write_meta.select_on_save:
+    if not is_standard_insert_base_manager(concrete_cls):
+        return _fallback("custom_save_or_init")
+    std_update_base_mgr = is_standard_base_manager(concrete_cls)
+
+    if origin._meta.select_on_save or concrete_cls._meta.select_on_save:
         return _fallback("unsupported_write_option")
 
     if type(force_insert) is not bool:
         return _fallback("unsupported_write_option")
 
-    if not write_meta.auto_created and (
-        pre_save.has_listeners(cls) or post_save.has_listeners(cls)
-    ):
-        return _fallback("has_signals")
-
     if (schema.has_foreign_keys or write_meta.has_private_relations) and instance._state.fields_cache:
         instance._prepare_related_fields_for_save(operation_name="save")
 
-    db_alias = using or router.db_for_write(cls, instance=instance)
+    db_alias = using or router.db_for_write(origin, instance=instance)
     if force_insert and (force_update or update_fields):
         raise ValueError("Cannot force both insert and updating in model saving.")
 
+    pk_attname = schema.pk_spec.attname
     update_fields_set: frozenset[str] | None = None
     if update_fields is not None:
         if not update_fields:
             record_native_execution(empty_short_circuit=True)
             return
         update_fields_set = frozenset(update_fields)
-        not_updatable = update_fields_set.difference(cls._meta._non_pk_concrete_field_names)
+        not_updatable = update_fields_set.difference(origin._meta._non_pk_concrete_field_names)
         if not_updatable:
             raise ValueError(
                 "The following fields do not exist in this model, are m2m "
                 "fields, primary keys, or are non-concrete fields: %s"
                 % ", ".join(not_updatable)
             )
+    else:
+        inst_dict = instance.__dict__
+        if (
+            not force_insert
+            and db_alias == instance._state.db
+            and inst_dict.get(pk_attname) is not None
+        ):
+            deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
+            if deferred_fields:
+                deferred_set = set(deferred_fields)
+                loaded_fields = [
+                    s.attname for s in write_meta.non_pk_fields if s.attname not in deferred_set
+                ]
+                if loaded_fields:
+                    update_fields_set = frozenset(loaded_fields)
 
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor", resolved_update_fields=update_fields_set)
 
-    pk_attname = schema.pk_spec.attname
+    if not std_update_base_mgr:
+        pre_pk_set = instance.__dict__.get(pk_attname) is not None
+        pre_eff_force_insert = force_insert or (
+            not force_update and instance._state.adding and write_meta.pk_has_default
+        )
+        if pre_pk_set and not pre_eff_force_insert:
+            return _fallback("custom_save_or_init", resolved_update_fields=update_fields_set)
+
+    send_signals = not concrete_cls._meta.auto_created
+    if send_signals and pre_save.has_listeners(origin):
+        pre_save.send(
+            sender=origin,
+            instance=instance,
+            raw=False,
+            using=db_alias,
+            update_fields=update_fields_set,
+        )
+
+    def _fallback_after_pre_save(reason: str) -> None:
+        record_fallback_execution(reason)
+        with suppress_nested_fallback_telemetry():
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                fb_updated = instance._save_table(
+                    False,
+                    concrete_cls,
+                    force_insert,
+                    force_update,
+                    db_alias,
+                    update_fields_set,
+                )
+        instance._state.db = db_alias
+        instance._state.adding = False
+        if send_signals and post_save.has_listeners(origin):
+            post_save.send(
+                sender=origin,
+                instance=instance,
+                created=(not fb_updated),
+                update_fields=update_fields_set,
+                raw=False,
+                using=db_alias,
+            )
+
     pk_val = instance.__dict__.get(pk_attname)
     pk_set = pk_val is not None
     if not pk_set:
-        auto_pk = cls._meta.pk.get_pk_value_on_save(instance)
+        auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
         if auto_pk is not None:
             setattr(instance, pk_attname, auto_pk)
             pk_val = instance.__dict__.get(pk_attname)
@@ -1225,8 +1370,10 @@ def native_model_save(
 
     updated = False
     if pk_set and not effective_force_insert:
+        if not std_update_base_mgr:
+            return _fallback_after_pre_save("custom_save_or_init")
         if update_fields_set is not None:
-            plan_key = (cls, update_fields_set)
+            plan_key = (origin, update_fields_set)
             cached_plan = _UPDATE_FIELDS_PLAN_CACHE.get(plan_key)
             if cached_plan is not None:
                 upd_specs, upd_attnames, upd_tags, sql_upd, upd_all_fast = cached_plan
@@ -1237,9 +1384,7 @@ def native_model_save(
                     if s.name in update_fields_set or s.attname in update_fields_set
                 ]
                 if not target_specs:
-                    return _fallback(
-                        "unsupported_write_option", resolved_update_fields=update_fields_set
-                    )
+                    return _fallback_after_pre_save("unsupported_write_option")
                 upd_specs = tuple(target_specs) + (schema.pk_spec,)
                 upd_attnames = tuple(s.attname for s in upd_specs)
                 upd_tags = [s.fast_type_tag for s in upd_specs]
@@ -1261,9 +1406,7 @@ def native_model_save(
                         setattr(instance, spec.attname, compute_auto_now_value(spec))
         else:
             if not write_meta.non_pk_fields:
-                return _fallback(
-                    "unsupported_write_option", resolved_update_fields=update_fields_set
-                )
+                return _fallback_after_pre_save("unsupported_write_option")
             if schema.auto_now_fields:
                 for spec in schema.auto_now_fields:
                     setattr(instance, spec.attname, compute_auto_now_value(spec))
@@ -1277,7 +1420,7 @@ def native_model_save(
             instance, upd_specs, upd_attnames, upd_tags, conn, all_fast=upd_all_fast
         )
         if upd_params is None or upd_params[-1] is None:
-            return _fallback("unsupported_filter_or_value", resolved_update_fields=update_fields_set)
+            return _fallback_after_pre_save("unsupported_filter_or_value")
 
         with transaction.mark_for_rollback_on_error(using=db_alias):
             with conn.cursor() as cursor:
@@ -1288,6 +1431,15 @@ def native_model_save(
             instance._state.db = db_alias
             instance._state.adding = False
             record_native_execution(empty_short_circuit=False)
+            if send_signals and post_save.has_listeners(origin):
+                post_save.send(
+                    sender=origin,
+                    instance=instance,
+                    created=False,
+                    update_fields=update_fields_set,
+                    raw=False,
+                    using=db_alias,
+                )
             return
         if force_update:
             raise instance.NotUpdated("Forced update did not affect any rows.")
@@ -1321,7 +1473,7 @@ def native_model_save(
             instance, insert_specs, insert_attnames, insert_tags, conn, all_fast=ins_all_fast
         )
         if ins_params is None:
-            return _fallback("unsupported_filter_or_value", resolved_update_fields=update_fields_set)
+            return _fallback_after_pre_save("unsupported_filter_or_value")
 
         sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
         returning_pk = (not include_pk) and schema.pk_is_auto
@@ -1338,6 +1490,15 @@ def native_model_save(
         instance._state.db = db_alias
         instance._state.adding = False
         record_native_execution(empty_short_circuit=False)
+        if send_signals and post_save.has_listeners(origin):
+            post_save.send(
+                sender=origin,
+                instance=instance,
+                created=True,
+                update_fields=update_fields_set,
+                raw=False,
+                using=db_alias,
+            )
 
 
 def native_model_refresh_from_db(
@@ -1359,19 +1520,16 @@ def native_model_refresh_from_db(
         return _fallback("unsupported_write_option")
 
     cls = instance.__class__
-    if cls.refresh_from_db is not models.Model.refresh_from_db:
-        return _fallback("custom_save_or_init")
 
     schema = get_native_schema(cls)
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
-    if not can_hydrate_model_natively(schema):
-        return _fallback("has_custom_init_or_signals")
+    if not is_standard_base_manager(cls):
+        return _fallback("custom_save_or_init")
 
     write_meta = _get_write_meta(schema)
-    if not write_meta.standard_base_manager:
-        return _fallback("custom_save_or_init")
+    use_fast_refresh = can_hydrate_model_natively(schema)
 
     pk_val = instance.__dict__.get(schema.pk_spec.attname)
     if pk_val is None:
@@ -1423,8 +1581,7 @@ def native_model_refresh_from_db(
                 'Found "__" in fields argument. Relations and transforms '
                 "are not allowed in fields."
             )
-        resolved_specs: list[FieldSpec] = []
-        seen_att: set[str] = set()
+        wanted_attnames: set[str] = set()
         for fname in fields_set:
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
@@ -1432,13 +1589,13 @@ def native_model_refresh_from_db(
                 with suppress_nested_fallback_telemetry():
                     orig_refresh(instance, using=using, fields=fields_list, from_queryset=from_queryset)
                 return
-            if spec.attname not in seen_att:
-                seen_att.add(spec.attname)
-                resolved_specs.append(spec)
+            wanted_attnames.add(spec.attname)
         if prefetched_cache:
             for fld in prefetched_hits:
                 prefetched_cache.pop(fld, None)
-        target_specs = tuple(resolved_specs)
+        if not use_fast_refresh:
+            wanted_attnames.add(schema.pk_spec.attname)
+        target_specs = tuple(s for s in schema.concrete_fields if s.attname in wanted_attnames)
 
     is_full_refresh = fields is None and not deferred_fields
     if is_full_refresh:
@@ -1485,37 +1642,70 @@ def native_model_refresh_from_db(
     if converters:
         row = apply_row_converters([row], converters, conn)[0]
 
-    apply_refresh_row(instance, target_attnames, bool_mask, row, db_alias)
+    if use_fast_refresh:
+        apply_refresh_row(instance, target_attnames, bool_mask, row, db_alias)
 
-    if fields is None:
-        instance._prefetched_objects_cache = {}
-        fields_cache = instance._state.fields_cache
-        if fields_cache:
-            if not deferred_fields:
-                fields_cache.clear()
-            else:
-                refreshed_att = set(target_attnames)
-                for spec in schema.concrete_fields:
-                    if spec.is_foreign_key and spec.attname in refreshed_att:
+        if fields is None:
+            instance._prefetched_objects_cache = {}
+            fields_cache = instance._state.fields_cache
+            if fields_cache:
+                if not deferred_fields:
+                    fields_cache.clear()
+                else:
+                    refreshed_att = set(target_attnames)
+                    for spec in schema.concrete_fields:
+                        if spec.is_foreign_key and spec.attname in refreshed_att:
+                            fields_cache.pop(spec.name, None)
+                    for rel in cls._meta.related_objects:
+                        if rel.is_cached(instance):
+                            rel.delete_cached_value(instance)
+                    for fld in cls._meta.private_fields:
+                        if fld.is_relation and fld.is_cached(instance):
+                            fld.delete_cached_value(instance)
+        else:
+            fields_cache = instance._state.fields_cache
+            if fields_cache:
+                for spec in target_specs:
+                    if spec.is_foreign_key:
                         fields_cache.pop(spec.name, None)
-                for rel in cls._meta.related_objects:
-                    if rel.is_cached(instance):
-                        rel.delete_cached_value(instance)
-                for fld in cls._meta.private_fields:
-                    if fld.is_relation and fld.is_cached(instance):
-                        fld.delete_cached_value(instance)
+                if fields_set:
+                    for rel in cls._meta.related_objects:
+                        if rel.name in fields_set and rel.is_cached(instance):
+                            rel.delete_cached_value(instance)
+                    for fld in cls._meta.private_fields:
+                        if fld.name in fields_set and fld.is_relation and fld.is_cached(instance):
+                            fld.delete_cached_value(instance)
     else:
-        fields_cache = instance._state.fields_cache
-        if fields_cache:
-            for spec in target_specs:
-                if spec.is_foreign_key:
-                    fields_cache.pop(spec.name, None)
-            if fields_set:
-                for rel in cls._meta.related_objects:
-                    if rel.name in fields_set and rel.is_cached(instance):
-                        rel.delete_cached_value(instance)
-                for fld in cls._meta.private_fields:
-                    if fld.name in fields_set and fld.is_relation and fld.is_cached(instance):
-                        fld.delete_cached_value(instance)
+        db_instance = hydrate_models_from_db(
+            cls,
+            db_alias,
+            target_attnames,
+            bool_mask,
+            [row],
+        )[0]
+        non_loaded_fields = db_instance.get_deferred_fields()
+        for spec in schema.concrete_fields:
+            if spec.attname in non_loaded_fields:
+                continue
+            setattr(instance, spec.attname, getattr(db_instance, spec.attname))
+            if spec.is_foreign_key:
+                fk_field = spec.field
+                if fk_field.is_cached(db_instance):
+                    fk_field.set_cached_value(instance, fk_field.get_cached_value(db_instance))
+                elif fk_field.is_cached(instance):
+                    fk_field.delete_cached_value(instance)
+        for rel in cls._meta.related_objects:
+            if (fields is None or (fields_set and rel.name in fields_set)) and rel.is_cached(instance):
+                rel.delete_cached_value(instance)
+        for fld in cls._meta.private_fields:
+            if (
+                (fields is None or (fields_set and fld.name in fields_set))
+                and fld.is_relation
+                and fld.is_cached(instance)
+            ):
+                fld.delete_cached_value(instance)
+        if fields is None:
+            instance._prefetched_objects_cache = {}
+        instance._state.db = db_instance._state.db
 
     record_native_execution(empty_short_circuit=False)
