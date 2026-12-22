@@ -130,7 +130,7 @@ pub fn scalar_expr_can_be_null(
         ScalarExpr::OuterCol { .. } => true,
         ScalarExpr::Lit(param) => param.is_null(),
         ScalarExpr::BinOp { op, left, right } => {
-            matches!(op, ArithOp::Div)
+            matches!(op, ArithOp::Div | ArithOp::Mod | ArithOp::Pow)
                 || scalar_expr_can_be_null(schema, joins, left)
                 || scalar_expr_can_be_null(schema, joins, right)
         }
@@ -594,38 +594,69 @@ pub(crate) fn render_scalar_expr_ctx(
             out.push_str("%s");
             params.push(param.clone());
         }
-        ScalarExpr::BinOp { op, left, right } => {
-            out.push('(');
-            render_scalar_expr_ctx(
-                out,
-                params,
-                dialect,
-                schema,
-                base_qualifier,
-                joins,
-                outer_ctx,
-                subq_counter,
-                left,
-            );
-            out.push_str(match op {
-                ArithOp::Add => " + ",
-                ArithOp::Sub => " - ",
-                ArithOp::Mul => " * ",
-                ArithOp::Div => " / ",
-            });
-            render_scalar_expr_ctx(
-                out,
-                params,
-                dialect,
-                schema,
-                base_qualifier,
-                joins,
-                outer_ctx,
-                subq_counter,
-                right,
-            );
-            out.push(')');
-        }
+        ScalarExpr::BinOp { op, left, right } => match (op, dialect) {
+            (ArithOp::Pow, Dialect::Sqlite) => {
+                out.push_str("(POWER(");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push_str("))");
+            }
+            _ => {
+                out.push('(');
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(match op {
+                    ArithOp::Add => " + ",
+                    ArithOp::Sub => " - ",
+                    ArithOp::Mul => " * ",
+                    ArithOp::Div => " / ",
+                    ArithOp::Mod => " %% ",
+                    ArithOp::Pow => " ^ ",
+                });
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push(')');
+            }
+        },
         ScalarExpr::Coalesce(args) => {
             out.push_str("COALESCE(");
             for (idx, arg) in args.iter().enumerate() {
@@ -4672,5 +4703,82 @@ mod tests {
             sel_grouped.sql,
             "SELECT \"items\".\"tag\" FROM \"items\" GROUP BY \"items\".\"tag\""
         );
+    }
+
+    #[test]
+    fn compiles_mod_and_pow_arith_ops_sqlite_and_pg() {
+        let mut nullable = HashMap::new();
+        nullable.insert("id".to_string(), false);
+        nullable.insert("a".to_string(), false);
+        nullable.insert("b".to_string(), false);
+        let schema = TableSchema {
+            table: "nums".to_string(),
+            nullable_by_col: nullable,
+            default_columns: vec!["id".to_string(), "a".to_string(), "b".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+        let mod_expr = ScalarExpr::BinOp {
+            op: ArithOp::Mod,
+            left: Box::new(ScalarExpr::Col(ColRef::base("a"))),
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(7))),
+        };
+        let pow_expr = ScalarExpr::BinOp {
+            op: ArithOp::Pow,
+            left: Box::new(ScalarExpr::Col(ColRef::base("a"))),
+            right: Box::new(ScalarExpr::Col(ColRef::base("b"))),
+        };
+        assert!(scalar_expr_can_be_null(&schema, &[], &mod_expr));
+        assert!(scalar_expr_can_be_null(&schema, &[], &pow_expr));
+
+        let items = vec![
+            SelectItem::Expr {
+                alias: "m".to_string(),
+                expr: mod_expr,
+            },
+            SelectItem::Expr {
+                alias: "p".to_string(),
+                expr: pow_expr,
+            },
+        ];
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sq.sql,
+            "SELECT (\"nums\".\"a\" %% %s) AS \"m\", (POWER(\"nums\".\"a\", \"nums\".\"b\")) AS \"p\" FROM \"nums\""
+        );
+        assert_eq!(sq.params, vec![SqlParam::Int(7)]);
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            pg.sql,
+            "SELECT (\"nums\".\"a\" %% %s) AS \"m\", (\"nums\".\"a\" ^ \"nums\".\"b\") AS \"p\" FROM \"nums\""
+        );
+        assert_eq!(pg.params, vec![SqlParam::Int(7)]);
     }
 }

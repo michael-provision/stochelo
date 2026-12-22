@@ -85,6 +85,8 @@ pub enum ArithOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Pow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

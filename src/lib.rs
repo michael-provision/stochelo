@@ -30,7 +30,8 @@ mod py_bindings {
     };
     use crate::coverage_ext::{
         visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
-        CoverageExtFilter, DatePart, DateSourceKind, JsonLookupOp,
+        CoverageExtFilter, DatePart, DateSourceKind, DateTruncKind, JsonLookupOp, PgLiteralType,
+        TextLookupKind,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
@@ -428,6 +429,8 @@ mod py_bindings {
                 "-" => ArithOp::Sub,
                 "*" => ArithOp::Mul,
                 "/" => ArithOp::Div,
+                "%%" => ArithOp::Mod,
+                "^" => ArithOp::Pow,
                 other => return Err(PyValueError::new_err(format!("unsupported op: {other}"))),
             };
             let mut l = left.clone_with_py(py);
@@ -858,11 +861,13 @@ mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (part, source_kind, expr, use_utc_tz=false))]
         fn date_extract(
             py: Python<'_>,
             part: &str,
             source_kind: &str,
             expr: &Self,
+            use_utc_tz: bool,
         ) -> PyResult<Self> {
             let p = DatePart::from_name(part)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported date part: {part}")))?;
@@ -875,20 +880,186 @@ mod py_bindings {
                     part: p,
                     source_kind: sk,
                     expr: Box::new(cloned.expr),
+                    use_utc_tz,
                 })),
                 opaque_values: cloned.opaque_values,
             })
         }
 
         #[staticmethod]
-        fn trunc_date(py: Python<'_>, expr: &Self) -> Self {
+        #[pyo3(signature = (expr, use_utc_tz=false))]
+        fn trunc_date(py: Python<'_>, expr: &Self, use_utc_tz: bool) -> Self {
             let cloned = expr.clone_with_py(py);
             Self {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncDate {
                     expr: Box::new(cloned.expr),
+                    use_utc_tz,
                 })),
                 opaque_values: cloned.opaque_values,
             }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (expr, use_utc_tz=false))]
+        fn trunc_time(py: Python<'_>, expr: &Self, use_utc_tz: bool) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncTime {
+                    expr: Box::new(cloned.expr),
+                    use_utc_tz,
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (kind, source_kind, output_kind, expr, use_utc_tz=false))]
+        fn date_trunc(
+            py: Python<'_>,
+            kind: &str,
+            source_kind: &str,
+            output_kind: &str,
+            expr: &Self,
+            use_utc_tz: bool,
+        ) -> PyResult<Self> {
+            let k = DateTruncKind::from_name(kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported date trunc kind: {kind}"))
+            })?;
+            let sk = DateSourceKind::from_name(source_kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported date source kind: {source_kind}"))
+            })?;
+            let ok = DateSourceKind::from_name(output_kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported date output kind: {output_kind}"))
+            })?;
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateTrunc {
+                    kind: k,
+                    source_kind: sk,
+                    output_kind: ok,
+                    expr: Box::new(cloned.expr),
+                    use_utc_tz,
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn now() -> Self {
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Now)),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        fn repeat(py: Python<'_>, expr: &Self, number: &Self) -> Self {
+            let mut e_c = expr.clone_with_py(py);
+            let mut n_c = number.clone_with_py(py);
+            let offset = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut n_c.expr, offset);
+            e_c.opaque_values.extend(n_c.opaque_values);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Repeat {
+                    expr: Box::new(e_c.expr),
+                    number: Box::new(n_c.expr),
+                })),
+                opaque_values: e_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn reverse(py: Python<'_>, expr: &Self) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Reverse(Box::new(
+                    cloned.expr,
+                )))),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn str_index(py: Python<'_>, expr: &Self, substr: &Self) -> Self {
+            let mut e_c = expr.clone_with_py(py);
+            let mut s_c = substr.clone_with_py(py);
+            let offset = e_c.opaque_values.len();
+            rebase_opaque_scalar(&mut s_c.expr, offset);
+            e_c.opaque_values.extend(s_c.opaque_values);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::StrIndex {
+                    expr: Box::new(e_c.expr),
+                    substr: Box::new(s_c.expr),
+                })),
+                opaque_values: e_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn chr_func(py: Python<'_>, expr: &Self) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Chr(Box::new(
+                    cloned.expr,
+                )))),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (left, right, left_is_float=false, right_is_float=false))]
+        fn math_mod(
+            py: Python<'_>,
+            left: &Self,
+            right: &Self,
+            left_is_float: bool,
+            right_is_float: bool,
+        ) -> Self {
+            let mut l_c = left.clone_with_py(py);
+            let mut r_c = right.clone_with_py(py);
+            let offset = l_c.opaque_values.len();
+            rebase_opaque_scalar(&mut r_c.expr, offset);
+            l_c.opaque_values.extend(r_c.opaque_values);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Mod {
+                    left: Box::new(l_c.expr),
+                    right: Box::new(r_c.expr),
+                    left_is_float,
+                    right_is_float,
+                })),
+                opaque_values: l_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn math_power(py: Python<'_>, left: &Self, right: &Self) -> Self {
+            let mut l_c = left.clone_with_py(py);
+            let mut r_c = right.clone_with_py(py);
+            let offset = l_c.opaque_values.len();
+            rebase_opaque_scalar(&mut r_c.expr, offset);
+            l_c.opaque_values.extend(r_c.opaque_values);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Power {
+                    left: Box::new(l_c.expr),
+                    right: Box::new(r_c.expr),
+                })),
+                opaque_values: l_c.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn pg_type_cast(py: Python<'_>, expr: &Self, pg_type: &str) -> PyResult<Self> {
+            let parsed_type = PgLiteralType::from_name(pg_type).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported pg_type_cast type: {pg_type}"))
+            })?;
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgTypeCast {
+                    expr: Box::new(cloned.expr),
+                    pg_type: parsed_type,
+                })),
+                opaque_values: cloned.opaque_values,
+            })
         }
 
         #[staticmethod]
@@ -1407,6 +1578,66 @@ mod py_bindings {
                 })),
                 opaque_values: Vec::new(),
             }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, keys, join_key=None))]
+        fn json_has_keys(
+            col: String,
+            path: Vec<String>,
+            keys: Vec<String>,
+            join_key: Option<String>,
+        ) -> Self {
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::HasKeys { keys },
+                })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, keys, join_key=None))]
+        fn json_has_any_keys(
+            col: String,
+            path: Vec<String>,
+            keys: Vec<String>,
+            join_key: Option<String>,
+        ) -> Self {
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::HasAnyKeys { keys },
+                })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (lhs, op, pattern, guard_lhs_null=true))]
+        fn expr_text_lookup(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            op: &str,
+            pattern: String,
+            guard_lhs_null: bool,
+        ) -> PyResult<Self> {
+            let kind = TextLookupKind::from_name(op).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported text lookup op: {op}"))
+            })?;
+            let l = lhs.clone_with_py(py);
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprTextLookup {
+                    lhs: l.expr,
+                    op: kind,
+                    pattern,
+                    guard_lhs_null,
+                })),
+                opaque_values: l.opaque_values,
+            })
         }
 
         #[staticmethod]

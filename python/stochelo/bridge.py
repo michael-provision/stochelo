@@ -35,12 +35,13 @@ from django.utils import timezone
 from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
 from stochelo.coverage_ext import (
-    DATE_TRANSFORM_PARTS,
-    DATETIME_TRANSFORM_PARTS,
-    build_datetime_transform_filter,
+    _synth_field_for_kind,
+    apply_transform_chain_to_expr,
     build_expr_wrapper_q,
     build_json_path_filter,
     build_slice12_scalar_expr,
+    build_transform_chain_filter,
+    has_supported_transform,
     is_slice12_expr,
     make_initial_plan,
 )
@@ -64,6 +65,13 @@ from stochelo.windows import (
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+I32_MIN = -(1 << 31)
+I32_MAX = (1 << 31) - 1
+
+
+def _pg_int_lit(iv: int) -> NativeExpr:
+    pg_type = "integer" if I32_MIN <= iv <= I32_MAX else "bigint"
+    return NativeExpr.pg_type_cast(NativeExpr.lit(iv), pg_type)
 
 TEXT_LOOKUPS = frozenset(
     {
@@ -83,7 +91,7 @@ EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
-ARITH_OPS = frozenset({"+", "-", "*", "/"})
+ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
 SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
 
 _SQLITE_DECIMAL_CTX = DecimalContext(prec=15)
@@ -503,6 +511,8 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
     if coerce_kind == "date":
         if type(val) is datetime.date:
             return val
+        if isinstance(val, datetime.datetime):
+            return val.date()
         if isinstance(val, str):
             return datetime.date.fromisoformat(val)
         return val
@@ -515,6 +525,8 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
     if coerce_kind == "time":
         if type(val) is datetime.time:
             return val
+        if isinstance(val, datetime.datetime):
+            return val.time()
         if isinstance(val, str):
             return datetime.time.fromisoformat(val)
         return val
@@ -1590,6 +1602,27 @@ def build_native_scalar_expr(
                         ),
                         None,
                     )
+            base_spec = target_ctx.schema.fields_by_lookup_name.get(parts[0])
+            if base_spec is not None and not base_spec.is_foreign_key:
+                base_kind = _field_value_kind(base_spec)
+                applied = apply_transform_chain_to_expr(
+                    NativeExpr.outer_col(base_spec.column, base_spec.parent_join_key, depth),
+                    base_kind,
+                    base_spec.field,
+                    parts[1:],
+                )
+                if applied is not None:
+                    tf_expr, tf_kind, _, _, tf_coerce = applied
+                    return (
+                        ScalarExprMeta(
+                            native_expr=tf_expr,
+                            value_kind=tf_kind,
+                            is_col=False,
+                            nullable=base_spec.nullable,
+                            coerce_kind=tf_coerce,
+                        ),
+                        None,
+                    )
             return None, reason or "has_joins_or_relations"
         spec = target_ctx.schema.fields_by_lookup_name.get(ref_name)
         if spec is not None:
@@ -1693,6 +1726,62 @@ def build_native_scalar_expr(
                     ),
                     None,
                 )
+            base_spec = schema.fields_by_lookup_name.get(parts[0])
+            if base_spec is not None and not base_spec.is_foreign_key:
+                base_kind = _field_value_kind(base_spec)
+                applied = apply_transform_chain_to_expr(
+                    NativeExpr.col(base_spec.column, base_spec.parent_join_key),
+                    base_kind,
+                    base_spec.field,
+                    parts[1:],
+                )
+                if applied is not None:
+                    tf_expr, tf_kind, _, _, tf_coerce = applied
+                    return (
+                        ScalarExprMeta(
+                            native_expr=tf_expr,
+                            value_kind=tf_kind,
+                            is_col=False,
+                            nullable=base_spec.nullable,
+                            coerce_kind=tf_coerce,
+                            ungrouped_col_refs=((base_spec.parent_join_key, base_spec.column),),
+                        ),
+                        None,
+                    )
+            for split_idx in range(len(parts) - 2, 0, -1):
+                j_edges, j_schema, j_key, _, j_reason = resolve_join_path(
+                    schema,
+                    parts[:split_idx],
+                    allow_multi_valued=allow_multi_valued,
+                    for_select_related=False,
+                )
+                if j_reason is not None or j_edges is None or j_schema is None or j_key is None:
+                    continue
+                j_spec = j_schema.fields_by_lookup_name.get(parts[split_idx])
+                if j_spec is None or j_spec.is_foreign_key:
+                    continue
+                j_kind = _field_value_kind(j_spec)
+                applied = apply_transform_chain_to_expr(
+                    NativeExpr.col(j_spec.column, j_key),
+                    j_kind,
+                    j_spec.field,
+                    parts[split_idx + 1 :],
+                )
+                if applied is not None:
+                    tf_expr, tf_kind, _, _, tf_coerce = applied
+                    _record_edges(required_joins, j_edges)
+                    eff_nullable = any(e.nullable for e in j_edges) or j_spec.nullable
+                    return (
+                        ScalarExprMeta(
+                            native_expr=tf_expr,
+                            value_kind=tf_kind,
+                            is_col=False,
+                            nullable=eff_nullable,
+                            coerce_kind=tf_coerce,
+                            ungrouped_col_refs=((j_key, j_spec.column),),
+                        ),
+                        None,
+                    )
             return None, reason or "has_joins_or_relations"
 
         spec = schema.fields_by_lookup_name.get(name)
@@ -1749,7 +1838,17 @@ def build_native_scalar_expr(
         val = expr.value
         if val is None:
             if explicit_kind is not None:
-                return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(None),
+                        value_kind=explicit_kind,
+                        is_col=False,
+                        nullable=True,
+                        coerce_kind=explicit_kind,
+                        is_literal=True,
+                    ),
+                    None,
+                )
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.lit(None),
@@ -1761,25 +1860,55 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is bool:
-            if explicit_kind is not None and explicit_kind != "bool":
-                return None, "has_annotations_or_expressions"
-            return (
-                ScalarExprMeta(
-                    native_expr=NativeExpr.lit(val),
-                    value_kind="bool",
-                    is_col=False,
-                    nullable=False,
-                    is_literal=True,
-                ),
-                None,
-            )
-        if type(val) is int and I64_MIN <= val <= I64_MAX:
+            if explicit_kind is None or explicit_kind == "bool":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(val), "boolean"),
+                        value_kind="bool",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="bool",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "int":
+                return (
+                    ScalarExprMeta(
+                        native_expr=_pg_int_lit(int(val)),
+                        value_kind="int",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="int",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "str":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(str(val)),
+                        value_kind="str",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="str",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            return None, "has_annotations_or_expressions"
+        if (type(val) is int or (isinstance(val, int) and not isinstance(val, bool))) and (
+            I64_MIN <= int(val) <= I64_MAX
+        ):
+            iv = int(val)
             if explicit_kind == "decimal":
                 return (
                     ScalarExprMeta(
                         native_expr=NativeExpr.cast_numeric(
                             NativeExpr.lit(
-                                DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(val), "lit")
+                                DeferredDbPrep(
+                                    explicit_out or _SYNTH_DECIMAL_FIELD, Decimal(iv), "lit"
+                                )
                             )
                         ),
                         value_kind="decimal",
@@ -1793,7 +1922,9 @@ def build_native_scalar_expr(
             if explicit_kind == "float":
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.lit(float(val)),
+                        native_expr=NativeExpr.pg_type_cast(
+                            NativeExpr.lit(float(iv)), "double precision"
+                        ),
                         value_kind="float",
                         is_col=False,
                         nullable=False,
@@ -1802,51 +1933,218 @@ def build_native_scalar_expr(
                     ),
                     None,
                 )
+            if explicit_kind == "str":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(str(iv)),
+                        value_kind="str",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="str",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "bool":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(bool(iv)), "boolean"),
+                        value_kind="bool",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="bool",
+                        is_literal=True,
+                    ),
+                    None,
+                )
             if explicit_kind is not None and explicit_kind != "int":
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(val),
+                    native_expr=_pg_int_lit(iv),
                     value_kind="int",
                     is_col=False,
                     nullable=False,
+                    coerce_kind="int",
                     is_literal=True,
                 ),
                 None,
             )
         if type(val) is float and math.isfinite(val):
+            if explicit_kind == "decimal":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.cast_numeric(
+                            NativeExpr.lit(
+                                DeferredDbPrep(explicit_out or _SYNTH_DECIMAL_FIELD, val, "lit")
+                            )
+                        ),
+                        value_kind="decimal",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="decimal",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "str":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(str(val)),
+                        value_kind="str",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="str",
+                        is_literal=True,
+                    ),
+                    None,
+                )
             if explicit_kind is not None and explicit_kind != "float":
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(val),
+                    native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(val), "double precision"),
                     value_kind="float",
                     is_col=False,
                     nullable=False,
+                    coerce_kind="float",
                     is_literal=True,
                 ),
                 None,
             )
-        if type(val) is str:
-            if explicit_kind is not None and explicit_kind != "str":
-                return None, "has_annotations_or_expressions"
-            return (
-                ScalarExprMeta(
-                    native_expr=NativeExpr.lit(val),
-                    value_kind="str",
-                    is_col=False,
-                    nullable=False,
-                    is_literal=True,
-                ),
-                None,
-            )
+        if type(val) is str or (isinstance(val, str) and not isinstance(val, (BaseExpression, Combinable))):
+            sv = val if type(val) is str else str(val)
+            if explicit_kind is None or explicit_kind == "str":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(sv),
+                        value_kind="str",
+                        is_col=False,
+                        nullable=False,
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "int":
+                try:
+                    iv_s = int(sv)
+                except ValueError:
+                    return None, "has_annotations_or_expressions"
+                if not (I64_MIN <= iv_s <= I64_MAX):
+                    return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=_pg_int_lit(iv_s),
+                        value_kind="int",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="int",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "float":
+                try:
+                    fv_s = float(sv)
+                except ValueError:
+                    return None, "has_annotations_or_expressions"
+                if not math.isfinite(fv_s):
+                    return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.pg_type_cast(
+                            NativeExpr.lit(fv_s), "double precision"
+                        ),
+                        value_kind="float",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="float",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "decimal":
+                try:
+                    dv_s = Decimal(sv)
+                except Exception:
+                    return None, "has_annotations_or_expressions"
+                if not dv_s.is_finite():
+                    return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.cast_numeric(
+                            NativeExpr.lit(
+                                DeferredDbPrep(explicit_out or _SYNTH_DECIMAL_FIELD, dv_s, "lit")
+                            )
+                        ),
+                        value_kind="decimal",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="decimal",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "uuid":
+                try:
+                    uv_s = uuid.UUID(sv)
+                except (ValueError, AttributeError):
+                    return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.pg_type_cast(
+                            NativeExpr.lit(
+                                DeferredDbPrep(explicit_out or _SYNTH_UUID_FIELD, uv_s, "lit")
+                            ),
+                            "uuid",
+                        ),
+                        value_kind="uuid",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="uuid",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            return None, "has_annotations_or_expressions"
         if isinstance(val, Decimal) and val.is_finite():
+            if explicit_kind == "float":
+                fv_d = float(val)
+                if not math.isfinite(fv_d):
+                    return None, "has_annotations_or_expressions"
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.pg_type_cast(
+                            NativeExpr.lit(fv_d), "double precision"
+                        ),
+                        value_kind="float",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="float",
+                        is_literal=True,
+                    ),
+                    None,
+                )
+            if explicit_kind == "str":
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.lit(str(val)),
+                        value_kind="str",
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind="str",
+                        is_literal=True,
+                    ),
+                    None,
+                )
             if explicit_kind is not None and explicit_kind != "decimal":
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
                     native_expr=NativeExpr.cast_numeric(
-                        NativeExpr.lit(DeferredDbPrep(_SYNTH_DECIMAL_FIELD, val, "lit"))
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_DECIMAL_FIELD, val, "lit")
+                        )
                     ),
                     value_kind="decimal",
                     is_col=False,
@@ -1857,9 +2155,16 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is datetime.date:
+            if explicit_kind is not None and explicit_kind != "date":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_DATE_FIELD, val, "lit")),
+                    native_expr=NativeExpr.pg_type_cast(
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_DATE_FIELD, val, "lit")
+                        ),
+                        "date",
+                    ),
                     value_kind="date",
                     is_col=False,
                     nullable=False,
@@ -1869,9 +2174,17 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is datetime.datetime and not (settings.USE_TZ and timezone.is_naive(val)):
+            if explicit_kind is not None and explicit_kind != "datetime":
+                return None, "has_annotations_or_expressions"
+            dt_pg_type = "timestamptz" if settings.USE_TZ else "timestamp"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_DATETIME_FIELD, val, "lit")),
+                    native_expr=NativeExpr.pg_type_cast(
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_DATETIME_FIELD, val, "lit")
+                        ),
+                        dt_pg_type,
+                    ),
                     value_kind="datetime",
                     is_col=False,
                     nullable=False,
@@ -1881,9 +2194,16 @@ def build_native_scalar_expr(
                 None,
             )
         if type(val) is datetime.time and val.tzinfo is None:
+            if explicit_kind is not None and explicit_kind != "time":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_TIME_FIELD, val, "lit")),
+                    native_expr=NativeExpr.pg_type_cast(
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_TIME_FIELD, val, "lit")
+                        ),
+                        "time",
+                    ),
                     value_kind="time",
                     is_col=False,
                     nullable=False,
@@ -1893,9 +2213,16 @@ def build_native_scalar_expr(
                 None,
             )
         if isinstance(val, uuid.UUID):
+            if explicit_kind is not None and explicit_kind != "uuid":
+                return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(DeferredDbPrep(_SYNTH_UUID_FIELD, val, "lit")),
+                    native_expr=NativeExpr.pg_type_cast(
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_UUID_FIELD, val, "lit")
+                        ),
+                        "uuid",
+                    ),
                     value_kind="uuid",
                     is_col=False,
                     nullable=False,
@@ -1944,6 +2271,8 @@ def build_native_scalar_expr(
         hw, he, hb = _merge_win_flags(left_meta, right_meta)
         if hw and has_agg:
             return None, "has_annotations_or_expressions"
+        if op == "^" and left_meta.value_kind != right_meta.value_kind:
+            return None, "has_annotations_or_expressions"
         if left_meta.value_kind == "decimal" or right_meta.value_kind == "decimal":
             if (
                 left_meta.value_kind not in ("decimal", "int")
@@ -1965,7 +2294,7 @@ def build_native_scalar_expr(
             comb_expr = NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
         else:
             return None, "has_annotations_or_expressions"
-        res_nullable = (op == "/") or left_meta.nullable or right_meta.nullable
+        res_nullable = (op in ("/", "%%", "^")) or left_meta.nullable or right_meta.nullable
         return (
             ScalarExprMeta(
                 native_expr=comb_expr,
@@ -3269,13 +3598,7 @@ def _build_annotation_filter(
                 )
             )
         if lookup_name in TEXT_LOOKUPS:
-            if (
-                not is_having
-                and ann.scalar.is_col
-                and ann.scalar.col_ref is not None
-                and ann.scalar.value_kind == "str"
-                and not (under_negation and ann.scalar.nullable)
-            ):
+            if not is_having and ann.scalar.value_kind == "str":
                 if type(value) is str:
                     val_str = value
                 elif isinstance(value, str):
@@ -3284,8 +3607,23 @@ def _build_annotation_filter(
                     val_str = str(value)
                 else:
                     return None, None, "has_unsupported_lookup"
-                col_jk, col_name = ann.scalar.col_ref
-                return NativeFilter.atom(col_name, lookup_name, val_str, col_jk), None, None
+                if (
+                    ann.scalar.is_col
+                    and ann.scalar.col_ref is not None
+                    and not (under_negation and ann.scalar.nullable)
+                ):
+                    col_jk, col_name = ann.scalar.col_ref
+                    return NativeFilter.atom(col_name, lookup_name, val_str, col_jk), None, None
+                return (
+                    NativeFilter.expr_text_lookup(
+                        ann.scalar.native_expr,
+                        lookup_name,
+                        val_str,
+                        guard_lhs_null=False,
+                    ),
+                    None,
+                    None,
+                )
             return None, None, "has_annotations_or_expressions"
         if lookup_name not in EXPR_CMP_LOOKUPS:
             return None, None, "has_annotations_or_expressions"
@@ -3367,20 +3705,46 @@ def _build_atom_filter(
     is_subq_rhs = isinstance(value, (QuerySet, Subquery))
     parts = key.split("__")
 
-    if annotations and len(parts) in (1, 2) and parts[0] in annotations:
+    if annotations and parts[0] in annotations:
         ann = annotations[parts[0]]
-        lookup_name = "exact" if len(parts) == 1 else parts[1]
-        return _build_annotation_filter(
-            schema,
-            ann,
-            lookup_name,
-            value,
-            annotations,
-            required_joins,
-            under_negation,
-            outer_ctx,
-            subquery_dbs=subquery_dbs,
-        )
+        if len(parts) in (1, 2):
+            lookup_name = "exact" if len(parts) == 1 else parts[1]
+            wf_a, hf_a, r_a = _build_annotation_filter(
+                schema,
+                ann,
+                lookup_name,
+                value,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if r_a is None or len(parts) == 1:
+                return wf_a, hf_a, r_a
+        if not ann.is_agg and ann.scalar is not None and not ann.scalar.contains_window:
+            synth_field = _synth_field_for_kind(ann.scalar.value_kind)
+            if synth_field is not None and has_supported_transform(synth_field, parts[1]):
+                wf_t, r_t = build_transform_chain_filter(
+                    sys.modules[__name__],
+                    schema,
+                    None,
+                    ann.scalar.native_expr,
+                    ann.scalar.value_kind,
+                    synth_field,
+                    ann.scalar.nullable,
+                    parts[1:],
+                    value,
+                    None,
+                    annotations,
+                    required_joins,
+                    under_negation,
+                    outer_ctx,
+                    guard_lhs_null=False,
+                    subquery_dbs=subquery_dbs,
+                )
+                return wf_t, None, r_t
+        return None, None, "has_annotations_or_expressions"
 
     is_expr_rhs = isinstance(value, (BaseExpression, Combinable))
     is_plain_qs_in = (
@@ -3418,21 +3782,25 @@ def _build_atom_filter(
         if isinstance(value, QuerySet):
             return None, "has_annotations_or_expressions"
         if is_expr_rhs:
-            if (target_spec.is_date or target_spec.is_datetime) and lookup_name in (
-                DATE_TRANSFORM_PARTS if target_spec.is_date else DATETIME_TRANSFORM_PARTS
+            if not target_spec.is_foreign_key and has_supported_transform(
+                target_spec.field, lookup_name
             ):
-                return build_datetime_transform_filter(
+                return build_transform_chain_filter(
                     sys.modules[__name__],
                     schema,
                     target_spec,
-                    lookup_name,
-                    "exact",
+                    NativeExpr.col(target_spec.column, jk),
+                    _field_value_kind(target_spec),
+                    target_spec.field,
+                    target_spec.nullable,
+                    [lookup_name],
                     value,
                     jk,
                     annotations,
                     required_joins,
                     under_negation,
                     outer_ctx,
+                    guard_lhs_null=True,
                     subquery_dbs=subquery_dbs,
                 )
             return _build_col_vs_expr_filter(
@@ -3451,21 +3819,25 @@ def _build_atom_filter(
             return build_json_path_filter(
                 sys.modules[__name__], target_spec, [lookup_name], value, jk
             )
-        if (target_spec.is_date or target_spec.is_datetime) and lookup_name in (
-            DATE_TRANSFORM_PARTS if target_spec.is_date else DATETIME_TRANSFORM_PARTS
+        if not target_spec.is_foreign_key and has_supported_transform(
+            target_spec.field, lookup_name
         ):
-            return build_datetime_transform_filter(
+            return build_transform_chain_filter(
                 sys.modules[__name__],
                 schema,
                 target_spec,
-                lookup_name,
-                "exact",
+                NativeExpr.col(target_spec.column, jk),
+                _field_value_kind(target_spec),
+                target_spec.field,
+                target_spec.nullable,
+                [lookup_name],
                 value,
                 jk,
                 annotations,
                 required_joins,
                 under_negation,
                 outer_ctx,
+                guard_lhs_null=True,
                 subquery_dbs=subquery_dbs,
             )
         return _build_lookup_atom(target_spec, lookup_name, value, jk)
@@ -3574,7 +3946,7 @@ def _build_atom_filter(
                 return wf, None, reason
 
     # Base JSONField nested path (e.g. payload__nested__key=val, payload__arr__0=val, payload__k__isnull=True)
-    # and base Date/DateTime transform + lookup (e.g. dt__year__gt=2020, dt__date__range=(d1, d2))
+    # and base transform chains (e.g. dt__year__gt=2020, dt__date__range=(d1, d2), title__lower__startswith="a")
     if len(parts) >= 3:
         base_spec = schema.fields_by_lookup_name.get(parts[0])
         if base_spec is not None and not base_spec.is_foreign_key:
@@ -3583,24 +3955,26 @@ def _build_atom_filter(
                     sys.modules[__name__], base_spec, parts[1:], value, base_spec.parent_join_key
                 )
                 return wf, None, reason
-            if len(parts) == 3 and (base_spec.is_date or base_spec.is_datetime):
-                valid_tfs = DATE_TRANSFORM_PARTS if base_spec.is_date else DATETIME_TRANSFORM_PARTS
-                if parts[1] in valid_tfs:
-                    wf, reason = build_datetime_transform_filter(
-                        sys.modules[__name__],
-                        schema,
-                        base_spec,
-                        parts[1],
-                        parts[2],
-                        value,
-                        base_spec.parent_join_key,
-                        annotations,
-                        required_joins,
-                        under_negation,
-                        outer_ctx,
-                        subquery_dbs=subquery_dbs,
-                    )
-                    return wf, None, reason
+            if has_supported_transform(base_spec.field, parts[1]):
+                wf, reason = build_transform_chain_filter(
+                    sys.modules[__name__],
+                    schema,
+                    base_spec,
+                    NativeExpr.col(base_spec.column, base_spec.parent_join_key),
+                    _field_value_kind(base_spec),
+                    base_spec.field,
+                    base_spec.nullable,
+                    parts[1:],
+                    value,
+                    base_spec.parent_join_key,
+                    annotations,
+                    required_joins,
+                    under_negation,
+                    outer_ctx,
+                    guard_lhs_null=True,
+                    subquery_dbs=subquery_dbs,
+                )
+                return wf, None, reason
 
     # General multi-hop path resolution (supports 1..N hops across forward FKs, reverse O2Os, reverse FKs, M2Ms):
     # Priority 1: parts[:-1] is a join path and parts[-1] is a concrete field on the final model (exact).
@@ -3731,28 +4105,30 @@ def _build_atom_filter(
                         sys.modules[__name__], sp, tl, value, jk
                     ),
                 )
-            if (t_spec_j.is_date or t_spec_j.is_datetime) and len(tail_j) == 2:
-                valid_tfs = DATE_TRANSFORM_PARTS if t_spec_j.is_date else DATETIME_TRANSFORM_PARTS
-                if tail_j[0] in valid_tfs:
-                    return _finalize_joined_atom(
-                        edges_j,
-                        has_mv_j,
-                        tail_j[1],
-                        lambda jk, sp=t_spec_j, tf=tail_j[0], lk=tail_j[1]: build_datetime_transform_filter(
-                            sys.modules[__name__],
-                            schema,
-                            sp,
-                            tf,
-                            lk,
-                            value,
-                            jk,
-                            annotations,
-                            required_joins,
-                            under_negation,
-                            outer_ctx,
-                            subquery_dbs=subquery_dbs,
-                        ),
-                    )
+            if has_supported_transform(t_spec_j.field, tail_j[0]):
+                return _finalize_joined_atom(
+                    edges_j,
+                    has_mv_j,
+                    tail_j[-1],
+                    lambda jk, sp=t_spec_j, tl=tail_j: build_transform_chain_filter(
+                        sys.modules[__name__],
+                        schema,
+                        sp,
+                        NativeExpr.col(sp.column, jk),
+                        _field_value_kind(sp),
+                        sp.field,
+                        sp.nullable,
+                        tl,
+                        value,
+                        jk,
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                        guard_lhs_null=True,
+                        subquery_dbs=subquery_dbs,
+                    ),
+                )
 
     # Priority 4: entire `parts` is a multi-hop reverse/M2M relation exact filter (e.g. author__profile=p / author__books=Subquery(...))
     if not isinstance(value, QuerySet):

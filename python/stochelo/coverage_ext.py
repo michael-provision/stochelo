@@ -1,24 +1,56 @@
+from decimal import Decimal
 import datetime
 import json
 import math
 from typing import Any, Iterator
+import uuid
 
 from django.conf import settings
 from django.db import NotSupportedError, models
 from django.db.models.sql import compiler as django_sql_compiler
 from django.db.models import Q
 from django.db.models.base import ModelState
-from django.db.models.expressions import BaseExpression, Combinable
-from django.db.models.fields.json import JSONExact
+from django.db.models.expressions import BaseExpression, Combinable, Subquery
+from django.db.models.fields.json import HasAnyKeys, HasKey, HasKeys, JSONExact
+from django.db.models.lookups import Lookup
 from django.db.models.functions import (
+    Abs,
+    Chr,
     Extract,
     ExtractDay,
     ExtractHour,
+    ExtractIsoWeekDay,
+    ExtractIsoYear,
     ExtractMinute,
     ExtractMonth,
+    ExtractQuarter,
     ExtractSecond,
+    ExtractWeek,
+    ExtractWeekDay,
     ExtractYear,
+    LTrim,
+    Length,
+    Lower,
+    Mod,
+    Now,
+    Power,
+    RTrim,
+    Repeat,
+    Reverse,
+    StrIndex,
+    Trim,
+    Trunc,
     TruncDate,
+    TruncDay,
+    TruncHour,
+    TruncMinute,
+    TruncMonth,
+    TruncQuarter,
+    TruncSecond,
+    TruncTime,
+    TruncWeek,
+    TruncYear,
+    Upper,
 )
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -43,25 +75,120 @@ from stochelo._native import (
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
 
-DATE_TRANSFORM_PARTS = frozenset({"year", "month", "day"})
-DATETIME_TRANSFORM_PARTS = frozenset({"year", "month", "day", "hour", "minute", "second", "date"})
+DATE_TRANSFORM_PARTS = frozenset(
+    {"year", "iso_year", "quarter", "month", "week", "day", "week_day", "iso_week_day"}
+)
+DATETIME_TRANSFORM_PARTS = frozenset(
+    {
+        "year",
+        "iso_year",
+        "quarter",
+        "month",
+        "week",
+        "day",
+        "week_day",
+        "iso_week_day",
+        "hour",
+        "minute",
+        "second",
+        "date",
+        "time",
+    }
+)
+TIME_TRANSFORM_PARTS = frozenset({"hour", "minute", "second"})
 EXTRACT_FUNC_MAP: dict[type, str] = {
     ExtractYear: "year",
+    ExtractIsoYear: "iso_year",
+    ExtractQuarter: "quarter",
     ExtractMonth: "month",
+    ExtractWeek: "week",
     ExtractDay: "day",
+    ExtractWeekDay: "week_day",
+    ExtractIsoWeekDay: "iso_week_day",
     ExtractHour: "hour",
     ExtractMinute: "minute",
     ExtractSecond: "second",
 }
-_SLICE12_EXPR_TYPES = (*EXTRACT_FUNC_MAP.keys(), Extract, TruncDate)
+TRUNC_FUNC_MAP: dict[type, str] = {
+    TruncYear: "year",
+    TruncQuarter: "quarter",
+    TruncMonth: "month",
+    TruncWeek: "week",
+    TruncDay: "day",
+    TruncHour: "hour",
+    TruncMinute: "minute",
+    TruncSecond: "second",
+}
+DATE_TRUNC_KINDS = frozenset({"year", "quarter", "month", "week", "day"})
+DATETIME_TRUNC_KINDS = frozenset(
+    {"year", "quarter", "month", "week", "day", "hour", "minute", "second"}
+)
+TIME_TRUNC_KINDS = frozenset({"hour", "minute", "second"})
+_SLICE12_EXPR_TYPES = (
+    *EXTRACT_FUNC_MAP.keys(),
+    Extract,
+    *TRUNC_FUNC_MAP.keys(),
+    Trunc,
+    TruncDate,
+    TruncTime,
+    Now,
+    Repeat,
+    Reverse,
+    StrIndex,
+    Chr,
+    Mod,
+    Power,
+)
+_SUPPORTED_STD_TRANSFORMS = frozenset(
+    {
+        *EXTRACT_FUNC_MAP.keys(),
+        TruncDate,
+        TruncTime,
+        Lower,
+        Upper,
+        Length,
+        Trim,
+        LTrim,
+        RTrim,
+        Reverse,
+        Abs,
+        Chr,
+    }
+)
+_TERMINAL_LOOKUPS = frozenset(
+    {
+        "exact",
+        "iexact",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "in",
+        "range",
+        "isnull",
+        "contains",
+        "icontains",
+        "startswith",
+        "istartswith",
+        "endswith",
+        "iendswith",
+        "regex",
+        "iregex",
+    }
+)
+_SYNTH_INT_FIELD = models.IntegerField()
+_SYNTH_CHAR_FIELD = models.CharField()
+_SYNTH_DATE_FIELD = models.DateField()
+_SYNTH_TIME_FIELD = models.TimeField()
+_SYNTH_DATETIME_FIELD = models.DateTimeField()
+_SYNTH_FLOAT_FIELD = models.FloatField()
+_SYNTH_DECIMAL_FIELD = models.DecimalField()
 _SQLITE_JSON_DATATYPE_VALUES = frozenset({"null", "false", "true"})
 _UNSUPPORTED_JSON_TERMINAL_LOOKUPS = frozenset(
     {
         "contains",
         "icontains",
         "contained_by",
-        "has_keys",
-        "has_any_keys",
         "iexact",
         "startswith",
         "istartswith",
@@ -75,8 +202,17 @@ _UNSUPPORTED_JSON_TERMINAL_LOOKUPS = frozenset(
 _SQLITE_WIRE_UNSAFE_MARKERS = (
     "django_date_extract(",
     "django_datetime_extract(",
+    "django_time_extract(",
+    "django_date_trunc(",
+    "django_datetime_trunc(",
+    "django_time_trunc(",
     "django_datetime_cast_date(",
+    "django_datetime_cast_time(",
     " REGEXP ",
+    "REPEAT(",
+    "REVERSE(",
+    "MOD(",
+    "POWER(",
 )
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
@@ -201,13 +337,46 @@ def build_slice12_scalar_expr(
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 
+    if expr_type is Now:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != Now.template
+            or getattr(expr, "source_expressions", None)
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "datetime":
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.now(),
+                value_kind="datetime",
+                is_col=False,
+                nullable=False,
+                coerce_kind="datetime",
+            ),
+            None,
+        )
+
     if expr_type in EXTRACT_FUNC_MAP or expr_type is Extract:
         part = (
             EXTRACT_FUNC_MAP[expr_type]
             if expr_type in EXTRACT_FUNC_MAP
             else getattr(expr, "lookup_name", None)
         )
-        if part not in ("year", "month", "day", "hour", "minute", "second"):
+        if part not in (
+            "year",
+            "iso_year",
+            "quarter",
+            "month",
+            "week",
+            "day",
+            "week_day",
+            "iso_week_day",
+            "hour",
+            "minute",
+            "second",
+        ):
             return None, "has_annotations_or_expressions"
         if (
             getattr(expr, "extra", None)
@@ -243,14 +412,19 @@ def build_slice12_scalar_expr(
             if not _is_datetime_tz_safe():
                 return None, "has_annotations_or_expressions"
             source_kind = "datetime"
+        elif arg_meta.value_kind == "time":
+            if part not in TIME_TRANSFORM_PARTS:
+                return None, "has_annotations_or_expressions"
+            source_kind = "time"
         else:
             return None, "has_annotations_or_expressions"
         hw, he, hb = bridge._merge_win_flags(arg_meta)
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
+        use_utc_tz = source_kind == "datetime" and bool(settings.USE_TZ)
         return (
             bridge.ScalarExprMeta(
-                native_expr=NativeExpr.date_extract(part, source_kind, arg_meta.native_expr),
+                native_expr=NativeExpr.date_extract(part, source_kind, arg_meta.native_expr, use_utc_tz),
                 value_kind="int",
                 is_col=False,
                 nullable=arg_meta.nullable,
@@ -264,16 +438,17 @@ def build_slice12_scalar_expr(
             None,
         )
 
-    if expr_type is TruncDate:
+    if expr_type in (TruncDate, TruncTime):
+        expected_out = "date" if expr_type is TruncDate else "time"
         if (
             not _is_datetime_tz_safe()
             or getattr(expr, "extra", None)
-            or expr.template != TruncDate.template
+            or expr.template != expr_type.template
             or getattr(expr, "tzinfo", None) is not None
         ):
             return None, "has_annotations_or_expressions"
         explicit_out = bridge._get_explicit_output_field(expr)
-        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "date":
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != expected_out:
             return None, "has_annotations_or_expressions"
         src_exprs = getattr(expr, "source_expressions", None)
         if not src_exprs or len(src_exprs) != 1:
@@ -296,18 +471,386 @@ def build_slice12_scalar_expr(
         hw, he, hb = bridge._merge_win_flags(arg_meta)
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
+        use_utc_tz = bool(settings.USE_TZ)
+        native = (
+            NativeExpr.trunc_date(arg_meta.native_expr, use_utc_tz)
+            if expr_type is TruncDate
+            else NativeExpr.trunc_time(arg_meta.native_expr, use_utc_tz)
+        )
         return (
             bridge.ScalarExprMeta(
-                native_expr=NativeExpr.trunc_date(arg_meta.native_expr),
-                value_kind="date",
+                native_expr=native,
+                value_kind=expected_out,
                 is_col=False,
                 nullable=arg_meta.nullable,
-                coerce_kind="date",
+                coerce_kind=expected_out,
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
                 contains_agg=arg_meta.contains_agg,
                 ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type in TRUNC_FUNC_MAP or expr_type is Trunc:
+        kind = (
+            TRUNC_FUNC_MAP[expr_type]
+            if expr_type in TRUNC_FUNC_MAP
+            else getattr(expr, "kind", None)
+        )
+        if kind not in DATETIME_TRUNC_KINDS:
+            return None, "has_annotations_or_expressions"
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != expr_type.template
+            or getattr(expr, "tzinfo", None) is not None
+        ):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None:
+            return None, reason or "has_annotations_or_expressions"
+        source_kind = arg_meta.value_kind
+        if source_kind not in ("date", "datetime", "time"):
+            return None, "has_annotations_or_expressions"
+        if source_kind == "datetime" and not _is_datetime_tz_safe():
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is None:
+            output_kind = source_kind
+        else:
+            output_kind = bridge._output_field_value_kind(explicit_out)
+            if output_kind not in ("date", "datetime", "time"):
+                return None, "has_annotations_or_expressions"
+        if source_kind == "date" and (output_kind != "date" or kind not in DATE_TRUNC_KINDS):
+            return None, "has_annotations_or_expressions"
+        if source_kind == "time" and (output_kind != "time" or kind not in TIME_TRUNC_KINDS):
+            return None, "has_annotations_or_expressions"
+        if source_kind == "datetime":
+            if output_kind == "date" and kind not in DATE_TRUNC_KINDS:
+                return None, "has_annotations_or_expressions"
+            if output_kind == "time" and kind not in TIME_TRUNC_KINDS:
+                return None, "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        use_utc_tz = source_kind == "datetime" and bool(settings.USE_TZ)
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.date_trunc(
+                    kind, source_kind, output_kind, arg_meta.native_expr, use_utc_tz
+                ),
+                value_kind=output_kind,
+                is_col=False,
+                nullable=arg_meta.nullable,
+                coerce_kind=output_kind,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type is Repeat:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != Repeat.template
+            or expr.function != Repeat.function
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "str":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 2:
+            return None, "has_annotations_or_expressions"
+        s_meta, s_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if s_reason is not None or s_meta is None or s_meta.value_kind not in ("str", "null"):
+            return None, s_reason or "has_annotations_or_expressions"
+        n_meta, n_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[1],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if n_reason is not None or n_meta is None or n_meta.value_kind not in ("int", "null"):
+            return None, n_reason or "has_annotations_or_expressions"
+        has_agg = s_meta.contains_agg or n_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(s_meta, n_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.repeat(s_meta.native_expr, n_meta.native_expr),
+                value_kind="str",
+                is_col=False,
+                nullable=s_meta.nullable or n_meta.nullable,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=s_meta.ungrouped_col_refs + n_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type is Reverse:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != Reverse.template
+            or expr.function != Reverse.function
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "str":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind not in ("str", "null"):
+            return None, reason or "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.reverse(arg_meta.native_expr),
+                value_kind="str",
+                is_col=False,
+                nullable=arg_meta.nullable,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type is StrIndex:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != StrIndex.template
+            or expr.function != StrIndex.function
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "int":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 2:
+            return None, "has_annotations_or_expressions"
+        s_meta, s_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if s_reason is not None or s_meta is None or s_meta.value_kind not in ("str", "null"):
+            return None, s_reason or "has_annotations_or_expressions"
+        sub_meta, sub_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[1],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if sub_reason is not None or sub_meta is None or sub_meta.value_kind not in ("str", "null"):
+            return None, sub_reason or "has_annotations_or_expressions"
+        has_agg = s_meta.contains_agg or sub_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(s_meta, sub_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.str_index(s_meta.native_expr, sub_meta.native_expr),
+                value_kind="int",
+                is_col=False,
+                nullable=s_meta.nullable or sub_meta.nullable,
+                coerce_kind="int",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=s_meta.ungrouped_col_refs + sub_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type is Chr:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != Chr.template
+            or expr.function != Chr.function
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "str":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind not in ("int", "null"):
+            return None, reason or "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.chr_func(arg_meta.native_expr),
+                value_kind="str",
+                is_col=False,
+                nullable=arg_meta.nullable,
+                coerce_kind="str",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type in (Mod, Power):
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != expr_type.template
+            or expr.function != expr_type.function
+        ):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 2:
+            return None, "has_annotations_or_expressions"
+        a_meta, a_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if a_reason is not None or a_meta is None:
+            return None, a_reason or "has_annotations_or_expressions"
+        b_meta, b_reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[1],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if b_reason is not None or b_meta is None:
+            return None, b_reason or "has_annotations_or_expressions"
+        allowed_num = ("int", "float", "decimal", "null")
+        if a_meta.value_kind not in allowed_num or b_meta.value_kind not in allowed_num:
+            return None, "has_annotations_or_expressions"
+        non_null_kinds = {a_meta.value_kind, b_meta.value_kind} - {"null"}
+        if expr_type is Power and "decimal" in non_null_kinds and "float" in non_null_kinds:
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None:
+            ek = bridge._output_field_value_kind(explicit_out)
+            if ek not in ("int", "float", "decimal"):
+                return None, "has_annotations_or_expressions"
+            res_kind = ek
+        else:
+            if not non_null_kinds:
+                return None, "has_annotations_or_expressions"
+            res_kind = "decimal" if "decimal" in non_null_kinds else "float"
+        has_agg = a_meta.contains_agg or b_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(a_meta, b_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        if expr_type is Mod:
+            native = NativeExpr.math_mod(
+                a_meta.native_expr,
+                b_meta.native_expr,
+                a_meta.value_kind == "float",
+                b_meta.value_kind == "float",
+            )
+        else:
+            native = NativeExpr.math_power(a_meta.native_expr, b_meta.native_expr)
+        if res_kind == "decimal":
+            native = NativeExpr.cast_numeric(native)
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=native,
+                value_kind=res_kind,
+                is_col=False,
+                nullable=True,
+                coerce_kind=res_kind,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=a_meta.ungrouped_col_refs + b_meta.ungrouped_col_refs,
             ),
             None,
         )
@@ -366,26 +909,429 @@ def build_expr_wrapper_q(
     )
 
 
-def _is_standard_datetime_transform(field: models.Field, transform_name: str) -> bool:
+def _synth_field_for_kind(val_kind: str) -> models.Field | None:
+    if val_kind == "int":
+        return _SYNTH_INT_FIELD
+    if val_kind == "str":
+        return _SYNTH_CHAR_FIELD
+    if val_kind == "date":
+        return _SYNTH_DATE_FIELD
+    if val_kind == "time":
+        return _SYNTH_TIME_FIELD
+    if val_kind == "datetime":
+        return _SYNTH_DATETIME_FIELD
+    if val_kind == "float":
+        return _SYNTH_FLOAT_FIELD
+    if val_kind == "decimal":
+        return _SYNTH_DECIMAL_FIELD
+    return None
+
+
+def _is_standard_transform_class(field: models.Field, transform_name: str) -> type | None:
     tf = field.get_transform(transform_name)
     if tf is None:
-        return False
-    mod = getattr(tf, "__module__", "")
-    return mod.startswith("django.db.models.")
+        return None
+    if tf in _SUPPORTED_STD_TRANSFORMS:
+        return tf
+    return None
 
 
-def _prep_transform_scalar(val_kind: str, value: Any, lookup_name: str, bridge: Any) -> tuple[bool, Any]:
+def has_supported_transform(field: models.Field, transform_name: str) -> bool:
+    return _is_standard_transform_class(field, transform_name) is not None
+
+
+def _prep_transform_scalar(
+    val_kind: str, value: Any, lookup_name: str, bridge: Any
+) -> tuple[bool, Any]:
     if isinstance(value, (BaseExpression, Combinable, QuerySet)):
         return False, None
     if val_kind == "int":
-        if type(value) is int and _I64_MIN <= value <= _I64_MAX:
+        if (type(value) is int or (isinstance(value, int) and not isinstance(value, bool))) and (
+            _I64_MIN <= int(value) <= _I64_MAX
+        ):
+            return True, int(value)
+        return False, None
+    if val_kind == "float":
+        if (type(value) in (float, int) or (isinstance(value, int) and not isinstance(value, bool))) and math.isfinite(float(value)):
+            return True, float(value)
+        return False, None
+    if val_kind == "str":
+        if type(value) is str:
             return True, value
+        if isinstance(value, str):
+            return True, str(value)
+        if isinstance(value, uuid.UUID) or type(value) is int:
+            return True, str(value)
         return False, None
     if val_kind == "date":
         if type(value) is datetime.date:
             return True, bridge.DeferredDbPrep(bridge._SYNTH_DATE_FIELD, value, lookup_name)
         return False, None
+    if val_kind == "time":
+        if type(value) is datetime.time and value.tzinfo is None:
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_TIME_FIELD, value, lookup_name)
+        return False, None
+    if val_kind == "decimal":
+        if isinstance(value, Decimal) and value.is_finite():
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, value, lookup_name)
+        if type(value) is int and _I64_MIN <= value <= _I64_MAX:
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, Decimal(value), lookup_name)
+        return False, None
     return False, None
+
+
+def apply_transform_chain_to_expr(
+    initial_expr: NativeExpr,
+    initial_kind: str,
+    initial_field: models.Field,
+    segments: list[str],
+    *,
+    allow_chr_under_negation_nullable: bool = True,
+) -> tuple[NativeExpr, str, models.Field, list[tuple[type, str]], str | None] | None:
+    if not segments:
+        return None
+    cur_expr = initial_expr
+    cur_kind = initial_kind
+    cur_field = initial_field
+    cur_coerce: str | None = None
+    tf_chain: list[tuple[type, str]] = []
+
+    for seg in segments:
+        tf = None
+        if tf_chain:
+            prev_tf = tf_chain[-1][0]
+            found_prev = prev_tf.get_lookups().get(seg)
+            if found_prev is not None:
+                if found_prev in _SUPPORTED_STD_TRANSFORMS:
+                    tf = found_prev
+                else:
+                    return None
+        if tf is None:
+            tf = _is_standard_transform_class(cur_field, seg)
+        if tf is None:
+            return None
+        if tf in EXTRACT_FUNC_MAP:
+            part = EXTRACT_FUNC_MAP[tf]
+            if cur_kind == "date":
+                if part not in DATE_TRANSFORM_PARTS:
+                    return None
+                src_kind = "date"
+            elif cur_kind == "datetime":
+                if not _is_datetime_tz_safe():
+                    return None
+                src_kind = "datetime"
+            elif cur_kind == "time":
+                if part not in TIME_TRANSFORM_PARTS:
+                    return None
+                src_kind = "time"
+            else:
+                return None
+            use_utc_tz = src_kind == "datetime" and bool(settings.USE_TZ)
+            cur_expr = NativeExpr.date_extract(part, src_kind, cur_expr, use_utc_tz)
+            cur_kind = "int"
+            cur_field = _SYNTH_INT_FIELD
+            cur_coerce = "int"
+        elif tf is TruncDate:
+            if cur_kind != "datetime" or not _is_datetime_tz_safe():
+                return None
+            cur_expr = NativeExpr.trunc_date(cur_expr, bool(settings.USE_TZ))
+            cur_kind = "date"
+            cur_field = _SYNTH_DATE_FIELD
+            cur_coerce = "date"
+        elif tf is TruncTime:
+            if cur_kind != "datetime" or not _is_datetime_tz_safe():
+                return None
+            cur_expr = NativeExpr.trunc_time(cur_expr, bool(settings.USE_TZ))
+            cur_kind = "time"
+            cur_field = _SYNTH_TIME_FIELD
+            cur_coerce = "time"
+        elif tf in (Lower, Upper):
+            if cur_kind != "str":
+                return None
+            cur_expr = NativeExpr.func("lower" if tf is Lower else "upper", cur_expr)
+            cur_kind = "str"
+            cur_coerce = None
+        elif tf is Length:
+            if cur_kind != "str":
+                return None
+            cur_expr = NativeExpr.func("length", cur_expr)
+            cur_kind = "int"
+            cur_field = _SYNTH_INT_FIELD
+            cur_coerce = "int"
+        elif tf in (Trim, LTrim, RTrim):
+            if cur_kind != "str":
+                return None
+            fn_name = "trim" if tf is Trim else ("ltrim" if tf is LTrim else "rtrim")
+            cur_expr = NativeExpr.ext_unary(fn_name, cur_expr)
+            cur_kind = "str"
+            cur_coerce = None
+        elif tf is Reverse:
+            if cur_kind != "str":
+                return None
+            cur_expr = NativeExpr.reverse(cur_expr)
+            cur_kind = "str"
+            cur_coerce = None
+        elif tf is Abs:
+            if cur_kind not in ("int", "float", "decimal"):
+                return None
+            cur_expr = NativeExpr.ext_unary("abs", cur_expr)
+            if cur_kind == "decimal":
+                cur_expr = NativeExpr.cast_numeric(cur_expr)
+                cur_coerce = "decimal"
+            else:
+                cur_coerce = None
+        elif tf is Chr:
+            if cur_kind != "int" or not allow_chr_under_negation_nullable:
+                return None
+            cur_expr = NativeExpr.chr_func(cur_expr)
+            cur_kind = "str"
+            cur_field = _SYNTH_CHAR_FIELD
+            cur_coerce = None
+        else:
+            return None
+        tf_chain.append((tf, seg))
+
+    return cur_expr, cur_kind, cur_field, tf_chain, cur_coerce
+
+
+def build_transform_chain_filter(
+    bridge: Any,
+    schema: Any,
+    spec: Any | None,
+    initial_expr: NativeExpr,
+    initial_kind: str,
+    initial_field: models.Field,
+    initial_nullable: bool,
+    segments: list[str],
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    outer_ctx: Any,
+    *,
+    guard_lhs_null: bool = True,
+    subquery_dbs: set[str] | None = None,
+) -> tuple[NativeFilter | None, str | None]:
+    if not segments:
+        return None, "has_unsupported_lookup"
+
+    if len(segments) >= 2 and segments[-1] in _TERMINAL_LOOKUPS:
+        tf_segments = segments[:-1]
+        terminal_lookup = segments[-1]
+    else:
+        tf_segments = segments
+        terminal_lookup = "exact"
+
+    applied = apply_transform_chain_to_expr(
+        initial_expr,
+        initial_kind,
+        initial_field,
+        tf_segments,
+        allow_chr_under_negation_nullable=not (under_negation and initial_nullable),
+    )
+    if applied is None:
+        return None, "has_unsupported_lookup"
+    cur_expr, cur_kind, cur_field, tf_chain, _ = applied
+
+    last_tf = tf_chain[-1][0]
+    tf_lookup_cls = last_tf.get_lookups().get(terminal_lookup)
+    if tf_lookup_cls is not None:
+        if not issubclass(tf_lookup_cls, Lookup) or getattr(tf_lookup_cls, "__module__", "") != "django.db.models.lookups":
+            return None, "has_unsupported_lookup"
+    elif not bridge._lookup_class_is_standard(cur_field, terminal_lookup):
+        return None, "has_unsupported_lookup"
+
+    # Match Django's index-friendly YearLookup bounds optimization for direct integer comparisons
+    # on DateField / DateTimeField `year` and `iso_year` transforms.
+    if (
+        spec is not None
+        and len(tf_chain) == 1
+        and last_tf in (ExtractYear, ExtractIsoYear)
+        and terminal_lookup in ("exact", "gt", "gte", "lt", "lte")
+        and type(value) is int
+    ):
+        is_iso = last_tf is ExtractIsoYear
+        max_year = 9998 if is_iso else 9999
+        if not (1 <= value <= max_year):
+            return None, "has_unsupported_lookup"
+        target = spec.field.target_field if spec.is_foreign_key else spec.field
+        if spec.is_date:
+            if is_iso:
+                start_d = datetime.date.fromisocalendar(value, 1, 1)
+                finish_d = datetime.date.fromisocalendar(value + 1, 1, 1) - datetime.timedelta(days=1)
+            else:
+                start_d = datetime.date(value, 1, 1)
+                finish_d = datetime.date(value, 12, 31)
+            start_v = bridge.DeferredDbPrep(target, start_d, terminal_lookup)
+            finish_v = bridge.DeferredDbPrep(target, finish_d, terminal_lookup)
+        else:
+            tz = datetime.timezone.utc if settings.USE_TZ else None
+            if is_iso:
+                start_dt = datetime.datetime.fromisocalendar(value, 1, 1)
+                finish_dt = datetime.datetime.fromisocalendar(value + 1, 1, 1) - datetime.timedelta(
+                    microseconds=1
+                )
+                if tz is not None:
+                    start_dt = start_dt.replace(tzinfo=tz)
+                    finish_dt = finish_dt.replace(tzinfo=tz)
+            else:
+                start_dt = datetime.datetime(value, 1, 1, 0, 0, 0, tzinfo=tz)
+                finish_dt = datetime.datetime(value, 12, 31, 23, 59, 59, 999999, tzinfo=tz)
+            start_v = bridge.DeferredDbPrep(target, start_dt, terminal_lookup)
+            finish_v = bridge.DeferredDbPrep(target, finish_dt, terminal_lookup)
+        if terminal_lookup == "exact":
+            return NativeFilter.atom(spec.column, "range", (start_v, finish_v), join_key), None
+        if terminal_lookup == "gt":
+            return NativeFilter.atom(spec.column, "gt", finish_v, join_key), None
+        if terminal_lookup == "gte":
+            return NativeFilter.atom(spec.column, "gte", start_v, join_key), None
+        if terminal_lookup == "lt":
+            return NativeFilter.atom(spec.column, "lt", start_v, join_key), None
+        return NativeFilter.atom(spec.column, "lte", finish_v, join_key), None
+
+    if terminal_lookup == "isnull":
+        if type(value) is not bool:
+            return None, "has_unsupported_lookup"
+        op = "isnull_true" if value else "isnull_false"
+        return (
+            NativeFilter.expr_cmp(
+                cur_expr, op, None, guard_lhs_null=False, guard_rhs_null=False
+            ),
+            None,
+        )
+
+    if terminal_lookup == "exact" and value is None:
+        return (
+            NativeFilter.expr_cmp(
+                cur_expr, "isnull_true", None, guard_lhs_null=False, guard_rhs_null=False
+            ),
+            None,
+        )
+
+    if terminal_lookup == "in" and isinstance(value, (QuerySet, Subquery)):
+        sub_plan, sub_kind, sub_nullable, reason = bridge.build_native_subquery_plan(
+            value,
+            schema,
+            annotations,
+            required_joins,
+            for_exists=False,
+            for_in=True,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or sub_plan is None or sub_kind is None:
+            return None, reason or "has_annotations_or_expressions"
+        if not bridge._kinds_comparable(cur_kind, sub_kind):
+            return None, "has_annotations_or_expressions"
+        if under_negation and sub_nullable:
+            return None, "has_annotations_or_expressions"
+        return (
+            NativeFilter.expr_in_subquery(cur_expr, sub_plan, guard_lhs_null=guard_lhs_null),
+            None,
+        )
+
+    if isinstance(value, QuerySet):
+        return None, "has_annotations_or_expressions"
+
+    if isinstance(value, (BaseExpression, Combinable)):
+        if terminal_lookup not in bridge.EXPR_CMP_LOOKUPS:
+            return None, "has_annotations_or_expressions"
+        rhs_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            value,
+            annotations,
+            required_joins,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or rhs_meta is None or rhs_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        if rhs_meta.value_kind == "null":
+            return None, "has_annotations_or_expressions"
+        if not bridge._kinds_comparable(cur_kind, rhs_meta.value_kind):
+            return None, "has_annotations_or_expressions"
+        return (
+            NativeFilter.expr_cmp(
+                cur_expr,
+                terminal_lookup,
+                rhs_meta.native_expr,
+                guard_lhs_null=guard_lhs_null,
+                guard_rhs_null=(bridge._rhs_needs_null_guard(rhs_meta) if guard_lhs_null else False),
+            ),
+            None,
+        )
+
+    if terminal_lookup in bridge.EXPR_CMP_LOOKUPS:
+        if value is None:
+            return None, "has_unsupported_lookup"
+        ok, prepped = _prep_transform_scalar(cur_kind, value, terminal_lookup, bridge)
+        if not ok:
+            return None, "has_unsupported_lookup"
+        rhs_lit = NativeExpr.lit(prepped)
+        if cur_kind == "decimal":
+            rhs_lit = NativeExpr.cast_numeric(rhs_lit)
+        return (
+            NativeFilter.expr_cmp(
+                cur_expr,
+                terminal_lookup,
+                rhs_lit,
+                guard_lhs_null=guard_lhs_null,
+                guard_rhs_null=False,
+            ),
+            None,
+        )
+
+    if terminal_lookup == "in":
+        if cur_kind == "decimal":
+            return None, "has_unsupported_lookup"
+        if not isinstance(value, (list, tuple, set, frozenset)):
+            return None, "has_unsupported_lookup"
+        prepped_items: list[Any] = []
+        for item in value:
+            if item is None:
+                prepped_items.append(None)
+                continue
+            ok, prepped = _prep_transform_scalar(cur_kind, item, "in", bridge)
+            if not ok:
+                return None, "has_unsupported_lookup"
+            prepped_items.append(prepped)
+        return NativeFilter.expr_in_list(cur_expr, prepped_items, guard_lhs_null=guard_lhs_null), None
+
+    if terminal_lookup == "range":
+        if cur_kind == "decimal":
+            return None, "has_unsupported_lookup"
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return None, "has_unsupported_lookup"
+        lo_raw, hi_raw = value
+        if lo_raw is None or hi_raw is None:
+            return None, "has_unsupported_lookup"
+        ok_lo, lo = _prep_transform_scalar(cur_kind, lo_raw, "range", bridge)
+        ok_hi, hi = _prep_transform_scalar(cur_kind, hi_raw, "range", bridge)
+        if not (ok_lo and ok_hi):
+            return None, "has_unsupported_lookup"
+        return NativeFilter.expr_range(cur_expr, lo, hi, guard_lhs_null=guard_lhs_null), None
+
+    if terminal_lookup in bridge.TEXT_LOOKUPS:
+        if cur_kind != "str":
+            return None, "has_unsupported_lookup"
+        if type(value) is str:
+            val_str = value
+        elif isinstance(value, str):
+            val_str = str(value)
+        elif isinstance(value, uuid.UUID) or type(value) is int:
+            val_str = str(value)
+        else:
+            return None, "has_unsupported_lookup"
+        return (
+            NativeFilter.expr_text_lookup(
+                cur_expr, terminal_lookup, val_str, guard_lhs_null=guard_lhs_null
+            ),
+            None,
+        )
+
+    return None, "has_unsupported_lookup"
 
 
 def build_datetime_transform_filter(
@@ -402,135 +1348,25 @@ def build_datetime_transform_filter(
     outer_ctx: Any,
     subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
-    if spec.is_date:
-        if transform_name not in DATE_TRANSFORM_PARTS:
-            return None, "has_unsupported_lookup"
-        source_kind = "date"
-    elif spec.is_datetime:
-        if not _is_datetime_tz_safe() or transform_name not in DATETIME_TRANSFORM_PARTS:
-            return None, "has_unsupported_lookup"
-        source_kind = "datetime"
-    else:
-        return None, "has_unsupported_lookup"
-
-    if not _is_standard_datetime_transform(spec.field, transform_name):
-        return None, "has_unsupported_lookup"
-
-    target = spec.field.target_field if spec.is_foreign_key else spec.field
-
-    # Match Django's index-friendly YearLookup bounds optimization for direct integer comparisons.
-    if (
-        transform_name == "year"
-        and lookup_name in ("exact", "gt", "gte", "lt", "lte")
-        and type(value) is int
-    ):
-        if not (1 <= value <= 9999):
-            return None, "has_unsupported_lookup"
-        if spec.is_date:
-            start_v = bridge.DeferredDbPrep(target, datetime.date(value, 1, 1), lookup_name)
-            finish_v = bridge.DeferredDbPrep(target, datetime.date(value, 12, 31), lookup_name)
-        else:
-            tz = datetime.timezone.utc if settings.USE_TZ else None
-            start_v = bridge.DeferredDbPrep(
-                target, datetime.datetime(value, 1, 1, 0, 0, 0, tzinfo=tz), lookup_name
-            )
-            finish_v = bridge.DeferredDbPrep(
-                target, datetime.datetime(value, 12, 31, 23, 59, 59, 999999, tzinfo=tz), lookup_name
-            )
-        if lookup_name == "exact":
-            return NativeFilter.atom(spec.column, "range", (start_v, finish_v), join_key), None
-        if lookup_name == "gt":
-            return NativeFilter.atom(spec.column, "gt", finish_v, join_key), None
-        if lookup_name == "gte":
-            return NativeFilter.atom(spec.column, "gte", start_v, join_key), None
-        if lookup_name == "lt":
-            return NativeFilter.atom(spec.column, "lt", start_v, join_key), None
-        return NativeFilter.atom(spec.column, "lte", finish_v, join_key), None
-
-    col_expr = NativeExpr.col(spec.column, join_key)
-    if transform_name == "date":
-        lhs_expr = NativeExpr.trunc_date(col_expr)
-        val_kind = "date"
-    else:
-        lhs_expr = NativeExpr.date_extract(transform_name, source_kind, col_expr)
-        val_kind = "int"
-
-    if lookup_name == "isnull":
-        if type(value) is not bool:
-            return None, "has_unsupported_lookup"
-        op = "isnull_true" if value else "isnull_false"
-        return NativeFilter.expr_cmp(lhs_expr, op, None), None
-
-    if lookup_name == "exact" and value is None:
-        return NativeFilter.expr_cmp(lhs_expr, "isnull_true", None), None
-
-    if isinstance(value, QuerySet):
-        return None, "has_annotations_or_expressions"
-
-    if isinstance(value, (BaseExpression, Combinable)):
-        if lookup_name not in bridge.EXPR_CMP_LOOKUPS:
-            return None, "has_annotations_or_expressions"
-        rhs_meta, reason = bridge.build_native_scalar_expr(
-            schema,
-            value,
-            annotations,
-            required_joins,
-            allow_multi_valued=False,
-            outer_ctx=outer_ctx,
-            subquery_dbs=subquery_dbs,
-        )
-        if reason is not None or rhs_meta is None or rhs_meta.contains_window:
-            return None, reason or "has_annotations_or_expressions"
-        if rhs_meta.value_kind == "null":
-            return None, "has_annotations_or_expressions"
-        if not bridge._kinds_comparable(val_kind, rhs_meta.value_kind):
-            return None, "has_annotations_or_expressions"
-        return (
-            NativeFilter.expr_cmp(
-                lhs_expr,
-                lookup_name,
-                rhs_meta.native_expr,
-                guard_lhs_null=True,
-                guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
-            ),
-            None,
-        )
-
-    if lookup_name in bridge.EXPR_CMP_LOOKUPS:
-        if value is None:
-            return None, "has_unsupported_lookup"
-        ok, prepped = _prep_transform_scalar(val_kind, value, lookup_name, bridge)
-        if not ok:
-            return None, "has_unsupported_lookup"
-        return NativeFilter.expr_cmp(lhs_expr, lookup_name, NativeExpr.lit(prepped)), None
-
-    if lookup_name == "in":
-        if not isinstance(value, (list, tuple, set, frozenset)):
-            return None, "has_unsupported_lookup"
-        prepped_items: list[Any] = []
-        for item in value:
-            if item is None:
-                prepped_items.append(None)
-                continue
-            ok, prepped = _prep_transform_scalar(val_kind, item, "in", bridge)
-            if not ok:
-                return None, "has_unsupported_lookup"
-            prepped_items.append(prepped)
-        return NativeFilter.expr_in_list(lhs_expr, prepped_items), None
-
-    if lookup_name == "range":
-        if not isinstance(value, (list, tuple)) or len(value) != 2:
-            return None, "has_unsupported_lookup"
-        lo_raw, hi_raw = value
-        if lo_raw is None or hi_raw is None:
-            return None, "has_unsupported_lookup"
-        ok_lo, lo = _prep_transform_scalar(val_kind, lo_raw, "range", bridge)
-        ok_hi, hi = _prep_transform_scalar(val_kind, hi_raw, "range", bridge)
-        if not (ok_lo and ok_hi):
-            return None, "has_unsupported_lookup"
-        return NativeFilter.expr_range(lhs_expr, lo, hi), None
-
-    return None, "has_unsupported_lookup"
+    segments = [transform_name] if lookup_name == "exact" else [transform_name, lookup_name]
+    return build_transform_chain_filter(
+        bridge,
+        schema,
+        spec,
+        NativeExpr.col(spec.column, join_key),
+        bridge._field_value_kind(spec),
+        spec.field,
+        spec.nullable,
+        segments,
+        value,
+        join_key,
+        annotations,
+        required_joins,
+        under_negation,
+        outer_ctx,
+        guard_lhs_null=True,
+        subquery_dbs=subquery_dbs,
+    )
 
 
 def build_json_path_filter(
@@ -553,9 +1389,29 @@ def build_json_path_filter(
     last = segments[-1]
 
     if last == "has_key":
+        if spec.field.get_lookup("has_key") is not HasKey:
+            return None, "has_unsupported_lookup"
         if type(value) is not str:
             return None, "has_unsupported_lookup"
         return NativeFilter.json_has_key(spec.column, segments[:-1], value, join_key), None
+
+    if last in ("has_keys", "has_any_keys"):
+        expected_cls = HasKeys if last == "has_keys" else HasAnyKeys
+        if spec.field.get_lookup(last) is not expected_cls:
+            return None, "has_unsupported_lookup"
+        if not isinstance(value, (list, tuple, set, frozenset)):
+            return None, "has_unsupported_lookup"
+        prepped_keys: list[str] = []
+        for item in value:
+            if isinstance(item, (BaseExpression, Combinable, QuerySet)):
+                return None, "has_annotations_or_expressions"
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                return None, "has_unsupported_lookup"
+            prepped_keys.append(str(item))
+        if not prepped_keys:
+            return None, "has_unsupported_lookup"
+        ctor = NativeFilter.json_has_keys if last == "has_keys" else NativeFilter.json_has_any_keys
+        return ctor(spec.column, segments[:-1], prepped_keys, join_key), None
 
     if last == "isnull" and len(segments) >= 2:
         if type(value) is not bool:

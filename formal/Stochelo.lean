@@ -52,3 +52,5 @@ import Stochelo.PrefetchGenericCascade
 import Stochelo.PrefetchGenericCascadeProofs
 import Stochelo.JoinedOrderExprGroupBy
 import Stochelo.JoinedOrderExprGroupByProofs
+import Stochelo.JsonKeysTransformsExprs
+import Stochelo.JsonKeysTransformsExprsProofs
