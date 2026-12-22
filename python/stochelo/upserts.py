@@ -31,6 +31,7 @@ from stochelo._native import (
     hydrate_models,
     hydrate_single_model,
 )
+from stochelo.oplog import _OPS_EMPTY, _has_op_not_in, _has_ops
 from stochelo.bridge import (
     DeferredDbPrep,
     _is_valid_json_value,
@@ -702,8 +703,8 @@ def _resolve_upsert_deferred_specs(
 def _has_non_defer_ops(qs: QuerySet, plan: Any) -> bool:
     if plan.is_force_empty():
         return True
-    ops = getattr(qs, "_native_ops", ())
-    return any(op[0] not in ("only", "defer") for op in ops)
+    ops = getattr(qs, "_native_ops", _OPS_EMPTY)
+    return _has_op_not_in(ops, ("only", "defer"))
 
 
 def _has_standard_qs_methods(qs: QuerySet, names: tuple[str, ...]) -> bool:
@@ -760,7 +761,7 @@ def _compile_bulk_update_where(
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
         return False, False, "", (), "cross_db_subquery"
 
-    if not getattr(qs, "_native_ops", ()) and not plan.is_force_empty():
+    if not _has_ops(getattr(qs, "_native_ops", _OPS_EMPTY)) and not plan.is_force_empty():
         return True, False, "", (), None
 
     is_empty, del_sql, del_params = plan.compile_delete(conn.vendor)

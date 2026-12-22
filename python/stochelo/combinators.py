@@ -23,6 +23,7 @@ from stochelo._native import (
     hydrate_values,
     hydrate_values_list,
 )
+from stochelo.oplog import _OPS_EMPTY
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
@@ -472,7 +473,7 @@ def _init_combinator_queryset(
     qs._defer_next_filter = False
     qs._deferred_filter = None
     qs._native_plan = None
-    qs._native_ops = ()
+    qs._native_ops = _OPS_EMPTY
     qs._native_schema = primary._native_schema
     qs._native_select_keys = primary._native_select_keys
     qs._native_select_refs = primary._native_select_refs
@@ -554,7 +555,7 @@ def materialize_combinator_query(qs: QuerySet, reason: str) -> Any:
 
     clear_combinator_attrs(qs)
     qs._native_plan = None
-    qs._native_ops = ()
+    qs._native_ops = _OPS_EMPTY
     qs._native_fallback_reason = reason
 
     primary_query = branches[0]._chain().query.clone()

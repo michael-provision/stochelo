@@ -21,6 +21,7 @@ from django.utils.functional import cached_property
 _ORIG_QUERY_ADD_Q = sql.Query.add_q
 
 from stochelo import shadow as _shadow
+from stochelo.oplog import _OPS_EMPTY, _push_op
 from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
@@ -302,7 +303,7 @@ def _qs_needs_rich_exec(qs: QuerySet | None, base_plan: NativeQueryPlan) -> bool
 def _execute_rich_prefetch_qs(
     source_qs: QuerySet,
     exec_plan: NativeQueryPlan,
-    exec_ops: tuple[Any, ...],
+    exec_ops: Any,
     db_alias: str,
     *,
     clear_ordering: bool = False,
@@ -338,7 +339,7 @@ def _make_cached_rev_fk_qs(
     base_qs_cls: type[QuerySet],
     source_qs: QuerySet | None,
     base_plan: NativeQueryPlan,
-    base_ops: tuple[Any, ...],
+    base_ops: Any,
     target_schema: ModelNativeSchema,
     rev: ReverseRelSpec,
     parent_obj: Model,
@@ -353,12 +354,12 @@ def _make_cached_rev_fk_qs(
 
     if parent_pk is None:
         plan = base_plan.with_empty()
-        ops = base_ops + (("empty", None),)
+        ops = _push_op(base_ops, "empty", None)
     else:
         plan = base_plan.with_filter(
             NativeFilter.atom(rev.target_fk_col, "exact", prepped_parent_pk, None), False
         )
-        ops = base_ops + (("filter", (False, (), {rev.target_fk_attname: parent_pk})),)
+        ops = _push_op(base_ops, "filter", (False, (), {rev.target_fk_attname: parent_pk}))
     if preserve_qs_state and source_qs is not None:
         qs = _clone_native_queryset(source_qs, plan, ops)
         qs._db = db_alias
@@ -383,7 +384,7 @@ def _make_cached_m2m_qs(
     base_qs_cls: type[QuerySet],
     source_qs: QuerySet | None,
     base_plan: NativeQueryPlan,
-    base_ops: tuple[Any, ...],
+    base_ops: Any,
     target_schema: ModelNativeSchema,
     m2m: M2MRelSpec,
     parent_obj: Model,
@@ -398,14 +399,16 @@ def _make_cached_m2m_qs(
 
     if parent_pk is None:
         plan = base_plan.with_empty()
-        ops = base_ops + (("empty", None),)
+        ops = _push_op(base_ops, "empty", None)
     else:
         plan = base_plan.with_filter(
             NativeFilter.atom(m2m.through_from_col, "exact", prepped_parent_pk, "__m2m__"),
             False,
         )
-        ops = base_ops + (
-            ("filter", (False, (), {f"{m2m.reverse_query_name}__{m2m.source_attname}": parent_pk})),
+        ops = _push_op(
+            base_ops,
+            "filter",
+            (False, (), {f"{m2m.reverse_query_name}__{m2m.source_attname}": parent_pk}),
         )
     if preserve_qs_state and source_qs is not None:
         qs = _clone_native_queryset(source_qs, plan, ops)
@@ -476,7 +479,7 @@ def _prefetch_forward_fk(
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
             base_plan = NativeQueryPlan(target_schema.native_schema)
-            base_ops = ()
+            base_ops = _OPS_EMPTY
             extra_lookups = ()
         else:
             default_qs = _maybe_recover_prefetch_qs(
@@ -546,9 +549,10 @@ def _prefetch_forward_fk(
         exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
         if _qs_needs_rich_exec(source_qs, base_plan):
             assert source_qs is not None
-            exec_ops = base_ops + (
-                ("filter", (False, (), {f"{fk.target_attname}__in": unique_keys})),
-                ("order_by", ()),
+            exec_ops = _push_op(
+                _push_op(base_ops, "filter", (False, (), {f"{fk.target_attname}__in": unique_keys})),
+                "order_by",
+                (),
             )
             ok_rich, hydrated_objs = _execute_rich_prefetch_qs(
                 source_qs,
@@ -651,7 +655,7 @@ def _prefetch_reverse_o2o(
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
             base_plan = NativeQueryPlan(target_schema.native_schema)
-            base_ops = ()
+            base_ops = _OPS_EMPTY
             extra_lookups = ()
         else:
             default_qs = _maybe_recover_prefetch_qs(
@@ -726,9 +730,10 @@ def _prefetch_reverse_o2o(
         exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
         if _qs_needs_rich_exec(source_qs, base_plan):
             assert source_qs is not None
-            exec_ops = base_ops + (
-                ("filter", (False, (), {f"{rev.target_fk_attname}__in": unique_keys})),
-                ("order_by", ()),
+            exec_ops = _push_op(
+                _push_op(base_ops, "filter", (False, (), {f"{rev.target_fk_attname}__in": unique_keys})),
+                "order_by",
+                (),
             )
             ok_rich, hydrated_objs = _execute_rich_prefetch_qs(
                 source_qs,
@@ -830,7 +835,7 @@ def _prefetch_reverse_fk(
                 return False, [], ()
             base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
             base_plan = NativeQueryPlan(target_schema.native_schema)
-            base_ops = ()
+            base_ops = _OPS_EMPTY
             extra_lookups = ()
             order_explicit = False
         else:
@@ -938,8 +943,10 @@ def _prefetch_reverse_fk(
         exec_plan = base_plan.with_filter(in_filter, False)
         if needs_rich_exec:
             assert source_qs is not None
-            exec_ops = base_ops + (
-                ("filter", (False, (), {f"{rev.target_fk_attname}__in": unique_keys})),
+            exec_ops = _push_op(
+                base_ops,
+                "filter",
+                (False, (), {f"{rev.target_fk_attname}__in": unique_keys}),
             )
             ok_rich, all_children = _execute_rich_prefetch_qs(
                 source_qs,
@@ -1078,7 +1085,7 @@ def _prefetch_m2m(
                 return False, [], ()
             base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
             base_plan = NativeQueryPlan(target_schema.native_schema)
-            base_ops = ()
+            base_ops = _OPS_EMPTY
             extra_lookups = ()
             order_explicit = False
         else:

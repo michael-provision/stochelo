@@ -10,6 +10,8 @@ from typing import Any
 import uuid
 import weakref
 
+from stochelo.oplog import _OPS_EMPTY, _iter_ops
+
 from django.conf import settings
 from django.core.files.base import File
 from django.db import models, router
@@ -1729,7 +1731,7 @@ def _replay_inner_ops_with_outer(
     order_explicit = False
     has_expr_order = False
 
-    for op_kind, payload in getattr(inner_qs, "_native_ops", ()):
+    for op_kind, payload in _iter_ops(getattr(inner_qs, "_native_ops", _OPS_EMPTY)):
         if op_kind in ("filter", "filter_sticky"):
             negate, f_args, f_kwargs = payload
             cur_sticky_mv = sticky_mv if op_kind == "filter_sticky" else frozenset()
