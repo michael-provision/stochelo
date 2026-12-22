@@ -929,3 +929,54 @@ def test_wave11_rust_filter_parity_postgres18_and_unified():
             pass
         _unregister_alias("w11_pg_stock")
         _unregister_alias("w11_pg_unified")
+
+
+def test_fast_filter_text_int_choices_and_uuid_strings():
+    class TitleChoice(models.TextChoices):
+        ALPHA = "Alpha_Guide 100%", "Alpha"
+        BETA = "beta_notes", "Beta"
+
+    class ScoreChoice(models.IntegerChoices):
+        TEN = 10, "Ten"
+        TWENTY = 20, "Twenty"
+
+    data = _seed_dataset("default")
+    u_b1 = data["uids"][0]
+    u_org1 = data["orgs"][0].uid
+    from django.core.exceptions import ValidationError
+
+    cases = [
+        lambda a: W11Book.objects.using(a).filter(title=TitleChoice.ALPHA),
+        lambda a: W11Book.objects.using(a).filter(title__in=[TitleChoice.ALPHA, TitleChoice.BETA]),
+        lambda a: W11Book.objects.using(a).filter(title__icontains=TitleChoice.BETA),
+        lambda a: W11Book.objects.using(a).filter(score=ScoreChoice.TEN),
+        lambda a: W11Book.objects.using(a).filter(score__in=[ScoreChoice.TEN, ScoreChoice.TWENTY]),
+        lambda a: W11Book.objects.using(a).filter(uid=str(u_b1)),
+        lambda a: W11Book.objects.using(a).filter(uid__in=[str(u_b1)]),
+        lambda a: W11Book.objects.using(a).filter(author__department__organization__name=u_org1),
+    ]
+    for fn in cases:
+        _assert_parity(fn, "default", require_native=True)
+
+    import stochelo.patch as sp
+    orig_bnf = sp.build_native_filter
+    calls = 0
+
+    def _counting_bnf(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_bnf(*args, **kwargs)
+
+    sp.build_native_filter = _counting_bnf
+    try:
+        with stochelo.patch_django():
+            for fn in cases:
+                list(fn("default"))
+        assert calls == 0
+    finally:
+        sp.build_native_filter = orig_bnf
+
+    with stochelo.patch_django():
+        with pytest.raises(ValidationError):
+            list(W11Book.objects.filter(uid="not-a-valid-uuid"))
+

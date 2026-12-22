@@ -614,7 +614,9 @@ pub mod py_fast_filter {
             let vt_ptr = val.get_type_ptr();
             match field.fast_type_tag {
                 1 => {
-                    if vt_ptr != self.int_type_ptr {
+                    if vt_ptr != self.int_type_ptr
+                        && (!val.is_instance_of::<PyInt>() || val.is_instance_of::<PyBool>())
+                    {
                         return Ok(None);
                     }
                     let Ok(n) = val.extract::<i64>() else {
@@ -633,10 +635,13 @@ pub mod py_fast_filter {
                     return Ok(Some(SqlParam::Int(n)));
                 }
                 2 => {
-                    if vt_ptr != self.str_type_ptr {
-                        return Ok(None);
+                    if vt_ptr == self.str_type_ptr {
+                        return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
                     }
-                    return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
+                    if val.is_instance_of::<PyString>() || vt_ptr == self.uuid_type_ptr {
+                        return Ok(Some(SqlParam::Str(val.str()?.extract::<String>()?)));
+                    }
+                    return Ok(None);
                 }
                 3 => {
                     if !val.is_instance_of::<PyBool>() {
@@ -660,6 +665,15 @@ pub mod py_fast_filter {
 
             if field.is_uuid {
                 if vt_ptr == self.uuid_type_ptr {
+                    return Ok(Some(self.make_deferred_prep(field, val, lookup)?));
+                }
+                if vt_ptr == self.str_type_ptr
+                    && val
+                        .cast::<PyString>()?
+                        .to_str()
+                        .ok()
+                        .is_some_and(|s| crate::wire_exec::parse_uuid_bytes(s).is_some())
+                {
                     return Ok(Some(self.make_deferred_prep(field, val, lookup)?));
                 }
                 return Ok(None);
@@ -741,7 +755,11 @@ pub mod py_fast_filter {
             if vt_ptr == self.str_type_ptr {
                 return Ok(Some(val.extract::<String>()?));
             }
-            if vt_ptr == self.int_type_ptr || vt_ptr == self.uuid_type_ptr {
+            if val.is_instance_of::<PyString>()
+                || vt_ptr == self.int_type_ptr
+                || (val.is_instance_of::<PyInt>() && !val.is_instance_of::<PyBool>())
+                || vt_ptr == self.uuid_type_ptr
+            {
                 return Ok(Some(val.str()?.extract::<String>()?));
             }
             Ok(None)
