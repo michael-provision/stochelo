@@ -24,10 +24,11 @@ mod py_bindings {
         CombinatorPlan,
     };
     use crate::compiler::{
-        compile_aggregate, compile_aggregate_items, compile_count_with_options, compile_delete,
-        compile_exists_with_options, compile_insert_sql, compile_pg_unnest_insert_sql,
-        compile_qualify_count, compile_qualify_exists, compile_qualify_select,
-        compile_select_with_options, compile_update_with_joins, CompiledQuery,
+        compile_aggregate, compile_aggregate_items, compile_count_with_distinct_targets,
+        compile_delete, compile_exists_with_distinct_targets, compile_insert_sql,
+        compile_pg_unnest_insert_sql, compile_qualify_count, compile_qualify_exists,
+        compile_qualify_select, compile_select_with_distinct_targets, compile_update_with_joins,
+        CompiledQuery,
     };
     use crate::coverage_ext::{
         visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
@@ -40,9 +41,10 @@ mod py_bindings {
         hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
-        AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinSpec,
-        Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem,
-        SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
+        AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode,
+        GroupByTerm, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
+        SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema,
+        UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
     use crate::windows::{
@@ -1664,6 +1666,16 @@ mod py_bindings {
             }
         }
 
+        fn contains_agg(&self) -> bool {
+            self.node.contains_agg()
+        }
+
+        fn ungrouped_col_refs(&self) -> Vec<(Option<String>, String)> {
+            let mut cols = Vec::new();
+            self.node.collect_ungrouped_col_refs(&mut cols);
+            cols.into_iter().map(|c| (c.join_key, c.col)).collect()
+        }
+
         #[staticmethod]
         #[pyo3(signature = (lhs, op, pattern, guard_lhs_null=true))]
         fn expr_text_lookup(
@@ -1728,7 +1740,7 @@ mod py_bindings {
         order_by_explicit: bool,
         reversed: bool,
         distinct: bool,
-        distinct_on: Vec<ColRef>,
+        distinct_on: Vec<DistinctOnTarget>,
         slice: SliceSpec,
         force_empty: bool,
         for_update: Option<SelectForUpdateSpec>,
@@ -1827,6 +1839,33 @@ mod py_bindings {
 
         fn is_force_empty(&self) -> bool {
             self.force_empty
+        }
+
+        fn is_known_empty(&self) -> bool {
+            self.force_empty
+                || self.slice.is_empty()
+                || matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
+                || matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+        }
+
+        fn order_by_aliases(&self) -> Vec<String> {
+            self.effective_ordering()
+                .iter()
+                .filter_map(|t| match &t.target {
+                    OrderTarget::Alias(a) => Some(a.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn distinct_on_aliases(&self) -> Vec<String> {
+            self.distinct_on
+                .iter()
+                .filter_map(|t| match t {
+                    DistinctOnTarget::Alias(a) => Some(a.clone()),
+                    DistinctOnTarget::Col(_) => None,
+                })
+                .collect()
         }
 
         fn is_ordered(&self) -> bool {
@@ -2197,9 +2236,38 @@ mod py_bindings {
             next.distinct = true;
             next.distinct_on = cols
                 .into_iter()
-                .map(|(join_key, col)| ColRef { join_key, col })
+                .map(|(join_key, col)| DistinctOnTarget::Col(ColRef { join_key, col }))
                 .collect();
             next
+        }
+
+        fn with_distinct_on_targets(
+            &self,
+            py: Python<'_>,
+            targets: Vec<(String, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            next.distinct = true;
+            let mut out = Vec::with_capacity(targets.len());
+            for (kind, payload) in targets {
+                match kind.as_str() {
+                    "col" => {
+                        let (join_key, col): (Option<String>, String) = payload.extract()?;
+                        out.push(DistinctOnTarget::Col(ColRef { join_key, col }));
+                    }
+                    "alias" => {
+                        let alias: String = payload.extract()?;
+                        out.push(DistinctOnTarget::Alias(alias));
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported distinct_on target: {other}"
+                        )))
+                    }
+                }
+            }
+            next.distinct_on = out;
+            Ok(next)
         }
 
         fn with_for_update(
@@ -2306,7 +2374,7 @@ mod py_bindings {
                     self.force_empty,
                 )
             } else {
-                compile_select_with_options(
+                compile_select_with_distinct_targets(
                     &self.schema,
                     &self.joins,
                     dialect,
@@ -2440,7 +2508,7 @@ mod py_bindings {
                     self.force_empty,
                 )
             } else {
-                compile_count_with_options(
+                compile_count_with_distinct_targets(
                     &self.schema,
                     &self.joins,
                     dialect,
@@ -2482,10 +2550,11 @@ mod py_bindings {
                     self.force_empty,
                 )
             } else {
-                compile_exists_with_options(
+                compile_exists_with_distinct_targets(
                     &self.schema,
                     &self.joins,
                     dialect,
+                    &self.select_items,
                     &self.filter,
                     &self.group_by,
                     &self.having,

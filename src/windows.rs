@@ -2,7 +2,7 @@ use crate::compiler::{
     render_agg_expr_ctx, render_scalar_expr_ctx, scalar_expr_can_be_null, OuterCtx,
 };
 use crate::ir::{
-    AggFunc, AggSpec, Dialect, FilterNode, JoinKind, JoinSpec, OrderTarget, ScalarExpr,
+    AggFunc, AggSpec, ColRef, Dialect, FilterNode, JoinKind, JoinSpec, OrderTarget, ScalarExpr,
     SelectItem, SqlParam, SubqueryPlan, TableSchema,
 };
 
@@ -192,6 +192,41 @@ impl ExtFuncExpr {
                 text,
                 replacement,
             } => expr.contains_agg() || text.contains_agg() || replacement.contains_agg(),
+        }
+    }
+
+    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+        match self {
+            Self::Cast { expr, .. }
+            | Self::Abs(expr)
+            | Self::Trim(expr)
+            | Self::LTrim(expr)
+            | Self::RTrim(expr) => expr.collect_ungrouped_col_refs(out),
+            Self::Greatest(args) | Self::Least(args) => {
+                for a in args {
+                    a.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::Left { expr, length } | Self::Right { expr, length } => {
+                expr.collect_ungrouped_col_refs(out);
+                length.collect_ungrouped_col_refs(out);
+            }
+            Self::Substr { expr, pos, length } => {
+                expr.collect_ungrouped_col_refs(out);
+                pos.collect_ungrouped_col_refs(out);
+                if let Some(l) = length {
+                    l.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::Replace {
+                expr,
+                text,
+                replacement,
+            } => {
+                expr.collect_ungrouped_col_refs(out);
+                text.collect_ungrouped_col_refs(out);
+                replacement.collect_ungrouped_col_refs(out);
+            }
         }
     }
 }

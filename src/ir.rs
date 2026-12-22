@@ -358,7 +358,10 @@ impl ScalarExpr {
             Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_agg),
             Self::NullIf { a, b } => a.contains_agg() || b.contains_agg(),
             Self::Case { branches, default } => {
-                default.contains_agg() || branches.iter().any(|(_, res)| res.contains_agg())
+                default.contains_agg()
+                    || branches
+                        .iter()
+                        .any(|(cond, res)| cond.contains_agg() || res.contains_agg())
             }
             Self::ExtFunc(f) => f.contains_agg(),
             Self::CoverageExt(c) => c.contains_agg(),
@@ -369,6 +372,47 @@ impl ScalarExpr {
             | Self::OuterCol { .. }
             | Self::Lit(_)
             | Self::JsonExtract { .. } => false,
+        }
+    }
+
+    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+        match self {
+            Self::Col(cref) | Self::JsonExtract { col_ref: cref, .. } => {
+                if !out.contains(cref) {
+                    out.push(cref.clone());
+                }
+            }
+            Self::BinOp { left, right, .. } => {
+                left.collect_ungrouped_col_refs(out);
+                right.collect_ungrouped_col_refs(out);
+            }
+            Self::Coalesce(args) | Self::Concat(args) => {
+                for arg in args {
+                    arg.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) | Self::Neg(arg) => {
+                arg.collect_ungrouped_col_refs(out);
+            }
+            Self::NullIf { a, b } => {
+                a.collect_ungrouped_col_refs(out);
+                b.collect_ungrouped_col_refs(out);
+            }
+            Self::Case { branches, default } => {
+                for (cond, res) in branches {
+                    cond.collect_ungrouped_col_refs(out);
+                    res.collect_ungrouped_col_refs(out);
+                }
+                default.collect_ungrouped_col_refs(out);
+            }
+            Self::ExtFunc(ext) => ext.collect_ungrouped_col_refs(out),
+            Self::CoverageExt(ext) => ext.collect_ungrouped_col_refs(out),
+            Self::Agg(_)
+            | Self::OuterCol { .. }
+            | Self::Lit(_)
+            | Self::Subquery(_)
+            | Self::Exists(_)
+            | Self::Window(_) => {}
         }
     }
 }
@@ -413,6 +457,48 @@ impl FilterNode {
 
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
+    }
+
+    pub fn contains_agg(&self) -> bool {
+        match self {
+            Self::AggCmp { .. } => true,
+            Self::ExprCmp { lhs, rhs, .. } => {
+                lhs.contains_agg() || rhs.as_ref().is_some_and(ScalarExpr::contains_agg)
+            }
+            Self::ExprInSubquery { lhs, .. } => lhs.contains_agg(),
+            Self::CoverageExt(ext) => ext.contains_agg(),
+            Self::And(l, r) | Self::Or(l, r) => l.contains_agg() || r.contains_agg(),
+            Self::Not(inner) => inner.contains_agg(),
+            Self::Atom { .. }
+            | Self::Exists(_)
+            | Self::InSubquery { .. }
+            | Self::AlwaysTrue
+            | Self::AlwaysFalse => false,
+        }
+    }
+
+    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+        match self {
+            Self::Atom { col_ref, .. } | Self::InSubquery { col_ref, .. } => {
+                if !out.contains(col_ref) {
+                    out.push(col_ref.clone());
+                }
+            }
+            Self::ExprCmp { lhs, rhs, .. } => {
+                lhs.collect_ungrouped_col_refs(out);
+                if let Some(r) = rhs {
+                    r.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::ExprInSubquery { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
+            Self::CoverageExt(ext) => ext.collect_ungrouped_col_refs(out),
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.collect_ungrouped_col_refs(out);
+                r.collect_ungrouped_col_refs(out);
+            }
+            Self::Not(inner) => inner.collect_ungrouped_col_refs(out),
+            Self::AggCmp { .. } | Self::Exists(_) | Self::AlwaysTrue | Self::AlwaysFalse => {}
+        }
     }
 
     pub fn simplify(self) -> Self {
@@ -603,6 +689,12 @@ pub struct SelectForUpdateSpec {
     pub skip_locked: bool,
     pub no_key: bool,
     pub of_join_keys: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistinctOnTarget {
+    Col(ColRef),
+    Alias(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
