@@ -3,11 +3,13 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime
+from decimal import Decimal
 import getpass
 import itertools
 import os
 import threading
 from typing import Any, Iterator
+import uuid
 import weakref
 
 from django.conf import settings
@@ -75,6 +77,24 @@ _SQLITE_NO_TZ_KEY: tuple[str, bool, Any, str | None] = ("sqlite", False, None, N
 _DIRECT_DRIVER_ENABLED = False
 _PG_DSN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
 _WIRE_PER_SCHEMA_CACHE_MAX = 128
+_WIRE_RETURNING_CACHE_MAX = 64
+_WIRE_RETURNING_MISS = object()
+_SQLITE_FAST_WIRE_PARAM_TYPES = frozenset({int, str, bool, float, type(None), bytes})
+_PG_FAST_WIRE_PARAM_TYPES = frozenset(
+    {
+        int,
+        str,
+        bool,
+        float,
+        type(None),
+        bytes,
+        uuid.UUID,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+        Decimal,
+    }
+)
 _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
 _OBJ_GETATTR = object.__getattribute__
 
@@ -387,13 +407,30 @@ def _wire_datetime_coercion(conn: Any) -> int | None:
 def _resolve_wire_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...] | None:
     if not params:
         return params
+    vendor = conn.vendor
+    if vendor == "sqlite":
+        fast_types = _SQLITE_FAST_WIRE_PARAM_TYPES
+        for p in params:
+            if type(p) not in fast_types:
+                break
+        else:
+            return params
+    elif vendor == "postgresql":
+        fast_types = _PG_FAST_WIRE_PARAM_TYPES
+        for p in params:
+            pt = type(p)
+            if pt not in fast_types and not (pt is datetime.datetime and p.tzinfo is not None):
+                break
+        else:
+            return params
     resolved = resolve_db_params(params, conn)
-    if conn.vendor == "sqlite" and resolved:
+    if vendor == "sqlite" and resolved:
         for p in resolved:
             if type(p) in (list, tuple):
                 return None
-    elif conn.vendor == "postgresql" and resolved:
-        use_tz = bool(settings.USE_TZ)
+    elif vendor == "postgresql" and resolved:
+        wrapped = _OBJ_GETATTR(settings, "_wrapped")
+        use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
         check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz
         if check_naive:
             for p in resolved:
@@ -1923,6 +1960,42 @@ def try_execute_wire_write(
     return True, result
 
 
+def _get_returning_wire_coercions(
+    schema: ModelNativeSchema,
+    ret_specs: tuple[FieldSpec, ...] | list[FieldSpec],
+    conn: Any,
+) -> tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None:
+    ret_attnames = tuple(s.attname for s in ret_specs)
+    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    cache_key = (conn.alias, conn.vendor, type(conn.ops), tz_key, ret_attnames)
+    cache = schema.__dict__.get("_wire_returning_cache")
+    if cache is not None:
+        cached = cache.get(cache_key, _WIRE_RETURNING_MISS)
+        if cached is not _WIRE_RETURNING_MISS:
+            return cached
+    coercions: list[int] = []
+    custom_converters: list[tuple[int, Any, list[Any]]] = []
+    for idx, spec in enumerate(ret_specs):
+        res = _field_hybrid_wire_coercion(spec, schema.table, conn)
+        if res is None:
+            entry: tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None = None
+            break
+        tag, conv_entry = res
+        coercions.append(tag)
+        if conv_entry is not None:
+            col_expr, combined = conv_entry
+            custom_converters.append((idx, col_expr, combined))
+    else:
+        entry = (bytes(coercions), tuple(custom_converters))
+    if cache is None:
+        cache = {}
+        schema.__dict__["_wire_returning_cache"] = cache
+    elif len(cache) >= _WIRE_RETURNING_CACHE_MAX:
+        cache.clear()
+    cache[cache_key] = entry
+    return entry
+
+
 def try_execute_wire_write_returning(
     conn: Any,
     schema: ModelNativeSchema,
@@ -1938,19 +2011,12 @@ def try_execute_wire_write_returning(
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         return False, None
-    coercions: list[int] = []
-    custom_converters: list[tuple[int, Any, list[Any]]] = []
-    for idx, spec in enumerate(ret_specs):
-        res = _field_hybrid_wire_coercion(spec, schema.table, conn)
-        if res is None:
-            return False, None
-        tag, conv_entry = res
-        coercions.append(tag)
-        if conv_entry is not None:
-            col_expr, combined = conv_entry
-            custom_converters.append((idx, col_expr, combined))
+    ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
+    if ret_meta is None:
+        return False, None
+    coercions_b, custom_converters = ret_meta
     with conn.wrap_database_errors:
-        rows = session.exec_write_returning(sql_str, resolved_params, bytes(coercions))
+        rows = session.exec_write_returning(sql_str, resolved_params, coercions_b)
     if rows is None:
         return False, None
     if custom_converters:

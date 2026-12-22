@@ -508,6 +508,30 @@ impl FilterNode {
         }
     }
 
+    pub fn needs_simplify(&self) -> bool {
+        match self {
+            Self::Atom {
+                lookup: Lookup::InList(vals),
+                ..
+            } => !vals.iter().any(|v| !v.is_null()),
+            Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
+            Self::ExprCmp { .. } | Self::AggCmp { .. } => false,
+            Self::And(l, r) | Self::Or(l, r) => {
+                matches!(**l, Self::AlwaysTrue | Self::AlwaysFalse)
+                    || matches!(**r, Self::AlwaysTrue | Self::AlwaysFalse)
+                    || l.needs_simplify()
+                    || r.needs_simplify()
+            }
+            Self::Not(inner) => {
+                matches!(**inner, Self::AlwaysTrue | Self::AlwaysFalse) || inner.needs_simplify()
+            }
+            Self::Exists(_)
+            | Self::InSubquery { .. }
+            | Self::ExprInSubquery { .. }
+            | Self::CoverageExt(_) => true,
+        }
+    }
+
     pub fn simplify(self) -> Self {
         match self {
             Self::Atom {
@@ -611,7 +635,17 @@ pub fn resolve_join_kinds(
     simplified_filter: &FilterNode,
 ) -> Vec<(JoinSpec, JoinKind)> {
     let n = joins.len();
-    let mut strict = vec![false; n];
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut stack_strict = [false; 16];
+    let mut heap_strict: Vec<bool>;
+    let strict: &mut [bool] = if n <= 16 {
+        &mut stack_strict[..n]
+    } else {
+        heap_strict = vec![false; n];
+        &mut heap_strict
+    };
     for (i, spec) in joins.iter().enumerate() {
         strict[i] = simplified_filter.join_strict(&spec.fk_name);
     }
@@ -731,5 +765,85 @@ pub struct TableSchema {
 impl TableSchema {
     pub fn is_nullable(&self, col: &str) -> bool {
         self.nullable_by_col.get(col).copied().unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_simplify_false_implies_simplify_is_identity() {
+        let atom_eq = FilterNode::Atom {
+            col_ref: ColRef::base("id"),
+            lookup: Lookup::Exact(SqlParam::Int(7)),
+        };
+        let atom_in_nonempty = FilterNode::Atom {
+            col_ref: ColRef::base("id"),
+            lookup: Lookup::InList(vec![SqlParam::Int(1), SqlParam::Null]),
+        };
+        let atom_in_empty = FilterNode::Atom {
+            col_ref: ColRef::base("id"),
+            lookup: Lookup::InList(vec![]),
+        };
+        let atom_in_only_null = FilterNode::Atom {
+            col_ref: ColRef::base("id"),
+            lookup: Lookup::InList(vec![SqlParam::Null]),
+        };
+        let cases = vec![
+            FilterNode::AlwaysTrue,
+            FilterNode::AlwaysFalse,
+            atom_eq.clone(),
+            atom_in_nonempty.clone(),
+            atom_in_empty.clone(),
+            atom_in_only_null.clone(),
+            FilterNode::And(Box::new(atom_eq.clone()), Box::new(atom_in_nonempty.clone())),
+            FilterNode::Or(Box::new(atom_eq.clone()), Box::new(FilterNode::Not(Box::new(atom_in_nonempty.clone())))),
+            FilterNode::And(Box::new(FilterNode::AlwaysTrue), Box::new(atom_eq.clone())),
+            FilterNode::Not(Box::new(FilterNode::AlwaysFalse)),
+            FilterNode::And(Box::new(atom_eq.clone()), Box::new(atom_in_empty.clone())),
+            FilterNode::Not(Box::new(atom_in_only_null)),
+        ];
+        for node in cases {
+            if !node.needs_simplify() {
+                assert_eq!(node.clone().simplify(), node);
+            }
+        }
+        assert!(!atom_eq.needs_simplify());
+        assert!(!atom_in_nonempty.needs_simplify());
+        assert!(atom_in_empty.needs_simplify());
+    }
+
+    #[test]
+    fn resolve_join_kinds_handles_inline_and_heap_counts() {
+        for count in [0usize, 1, 16, 20] {
+            let mut joins = Vec::with_capacity(count);
+            for i in 0..count {
+                joins.push(JoinSpec {
+                    fk_name: format!("rel_{i}"),
+                    parent_join_key: None,
+                    fk_col: format!("rel_{i}_id"),
+                    target_table: format!("tbl_{i}"),
+                    target_alias: format!("j{}", i + 1),
+                    target_pk_col: "id".to_string(),
+                    fk_nullable: i % 2 == 0,
+                    target_nullable_by_col: HashMap::new(),
+                    extra_on: None,
+                });
+            }
+            let flt = FilterNode::Atom {
+                col_ref: ColRef::joined("rel_0", "active"),
+                lookup: Lookup::Exact(SqlParam::Bool(true)),
+            };
+            let resolved = resolve_join_kinds(&joins, &flt);
+            assert_eq!(resolved.len(), count);
+            if count > 0 {
+                assert_eq!(resolved[0].1, JoinKind::Inner);
+            }
+            if count > 2 {
+                assert_eq!(resolved[1].1, JoinKind::Inner);
+                assert_eq!(resolved[2].1, JoinKind::LeftOuter);
+            }
+        }
     }
 }

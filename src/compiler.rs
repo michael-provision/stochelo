@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::ir::{
     resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp,
     FilterNode, GroupByTerm, JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr,
@@ -59,11 +61,15 @@ pub enum SqlExpr {
 
 pub fn quote_identifier(out: &mut String, identifier: &str) {
     out.push('"');
-    for ch in identifier.chars() {
-        if ch == '"' {
-            out.push('"');
+    if !identifier.as_bytes().contains(&b'"') {
+        out.push_str(identifier);
+    } else {
+        for ch in identifier.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
         }
-        out.push(ch);
     }
     out.push('"');
 }
@@ -1658,8 +1664,7 @@ fn resolve_joins(joins: &[JoinSpec], simplified_filter: &FilterNode) -> Vec<(Joi
 pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
     match slice.limit() {
         Some(limit) => {
-            out.push_str(" LIMIT ");
-            out.push_str(&limit.to_string());
+            let _ = write!(out, " LIMIT {limit}");
         }
         None if slice.start > 0 && dialect == Dialect::Sqlite => {
             out.push_str(" LIMIT -1");
@@ -1667,8 +1672,7 @@ pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: Slice
         None => {}
     }
     if slice.start > 0 {
-        out.push_str(" OFFSET ");
-        out.push_str(&slice.start.to_string());
+        let _ = write!(out, " OFFSET {}", slice.start);
     }
 }
 
@@ -1717,7 +1721,7 @@ fn push_group_by_with_order_cols(
                         if emitted_count > 0 {
                             out.push_str(", ");
                         }
-                        out.push_str(&(pos + 1).to_string());
+                        let _ = write!(out, "{}", pos + 1);
                         emitted_ordinals.push(pos);
                         emitted_exprs.push(expr);
                         emitted_count += 1;
@@ -1790,7 +1794,7 @@ fn push_order_by_ctx(
                         _ => false,
                     })
                 }) {
-                    out.push_str(&(pos + 1).to_string());
+                    let _ = write!(out, "{}", pos + 1);
                 } else {
                     render_scalar_expr_ctx(
                         out,
@@ -1815,7 +1819,7 @@ fn push_order_by_ctx(
                         })
                     })
                 {
-                    out.push_str(&(pos + 1).to_string());
+                    let _ = write!(out, "{}", pos + 1);
                 } else {
                     render_agg_expr_ctx(
                         out,
@@ -2084,8 +2088,20 @@ fn compile_select_internal(
     for_update: Option<&SelectForUpdateSpec>,
     alias_subquery_cols: bool,
 ) -> CompiledQuery {
-    let simplified_where = filter.clone().simplify();
-    let simplified_having = having.clone().simplify();
+    let simplified_where_owned;
+    let simplified_where: &FilterNode = if filter.needs_simplify() {
+        simplified_where_owned = filter.clone().simplify();
+        &simplified_where_owned
+    } else {
+        filter
+    };
+    let simplified_having_owned;
+    let simplified_having: &FilterNode = if having.needs_simplify() {
+        simplified_having_owned = having.clone().simplify();
+        &simplified_having_owned
+    } else {
+        having
+    };
     if force_empty
         || slice.is_empty()
         || matches!(simplified_where, FilterNode::AlwaysFalse)
@@ -2098,8 +2114,8 @@ fn compile_select_internal(
         };
     }
 
-    let resolved_joins = resolve_joins(joins, &simplified_where);
-    let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
+    let resolved_joins = resolve_joins(joins, simplified_where);
+    let mut sql = String::with_capacity(128 + select_items.len() * 32 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
 
@@ -2233,7 +2249,7 @@ fn compile_select_internal(
     );
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
-        let compiled = compile_filter(schema, &resolved_joins, false, &simplified_where);
+        let compiled = compile_filter(schema, &resolved_joins, false, simplified_where);
         sql.push_str(" WHERE ");
         render_expr_ctx(
             &mut sql,
@@ -2263,7 +2279,7 @@ fn compile_select_internal(
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
-        let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
+        let compiled_having = compile_filter(schema, &resolved_joins, false, simplified_having);
         sql.push_str(" HAVING ");
         render_expr_ctx(
             &mut sql,
@@ -3281,8 +3297,20 @@ pub fn compile_count_with_distinct_targets(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify();
-    let simplified_having = having.clone().simplify();
+    let simplified_owned;
+    let simplified: &FilterNode = if filter.needs_simplify() {
+        simplified_owned = filter.clone().simplify();
+        &simplified_owned
+    } else {
+        filter
+    };
+    let simplified_having_owned;
+    let simplified_having: &FilterNode = if having.needs_simplify() {
+        simplified_having_owned = having.clone().simplify();
+        &simplified_having_owned
+    } else {
+        having
+    };
     if force_empty
         || slice.is_empty()
         || matches!(simplified, FilterNode::AlwaysFalse)
@@ -3350,9 +3378,9 @@ pub fn compile_count_with_distinct_targets(
             joins,
             dialect,
             eff_items,
-            &simplified,
+            simplified,
             group_by,
-            &simplified_having,
+            simplified_having,
             eff_order,
             if !slice.is_sliced() && distinct_on.is_empty() {
                 false
@@ -3373,7 +3401,7 @@ pub fn compile_count_with_distinct_targets(
         };
     }
 
-    let resolved_joins = resolve_joins(joins, &simplified);
+    let resolved_joins = resolve_joins(joins, simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -3388,7 +3416,7 @@ pub fn compile_count_with_distinct_targets(
     );
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
-        let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
+        let compiled = compile_filter(schema, &resolved_joins, false, simplified);
         sql.push_str(" WHERE ");
         render_expr_ctx(
             &mut sql,
@@ -3494,8 +3522,20 @@ pub fn compile_exists_with_distinct_targets(
     force_empty: bool,
     for_update: Option<&SelectForUpdateSpec>,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify();
-    let simplified_having = having.clone().simplify();
+    let simplified_owned;
+    let simplified: &FilterNode = if filter.needs_simplify() {
+        simplified_owned = filter.clone().simplify();
+        &simplified_owned
+    } else {
+        filter
+    };
+    let simplified_having_owned;
+    let simplified_having: &FilterNode = if having.needs_simplify() {
+        simplified_having_owned = having.clone().simplify();
+        &simplified_having_owned
+    } else {
+        having
+    };
     if force_empty
         || slice.is_empty()
         || matches!(simplified, FilterNode::AlwaysFalse)
@@ -3520,7 +3560,7 @@ pub fn compile_exists_with_distinct_targets(
         }
     };
 
-    let resolved_joins = resolve_joins(joins, &simplified);
+    let resolved_joins = resolve_joins(joins, simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -3640,7 +3680,7 @@ pub fn compile_exists_with_distinct_targets(
     );
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
-        let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
+        let compiled = compile_filter(schema, &resolved_joins, false, simplified);
         sql.push_str(" WHERE ");
         render_expr_ctx(
             &mut sql,
@@ -3678,7 +3718,7 @@ pub fn compile_exists_with_distinct_targets(
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
-        let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
+        let compiled_having = compile_filter(schema, &resolved_joins, false, simplified_having);
         sql.push_str(" HAVING ");
         render_expr_ctx(
             &mut sql,

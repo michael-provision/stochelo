@@ -141,6 +141,9 @@ mod py_bindings {
         compiled: CompiledQuery,
         opaque_values: &[Py<PyAny>],
     ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+        if compiled.params.is_empty() {
+            return Ok((compiled.empty_result_set, compiled.sql, PyTuple::empty(py)));
+        }
         let mut py_params: Vec<Py<PyAny>> = Vec::with_capacity(compiled.params.len());
         for p in &compiled.params {
             py_params.push(sql_param_to_py(py, p, opaque_values)?);
@@ -1891,8 +1894,16 @@ mod py_bindings {
         fn is_known_empty(&self) -> bool {
             self.force_empty
                 || self.slice.is_empty()
-                || matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
-                || matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+                || if self.filter.needs_simplify() {
+                    matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
+                } else {
+                    matches!(self.filter, FilterNode::AlwaysFalse)
+                }
+                || if self.having.needs_simplify() {
+                    matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+                } else {
+                    matches!(self.having, FilterNode::AlwaysFalse)
+                }
         }
 
         fn order_by_aliases(&self) -> Vec<String> {
@@ -2154,6 +2165,132 @@ mod py_bindings {
             negate: bool,
         ) -> PyResult<Self> {
             let mut next = self.clone_with_py(py);
+            let mut combined: Option<FilterNode> = None;
+            for item in atoms.iter() {
+                let tup = item.cast::<PyTuple>()?;
+                let join_key: Option<String> = tup.get_item(0)?.extract()?;
+                let col: String = tup.get_item(1)?.extract()?;
+                let op_item = tup.get_item(2)?;
+                let op: &str = op_item.extract()?;
+                let val = tup.get_item(3)?;
+                let lookup = build_simple_lookup(op, &val, &mut next.opaque_values)?;
+                let atom = FilterNode::Atom {
+                    col_ref: ColRef { join_key, col },
+                    lookup,
+                };
+                combined = Some(match combined {
+                    None => atom,
+                    Some(acc) => FilterNode::And(Box::new(acc), Box::new(atom)),
+                });
+            }
+            if let Some(conj) = combined {
+                let node = if negate {
+                    FilterNode::Not(Box::new(conj))
+                } else {
+                    conj
+                };
+                next.filter = match next.filter {
+                    FilterNode::AlwaysTrue => node,
+                    existing => FilterNode::And(Box::new(existing), Box::new(node)),
+                };
+            }
+            Ok(next)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key, atom_col, op, val, negate))]
+        fn with_join_and_simple_atom(
+            &self,
+            py: Python<'_>,
+            fk_name: String,
+            fk_col: String,
+            target_table: String,
+            target_pk_col: String,
+            fk_nullable: bool,
+            target_columns: Vec<(String, bool)>,
+            parent_join_key: Option<String>,
+            atom_col: String,
+            op: &str,
+            val: &Bound<'_, PyAny>,
+            negate: bool,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            if !next.joins.iter().any(|j| j.fk_name == fk_name) {
+                let alias = format!("j{}", next.joins.len() + 1);
+                let mut target_nullable_by_col = HashMap::with_capacity(target_columns.len());
+                for (col, nullable) in target_columns {
+                    target_nullable_by_col.insert(col, nullable);
+                }
+                next.joins.push(JoinSpec {
+                    fk_name: fk_name.clone(),
+                    parent_join_key,
+                    fk_col,
+                    target_table,
+                    target_alias: alias,
+                    target_pk_col,
+                    fk_nullable,
+                    target_nullable_by_col,
+                    extra_on: None,
+                });
+            }
+            let lookup = build_simple_lookup(op, val, &mut next.opaque_values)?;
+            let atom = FilterNode::Atom {
+                col_ref: ColRef {
+                    join_key: Some(fk_name),
+                    col: atom_col,
+                },
+                lookup,
+            };
+            let node = if negate {
+                FilterNode::Not(Box::new(atom))
+            } else {
+                atom
+            };
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            Ok(next)
+        }
+
+        #[pyo3(signature = (joins, atoms, negate))]
+        fn with_joins_and_simple_atoms(
+            &self,
+            py: Python<'_>,
+            joins: &Bound<'_, PyList>,
+            atoms: &Bound<'_, PyList>,
+            negate: bool,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            for j_item in joins.iter() {
+                let tup = j_item.cast::<PyTuple>()?;
+                let fk_name: String = tup.get_item(0)?.extract()?;
+                if next.joins.iter().any(|j| j.fk_name == fk_name) {
+                    continue;
+                }
+                let fk_col: String = tup.get_item(1)?.extract()?;
+                let target_table: String = tup.get_item(2)?.extract()?;
+                let target_pk_col: String = tup.get_item(3)?.extract()?;
+                let fk_nullable: bool = tup.get_item(4)?.extract()?;
+                let target_columns: Vec<(String, bool)> = tup.get_item(5)?.extract()?;
+                let parent_join_key: Option<String> = tup.get_item(6)?.extract()?;
+                let alias = format!("j{}", next.joins.len() + 1);
+                let mut target_nullable_by_col = HashMap::with_capacity(target_columns.len());
+                for (col, nullable) in target_columns {
+                    target_nullable_by_col.insert(col, nullable);
+                }
+                next.joins.push(JoinSpec {
+                    fk_name,
+                    parent_join_key,
+                    fk_col,
+                    target_table,
+                    target_alias: alias,
+                    target_pk_col,
+                    fk_nullable,
+                    target_nullable_by_col,
+                    extra_on: None,
+                });
+            }
             let mut combined: Option<FilterNode> = None;
             for item in atoms.iter() {
                 let tup = item.cast::<PyTuple>()?;
@@ -2529,6 +2666,76 @@ mod py_bindings {
                     self.distinct,
                     &self.distinct_on,
                     self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            };
+            compiled_to_py(py, compiled, &self.opaque_values)
+        }
+
+        #[pyo3(signature = (vendor, order_pk=None, reverse_existing=false))]
+        fn compile_select_limit_one<'py>(
+            &self,
+            py: Python<'py>,
+            vendor: &str,
+            order_pk: Option<(Option<String>, String, bool)>,
+            reverse_existing: bool,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let dialect = Dialect::from_vendor(vendor)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            let pk_term: [OrderTerm; 1];
+            let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
+                if let Some((join_key, col, descending)) = order_pk {
+                    pk_term = [OrderTerm {
+                        target: OrderTarget::Col(ColRef { join_key, col }),
+                        descending,
+                        nulls_first: None,
+                    }];
+                    (&pk_term, false)
+                } else {
+                    (
+                        self.effective_ordering(),
+                        if reverse_existing {
+                            !self.reversed
+                        } else {
+                            self.reversed
+                        },
+                    )
+                };
+            let limit_one_slice = self.slice.compose(SliceSpec {
+                start: 0,
+                stop: Some(1),
+            });
+            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_select(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    eff_ordering,
+                    eff_reversed,
+                    limit_one_slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_select_with_distinct_targets(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    eff_ordering,
+                    eff_reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    limit_one_slice,
                     self.force_empty,
                     self.for_update.as_ref(),
                 )

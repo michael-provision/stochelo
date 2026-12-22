@@ -2034,6 +2034,13 @@ def _replay_inner_ops_with_outer(
     return plan, select_items, joins, has_values, order_explicit, has_expr_order, None
 
 
+_SUBQUERY_WIN_TLS = threading.local()
+
+
+def get_subquery_window_seq() -> int:
+    return getattr(_SUBQUERY_WIN_TLS, "seq", 0)
+
+
 def build_native_subquery_plan(
     subq_or_qs: Any,
     outer_schema: ModelNativeSchema,
@@ -2141,6 +2148,11 @@ def build_native_subquery_plan(
         return None, None, True, "distinct_on_fields"
     if inner_plan.has_qualify():
         return None, None, True, "has_annotations_or_expressions"
+    if (getattr(inner_qs, "_native_state_mask", 0) & 64) or (
+        getattr(inner_qs, "_native_has_outer_ref", False)
+        and inner_plan.window_feature_flags()[0]
+    ):
+        _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
 
     if (
         inner_plan.is_sliced()
