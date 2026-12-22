@@ -795,6 +795,18 @@ class CustomTemplateFunc(Func):
     output_field = CharField()
 
 
+class SetReturningUpperFunc(Func):
+    function = "UPPER"
+    output_field = CharField()
+    set_returning = True
+
+
+class SetReturningJsonbArrayElementsFunc(Func):
+    function = "jsonb_array_elements_text"
+    output_field = CharField()
+    set_returning = True
+
+
 def _run_generic_func_suite(stock_alias: str, test_alias: str, *, is_postgres: bool) -> None:
     _seed_json_docs(stock_alias)
     arr_len_fn = "jsonb_array_length" if is_postgres else "json_array_length"
@@ -820,8 +832,14 @@ def _run_generic_func_suite(stock_alias: str, test_alias: str, *, is_postgres: b
     ):
         _compare_pair(stock_alias, test_alias, q, expect_native=True)
 
-    # Custom overrides / non-standard templates MUST fall back cleanly with exact parity.
-    for fn_cls in (OverrideAsSqlFunc, OverrideAsSqliteFunc, OverrideAsPostgresFunc, CustomTemplateFunc):
+    # Custom overrides / non-standard templates / set_returning MUST fall back cleanly with exact parity.
+    for fn_cls in (
+        OverrideAsSqlFunc,
+        OverrideAsSqliteFunc,
+        OverrideAsPostgresFunc,
+        CustomTemplateFunc,
+        SetReturningUpperFunc,
+    ):
         _compare_pair(
             stock_alias,
             test_alias,
@@ -831,8 +849,21 @@ def _run_generic_func_suite(stock_alias: str, test_alias: str, *, is_postgres: b
             expect_native=False,
             expect_fallback=True,
         )
+    if is_postgres:
+        _compare_pair(
+            stock_alias,
+            test_alias,
+            lambda a: list(
+                W13Doc.objects.using(a)
+                .filter(label="d3")
+                .annotate(elem=SetReturningJsonbArrayElementsFunc("data"))
+                .values_list("label", "elem")
+            ),
+            expect_native=False,
+            expect_fallback=True,
+        )
 
-    # Extra kwargs or unsafe function identifier MUST be rejected by allowlist.
+    # Extra kwargs, set_returning, or unsafe function identifier MUST be rejected by allowlist.
     from stochelo.coverage_ext import _is_generic_standard_func
 
     assert _is_generic_standard_func(Func(F("label"), function="UPPER", output_field=CharField()))
@@ -841,6 +872,8 @@ def _run_generic_func_suite(stock_alias: str, test_alias: str, *, is_postgres: b
     assert not _is_generic_standard_func(OverrideAsSqliteFunc("label"))
     assert not _is_generic_standard_func(OverrideAsPostgresFunc("label"))
     assert not _is_generic_standard_func(CustomTemplateFunc("label"))
+    assert not _is_generic_standard_func(SetReturningUpperFunc("label"))
+    assert not _is_generic_standard_func(SetReturningJsonbArrayElementsFunc("data"))
     assert not _is_generic_standard_func(Func(F("label"), function="UPPER; DROP TABLE x", output_field=CharField()))
     assert not _is_generic_standard_func(Func(F("label"), function="1BAD", output_field=CharField()))
     assert not _is_generic_standard_func(Func(F("label"), function="UPPER", extra_flag="1", output_field=CharField()))
