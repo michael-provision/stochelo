@@ -468,11 +468,12 @@ def test_proxy_models_native_hydration_writes_and_multitable_fallback():
         finally:
             signals.post_save.disconnect(on_proxy_save, sender=S9WidgetProxy)
 
-        # Multi-table concrete inheritance and its proxy cleanly fall back
+        # Linear multi-table concrete inheritance proxy executes natively
         stochelo.reset_telemetry()
         sub_objs = list(S9WidgetSubTableProxy.objects.all())
         assert len(sub_objs) == 1 and type(sub_objs[0]) is S9WidgetSubTableProxy
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_query_combinators_union_intersection_difference_sqlite():

@@ -866,23 +866,31 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
     k_ids = ids["tasks"]
 
     def _run_fallbacks():
-        # 1. One-shot generator paired with unsupported sibling lookup (JSON contains)
+        # 1. One-shot generator paired with unsupported sibling expression (RawSQL)
         fb_kw = list(
             Pr17Task.objects.using(alias)
-            .filter(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]), meta__contains={"k": 1})
+            .filter(
+                id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]),
+                meta__contains={"k": 1},
+                page__gte=RawSQL("0", []),
+            )
             .order_by("id")
             .values_list("title", flat=True)
         )
         # 2. One-shot generator inside Q paired with unsupported sibling Q
         fb_q = list(
             Pr17Task.objects.using(alias)
-            .filter(Q(id__in=(x for x in [k_ids[0], k_ids[2], k_ids[6]])) & Q(meta__contains={"k": 1}))
+            .filter(
+                Q(id__in=(x for x in [k_ids[0], k_ids[2], k_ids[6]]))
+                & Q(meta__contains={"k": 1})
+                & Q(page__gte=RawSQL("0", []))
+            )
             .order_by("id")
             .values_list("title", flat=True)
         )
-        # 3. One-shot generator inside get() paired with unsupported sibling lookup
+        # 3. One-shot generator inside get() paired with unsupported sibling expression
         fb_get = Pr17Task.objects.using(alias).get(
-            id__in=(x for x in [k_ids[0]]), meta__contains={"k": 1}
+            id__in=(x for x in [k_ids[0]]), meta__contains={"k": 1}, page__gte=RawSQL("0", [])
         ).title
         # 4. One-shot generator preserved when _native_ops replays via .query access
         qs_replay = Pr17Project.objects.using(alias).filter(

@@ -379,8 +379,8 @@ def test_reverse_fk_filters_model_aggregates_and_multivalued_fallbacks():
     assert nat_excl == stock_excl == ["Benoit", "Clara"]
     assert nat_chained == stock_chained == ["Ada"]
     assert nat_ann_flt == stock_ann_flt
-    assert snap.native_executions == 1  # exclude(novels__published=False) is native via NOT EXISTS in Slice 9
-    assert snap.fallback_executions == 2
+    assert snap.native_executions == 3
+    assert snap.fallback_executions == 0
 
 
 def test_native_prefetch_related_reverse_fk_forward_fk_o2o_m2m_and_custom_prefetch():
