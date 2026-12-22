@@ -22,7 +22,9 @@ pub(crate) mod py_bindings {
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyTuple};
+    use pyo3::types::{
+        PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+    };
 
     use crate::combinators::{
         compile_combinator_count, compile_combinator_exists, compile_combinator_select,
@@ -2068,6 +2070,105 @@ pub(crate) mod py_bindings {
                 )
             }
         }
+
+        pub(crate) fn compile_aggregate_items_compiled<'a>(
+            &'a self,
+            py: Python<'_>,
+            dialect: Dialect,
+            items: &Bound<'_, PySequence>,
+            elide_empty: bool,
+        ) -> PyResult<(CompiledQuery, OpaqueValuesRef<'a>)> {
+            let len = items.len()?;
+            let mut owned_opaque: Option<Vec<Py<PyAny>>> = None;
+            let mut parsed = Vec::with_capacity(len);
+            for idx in 0..len {
+                let entry = items.get_item(idx)?;
+                let entry_tup = entry.cast::<PyTuple>()?;
+                let kind_obj = entry_tup.get_item(0)?;
+                let kind_str = kind_obj.cast::<PyString>()?.to_str()?;
+                let payload = entry_tup.get_item(1)?;
+                match kind_str {
+                    "agg" => {
+                        let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                        if agg_ref.opaque_values.is_empty() {
+                            parsed.push(SelectItem::Agg(agg_ref.spec.clone()));
+                        } else {
+                            let opaque = owned_opaque.get_or_insert_with(|| {
+                                self.opaque_values
+                                    .iter()
+                                    .map(|v| v.clone_ref(py))
+                                    .collect()
+                            });
+                            let mut cloned = agg_ref.clone_with_py(py);
+                            let offset = opaque.len();
+                            rebase_opaque_agg(&mut cloned.spec, offset);
+                            opaque.extend(cloned.opaque_values);
+                            parsed.push(SelectItem::Agg(cloned.spec));
+                        }
+                    }
+                    "expr" => {
+                        let tup = payload.cast::<PyTuple>()?;
+                        let alias: String = tup.get_item(0)?.extract()?;
+                        let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
+                        if expr_ref.opaque_values.is_empty() {
+                            parsed.push(SelectItem::Expr {
+                                alias,
+                                expr: expr_ref.expr.clone(),
+                            });
+                        } else {
+                            let opaque = owned_opaque.get_or_insert_with(|| {
+                                self.opaque_values
+                                    .iter()
+                                    .map(|v| v.clone_ref(py))
+                                    .collect()
+                            });
+                            let mut cloned = expr_ref.clone_with_py(py);
+                            let offset = opaque.len();
+                            rebase_opaque_scalar(&mut cloned.expr, offset);
+                            opaque.extend(cloned.opaque_values);
+                            parsed.push(SelectItem::Expr {
+                                alias,
+                                expr: cloned.expr,
+                            });
+                        }
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported aggregate item kind: {other}"
+                        )))
+                    }
+                }
+            }
+            let compiled = compile_aggregate_items(
+                &self.schema,
+                &self.joins,
+                dialect,
+                &parsed,
+                &self.filter,
+                self.force_empty,
+                elide_empty,
+            );
+            let opaque_ref = match owned_opaque {
+                Some(v) => OpaqueValuesRef::Owned(v),
+                None => OpaqueValuesRef::Borrowed(&self.opaque_values),
+            };
+            Ok((compiled, opaque_ref))
+        }
+    }
+
+    pub(crate) enum OpaqueValuesRef<'a> {
+        Borrowed(&'a [Py<PyAny>]),
+        Owned(Vec<Py<PyAny>>),
+    }
+
+    impl OpaqueValuesRef<'_> {
+        #[inline]
+        pub(crate) fn as_slice(&self) -> &[Py<PyAny>] {
+            match self {
+                Self::Borrowed(s) => s,
+                Self::Owned(v) => v.as_slice(),
+            }
+        }
     }
 
     #[pymethods]
@@ -3011,57 +3112,14 @@ pub(crate) mod py_bindings {
             &self,
             py: Python<'py>,
             vendor: &str,
-            items: Vec<(String, Bound<'_, PyAny>)>,
+            items: &Bound<'py, PySequence>,
             elide_empty: bool,
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let mut opaque = self
-                .opaque_values
-                .iter()
-                .map(|v| v.clone_ref(py))
-                .collect::<Vec<_>>();
-            let mut parsed = Vec::with_capacity(items.len());
-            for (kind, payload) in items {
-                match kind.as_str() {
-                    "agg" => {
-                        let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
-                        let mut cloned = agg_ref.clone_with_py(py);
-                        let offset = opaque.len();
-                        rebase_opaque_agg(&mut cloned.spec, offset);
-                        opaque.extend(cloned.opaque_values);
-                        parsed.push(SelectItem::Agg(cloned.spec));
-                    }
-                    "expr" => {
-                        let tup = payload.cast::<PyTuple>()?;
-                        let alias: String = tup.get_item(0)?.extract()?;
-                        let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
-                        let mut cloned = expr_ref.clone_with_py(py);
-                        let offset = opaque.len();
-                        rebase_opaque_scalar(&mut cloned.expr, offset);
-                        opaque.extend(cloned.opaque_values);
-                        parsed.push(SelectItem::Expr {
-                            alias,
-                            expr: cloned.expr,
-                        });
-                    }
-                    other => {
-                        return Err(PyValueError::new_err(format!(
-                            "unsupported aggregate item kind: {other}"
-                        )))
-                    }
-                }
-            }
-            let compiled = compile_aggregate_items(
-                &self.schema,
-                &self.joins,
-                dialect,
-                &parsed,
-                &self.filter,
-                self.force_empty,
-                elide_empty,
-            );
-            compiled_to_py(py, compiled, &opaque)
+            let (compiled, opaque) =
+                self.compile_aggregate_items_compiled(py, dialect, items, elide_empty)?;
+            compiled_to_py(py, compiled, opaque.as_slice())
         }
 
         fn compile_count<'py>(
