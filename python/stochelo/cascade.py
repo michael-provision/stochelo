@@ -41,6 +41,8 @@ from stochelo.telemetry import record_native_execution
 from stochelo.wire import (
     LazyCursor,
     try_execute_wire_model_select,
+    try_execute_wire_plan_models,
+    try_execute_wire_plan_values_list,
     try_execute_wire_rows,
     try_execute_wire_values_list,
     try_execute_wire_write,
@@ -1557,29 +1559,39 @@ def try_native_cascade_delete(
     else:
         root_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
 
-    is_empty, root_sql, root_params = root_plan.compile_select(conn.vendor)
-    if is_empty:
+    if root_plan.is_known_empty():
         qs._result_cache = None
         record_native_execution(empty_short_circuit=True)
         return True, (0, {}), None
 
-    resolved_root_params = resolve_db_params(root_params, conn)
     root_instances_by_pk: dict[Any, models.Model] | None = None
     if root_needs_instances:
-        wire_ok, wire_objs = try_execute_wire_model_select(
-            conn, schema, db_alias, root_sql, resolved_root_params
+        wire_ok, wire_objs = try_execute_wire_plan_models(
+            conn, schema, db_alias, root_plan
         )
         if wire_ok and wire_objs is not None:
             hydrated_roots = wire_objs
         else:
-            with conn.cursor() as cursor:
-                cursor.execute(root_sql, resolved_root_params)
-                root_rows = cursor.fetchall()
-            if not root_rows:
+            is_empty, root_sql, root_params = root_plan.compile_select(conn.vendor)
+            if is_empty:
                 qs._result_cache = None
-                record_native_execution(empty_short_circuit=False)
+                record_native_execution(empty_short_circuit=True)
                 return True, (0, {}), None
-            hydrated_roots = _hydrate_model_rows(schema.model, schema, db_alias, conn, root_rows)
+            resolved_root_params = resolve_db_params(root_params, conn)
+            wire_ok, wire_objs = try_execute_wire_model_select(
+                conn, schema, db_alias, root_sql, resolved_root_params
+            )
+            if wire_ok and wire_objs is not None:
+                hydrated_roots = wire_objs
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(root_sql, resolved_root_params)
+                    root_rows = cursor.fetchall()
+                if not root_rows:
+                    qs._result_cache = None
+                    record_native_execution(empty_short_circuit=False)
+                    return True, (0, {}), None
+                hydrated_roots = _hydrate_model_rows(schema.model, schema, db_alias, conn, root_rows)
         if not hydrated_roots:
             qs._result_cache = None
             record_native_execution(empty_short_circuit=False)
@@ -1593,8 +1605,8 @@ def try_native_cascade_delete(
                 root_instances_by_pk[pk_val] = obj
                 root_pks.append(pk_val)
     else:
-        wire_ok, wire_pks = try_execute_wire_values_list(
-            conn, schema, schema.pk_spec, root_sql, resolved_root_params, flat=True
+        wire_ok, wire_pks = try_execute_wire_plan_values_list(
+            conn, schema, schema.pk_spec, root_plan, flat=True
         )
         if wire_ok and wire_pks is not None:
             if not wire_pks:
@@ -1603,15 +1615,31 @@ def try_native_cascade_delete(
                 return True, (0, {}), None
             root_pks = list(dict.fromkeys(wire_pks))
         else:
-            with conn.cursor() as cursor:
-                cursor.execute(root_sql, resolved_root_params)
-                root_rows = cursor.fetchall()
-            if not root_rows:
+            is_empty, root_sql, root_params = root_plan.compile_select(conn.vendor)
+            if is_empty:
                 qs._result_cache = None
-                record_native_execution(empty_short_circuit=False)
+                record_native_execution(empty_short_circuit=True)
                 return True, (0, {}), None
-            raw_pks = list(dict.fromkeys(r[0] for r in root_rows))
-            root_pks = list(dict.fromkeys(_convert_pk_values(schema, raw_pks, conn)))
+            resolved_root_params = resolve_db_params(root_params, conn)
+            wire_ok, wire_pks = try_execute_wire_values_list(
+                conn, schema, schema.pk_spec, root_sql, resolved_root_params, flat=True
+            )
+            if wire_ok and wire_pks is not None:
+                if not wire_pks:
+                    qs._result_cache = None
+                    record_native_execution(empty_short_circuit=False)
+                    return True, (0, {}), None
+                root_pks = list(dict.fromkeys(wire_pks))
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(root_sql, resolved_root_params)
+                    root_rows = cursor.fetchall()
+                if not root_rows:
+                    qs._result_cache = None
+                    record_native_execution(empty_short_circuit=False)
+                    return True, (0, {}), None
+                raw_pks = list(dict.fromkeys(r[0] for r in root_rows))
+                root_pks = list(dict.fromkeys(_convert_pk_values(schema, raw_pks, conn)))
 
     total, deleted_counter = _execute_cascade_delete_core(
         graph=graph,

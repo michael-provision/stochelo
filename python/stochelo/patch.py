@@ -22,6 +22,7 @@ from django.db.models.expressions import (
     Exists,
     NegatedExpression,
     OuterRef,
+    Star,
     Subquery,
 )
 from django.db.models.fields import related_lookups
@@ -69,6 +70,7 @@ from stochelo.bridge import (
     AggregateItemMeta,
     AnnotationMeta,
     _field_name_exists_on_related,
+    _get_explicit_output_field,
     _group_by_identity_keys,
     _group_by_items_to_rust,
     _lookup_class_is_standard,
@@ -190,8 +192,10 @@ from stochelo.wire import (
     try_execute_wire_count,
     try_execute_wire_exists,
     try_execute_wire_get_pk,
+    try_execute_wire_plan_aggregate,
     try_execute_wire_plan_count,
     try_execute_wire_plan_exists,
+    try_execute_wire_plan_models,
     try_execute_wire_plan_select,
     try_execute_wire_select,
     try_execute_wire_write,
@@ -2086,6 +2090,9 @@ def _patched_alias(self: QuerySet, *args, **kwargs) -> QuerySet:
     return _apply_native_annotate(self, args, kwargs, select=False)
 
 
+_SIMPLE_AGG_CACHE_MAX = 256
+
+
 def _execute_native_aggregate(
     self: QuerySet,
     conn: Any,
@@ -2095,10 +2102,21 @@ def _execute_native_aggregate(
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
     elide_empty = all(m.elidable for m in agg_metas)
+    if elide_empty and exec_plan.is_known_empty():
+        record_native_execution(empty_short_circuit=True)
+        return {m.alias: m.empty_default for m in agg_metas}
+
     rust_items: list[tuple[str, Any]] = [
         ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
         for m in agg_metas
     ]
+    wire_ok, wire_result = try_execute_wire_plan_aggregate(
+        conn, exec_plan, rust_items, agg_metas, elide_empty
+    )
+    if wire_ok and wire_result is not None:
+        record_native_execution()
+        return wire_result
+
     is_empty, sql_str, params = exec_plan.compile_aggregate_items(
         conn.vendor, rust_items, elide_empty
     )
@@ -2145,6 +2163,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
 
     plan: NativeQueryPlan = self._native_plan
     schema: ModelNativeSchema = self._native_schema
+    all_annotations: dict[str, AnnotationMeta] = self._native_annotations
 
     if (
         plan.is_sliced()
@@ -2152,9 +2171,12 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
         or plan.has_group_by()
         or plan.has_qualify()
         or self._native_has_agg_annotations
-        or any(
-            ann.scalar is not None and ann.scalar.contains_window
-            for ann in self._native_annotations.values()
+        or (
+            all_annotations
+            and any(
+                ann.scalar is not None and ann.scalar.contains_window
+                for ann in all_annotations.values()
+            )
         )
     ):
         record_fallback_execution("has_annotations_or_expressions")
@@ -2164,63 +2186,123 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
         record_native_execution(empty_short_circuit=True)
         return {}
 
-    args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
+    fast_simple_kwargs = False
+    if not args and kwargs:
+        fast_simple_kwargs = True
+        for val in kwargs.values():
+            if (
+                type(val) not in SUPPORTED_AGG_TYPES
+                or getattr(val, "filter", None) is not None
+                or not (src := getattr(val, "source_expressions", None))
+                or len(src) != 1
+                or type(src[0]) not in (F, Star)
+            ):
+                fast_simple_kwargs = False
+                break
 
-    for val in (*args, *kwargs.values()):
-        if not isinstance(val, (BaseExpression, Combinable)):
-            record_fallback_execution("has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+    if fast_simple_kwargs:
+        agg_kwargs: dict[str, Any] = kwargs
+    else:
+        args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
 
-    agg_kwargs: dict[str, Any] = dict(kwargs)
-    for arg in args:
-        try:
-            alias = arg.default_alias
-        except (AttributeError, TypeError):
-            record_fallback_execution("has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        agg_kwargs[alias] = arg
+        for val in (*args, *kwargs.values()):
+            if not isinstance(val, (BaseExpression, Combinable)):
+                record_fallback_execution("has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
-    all_annotations: dict[str, AnnotationMeta] = self._native_annotations
-    annotations: dict[str, AnnotationMeta] = {
-        k: v for k, v in all_annotations.items() if v.selected
-    }
-    subquery_ann_aliases: set[str] = set()
-    for ann_alias, ann_meta in annotations.items():
-        if (
-            ann_meta.scalar is not None
-            and NativeQueryPlan(schema.native_schema)
-            .with_select_items([("expr", ("_s", ann_meta.scalar.native_expr))])
-            .has_subquery()
-        ):
-            subquery_ann_aliases.add(ann_alias)
-    if subquery_ann_aliases:
-        def _refs_subquery_ann(node: Any) -> bool:
-            if type(node) is F:
-                return node.name in subquery_ann_aliases
-            if type(node) in SUPPORTED_AGG_TYPES:
-                for sub in getattr(node, "source_expressions", ()) or ():
-                    if sub is not None and _refs_subquery_ann(sub):
-                        return True
+        agg_kwargs = dict(kwargs)
+        for arg in args:
+            try:
+                alias = arg.default_alias
+            except (AttributeError, TypeError):
+                record_fallback_execution("has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            agg_kwargs[alias] = arg
+
+    if all_annotations:
+        annotations: dict[str, AnnotationMeta] = {
+            k: v for k, v in all_annotations.items() if v.selected
+        }
+        subquery_ann_aliases: set[str] = set()
+        for ann_alias, ann_meta in annotations.items():
+            if (
+                ann_meta.scalar is not None
+                and NativeQueryPlan(schema.native_schema)
+                .with_select_items([("expr", ("_s", ann_meta.scalar.native_expr))])
+                .has_subquery()
+            ):
+                subquery_ann_aliases.add(ann_alias)
+        if subquery_ann_aliases:
+            def _refs_subquery_ann(node: Any) -> bool:
+                if type(node) is F:
+                    return node.name in subquery_ann_aliases
+                if type(node) in SUPPORTED_AGG_TYPES:
+                    for sub in getattr(node, "source_expressions", ()) or ():
+                        if sub is not None and _refs_subquery_ann(sub):
+                            return True
+                    return False
+                src_list = getattr(node, "get_source_expressions", None)
+                if callable(src_list):
+                    for sub in src_list():
+                        if sub is not None and _refs_subquery_ann(sub):
+                            return True
                 return False
-            src_list = getattr(node, "get_source_expressions", None)
-            if callable(src_list):
-                for sub in src_list():
-                    if sub is not None and _refs_subquery_ann(sub):
-                        return True
-            return False
 
-        if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
-            record_fallback_execution("has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
+                record_fallback_execution("has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+    else:
+        annotations = _EMPTY_DICT
+
+    filtered_relations = self._native_filtered_relations
+    use_simple_cache = not all_annotations and not filtered_relations
+    simple_cache: dict[tuple[type, str, str, bool], AggregateItemMeta] | None = (
+        schema.__dict__.get("_simple_agg_cache") if use_simple_cache else None
+    )
 
     required_joins: dict[str, JoinEdge] = {}
     agg_subquery_dbs: set[str] = set()
     agg_metas: list[AggregateItemMeta] = []
     for alias, expr in agg_kwargs.items():
-        if not _is_safe_native_alias(alias):
-            record_fallback_execution("has_annotations_or_expressions")
-            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-        if type(expr) in SUPPORTED_AGG_TYPES:
+        expr_type = type(expr)
+        if expr_type in SUPPORTED_AGG_TYPES:
+            cache_key: tuple[type, str, str, bool] | None = None
+            if (
+                use_simple_cache
+                and getattr(expr, "filter", None) is None
+                and getattr(expr, "default", None) is None
+                and getattr(expr, "order_by", None) is None
+                and not getattr(expr, "extra", None)
+                and _get_explicit_output_field(expr) is None
+            ):
+                src_exprs = getattr(expr, "source_expressions", None)
+                if src_exprs and len(src_exprs) == 1:
+                    src0 = src_exprs[0]
+                    src0_type = type(src0)
+                    if src0_type is F and "__" not in src0.name and src0.name in schema.fields_by_lookup_name:
+                        cache_key = (
+                            expr_type,
+                            src0.name,
+                            alias,
+                            bool(getattr(expr, "distinct", False)),
+                        )
+                    elif src0_type is Star:
+                        cache_key = (
+                            expr_type,
+                            "*",
+                            alias,
+                            bool(getattr(expr, "distinct", False)),
+                        )
+            if cache_key is not None and simple_cache is not None:
+                cached_item = simple_cache.get(cache_key)
+                if cached_item is not None:
+                    agg_metas.append(cached_item)
+                    continue
+            if not _is_safe_native_alias(alias):
+                record_fallback_execution("has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            prev_joins_len = len(required_joins)
+            prev_subq_len = len(agg_subquery_dbs)
             agg_meta, agg_reason = build_native_agg(
                 schema,
                 alias,
@@ -2230,25 +2312,38 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 allow_multi_valued=True,
                 filter_annotations=all_annotations,
                 subquery_dbs=agg_subquery_dbs,
-                filtered_relations=self._native_filtered_relations,
+                filtered_relations=filtered_relations,
             )
             if agg_reason is not None or agg_meta is None:
                 record_fallback_execution(agg_reason or "has_annotations_or_expressions")
                 return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
-            agg_metas.append(
-                AggregateItemMeta(
-                    alias=agg_meta.alias,
-                    kind="agg",
-                    native_agg=agg_meta.native_agg,
-                    native_expr=None,
-                    coerce_kind=agg_meta.coerce_kind,
-                    empty_default=agg_meta.empty_default,
-                    nullable=agg_meta.nullable,
-                    value_kind=agg_meta.value_kind,
-                    elidable=True,
-                )
+            item_meta = AggregateItemMeta(
+                alias=agg_meta.alias,
+                kind="agg",
+                native_agg=agg_meta.native_agg,
+                native_expr=None,
+                coerce_kind=agg_meta.coerce_kind,
+                empty_default=agg_meta.empty_default,
+                nullable=agg_meta.nullable,
+                value_kind=agg_meta.value_kind,
+                elidable=True,
             )
+            if (
+                cache_key is not None
+                and len(required_joins) == prev_joins_len
+                and len(agg_subquery_dbs) == prev_subq_len
+            ):
+                if simple_cache is None:
+                    simple_cache = {}
+                    schema.__dict__["_simple_agg_cache"] = simple_cache
+                elif len(simple_cache) >= _SIMPLE_AGG_CACHE_MAX:
+                    simple_cache.clear()
+                simple_cache[cache_key] = item_meta
+            agg_metas.append(item_meta)
         else:
+            if not _is_safe_native_alias(alias):
+                record_fallback_execution("has_annotations_or_expressions")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
             scalar_meta, agg_reason = build_native_scalar_expr(
                 schema,
                 expr,
@@ -2258,7 +2353,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 subquery_dbs=agg_subquery_dbs,
                 allow_aggregates=True,
                 filter_annotations=all_annotations,
-                filtered_relations=self._native_filtered_relations,
+                filtered_relations=filtered_relations,
             )
             if (
                 agg_reason is not None
@@ -4967,6 +5062,19 @@ def _patched_in_bulk(
                 )
             if fu_args is not None:
                 exec_plan = exec_plan.with_for_update(*fu_args)
+            wire_ok, wire_objs = try_execute_wire_plan_models(
+                conn, schema, db_alias, exec_plan
+            )
+            if wire_ok and wire_objs is not None:
+                if not wire_objs and exec_plan.is_known_empty():
+                    record_native_execution(empty_short_circuit=True)
+                    return {}
+                if self._known_related_objects and wire_objs:
+                    _apply_known_related_objects(self, wire_objs)
+                key_att = field_spec.attname
+                result = {getattr(obj, key_att): obj for obj in wire_objs}
+                record_native_execution()
+                return result
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if is_empty:
                 record_native_execution(empty_short_circuit=True)

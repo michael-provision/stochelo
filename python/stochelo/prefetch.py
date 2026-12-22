@@ -51,6 +51,7 @@ from stochelo.schema import (
     resolve_field_converter,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
+from stochelo.wire import try_execute_wire_plan_models
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 
@@ -567,38 +568,49 @@ def _prefetch_forward_fk(
             for rel_obj in hydrated_objs:
                 by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
         else:
-            is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
-            if not is_empty:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_str, resolve_db_params(params, conn))
-                    rows = cursor.fetchall()
-                bool_mask, converters = resolve_column_converters(
-                    target_schema, target_schema.columns, conn
-                )
-                if converters:
-                    rows = apply_row_converters(rows, converters, conn)
-                if can_hydrate_model_natively(target_schema):
-                    hydrated_objs = hydrate_models(
-                        target_schema.model,
-                        ModelState,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        rows,
-                    )
-                else:
-                    hydrated_objs = hydrate_models_from_db(
-                        target_schema.model,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        rows,
-                    )
+            wire_ok, wire_objs = try_execute_wire_plan_models(
+                conn, target_schema, db_alias, exec_plan
+            )
+            if wire_ok and wire_objs is not None:
+                hydrated_objs = wire_objs
                 for rel_obj in hydrated_objs:
                     by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
-                record_native_execution(empty_short_circuit=False)
+                record_native_execution(
+                    empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
+                )
             else:
-                record_native_execution(empty_short_circuit=True)
+                is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
+                if not is_empty:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_str, resolve_db_params(params, conn))
+                        rows = cursor.fetchall()
+                    bool_mask, converters = resolve_column_converters(
+                        target_schema, target_schema.columns, conn
+                    )
+                    if converters:
+                        rows = apply_row_converters(rows, converters, conn)
+                    if can_hydrate_model_natively(target_schema):
+                        hydrated_objs = hydrate_models(
+                            target_schema.model,
+                            ModelState,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    else:
+                        hydrated_objs = hydrate_models_from_db(
+                            target_schema.model,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    for rel_obj in hydrated_objs:
+                        by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
+                    record_native_execution(empty_short_circuit=False)
+                else:
+                    record_native_execution(empty_short_circuit=True)
 
     for obj in uncached:
         fk_val = _get_instance_attr_val(obj, fk.fk_attname)
@@ -748,38 +760,49 @@ def _prefetch_reverse_o2o(
             for child in hydrated_objs:
                 by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
         else:
-            is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
-            if not is_empty:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_str, resolve_db_params(params, conn))
-                    rows = cursor.fetchall()
-                bool_mask, converters = resolve_column_converters(
-                    target_schema, target_schema.columns, conn
-                )
-                if converters:
-                    rows = apply_row_converters(rows, converters, conn)
-                if can_hydrate_model_natively(target_schema):
-                    hydrated_objs = hydrate_models(
-                        target_schema.model,
-                        ModelState,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        rows,
-                    )
-                else:
-                    hydrated_objs = hydrate_models_from_db(
-                        target_schema.model,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        rows,
-                    )
+            wire_ok, wire_objs = try_execute_wire_plan_models(
+                conn, target_schema, db_alias, exec_plan
+            )
+            if wire_ok and wire_objs is not None:
+                hydrated_objs = wire_objs
                 for child in hydrated_objs:
                     by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
-                record_native_execution(empty_short_circuit=False)
+                record_native_execution(
+                    empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
+                )
             else:
-                record_native_execution(empty_short_circuit=True)
+                is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
+                if not is_empty:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_str, resolve_db_params(params, conn))
+                        rows = cursor.fetchall()
+                    bool_mask, converters = resolve_column_converters(
+                        target_schema, target_schema.columns, conn
+                    )
+                    if converters:
+                        rows = apply_row_converters(rows, converters, conn)
+                    if can_hydrate_model_natively(target_schema):
+                        hydrated_objs = hydrate_models(
+                            target_schema.model,
+                            ModelState,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    else:
+                        hydrated_objs = hydrate_models_from_db(
+                            target_schema.model,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    for child in hydrated_objs:
+                        by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
+                    record_native_execution(empty_short_circuit=False)
+                else:
+                    record_native_execution(empty_short_circuit=True)
 
     for obj in uncached:
         pk_val = _get_instance_attr_val(obj, rev.source_attname)
@@ -972,47 +995,64 @@ def _prefetch_reverse_fk(
                 bool(order_explicit),
                 getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
-            is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
-            if not is_empty:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_str, resolve_db_params(params, conn))
-                    rows = cursor.fetchall()
-                bool_mask, converters = resolve_column_converters(
-                    target_schema, target_schema.columns, conn
+            wire_ok, wire_children = try_execute_wire_plan_models(
+                conn, target_schema, db_alias, exec_plan
+            )
+            if wire_ok and wire_children is not None:
+                all_children = wire_children
+                fk_att = rev.target_fk_attname
+                for child in all_children:
+                    key = child.__dict__.get(fk_att)
+                    grouped.setdefault(key, []).append(child)
+                    if use_back_link:
+                        parent_obj = parent_by_key.get(key)
+                        if parent_obj is not None:
+                            child._state.fields_cache[rev.target_fk_name] = parent_obj
+                record_native_execution(
+                    empty_short_circuit=(not all_children and exec_plan.is_known_empty())
                 )
-                if converters:
-                    rows = apply_row_converters(rows, converters, conn)
-                if can_hydrate_model_natively(target_schema):
-                    all_children, grouped = hydrate_and_group_by_key(
-                        target_schema.model,
-                        ModelState,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        fk_col_idx,
-                        rev.target_fk_name if use_back_link else None,
-                        parent_by_key if use_back_link else None,
-                        rows,
-                    )
-                else:
-                    all_children = hydrate_models_from_db(
-                        target_schema.model,
-                        db_alias,
-                        target_schema.attnames,
-                        list(bool_mask),
-                        rows,
-                    )
-                    grouped = {}
-                    for row, child in zip(rows, all_children):
-                        key = row[fk_col_idx]
-                        grouped.setdefault(key, []).append(child)
-                        if use_back_link:
-                            parent_obj = parent_by_key.get(key)
-                            if parent_obj is not None:
-                                child._state.fields_cache[rev.target_fk_name] = parent_obj
-                record_native_execution(empty_short_circuit=False)
             else:
-                record_native_execution(empty_short_circuit=True)
+                is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
+                if not is_empty:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_str, resolve_db_params(params, conn))
+                        rows = cursor.fetchall()
+                    bool_mask, converters = resolve_column_converters(
+                        target_schema, target_schema.columns, conn
+                    )
+                    if converters:
+                        rows = apply_row_converters(rows, converters, conn)
+                    if can_hydrate_model_natively(target_schema):
+                        all_children, grouped = hydrate_and_group_by_key(
+                            target_schema.model,
+                            ModelState,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            fk_col_idx,
+                            rev.target_fk_name if use_back_link else None,
+                            parent_by_key if use_back_link else None,
+                            rows,
+                        )
+                    else:
+                        all_children = hydrate_models_from_db(
+                            target_schema.model,
+                            db_alias,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                        grouped = {}
+                        for row, child in zip(rows, all_children):
+                            key = row[fk_col_idx]
+                            grouped.setdefault(key, []).append(child)
+                            if use_back_link:
+                                parent_obj = parent_by_key.get(key)
+                                if parent_obj is not None:
+                                    child._state.fields_cache[rev.target_fk_name] = parent_obj
+                    record_native_execution(empty_short_circuit=False)
+                else:
+                    record_native_execution(empty_short_circuit=True)
 
     for obj in uncached:
         pk_val = _get_instance_attr_val(obj, rev.source_attname)

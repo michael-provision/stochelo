@@ -384,6 +384,7 @@ impl SqliteSessionCore {
         expected_params: usize,
         sql_params: &[crate::ir::SqlParam],
         opaque_values: &[pyo3::Py<pyo3::PyAny>],
+        sqlite_tz_is_utc: bool,
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -407,6 +408,7 @@ impl SqliteSessionCore {
                 &mut stmt,
                 sql_params,
                 opaque_values,
+                sqlite_tz_is_utc,
             )?;
         }
         let mut rows = stmt.raw_query();
@@ -421,6 +423,7 @@ impl SqliteSessionCore {
         pk_col: &str,
         select_cols: &pyo3::Bound<'_, pyo3::PyAny>,
         pk_val: &pyo3::Bound<'_, pyo3::PyAny>,
+        sqlite_tz_is_utc: bool,
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -446,9 +449,13 @@ impl SqliteSessionCore {
             .map_err(|e| WireError::QueryFailed(e.to_string()))?;
         stmt.clear_bindings();
         if !pk_is_null {
-            if let Err(err) =
-                crate::wire_exec::py_wire::bind_sqlite_wire_param_one(py, &mut stmt, 1, pk_val)
-            {
+            if let Err(err) = crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
+                py,
+                &mut stmt,
+                1,
+                pk_val,
+                sqlite_tz_is_utc,
+            ) {
                 stmt.clear_bindings();
                 return Err(err);
             }
@@ -573,6 +580,32 @@ pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     }
     hb.windows(nb.len())
         .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn sql_may_change_timezone(kw: &str, sql: &str, is_multi_stmt: bool) -> bool {
+    if contains_ascii_ignore_case(sql, "set_config") {
+        return true;
+    }
+    if kw.eq_ignore_ascii_case("SET") {
+        return contains_ascii_ignore_case(sql, "TIME ZONE")
+            || contains_ascii_ignore_case(sql, "TIMEZONE");
+    }
+    if kw.eq_ignore_ascii_case("RESET") {
+        return contains_ascii_ignore_case(sql, "TIME ZONE")
+            || contains_ascii_ignore_case(sql, "TIMEZONE")
+            || contains_ascii_ignore_case(sql, "ALL");
+    }
+    if kw.eq_ignore_ascii_case("DISCARD") {
+        return contains_ascii_ignore_case(sql, "ALL");
+    }
+    if is_multi_stmt {
+        return contains_ascii_ignore_case(sql, "TIME ZONE")
+            || contains_ascii_ignore_case(sql, "TIMEZONE")
+            || contains_ascii_ignore_case(sql, "RESET ALL")
+            || contains_ascii_ignore_case(sql, "DISCARD ALL");
+    }
+    false
 }
 
 #[cfg(any(feature = "python", test))]
@@ -854,6 +887,7 @@ struct PgSessionCore {
     savepoints_tracked: bool,
     server_version: i32,
     timezone_name: String,
+    tz_changed_in_tx: bool,
     begin_sql: String,
 }
 
@@ -901,6 +935,7 @@ impl PgSessionCore {
             savepoints_tracked: true,
             server_version,
             timezone_name,
+            tz_changed_in_tx: false,
             begin_sql,
         })
     }
@@ -3651,6 +3686,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, sqlite_tz_is_utc=false))]
         fn exec_plan_models<'py>(
             &self,
             py: Python<'py>,
@@ -3661,6 +3697,7 @@ mod py_wire_v2 {
             attnames: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
             use_inline_setattr: bool,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let compiled = plan.compile_select_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
@@ -3676,6 +3713,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| {
                     hydrate_sqlite_rows_to_models(
                         py,
@@ -3701,7 +3739,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (plan, model_cls, state_cls, db_alias, base_attnames, base_coercions, base_use_inline, relations, limit_one=None))]
+        #[pyo3(signature = (plan, model_cls, state_cls, db_alias, base_attnames, base_coercions, base_use_inline, relations, limit_one=None, sqlite_tz_is_utc=false))]
         fn exec_plan_models_with_relations<'py>(
             &self,
             py: Python<'py>,
@@ -3714,6 +3752,7 @@ mod py_wire_v2 {
             base_use_inline: bool,
             relations: &Bound<'py, PyList>,
             limit_one: Option<(Option<String>, bool)>,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
@@ -3736,6 +3775,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| {
                     hydrate_sqlite_rows_to_models_with_relations(
                         py,
@@ -3761,7 +3801,7 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (plan, field_names, col_coercions, limit_one=None))]
+        #[pyo3(signature = (plan, field_names, col_coercions, limit_one=None, sqlite_tz_is_utc=false))]
         fn exec_plan_values<'py>(
             &self,
             py: Python<'py>,
@@ -3769,6 +3809,7 @@ mod py_wire_v2 {
             field_names: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
             limit_one: Option<(Option<String>, bool)>,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
@@ -3791,6 +3832,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| hydrate_sqlite_rows_to_values(py, rows, field_names, col_coercions),
             );
             match run_res {
@@ -3804,7 +3846,7 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (plan, col_coercions, flat, limit_one=None))]
+        #[pyo3(signature = (plan, col_coercions, flat, limit_one=None, sqlite_tz_is_utc=false))]
         fn exec_plan_values_list<'py>(
             &self,
             py: Python<'py>,
@@ -3812,6 +3854,7 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             flat: bool,
             limit_one: Option<(Option<String>, bool)>,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
@@ -3834,6 +3877,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| hydrate_sqlite_rows_to_values_list(py, rows, col_coercions, flat),
             );
             match run_res {
@@ -3847,7 +3891,13 @@ mod py_wire_v2 {
             }
         }
 
-        fn exec_plan_count(&self, py: Python<'_>, plan: &NativeQueryPlan) -> PyResult<Option<i64>> {
+        #[pyo3(signature = (plan, sqlite_tz_is_utc=false))]
+        fn exec_plan_count(
+            &self,
+            py: Python<'_>,
+            plan: &NativeQueryPlan,
+            sqlite_tz_is_utc: bool,
+        ) -> PyResult<Option<i64>> {
             let compiled = plan.compile_count_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
                 return Ok(Some(0));
@@ -3862,6 +3912,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| match rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -3880,10 +3931,12 @@ mod py_wire_v2 {
             Ok(res.ok())
         }
 
+        #[pyo3(signature = (plan, sqlite_tz_is_utc=false))]
         fn exec_plan_exists(
             &self,
             py: Python<'_>,
             plan: &NativeQueryPlan,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<bool>> {
             let compiled = plan.compile_exists_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
@@ -3899,6 +3952,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| {
                     let hit = rows
                         .next()
@@ -3911,7 +3965,112 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (plan, override_col, override_desc, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
+        #[pyo3(signature = (plan, agg_items, aliases, col_coercions, empty_defaults, elide_empty=true, sqlite_tz_is_utc=false))]
+        fn exec_plan_aggregate<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            agg_items: &Bound<'py, PySequence>,
+            aliases: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            empty_defaults: &Bound<'py, PyTuple>,
+            elide_empty: bool,
+            sqlite_tz_is_utc: bool,
+        ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            let col_count = aliases.len();
+            if col_count != empty_defaults.len() || col_count != col_coercions.len() {
+                return Ok(None);
+            }
+            let (compiled, opaque) =
+                plan.compile_aggregate_items_compiled(py, Dialect::Sqlite, agg_items, elide_empty)?;
+            let out_dict = PyDict::new(py);
+            if compiled.empty_result_set {
+                unsafe {
+                    for idx in 0..col_count {
+                        if ffi::PyDict_SetItem(
+                            out_dict.as_ptr(),
+                            ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                            ffi::PyTuple_GET_ITEM(empty_defaults.as_ptr(), idx as isize),
+                        ) != 0
+                        {
+                            if PyErr::occurred(py) {
+                                let _ = PyErr::take(py);
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                return Ok(Some(out_dict));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let mut cache = WirePyCache::new(py)?;
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                opaque.as_slice(),
+                sqlite_tz_is_utc,
+                |rows| {
+                    let first = rows
+                        .next()
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    unsafe {
+                        match first {
+                            None => {
+                                for idx in 0..col_count {
+                                    if ffi::PyDict_SetItem(
+                                        out_dict.as_ptr(),
+                                        ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                                        ffi::PyTuple_GET_ITEM(
+                                            empty_defaults.as_ptr(),
+                                            idx as isize,
+                                        ),
+                                    ) != 0
+                                    {
+                                        return Err(WireError::CoercionFailed);
+                                    }
+                                }
+                            }
+                            Some(row) => {
+                                for idx in 0..col_count {
+                                    let coercion = col_coercions[idx];
+                                    let val = <SqliteRow<'_> as WireRow>::decode_cell(
+                                        row,
+                                        py,
+                                        idx,
+                                        coercion,
+                                        &mut cache,
+                                    )?;
+                                    if ffi::PyDict_SetItem(
+                                        out_dict.as_ptr(),
+                                        ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                                        val.as_ptr(),
+                                    ) != 0
+                                    {
+                                        return Err(WireError::CoercionFailed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if run_res.is_err() {
+                if PyErr::occurred(py) {
+                    let _ = PyErr::take(py);
+                }
+                return Ok(None);
+            }
+            Ok(Some(out_dict))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, override_col, override_desc, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, sqlite_tz_is_utc=false))]
         fn exec_plan_first<'py>(
             &self,
             py: Python<'py>,
@@ -3924,6 +4083,7 @@ mod py_wire_v2 {
             attnames: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
             use_inline_setattr: bool,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let compiled =
                 plan.compile_select_limit_one_compiled(Dialect::Sqlite, override_col, override_desc);
@@ -3940,6 +4100,7 @@ mod py_wire_v2 {
                 expected_params,
                 &compiled.params,
                 plan.opaque_values(),
+                sqlite_tz_is_utc,
                 |rows| {
                     hydrate_sqlite_rows_to_models(
                         py,
@@ -3965,6 +4126,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (table, pk_col, select_cols, pk_val, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, sqlite_tz_is_utc=false))]
         fn exec_plan_get_pk<'py>(
             &self,
             py: Python<'py>,
@@ -3978,22 +4140,66 @@ mod py_wire_v2 {
             attnames: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
             use_inline_setattr: bool,
+            sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
-            let run_res = guard.with_get_pk_rows(py, table, pk_col, select_cols, pk_val, |rows| {
-                hydrate_sqlite_rows_to_models(
-                    py,
-                    rows,
-                    model_cls,
-                    state_cls,
-                    db_alias,
-                    attnames,
-                    col_coercions,
-                    use_inline_setattr,
-                )
-            });
+            let run_res = guard.with_get_pk_rows(
+                py,
+                table,
+                pk_col,
+                select_cols,
+                pk_val,
+                sqlite_tz_is_utc,
+                |rows| {
+                    hydrate_sqlite_rows_to_models(
+                        py,
+                        rows,
+                        model_cls,
+                        state_cls,
+                        db_alias,
+                        attnames,
+                        col_coercions,
+                        use_inline_setattr,
+                    )
+                },
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (table, pk_col, select_cols, pk_val, col_coercions, sqlite_tz_is_utc=false))]
+        fn exec_plan_get_pk_rows<'py>(
+            &self,
+            py: Python<'py>,
+            table: &str,
+            pk_col: &str,
+            select_cols: &Bound<'py, PyAny>,
+            pk_val: &Bound<'py, PyAny>,
+            col_coercions: &[u8],
+            sqlite_tz_is_utc: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_get_pk_rows(
+                py,
+                table,
+                pk_col,
+                select_cols,
+                pk_val,
+                sqlite_tz_is_utc,
+                |rows| hydrate_sqlite_rows_to_values_list(py, rows, col_coercions, false),
+            );
             match run_res {
                 Ok(list) => Ok(Some(list)),
                 Err(_) => {
@@ -4939,6 +5145,20 @@ mod py_wire_v2 {
         Ok((bound.cast_into::<PyList>()?, Some(out_meta), rowcount))
     }
 
+    #[cfg(feature = "python")]
+    fn refresh_pg_timezone(
+        tz_is_utc: &AtomicBool,
+        runtime: &super::TokioRuntime,
+        client: &super::AsyncPgClient,
+        timezone_name: &mut String,
+    ) {
+        if let Ok(tz_row) = runtime.block_on(client.query_one("SHOW TimeZone", &[])) {
+            let tz_s: String = tz_row.get(0);
+            tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
+            *timezone_name = tz_s;
+        }
+    }
+
     #[pyclass]
     pub struct RustPgSession {
         inner: Mutex<PgSessionCore>,
@@ -5034,6 +5254,11 @@ mod py_wire_v2 {
             Ok(guard.server_version)
         }
 
+        #[getter]
+        fn tz_is_utc(&self) -> bool {
+            self.tz_is_utc.load(Ordering::Relaxed)
+        }
+
         fn parameter_status(&self, name: &str) -> PyResult<Option<String>> {
             let guard = self
                 .inner
@@ -5069,6 +5294,7 @@ mod py_wire_v2 {
                 guard.client = None;
                 guard.in_tx = false;
                 guard.tx_aborted = false;
+                guard.tz_changed_in_tx = false;
                 if let Some(handle) = guard.conn_handle.take() {
                     let _ = guard.runtime.block_on(async move {
                         let _ = tokio::time::timeout(
@@ -5113,6 +5339,18 @@ mod py_wire_v2 {
                     guard.known_savepoints.clear();
                     guard.savepoints_tracked = true;
                     res.map_err(PgExecErr::Pg)?;
+                    if guard.tz_changed_in_tx {
+                        guard.tz_changed_in_tx = false;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            timezone_name,
+                            ..
+                        } = &mut *guard;
+                        if let Some(client) = client.as_ref() {
+                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                        }
+                    }
                 } else if !guard.pending_savepoint_ops.is_empty() {
                     let has_release = guard
                         .pending_savepoint_ops
@@ -5174,6 +5412,18 @@ mod py_wire_v2 {
                             .map_err(PgExecErr::Pg)?;
                     }
                     guard.in_tx = false;
+                    if guard.tz_changed_in_tx {
+                        guard.tz_changed_in_tx = false;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            timezone_name,
+                            ..
+                        } = &mut *guard;
+                        if let Some(client) = client.as_ref() {
+                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                        }
+                    }
                 }
                 guard.tx_aborted = false;
                 Ok(())
@@ -5289,6 +5539,8 @@ mod py_wire_v2 {
                     tx_aborted,
                     known_savepoints,
                     savepoints_tracked,
+                    timezone_name,
+                    tz_changed_in_tx,
                     ..
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -5318,6 +5570,14 @@ mod py_wire_v2 {
                                     known_savepoints.truncate(pos + 1);
                                 }
                             }
+                            if *tz_changed_in_tx {
+                                refresh_pg_timezone(
+                                    &self.tz_is_utc,
+                                    runtime,
+                                    client,
+                                    timezone_name,
+                                );
+                            }
                             Ok(())
                         }
                         Err(e) => {
@@ -5335,6 +5595,14 @@ mod py_wire_v2 {
                                 if let Some(pos) = known_savepoints.iter().rposition(|s| s == sid) {
                                     known_savepoints.truncate(pos + 1);
                                 }
+                            }
+                            if *tz_changed_in_tx {
+                                refresh_pg_timezone(
+                                    &self.tz_is_utc,
+                                    runtime,
+                                    client,
+                                    timezone_name,
+                                );
                             }
                             Ok(())
                         }
@@ -5426,6 +5694,8 @@ mod py_wire_v2 {
                     client,
                     in_tx,
                     tx_aborted,
+                    timezone_name,
+                    tz_changed_in_tx,
                     ..
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -5451,6 +5721,14 @@ mod py_wire_v2 {
                         Ok(()) => {
                             if is_rb_sp {
                                 *tx_aborted = false;
+                                if *tz_changed_in_tx {
+                                    refresh_pg_timezone(
+                                        &self.tz_is_utc,
+                                        runtime,
+                                        client,
+                                        timezone_name,
+                                    );
+                                }
                             }
                             Ok(())
                         }
@@ -5466,6 +5744,14 @@ mod py_wire_v2 {
                         Ok(()) => {
                             if is_rb_sp {
                                 *tx_aborted = false;
+                                if *tz_changed_in_tx {
+                                    refresh_pg_timezone(
+                                        &self.tz_is_utc,
+                                        runtime,
+                                        client,
+                                        timezone_name,
+                                    );
+                                }
                             }
                             Ok(())
                         }
@@ -5558,6 +5844,18 @@ mod py_wire_v2 {
                         guard.tx_aborted = false;
                     }
                     res.map_err(PgExecErr::Pg)?;
+                    if (is_commit || is_rollback) && guard.tz_changed_in_tx {
+                        guard.tz_changed_in_tx = false;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            timezone_name,
+                            ..
+                        } = &mut *guard;
+                        if let Some(client) = client.as_ref() {
+                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                        }
+                    }
                     Ok(())
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -5574,10 +5872,8 @@ mod py_wire_v2 {
                 return Ok((PyList::empty(py), None, -1));
             }
 
-            let is_set_tz = kw.eq_ignore_ascii_case("SET")
-                && contains_ascii_ignore_case(sql, "TIME ZONE");
-
             let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
+            let is_set_tz = super::sql_may_change_timezone(kw, sql, is_multi_stmt);
             let multi_touches_sp = is_multi_stmt && contains_ascii_ignore_case(sql, "savepoint");
             if no_params
                 && (is_multi_stmt
@@ -5624,6 +5920,7 @@ mod py_wire_v2 {
                             client,
                             stmts,
                             timezone_name,
+                            tz_changed_in_tx,
                             in_tx,
                             tx_aborted,
                             ..
@@ -5671,13 +5968,10 @@ mod py_wire_v2 {
                             stmts.clear();
                         }
                         if is_set_tz {
-                            if let Ok(tz_row) =
-                                runtime.block_on(client.query_one("SHOW TimeZone", &[]))
-                            {
-                                let tz_s: String = tz_row.get(0);
-                                self.tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
-                                *timezone_name = tz_s;
+                            if *in_tx {
+                                *tz_changed_in_tx = true;
                             }
+                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
                         }
                         Ok(msgs)
                     })
@@ -5757,6 +6051,7 @@ mod py_wire_v2 {
                             client,
                             stmts,
                             timezone_name,
+                            tz_changed_in_tx,
                             begin_sql,
                             in_tx,
                             tx_aborted,
@@ -5837,14 +6132,15 @@ mod py_wire_v2 {
                                 match exec_res {
                                     Ok(affected) => {
                                         if is_set_tz {
-                                            if let Ok(tz_row) = runtime
-                                                .block_on(client.query_one("SHOW TimeZone", &[]))
-                                            {
-                                                let tz_s: String = tz_row.get(0);
-                                                self.tz_is_utc
-                                                    .store(tz_s == "UTC", Ordering::Relaxed);
-                                                *timezone_name = tz_s;
+                                            if *in_tx {
+                                                *tz_changed_in_tx = true;
                                             }
+                                            refresh_pg_timezone(
+                                                &self.tz_is_utc,
+                                                runtime,
+                                                client,
+                                                timezone_name,
+                                            );
                                         }
                                         return Ok(DbapiOutcome::NonQuery(affected));
                                     }
@@ -5883,6 +6179,17 @@ mod py_wire_v2 {
                                 };
                                 match query_res {
                                     Ok(pg_rows) => {
+                                        if is_set_tz {
+                                            if *in_tx {
+                                                *tz_changed_in_tx = true;
+                                            }
+                                            refresh_pg_timezone(
+                                                &self.tz_is_utc,
+                                                runtime,
+                                                client,
+                                                timezone_name,
+                                            );
+                                        }
                                         return Ok(DbapiOutcome::Rows(col_meta, pg_rows));
                                     }
                                     Err(_) if attempt == 0 && !*in_tx => {
@@ -6026,6 +6333,7 @@ mod py_wire_v2 {
                         tx_aborted,
                         pending_savepoint_ops,
                         timezone_name,
+                        tz_changed_in_tx,
                         ..
                     } = &mut *guard;
                     let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -6081,13 +6389,15 @@ mod py_wire_v2 {
                             match exec_res {
                                 Ok(affected) => {
                                     if is_set_tz {
-                                        if let Ok(tz_row) =
-                                            runtime.block_on(client.query_one("SHOW TimeZone", &[]))
-                                        {
-                                            let tz_s: String = tz_row.get(0);
-                                            self.tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
-                                            *timezone_name = tz_s;
+                                        if *in_tx {
+                                            *tz_changed_in_tx = true;
                                         }
+                                        refresh_pg_timezone(
+                                            &self.tz_is_utc,
+                                            runtime,
+                                            client,
+                                            timezone_name,
+                                        );
                                     }
                                     return Ok(DbapiOutcome::NonQuery(affected));
                                 }
@@ -6142,6 +6452,17 @@ mod py_wire_v2 {
                             };
                             match query_res {
                                 Ok(pg_rows) => {
+                                    if is_set_tz {
+                                        if *in_tx {
+                                            *tz_changed_in_tx = true;
+                                        }
+                                        refresh_pg_timezone(
+                                            &self.tz_is_utc,
+                                            runtime,
+                                            client,
+                                            timezone_name,
+                                        );
+                                    }
                                     return Ok(DbapiOutcome::Rows(cur_col_meta, pg_rows));
                                 }
                                 Err(e) if attempt == 0 && !*in_tx => {
@@ -7372,6 +7693,112 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, agg_items, aliases, col_coercions, empty_defaults, elide_empty=true))]
+        fn exec_plan_aggregate<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            agg_items: &Bound<'py, PySequence>,
+            aliases: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            empty_defaults: &Bound<'py, PyTuple>,
+            elide_empty: bool,
+        ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            let col_count = aliases.len();
+            if col_count != empty_defaults.len() || col_count != col_coercions.len() {
+                return Ok(None);
+            }
+            let (compiled, opaque) = plan.compile_aggregate_items_compiled(
+                py,
+                Dialect::Postgres,
+                agg_items,
+                elide_empty,
+            )?;
+            let out_dict = PyDict::new(py);
+            if compiled.empty_result_set {
+                unsafe {
+                    for idx in 0..col_count {
+                        if ffi::PyDict_SetItem(
+                            out_dict.as_ptr(),
+                            ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                            ffi::PyTuple_GET_ITEM(empty_defaults.as_ptr(), idx as isize),
+                        ) != 0
+                        {
+                            if PyErr::occurred(py) {
+                                let _ = PyErr::take(py);
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                return Ok(Some(out_dict));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                opaque.as_slice(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            let mut cache = WirePyCache::new(py)?;
+            unsafe {
+                match pg_rows.first() {
+                    None => {
+                        for idx in 0..col_count {
+                            if ffi::PyDict_SetItem(
+                                out_dict.as_ptr(),
+                                ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                                ffi::PyTuple_GET_ITEM(empty_defaults.as_ptr(), idx as isize),
+                            ) != 0
+                            {
+                                if PyErr::occurred(py) {
+                                    let _ = PyErr::take(py);
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Some(row) => {
+                        for idx in 0..col_count {
+                            let coercion = col_coercions[idx];
+                            let Ok(val) = row.decode_cell(py, idx, coercion, &mut cache) else {
+                                if PyErr::occurred(py) {
+                                    let _ = PyErr::take(py);
+                                }
+                                return Ok(None);
+                            };
+                            if ffi::PyDict_SetItem(
+                                out_dict.as_ptr(),
+                                ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                                val.as_ptr(),
+                            ) != 0
+                            {
+                                if PyErr::occurred(py) {
+                                    let _ = PyErr::take(py);
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Some(out_dict))
+        }
+
+        #[allow(clippy::too_many_arguments)]
         #[pyo3(signature = (plan, override_col, override_desc, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
         fn exec_plan_first<'py>(
             &self,
@@ -7490,6 +7917,58 @@ mod py_wire_v2 {
                 col_coercions,
                 use_inline_setattr,
             )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_plan_get_pk_rows<'py>(
+            &self,
+            py: Python<'py>,
+            table: &str,
+            pk_col: &str,
+            select_cols: &Bound<'py, PyAny>,
+            pk_val: &Bound<'py, PyAny>,
+            col_coercions: &[u8],
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let pk_is_null = pk_val.is_none();
+            let mut pg_sql = String::with_capacity(256);
+            if build_get_pk_sql_from_py(
+                &mut pg_sql,
+                table,
+                pk_col,
+                select_cols,
+                WireDialect::Postgres,
+                pk_is_null,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            let single_param = if pk_is_null {
+                None
+            } else {
+                let Some(wp) =
+                    py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc.load(Ordering::Relaxed))
+                else {
+                    return Ok(None);
+                };
+                Some(wp)
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                let slice = match single_param.as_ref() {
+                    Some(p) => std::slice::from_ref(p),
+                    None => &[],
+                };
+                guard.query_wire_rows_mode(&pg_sql, PgSqlMode::Native, slice)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, false)
         }
     }
 
@@ -8085,5 +8564,48 @@ mod tests {
             build_pg_control_batch(false, "BEGIN", &out_of_order),
             Some("SAVEPOINT \"s1\"; RELEASE SAVEPOINT \"s0\"".to_string())
         );
+    }
+
+    #[test]
+    fn sql_may_change_timezone_covers_set_reset_discard_and_set_config() {
+        assert!(sql_may_change_timezone(
+            "SELECT",
+            "SELECT set_config('TimeZone', %s, false)",
+            false
+        ));
+        assert!(sql_may_change_timezone(
+            "SELECT",
+            "SELECT pg_catalog.set_config('timezone', 'UTC', true)",
+            false
+        ));
+        assert!(sql_may_change_timezone("SET", "SET TIME ZONE 'UTC'", false));
+        assert!(sql_may_change_timezone(
+            "SET",
+            "SET LOCAL TIME ZONE 'America/New_York'",
+            false
+        ));
+        assert!(sql_may_change_timezone(
+            "SET",
+            "SET timezone = 'UTC'",
+            false
+        ));
+        assert!(sql_may_change_timezone("RESET", "RESET TIME ZONE", false));
+        assert!(sql_may_change_timezone("RESET", "RESET ALL", false));
+        assert!(sql_may_change_timezone("DISCARD", "DISCARD ALL", false));
+        assert!(sql_may_change_timezone(
+            "SELECT",
+            "SELECT 1; SET TIME ZONE 'UTC'",
+            true
+        ));
+        assert!(!sql_may_change_timezone(
+            "SELECT",
+            "SELECT created_at AT TIME ZONE 'UTC' FROM items",
+            false
+        ));
+        assert!(!sql_may_change_timezone(
+            "SET",
+            "SET search_path TO public",
+            false
+        ));
     }
 }

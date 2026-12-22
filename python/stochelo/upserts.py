@@ -21,6 +21,7 @@ from django.utils import timezone
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import (
+    NativeFilter,
     apply_refresh_row,
     compile_bulk_update,
     compile_exact_lookup,
@@ -76,7 +77,10 @@ from stochelo.telemetry import (
 )
 from stochelo.wire import (
     LazyCursor,
+    try_execute_wire_get_pk,
+    try_execute_wire_get_pk_rows,
     try_execute_wire_model_select,
+    try_execute_wire_plan_models,
     try_execute_wire_rows,
     try_execute_wire_write,
     try_execute_wire_write_returning,
@@ -848,7 +852,45 @@ def _compile_bulk_update_where(
     return False, False, "", (), "direct_query_access"
 
 
-def _compile_upsert_lookup(
+def _build_exact_lookup_plan(
+    plan: Any,
+    schema: ModelNativeSchema,
+    filter_terms: tuple[tuple[str, bool], ...],
+    filter_params: tuple[Any, ...],
+    *,
+    is_deferred_active: bool,
+    select_refs: tuple[tuple[str | None, str], ...],
+    for_update: bool,
+) -> Any:
+    n_terms = len(filter_terms)
+    if n_terms == 0:
+        lookup_plan = plan
+    elif n_terms == 1:
+        col, is_null = filter_terms[0]
+        val = None if is_null else filter_params[0]
+        lookup_plan = plan.with_simple_eq_filter(None, col, val, False)
+    else:
+        combined: Any = None
+        p_idx = 0
+        for col, is_null in filter_terms:
+            if is_null:
+                atom = NativeFilter.atom(col, "isnull", True, None)
+            else:
+                atom = NativeFilter.atom(col, "exact", filter_params[p_idx], None)
+                p_idx += 1
+            combined = atom if combined is None else NativeFilter.combine_and(combined, atom)
+        lookup_plan = plan.with_filter(combined, False)
+    if is_deferred_active:
+        lookup_plan = lookup_plan.with_select_columns(list(select_refs))
+    if schema.default_ordering:
+        lookup_plan = lookup_plan.with_order_by([])
+    lookup_plan = lookup_plan.with_slice(0, MAX_GET_RESULTS)
+    if for_update:
+        lookup_plan = lookup_plan.with_for_update(False, False, False, [])
+    return lookup_plan
+
+
+def _build_upsert_lookup_plan(
     qs: QuerySet,
     plan: Any,
     schema: ModelNativeSchema,
@@ -858,9 +900,9 @@ def _compile_upsert_lookup(
     *,
     force_for_update: bool,
     select_refs: tuple[tuple[str | None, str], ...] | None = None,
-) -> tuple[bool, bool, str, tuple[Any, ...], str | None]:
+) -> tuple[bool, bool, Any, str | None]:
     if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
-        return False, False, "", (), "unsupported_filter_or_value"
+        return False, False, None, "unsupported_filter_or_value"
 
     sub_dbs: set[str] = set(getattr(qs, "_native_subquery_dbs", ()))
     lookup_plan = plan
@@ -877,12 +919,12 @@ def _compile_upsert_lookup(
             filtered_relations={},
         )
         if reason is not None or having_filter is not None or required_joins:
-            return False, False, "", (), reason or "unsupported_filter_or_value"
+            return False, False, None, reason or "unsupported_filter_or_value"
         if not filter_is_empty and where_filter is not None:
             lookup_plan = lookup_plan.with_filter(where_filter, False)
 
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
-        return False, False, "", (), "cross_db_subquery"
+        return False, False, None, "cross_db_subquery"
 
     lookup_plan = (
         lookup_plan.with_order_by([])
@@ -902,21 +944,87 @@ def _compile_upsert_lookup(
             if name == "self":
                 of_join_keys.append(None)
             else:
-                return False, False, "", (), "has_joins_or_relations"
-        is_empty_check, _, _ = lookup_plan.compile_select(conn.vendor)
-        if is_empty_check:
-            return True, True, "", (), None
+                return False, False, None, "has_joins_or_relations"
+        if lookup_plan.is_known_empty():
+            return True, True, None, None
         if not force_for_update and conn.get_autocommit():
             raise TransactionManagementError(
                 "select_for_update cannot be used outside of a transaction."
             )
         lookup_plan = lookup_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, of_join_keys)
 
-    is_empty, sql_sel, raw_params = lookup_plan.compile_select(conn.vendor)
-    if is_empty:
-        return True, True, "", (), None
+    if lookup_plan.is_known_empty():
+        return True, True, None, None
 
-    return True, False, sql_sel, resolve_db_params(raw_params, conn), None
+    return True, False, lookup_plan, None
+
+
+def _execute_upsert_lookup(
+    conn: Any,
+    schema: ModelNativeSchema,
+    write_meta: _ModelWriteMeta,
+    db_alias: str,
+    *,
+    is_pk_fast: bool,
+    pk_val: Any,
+    lookup_plan: Any,
+    used_fast_lookup: bool,
+    select_cols: tuple[str, ...],
+    filter_terms: tuple[tuple[str, bool], ...] | None,
+    filter_params: tuple[Any, ...] | None,
+    use_for_update: bool,
+    hydrate_specs: tuple[FieldSpec, ...] | None,
+) -> list[Any]:
+    if is_pk_fast:
+        wire_ok, wire_objs = try_execute_wire_get_pk(
+            conn,
+            schema,
+            pk_val,
+            db_alias,
+            selected_specs=hydrate_specs,
+        )
+        if wire_ok and wire_objs is not None:
+            return wire_objs
+    elif lookup_plan is not None:
+        wire_ok, wire_objs = try_execute_wire_plan_models(
+            conn,
+            schema,
+            db_alias,
+            lookup_plan,
+            selected_specs=hydrate_specs,
+        )
+        if wire_ok and wire_objs is not None:
+            return wire_objs
+
+    if used_fast_lookup and filter_terms is not None and filter_params is not None:
+        sql_sel = _get_exact_lookup_sql(
+            schema.table, select_cols, filter_terms, MAX_GET_RESULTS, use_for_update
+        )
+        resolved_params = resolve_db_params(filter_params, conn)
+    else:
+        is_empty, sql_sel, raw_params = lookup_plan.compile_select(conn.vendor)
+        if is_empty:
+            return []
+        resolved_params = resolve_db_params(raw_params, conn)
+
+    wire_ok, wire_objs = try_execute_wire_model_select(
+        conn,
+        schema,
+        db_alias,
+        sql_sel,
+        resolved_params,
+        selected_specs=hydrate_specs,
+    )
+    if wire_ok and wire_objs is not None:
+        return wire_objs
+    with conn.cursor() as cursor:
+        cursor.execute(sql_sel, resolved_params)
+        rows = cursor.fetchall()
+    if not rows:
+        return []
+    return _hydrate_fetched_rows(
+        schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+    )
 
 
 def native_bulk_update(
@@ -1931,73 +2039,71 @@ def native_get_or_create(
     has_qs_ops = _has_non_defer_ops(qs, plan)
     for_update_spec = getattr(qs, "_native_for_update", None)
     lookup_is_empty = False
-    sql_sel = ""
-    resolved_filter_params: tuple[Any, ...] = ()
-
     used_fast_lookup = False
+    is_pk_fast = False
+    pk_fast_val: Any = None
+    lookup_plan: Any = None
+    filter_terms: tuple[tuple[str, bool], ...] | None = None
+    filter_params: tuple[Any, ...] | None = None
+
     if not has_qs_ops and for_update_spec is None:
         ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
         if ok_lookup and filter_terms is not None and filter_params is not None:
-            sql_sel = _get_exact_lookup_sql(
-                schema.table, select_cols, filter_terms, MAX_GET_RESULTS, False
-            )
-            resolved_filter_params = resolve_db_params(filter_params, conn)
             used_fast_lookup = True
+            if len(filter_terms) == 1 and filter_terms[0][0] == schema.pk_column:
+                is_pk_fast = True
+                pk_fast_val = None if filter_terms[0][1] else filter_params[0]
+            else:
+                lookup_plan = _build_exact_lookup_plan(
+                    plan,
+                    schema,
+                    filter_terms,
+                    filter_params,
+                    is_deferred_active=is_deferred_active,
+                    select_refs=select_refs,
+                    for_update=False,
+                )
 
     if not used_fast_lookup:
-        ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
-            _compile_upsert_lookup(
-                qs,
-                plan,
-                schema,
-                kwargs,
-                conn,
-                db_alias,
-                force_for_update=False,
-                select_refs=select_refs,
-            )
+        ok_plan, lookup_is_empty, lookup_plan, lookup_reason = _build_upsert_lookup_plan(
+            qs,
+            plan,
+            schema,
+            kwargs,
+            conn,
+            db_alias,
+            force_for_update=False,
+            select_refs=select_refs,
         )
         if not ok_plan:
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
     write_meta = _get_write_meta(schema)
-    hydrated: list[Any] | None = None
     if lookup_is_empty:
-        rows: list[tuple[Any, ...]] = []
+        hydrated: list[Any] = []
     else:
-        wire_ok, wire_objs = try_execute_wire_model_select(
+        hydrated = _execute_upsert_lookup(
             conn,
             schema,
+            write_meta,
             db_alias,
-            sql_sel,
-            resolved_filter_params,
-            selected_specs=hydrate_specs,
+            is_pk_fast=is_pk_fast,
+            pk_val=pk_fast_val,
+            lookup_plan=lookup_plan,
+            used_fast_lookup=used_fast_lookup,
+            select_cols=select_cols,
+            filter_terms=filter_terms,
+            filter_params=filter_params,
+            use_for_update=False,
+            hydrate_specs=hydrate_specs,
         )
-        if wire_ok and wire_objs is not None:
-            hydrated = wire_objs
-            rows = []
-        else:
-            with conn.cursor() as cursor:
-                cursor.execute(sql_sel, resolved_filter_params)
-                rows = cursor.fetchall()
 
-    if hydrated is not None:
-        if len(hydrated) == 1:
-            _apply_known_related_objects(qs, hydrated)
-            record_native_execution(empty_short_circuit=False)
-            return hydrated[0], False
-        if len(hydrated) > 1:
-            _raise_multiple_objects(qs.model, len(hydrated))
-    else:
-        if len(rows) == 1:
-            hydrated = _hydrate_fetched_rows(
-                schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
-            )
-            _apply_known_related_objects(qs, hydrated)
-            record_native_execution(empty_short_circuit=False)
-            return hydrated[0], False
-        if len(rows) > 1:
-            _raise_multiple_objects(qs.model, len(rows))
+    if len(hydrated) == 1:
+        _apply_known_related_objects(qs, hydrated)
+        record_native_execution(empty_short_circuit=False)
+        return hydrated[0], False
+    if len(hydrated) > 1:
+        _raise_multiple_objects(qs.model, len(hydrated))
 
     params = qs._extract_model_params(defaults, **kwargs)
     try:
@@ -2017,34 +2123,27 @@ def native_get_or_create(
     except IntegrityError:
         if lookup_is_empty:
             raise
-        wire_ok, wire_retry_objs = try_execute_wire_model_select(
+        retry_objs = _execute_upsert_lookup(
             conn,
             schema,
+            write_meta,
             db_alias,
-            sql_sel,
-            resolved_filter_params,
-            selected_specs=hydrate_specs,
+            is_pk_fast=is_pk_fast,
+            pk_val=pk_fast_val,
+            lookup_plan=lookup_plan,
+            used_fast_lookup=used_fast_lookup,
+            select_cols=select_cols,
+            filter_terms=filter_terms,
+            filter_params=filter_params,
+            use_for_update=False,
+            hydrate_specs=hydrate_specs,
         )
-        if wire_ok and wire_retry_objs is not None:
-            if len(wire_retry_objs) == 1:
-                _apply_known_related_objects(qs, wire_retry_objs)
-                record_native_execution(empty_short_circuit=False)
-                return wire_retry_objs[0], False
-            if len(wire_retry_objs) > 1:
-                _raise_multiple_objects(qs.model, len(wire_retry_objs))
-            raise
-        with conn.cursor() as cursor:
-            cursor.execute(sql_sel, resolved_filter_params)
-            retry_rows = cursor.fetchall()
-        if len(retry_rows) == 1:
-            hydrated = _hydrate_fetched_rows(
-                schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
-            )
-            _apply_known_related_objects(qs, hydrated)
+        if len(retry_objs) == 1:
+            _apply_known_related_objects(qs, retry_objs)
             record_native_execution(empty_short_circuit=False)
-            return hydrated[0], False
-        if len(retry_rows) > 1:
-            _raise_multiple_objects(qs.model, len(retry_rows))
+            return retry_objs[0], False
+        if len(retry_objs) > 1:
+            _raise_multiple_objects(qs.model, len(retry_objs))
         raise
 
 
@@ -2165,71 +2264,75 @@ def native_update_or_create(
     use_for_update = bool(conn.features.has_select_for_update)
     has_qs_ops = _has_non_defer_ops(qs, plan)
     lookup_is_empty = False
-    sql_sel = ""
-    resolved_filter_params: tuple[Any, ...] = ()
-
     used_fast_lookup = False
+    is_pk_fast = False
+    pk_fast_val: Any = None
+    lookup_plan: Any = None
+    filter_terms: tuple[tuple[str, bool], ...] | None = None
+    filter_params: tuple[Any, ...] | None = None
+
     if not has_qs_ops:
         ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
         if ok_lookup and filter_terms is not None and filter_params is not None:
-            sql_sel = _get_exact_lookup_sql(
-                schema.table, select_cols, filter_terms, MAX_GET_RESULTS, use_for_update
-            )
-            resolved_filter_params = resolve_db_params(filter_params, conn)
             used_fast_lookup = True
+            if (
+                not use_for_update
+                and len(filter_terms) == 1
+                and filter_terms[0][0] == schema.pk_column
+            ):
+                is_pk_fast = True
+                pk_fast_val = None if filter_terms[0][1] else filter_params[0]
+            else:
+                lookup_plan = _build_exact_lookup_plan(
+                    plan,
+                    schema,
+                    filter_terms,
+                    filter_params,
+                    is_deferred_active=is_deferred_active,
+                    select_refs=select_refs,
+                    for_update=use_for_update,
+                )
 
     if not used_fast_lookup:
-        ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
-            _compile_upsert_lookup(
-                qs,
-                plan,
-                schema,
-                kwargs,
-                conn,
-                db_alias,
-                force_for_update=use_for_update,
-                select_refs=select_refs,
-            )
+        ok_plan, lookup_is_empty, lookup_plan, lookup_reason = _build_upsert_lookup_plan(
+            qs,
+            plan,
+            schema,
+            kwargs,
+            conn,
+            db_alias,
+            force_for_update=use_for_update,
+            select_refs=select_refs,
         )
         if not ok_plan:
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
     with transaction.atomic(using=db_alias):
-        hydrated_uoc: list[Any] | None = None
         if lookup_is_empty:
-            rows: list[tuple[Any, ...]] = []
+            hydrated_uoc: list[Any] = []
         else:
-            wire_ok, wire_objs = try_execute_wire_model_select(
+            hydrated_uoc = _execute_upsert_lookup(
                 conn,
                 schema,
+                write_meta,
                 db_alias,
-                sql_sel,
-                resolved_filter_params,
-                selected_specs=hydrate_specs,
+                is_pk_fast=is_pk_fast,
+                pk_val=pk_fast_val,
+                lookup_plan=lookup_plan,
+                used_fast_lookup=used_fast_lookup,
+                select_cols=select_cols,
+                filter_terms=filter_terms,
+                filter_params=filter_params,
+                use_for_update=use_for_update,
+                hydrate_specs=hydrate_specs,
             )
-            if wire_ok and wire_objs is not None:
-                hydrated_uoc = wire_objs
-                rows = []
-            else:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_sel, resolved_filter_params)
-                    rows = cursor.fetchall()
 
         obj = None
-        if hydrated_uoc is not None:
-            if len(hydrated_uoc) == 1:
-                _apply_known_related_objects(qs, hydrated_uoc)
-                obj = hydrated_uoc[0]
-            elif len(hydrated_uoc) > 1:
-                _raise_multiple_objects(qs.model, len(hydrated_uoc))
-        elif len(rows) == 1:
-            hydrated = _hydrate_fetched_rows(
-                schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
-            )
-            _apply_known_related_objects(qs, hydrated)
-            obj = hydrated[0]
-        elif len(rows) > 1:
-            _raise_multiple_objects(qs.model, len(rows))
+        if len(hydrated_uoc) == 1:
+            _apply_known_related_objects(qs, hydrated_uoc)
+            obj = hydrated_uoc[0]
+        elif len(hydrated_uoc) > 1:
+            _raise_multiple_objects(qs.model, len(hydrated_uoc))
 
         if obj is None:
             params = qs._extract_model_params(effective_create_defaults, **kwargs)
@@ -2250,36 +2353,28 @@ def native_update_or_create(
             except IntegrityError:
                 if lookup_is_empty:
                     raise
-                wire_ok, wire_retry_objs = try_execute_wire_model_select(
+                retry_uoc_objs = _execute_upsert_lookup(
                     conn,
                     schema,
+                    write_meta,
                     db_alias,
-                    sql_sel,
-                    resolved_filter_params,
-                    selected_specs=hydrate_specs,
+                    is_pk_fast=is_pk_fast,
+                    pk_val=pk_fast_val,
+                    lookup_plan=lookup_plan,
+                    used_fast_lookup=used_fast_lookup,
+                    select_cols=select_cols,
+                    filter_terms=filter_terms,
+                    filter_params=filter_params,
+                    use_for_update=use_for_update,
+                    hydrate_specs=hydrate_specs,
                 )
-                if wire_ok and wire_retry_objs is not None:
-                    if len(wire_retry_objs) == 1:
-                        _apply_known_related_objects(qs, wire_retry_objs)
-                        obj = wire_retry_objs[0]
-                    elif len(wire_retry_objs) > 1:
-                        _raise_multiple_objects(qs.model, len(wire_retry_objs))
-                    else:
-                        raise
+                if len(retry_uoc_objs) == 1:
+                    _apply_known_related_objects(qs, retry_uoc_objs)
+                    obj = retry_uoc_objs[0]
+                elif len(retry_uoc_objs) > 1:
+                    _raise_multiple_objects(qs.model, len(retry_uoc_objs))
                 else:
-                    with conn.cursor() as cursor:
-                        cursor.execute(sql_sel, resolved_filter_params)
-                        retry_rows = cursor.fetchall()
-                    if len(retry_rows) == 1:
-                        hydrated = _hydrate_fetched_rows(
-                            schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
-                        )
-                        _apply_known_related_objects(qs, hydrated)
-                        obj = hydrated[0]
-                    elif len(retry_rows) > 1:
-                        _raise_multiple_objects(qs.model, len(retry_rows))
-                    else:
-                        raise
+                    raise
 
         send_signals = not concrete_cls._meta.auto_created
         need_save_delegation = has_custom_save or (
@@ -2856,19 +2951,9 @@ def native_model_refresh_from_db(
         target_specs = tuple(s for s in schema.concrete_fields if s.attname in wanted_attnames)
 
     is_full_refresh = fields is None and not deferred_fields
-    if is_full_refresh:
-        sql_str = write_meta.full_refresh_sql
-        target_attnames = schema.attnames
-    else:
-        target_cols = tuple(s.column for s in target_specs)
-        target_attnames = tuple(s.attname for s in target_specs)
-        sql_str = _get_exact_lookup_sql(
-            schema.table, target_cols, ((schema.pk_column, False),), 2, False
-        )
-
-    exec_pk_params = resolve_db_params((prepped_pk,), conn)
-    wire_ok, wire_rows = try_execute_wire_rows(
-        conn, schema, target_specs, sql_str, exec_pk_params, is_full=is_full_refresh
+    target_attnames = schema.attnames if is_full_refresh else tuple(s.attname for s in target_specs)
+    wire_ok, wire_rows = try_execute_wire_get_pk_rows(
+        conn, schema, target_specs, prepped_pk, is_full=is_full_refresh
     )
     if wire_ok and wire_rows is not None:
         rows = wire_rows
@@ -2876,33 +2961,49 @@ def native_model_refresh_from_db(
         converters: list[tuple[int, Any, list[Any]]] = []
     else:
         if is_full_refresh:
-            if write_meta.all_fields_fast:
-                bool_mask = (
-                    list(write_meta.sqlite_bool_mask)
-                    if conn.vendor == "sqlite"
-                    else list(write_meta.pg_bool_mask)
-                )
-                converters = []
-            else:
-                bool_mask_t, converters = resolve_colref_converters(
-                    schema, schema.select_refs, {}, conn
-                )
-                bool_mask = list(bool_mask_t)
+            sql_str = write_meta.full_refresh_sql
         else:
-            if all(s.fast_type_tag != 0 for s in target_specs):
-                bool_mask = (
-                    [s.is_boolean for s in target_specs]
-                    if conn.vendor == "sqlite"
-                    else [False] * len(target_specs)
-                )
-                converters = []
+            target_cols = tuple(s.column for s in target_specs)
+            sql_str = _get_exact_lookup_sql(
+                schema.table, target_cols, ((schema.pk_column, False),), 2, False
+            )
+        exec_pk_params = resolve_db_params((prepped_pk,), conn)
+        wire_ok, wire_rows = try_execute_wire_rows(
+            conn, schema, target_specs, sql_str, exec_pk_params, is_full=is_full_refresh
+        )
+        if wire_ok and wire_rows is not None:
+            rows = wire_rows
+            bool_mask = [False] * len(target_attnames)
+            converters = []
+        else:
+            if is_full_refresh:
+                if write_meta.all_fields_fast:
+                    bool_mask = (
+                        list(write_meta.sqlite_bool_mask)
+                        if conn.vendor == "sqlite"
+                        else list(write_meta.pg_bool_mask)
+                    )
+                    converters = []
+                else:
+                    bool_mask_t, converters = resolve_colref_converters(
+                        schema, schema.select_refs, {}, conn
+                    )
+                    bool_mask = list(bool_mask_t)
             else:
-                refs = tuple((None, col) for col in target_cols)
-                bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
-                bool_mask = list(bool_mask_t)
-        with conn.cursor() as cursor:
-            cursor.execute(sql_str, exec_pk_params)
-            rows = cursor.fetchall()
+                if all(s.fast_type_tag != 0 for s in target_specs):
+                    bool_mask = (
+                        [s.is_boolean for s in target_specs]
+                        if conn.vendor == "sqlite"
+                        else [False] * len(target_specs)
+                    )
+                    converters = []
+                else:
+                    refs = tuple((None, col) for col in target_cols)
+                    bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+                    bool_mask = list(bool_mask_t)
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, exec_pk_params)
+                rows = cursor.fetchall()
 
     if not rows:
         raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")

@@ -98,3 +98,5 @@ import Stochelo.Wave11WireWritesPipeline
 import Stochelo.Wave11WireWritesPipelineProofs
 import Stochelo.Wave12FastFilterExt
 import Stochelo.Wave12FastFilterExtProofs
+import Stochelo.Wave12WireAggFastPath
+import Stochelo.Wave12WireAggFastPathProofs

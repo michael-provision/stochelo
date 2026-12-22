@@ -1,6 +1,45 @@
 use crate::compiler::quote_identifier;
 use crate::ir::SqlParam;
+#[cfg(any(feature = "python", test))]
+use crate::wire_exec::{pg_micros_to_ymdhmsu, ymdhmsu_to_pg_micros};
 use crate::wire_exec::{rewrite_django_sql, WireDialect, WireParam};
+
+/// Formats a datetime shifted by `offset_us` (UTC offset in microseconds) into
+/// a naive UTC ISO-8601 string matching Django's SQLite `adapt_datetimefield_value`
+/// when `USE_TZ=True` and `connection.timezone == UTC`.
+#[cfg(any(feature = "python", test))]
+#[allow(clippy::too_many_arguments)]
+pub fn format_sqlite_utc_datetime(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    microsecond: u32,
+    offset_us: i64,
+) -> Option<String> {
+    let pg_micros = ymdhmsu_to_pg_micros(
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        offset_us,
+    )?;
+    let (uy, um, ud, uh, umin, usec, umicro) = pg_micros_to_ymdhmsu(pg_micros)?;
+    if umicro == 0 {
+        Some(format!(
+            "{uy:04}-{um:02}-{ud:02} {uh:02}:{umin:02}:{usec:02}"
+        ))
+    } else {
+        Some(format!(
+            "{uy:04}-{um:02}-{ud:02} {uh:02}:{umin:02}:{usec:02}.{umicro:06}"
+        ))
+    }
+}
 
 /// Rewrites Django `%s`-parameterized SQL to SQLite `?` placeholders in-place
 /// with zero heap allocation, preserving single-quoted string literals and
@@ -168,17 +207,68 @@ pub fn wire_param_has_naive_datetime(p: &WireParam) -> bool {
 #[cfg(feature = "python")]
 pub(crate) mod py_plan_exec {
     use pyo3::ffi;
+    use pyo3::intern;
     use pyo3::prelude::*;
     use pyo3::sync::PyOnceLock;
-    use pyo3::types::{PySequence, PyString, PyTuple};
+    use pyo3::types::{
+        PyDateAccess, PyDateTime, PySequence, PyString, PyTimeAccess, PyTuple,
+    };
 
-    use super::{sql_param_primitive_to_wire, wire_param_has_naive_datetime};
+    use super::{
+        format_sqlite_utc_datetime, sql_param_primitive_to_wire, wire_param_has_naive_datetime,
+    };
     use crate::compiler::quote_identifier;
     use crate::ir::SqlParam;
     use crate::wire_exec::py_wire::{bind_sqlite_wire_param_one, extract_wire_param_item};
-    use crate::wire_exec::{WireDialect, WireError, WireParam};
+    use crate::wire_exec::{
+        format_uuid_hex, is_valid_ymd, parse_uuid_bytes, WireDialect, WireError, WireParam,
+    };
 
     static CACHED_DJANGO_SETTINGS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_STD_FIELD_TYPES: PyOnceLock<StandardFieldTypes> = PyOnceLock::new();
+
+    struct StandardFieldTypes {
+        deferred_cls: Py<PyAny>,
+        uuid_field_cls: Py<PyAny>,
+        date_field_cls: Py<PyAny>,
+        datetime_field_cls: Py<PyAny>,
+        time_field_cls: Py<PyAny>,
+        duration_field_cls: Py<PyAny>,
+        decimal_field_cls: Py<PyAny>,
+        py_uuid_cls: Py<PyAny>,
+        py_date_cls: Py<PyAny>,
+        py_datetime_cls: Py<PyAny>,
+        py_time_cls: Py<PyAny>,
+        py_timedelta_cls: Py<PyAny>,
+        py_decimal_cls: Py<PyAny>,
+    }
+
+    fn get_std_field_types(py: Python<'_>) -> Option<&'static StandardFieldTypes> {
+        CACHED_STD_FIELD_TYPES
+            .get_or_try_init(py, || -> PyResult<StandardFieldTypes> {
+                let bridge = py.import("stochelo.bridge")?;
+                let models = py.import("django.db.models")?;
+                let uuid_mod = py.import("uuid")?;
+                let dt_mod = py.import("datetime")?;
+                let dec_mod = py.import("decimal")?;
+                Ok(StandardFieldTypes {
+                    deferred_cls: bridge.getattr("DeferredDbPrep")?.unbind(),
+                    uuid_field_cls: models.getattr("UUIDField")?.unbind(),
+                    date_field_cls: models.getattr("DateField")?.unbind(),
+                    datetime_field_cls: models.getattr("DateTimeField")?.unbind(),
+                    time_field_cls: models.getattr("TimeField")?.unbind(),
+                    duration_field_cls: models.getattr("DurationField")?.unbind(),
+                    decimal_field_cls: models.getattr("DecimalField")?.unbind(),
+                    py_uuid_cls: uuid_mod.getattr("UUID")?.unbind(),
+                    py_date_cls: dt_mod.getattr("date")?.unbind(),
+                    py_datetime_cls: dt_mod.getattr("datetime")?.unbind(),
+                    py_time_cls: dt_mod.getattr("time")?.unbind(),
+                    py_timedelta_cls: dt_mod.getattr("timedelta")?.unbind(),
+                    py_decimal_cls: dec_mod.getattr("Decimal")?.unbind(),
+                })
+            })
+            .ok()
+    }
 
     fn is_django_use_tz(py: Python<'_>) -> bool {
         let Ok(settings_obj) = CACHED_DJANGO_SETTINGS.get_or_try_init(py, || {
@@ -190,16 +280,305 @@ pub(crate) mod py_plan_exec {
         };
         settings_obj
             .bind(py)
-            .getattr("USE_TZ")
+            .getattr(intern!(py, "USE_TZ"))
             .and_then(|v| v.extract::<bool>())
             .unwrap_or(true)
     }
 
+    fn extract_uuid_bytes_from_py(
+        py: Python<'_>,
+        val: &Bound<'_, PyAny>,
+        py_uuid_cls_ptr: *mut ffi::PyObject,
+    ) -> Option<[u8; 16]> {
+        let val_ty = val.get_type_ptr() as *mut ffi::PyObject;
+        if val_ty == py_uuid_cls_ptr {
+            let raw: Vec<u8> = val
+                .getattr(intern!(py, "bytes"))
+                .and_then(|v| v.extract())
+                .ok()?;
+            return raw.try_into().ok();
+        }
+        if let Ok(py_str) = val.cast::<PyString>() {
+            let s = py_str.to_str().ok()?;
+            return parse_uuid_bytes(s);
+        }
+        None
+    }
+
+    fn try_unwrap_deferred_db_prep_pg(
+        py: Python<'_>,
+        py_obj: &Bound<'_, PyAny>,
+        pg_tz_is_utc: bool,
+        cached_reject_naive: &mut Option<bool>,
+    ) -> Option<WireParam> {
+        let types = get_std_field_types(py)?;
+        if py_obj.get_type_ptr() as *mut ffi::PyObject != types.deferred_cls.as_ptr() {
+            return None;
+        }
+        let field = py_obj.getattr(intern!(py, "field")).ok()?;
+        let val = py_obj.getattr(intern!(py, "value")).ok()?;
+        let field_ty = field.get_type_ptr() as *mut ffi::PyObject;
+
+        if field_ty == types.uuid_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            let arr = extract_uuid_bytes_from_py(py, &val, types.py_uuid_cls.as_ptr())?;
+            return Some(WireParam::Uuid(arr));
+        }
+        if field_ty == types.datetime_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            if val.get_type_ptr() as *mut ffi::PyObject != types.py_datetime_cls.as_ptr() {
+                return None;
+            }
+            let wp = extract_wire_param_item(py, &val, false).ok()?;
+            if wire_param_has_naive_datetime(&wp) {
+                let reject = *cached_reject_naive
+                    .get_or_insert_with(|| is_django_use_tz(py) || !pg_tz_is_utc);
+                if reject {
+                    return None;
+                }
+            }
+            return Some(wp);
+        }
+        if field_ty == types.date_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            if val.get_type_ptr() as *mut ffi::PyObject != types.py_date_cls.as_ptr() {
+                return None;
+            }
+            return extract_wire_param_item(py, &val, false).ok();
+        }
+        if field_ty == types.time_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            if val.get_type_ptr() as *mut ffi::PyObject != types.py_time_cls.as_ptr() {
+                return None;
+            }
+            return extract_wire_param_item(py, &val, false).ok();
+        }
+        if field_ty == types.duration_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            if val.get_type_ptr() as *mut ffi::PyObject != types.py_timedelta_cls.as_ptr() {
+                return None;
+            }
+            return extract_wire_param_item(py, &val, false).ok();
+        }
+        if field_ty == types.decimal_field_cls.as_ptr() {
+            if val.is_none() {
+                return Some(WireParam::Null);
+            }
+            if val.get_type_ptr() as *mut ffi::PyObject != types.py_decimal_cls.as_ptr() {
+                return None;
+            }
+            let is_finite: bool = val
+                .call_method0(intern!(py, "is_finite"))
+                .and_then(|v| v.extract())
+                .ok()?;
+            if !is_finite {
+                return None;
+            }
+            return extract_wire_param_item(py, &val, false).ok();
+        }
+        None
+    }
+
+    fn bind_sqlite_datetime_for_field(
+        py: Python<'_>,
+        stmt: &mut rusqlite::Statement<'_>,
+        bind_idx: usize,
+        val: &Bound<'_, PyAny>,
+        sqlite_tz_is_utc: bool,
+    ) -> Result<(), WireError> {
+        let dt = val
+            .cast::<PyDateTime>()
+            .map_err(|_| WireError::UnsupportedParam)?;
+        let year = dt.get_year();
+        let month = dt.get_month();
+        let day = dt.get_day();
+        let hour = dt.get_hour();
+        let minute = dt.get_minute();
+        let second = dt.get_second();
+        let microsecond = dt.get_microsecond();
+        let tzinfo = val
+            .getattr(intern!(py, "tzinfo"))
+            .map_err(|_| WireError::UnsupportedParam)?;
+        let offset_opt = if tzinfo.is_none() {
+            None
+        } else {
+            let offset = val
+                .call_method0(intern!(py, "utcoffset"))
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if offset.is_none() {
+                None
+            } else {
+                let days: i64 = offset
+                    .getattr(intern!(py, "days"))
+                    .and_then(|v| v.extract())
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let secs: i64 = offset
+                    .getattr(intern!(py, "seconds"))
+                    .and_then(|v| v.extract())
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let usecs: i64 = offset
+                    .getattr(intern!(py, "microseconds"))
+                    .and_then(|v| v.extract())
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                Some(((days * 86_400) + secs) * 1_000_000 + usecs)
+            }
+        };
+
+        let iso = match offset_opt {
+            None => {
+                if is_django_use_tz(py) || !is_valid_ymd(year, month, day) {
+                    return Err(WireError::UnsupportedParam);
+                }
+                if microsecond == 0 {
+                    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+                } else {
+                    format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
+                    )
+                }
+            }
+            Some(offset_us) => {
+                if !sqlite_tz_is_utc {
+                    return Err(WireError::UnsupportedParam);
+                }
+                format_sqlite_utc_datetime(
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
+                    microsecond,
+                    offset_us,
+                )
+                .ok_or(WireError::UnsupportedParam)?
+            }
+        };
+        stmt.raw_bind_parameter(bind_idx, iso.as_str())
+            .map_err(|e| WireError::QueryFailed(e.to_string()))
+    }
+
+    pub(crate) fn bind_sqlite_plan_param_one(
+        py: Python<'_>,
+        stmt: &mut rusqlite::Statement<'_>,
+        bind_idx: usize,
+        py_obj: &Bound<'_, PyAny>,
+        sqlite_tz_is_utc: bool,
+    ) -> Result<(), WireError> {
+        if let Some(types) = get_std_field_types(py) {
+            if py_obj.get_type_ptr() as *mut ffi::PyObject == types.deferred_cls.as_ptr() {
+                let field = py_obj
+                    .getattr(intern!(py, "field"))
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let val = py_obj
+                    .getattr(intern!(py, "value"))
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let field_ty = field.get_type_ptr() as *mut ffi::PyObject;
+
+                if field_ty == types.uuid_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    let arr = extract_uuid_bytes_from_py(py, &val, types.py_uuid_cls.as_ptr())
+                        .ok_or(WireError::UnsupportedParam)?;
+                    let hex = format_uuid_hex(&arr);
+                    return stmt
+                        .raw_bind_parameter(bind_idx, hex.as_str())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()));
+                }
+                if field_ty == types.datetime_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    if val.get_type_ptr() as *mut ffi::PyObject != types.py_datetime_cls.as_ptr() {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    return bind_sqlite_datetime_for_field(
+                        py,
+                        stmt,
+                        bind_idx,
+                        &val,
+                        sqlite_tz_is_utc,
+                    );
+                }
+                if field_ty == types.date_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    if val.get_type_ptr() as *mut ffi::PyObject != types.py_date_cls.as_ptr() {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    return bind_sqlite_wire_param_one(py, stmt, bind_idx, &val);
+                }
+                if field_ty == types.time_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    if val.get_type_ptr() as *mut ffi::PyObject != types.py_time_cls.as_ptr() {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    return bind_sqlite_wire_param_one(py, stmt, bind_idx, &val);
+                }
+                if field_ty == types.duration_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    if val.get_type_ptr() as *mut ffi::PyObject != types.py_timedelta_cls.as_ptr() {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    return bind_sqlite_wire_param_one(py, stmt, bind_idx, &val);
+                }
+                if field_ty == types.decimal_field_cls.as_ptr() {
+                    if val.is_none() {
+                        return stmt
+                            .raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()));
+                    }
+                    if val.get_type_ptr() as *mut ffi::PyObject != types.py_decimal_cls.as_ptr() {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    let is_finite: bool = val
+                        .call_method0(intern!(py, "is_finite"))
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    if !is_finite {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    return bind_sqlite_wire_param_one(py, stmt, bind_idx, &val);
+                }
+                return Err(WireError::UnsupportedParam);
+            }
+        }
+        bind_sqlite_wire_param_one(py, stmt, bind_idx, py_obj)
+    }
+
     /// Converts compiled `SqlParam`s directly into `Vec<WireParam>` without
-    /// constructing an intermediate Python parameter tuple. Returns `None`
-    /// when any parameter requires Python-level resolution (e.g. `DeferredDbPrep`,
-    /// naive datetime on PostgreSQL when `USE_TZ` or non-UTC timezone is active,
-    /// non-finite float, or an unsupported Python type).
+    /// constructing an intermediate Python parameter tuple. Standard Django
+    /// `DeferredDbPrep` wrappers (UUID/Date/DateTime/Time/Duration/Decimal)
+    /// are resolved directly in Rust; returns `None` when any parameter
+    /// requires custom Python-level resolution (e.g. custom field subclasses,
+    /// JSONField, naive datetime on PostgreSQL when `USE_TZ` or non-UTC
+    /// timezone is active, non-finite float, or an unsupported Python type).
     pub(crate) fn sql_params_to_wire_params(
         py: Python<'_>,
         sql_params: Vec<SqlParam>,
@@ -218,15 +597,26 @@ pub(crate) mod py_plan_exec {
             match param {
                 SqlParam::OpaqueIndex(idx) => {
                     let py_obj = opaque_values.get(idx)?.bind(py);
-                    let wp = extract_wire_param_item(py, py_obj, allow_array).ok()?;
-                    if dialect == WireDialect::Postgres && wire_param_has_naive_datetime(&wp) {
-                        let reject = *cached_reject_naive
-                            .get_or_insert_with(|| is_django_use_tz(py) || !pg_tz_is_utc);
-                        if reject {
-                            return None;
+                    if let Ok(wp) = extract_wire_param_item(py, py_obj, allow_array) {
+                        if dialect == WireDialect::Postgres && wire_param_has_naive_datetime(&wp) {
+                            let reject = *cached_reject_naive
+                                .get_or_insert_with(|| is_django_use_tz(py) || !pg_tz_is_utc);
+                            if reject {
+                                return None;
+                            }
                         }
+                        out.push(wp);
+                    } else if dialect == WireDialect::Postgres {
+                        let wp = try_unwrap_deferred_db_prep_pg(
+                            py,
+                            py_obj,
+                            pg_tz_is_utc,
+                            &mut cached_reject_naive,
+                        )?;
+                        out.push(wp);
+                    } else {
+                        return None;
                     }
-                    out.push(wp);
                 }
                 prim => {
                     out.push(sql_param_primitive_to_wire(prim)?);
@@ -237,17 +627,21 @@ pub(crate) mod py_plan_exec {
     }
 
     /// Extracts a single Python PK value into a PostgreSQL `WireParam`,
-    /// applying the exact same naive-datetime timezone guard as `_resolve_wire_params`.
+    /// unwrapping standard `DeferredDbPrep` and applying the exact same
+    /// naive-datetime timezone guard as `_resolve_wire_params`.
     pub(crate) fn py_pk_to_wire_param_pg(
         py: Python<'_>,
         pk_val: &Bound<'_, PyAny>,
         pg_tz_is_utc: bool,
     ) -> Option<WireParam> {
-        let wp = extract_wire_param_item(py, pk_val, false).ok()?;
-        if wire_param_has_naive_datetime(&wp) && (is_django_use_tz(py) || !pg_tz_is_utc) {
-            return None;
+        if let Ok(wp) = extract_wire_param_item(py, pk_val, false) {
+            if wire_param_has_naive_datetime(&wp) && (is_django_use_tz(py) || !pg_tz_is_utc) {
+                return None;
+            }
+            return Some(wp);
         }
-        Some(wp)
+        let mut cached_reject_naive = None;
+        try_unwrap_deferred_db_prep_pg(py, pk_val, pg_tz_is_utc, &mut cached_reject_naive)
     }
 
     /// Binds compiled `SqlParam`s directly onto a prepared `rusqlite::Statement`
@@ -257,6 +651,7 @@ pub(crate) mod py_plan_exec {
         stmt: &mut rusqlite::Statement<'_>,
         sql_params: &[SqlParam],
         opaque_values: &[Py<PyAny>],
+        sqlite_tz_is_utc: bool,
     ) -> Result<(), WireError> {
         stmt.clear_bindings();
         for (idx, param) in sql_params.iter().enumerate() {
@@ -286,9 +681,13 @@ pub(crate) mod py_plan_exec {
                     .raw_bind_parameter(bind_idx, b.as_slice())
                     .map_err(|e| WireError::QueryFailed(e.to_string())),
                 SqlParam::OpaqueIndex(opaque_idx) => match opaque_values.get(*opaque_idx) {
-                    Some(py_obj) => {
-                        bind_sqlite_wire_param_one(py, stmt, bind_idx, py_obj.bind(py))
-                    }
+                    Some(py_obj) => bind_sqlite_plan_param_one(
+                        py,
+                        stmt,
+                        bind_idx,
+                        py_obj.bind(py),
+                        sqlite_tz_is_utc,
+                    ),
                     None => Err(WireError::UnsupportedParam),
                 },
             };
@@ -481,5 +880,23 @@ mod tests {
             WireParam::Null,
             aware
         ])));
+    }
+
+    #[test]
+    fn format_sqlite_utc_datetime_converts_offsets_and_micros() {
+        assert_eq!(
+            format_sqlite_utc_datetime(2025, 3, 15, 10, 30, 0, 0, 0).as_deref(),
+            Some("2025-03-15 10:30:00")
+        );
+        assert_eq!(
+            format_sqlite_utc_datetime(2025, 3, 15, 12, 30, 0, 123_456, 7_200 * 1_000_000)
+                .as_deref(),
+            Some("2025-03-15 10:30:00.123456")
+        );
+        assert_eq!(
+            format_sqlite_utc_datetime(2025, 3, 15, 22, 30, 0, 0, -5 * 3_600 * 1_000_000)
+                .as_deref(),
+            Some("2025-03-16 03:30:00")
+        );
     }
 }
