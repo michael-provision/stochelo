@@ -1530,6 +1530,13 @@ def run_native_prefetch_related(
             through = lookup.prefetch_through
             prefetch_to = lookup.prefetch_to
             custom_qs = lookup.queryset
+            if custom_qs is not None and getattr(custom_qs, "_native_plan", None) is None:
+                from stochelo.query_recovery import can_recover_clean_queryset
+
+                if can_recover_clean_queryset(custom_qs) is not None:
+                    recovered_pqs = custom_qs._clone()
+                    if getattr(recovered_pqs, "_native_plan", None) is not None:
+                        custom_qs = recovered_pqs
             leaf_to_attr = lookup.to_attr
         elif isinstance(lookup, str):
             through = lookup

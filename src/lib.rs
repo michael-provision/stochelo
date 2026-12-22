@@ -1932,6 +1932,13 @@ mod py_bindings {
             !matches!(self.qualify, FilterNode::AlwaysTrue)
         }
 
+        fn has_filters(&self) -> bool {
+            self.force_empty
+                || !matches!(self.filter, FilterNode::AlwaysTrue)
+                || !matches!(self.having, FilterNode::AlwaysTrue)
+                || !matches!(self.qualify, FilterNode::AlwaysTrue)
+        }
+
         fn subquery_depth(&self) -> usize {
             let mut depth = self
                 .filter

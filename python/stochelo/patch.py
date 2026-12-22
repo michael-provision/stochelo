@@ -128,6 +128,12 @@ from stochelo.schema import (
 from stochelo.related_defer import (
     resolve_deferred_projection as _resolve_related_deferred_projection,
 )
+from stochelo.query_recovery import (
+    can_recover_clean_queryset,
+    collect_unrestricted_select_related,
+    try_build_recovered_clone,
+    try_recover_native_plan_on_clone,
+)
 from stochelo.telemetry import (
     record_fallback_execution,
     record_native_execution,
@@ -702,6 +708,21 @@ def _patched_chain(self: QuerySet) -> QuerySet:
     return obj
 
 
+def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
+    if (
+        qs._native_plan is not None
+        or qs._native_combinator_plan is not None
+        or qs._query is None
+    ):
+        return None
+    if can_recover_clean_queryset(qs) is None:
+        return None
+    recovered = qs._clone()
+    if recovered._native_plan is None:
+        return None
+    return recovered
+
+
 def _patched_clone(self: QuerySet) -> QuerySet:
     comb_plan = self._native_combinator_plan
     if comb_plan is not None:
@@ -709,9 +730,25 @@ def _patched_clone(self: QuerySet) -> QuerySet:
     plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is not None:
         return _clone_native_queryset(self, plan, self._native_ops, for_clone=True)
+    if type(self) is QuerySet:
+        recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS)
+        if recovered is not None:
+            return recovered
     clone = _ORIG_METHODS["_clone"](self)
-    clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
+    if not try_recover_native_plan_on_clone(self, clone, joins_mask=_MASK_JOINS):
+        clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
     return clone
+
+
+def _patched_has_filters(self: QuerySet) -> Any:
+    if self._native_combinator_plan is not None:
+        return False
+    plan = _ensure_native_plan(self)
+    if plan is not None:
+        return plan.has_filters()
+    if can_recover_clean_queryset(self) is not None:
+        return False
+    return _ORIG_METHODS["_has_filters"](self)
 
 
 def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -> None:
@@ -728,6 +765,10 @@ def _patched_ordered_get(self: QuerySet) -> bool:
         return comb_plan.is_ordered()
     plan = _ensure_native_plan(self)
     schema = self._native_schema
+    if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_ordered_get(recovered)
     if plan is not None and schema is not None:
         if self._native_order_explicit or plan.has_group_by():
             return plan.is_ordered()
@@ -1162,6 +1203,9 @@ def _patched_filter_or_exclude(
         else:
             clone._filter_or_exclude_inplace(negate, args, kwargs)
         return clone
+    recovered = _try_recover_clean_clone(self)
+    if recovered is not None:
+        return _patched_filter_or_exclude(recovered, negate, args, kwargs)
     return _ORIG_METHODS["_filter_or_exclude"](self, negate, args, kwargs)
 
 
@@ -1294,6 +1338,15 @@ def _apply_native_annotate(
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _apply_native_annotate(
+                recovered,
+                args,
+                kwargs,
+                select=select,
+                fallback_to_django=fallback_to_django,
+            )
         if not fallback_to_django:
             return None
         return _ORIG_METHODS[orig_name](self, *args, **kwargs)
@@ -1657,6 +1710,9 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_aggregate(recovered, *args, **kwargs)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
@@ -1875,6 +1931,9 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         )
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_order_by(recovered, *field_names)
         return _ORIG_METHODS["order_by"](self, *field_names)
 
     if plan.is_sliced():
@@ -1991,6 +2050,9 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_select_related(recovered, *fields)
         return _ORIG_METHODS["select_related"](self, *fields)
 
     if fields == (None,):
@@ -2001,38 +2063,11 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
         return clone
 
     if not fields:
-        non_null_fks = [
-            fk
-            for fk in schema.forward_fks_by_name.values()
-            if not fk.nullable and not fk.is_parent_link
-        ]
-        new_joins: dict[str, JoinEdge] = {}
-        selected_names: list[str] = []
-        for fk in non_null_fks:
-            target_schema = get_native_schema(fk.target_model)
-            if target_schema is None or target_schema.is_mti:
-                clone = self._chain()
-                _materialize_django_query(clone, "model_inheritance_or_proxy")
-                return _ORIG_METHODS["select_related"](clone, *fields)
-            if any(
-                not sub_fk.nullable and not sub_fk.is_parent_link
-                for sub_fk in target_schema.forward_fks_by_name.values()
-            ):
-                clone = self._chain()
-                _materialize_django_query(clone, "has_joins_or_relations")
-                return _ORIG_METHODS["select_related"](clone, *fields)
-            new_joins[fk.fk_name] = JoinEdge(
-                join_key=fk.fk_name,
-                parent_join_key=fk.parent_join_key,
-                left_col=fk.fk_col,
-                target_schema=target_schema,
-                right_col=fk.target_join_col,
-                nullable=fk.nullable,
-                is_multi_valued=False,
-                cache_name=fk.fk_name,
-                reverse_cache_name=fk.reverse_cache_name,
-            )
-            selected_names.append(fk.fk_name)
+        new_joins, selected_names, sr_reason = collect_unrestricted_select_related(schema)
+        if sr_reason is not None or new_joins is None:
+            clone = self._chain()
+            _materialize_django_query(clone, sr_reason or "has_joins_or_relations")
+            return _ORIG_METHODS["select_related"](clone, *fields)
         existing_mv: frozenset[str] = self._native_multi_valued_joins
         plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
             plan, self._native_joins, new_joins, existing_mv
@@ -2043,11 +2078,7 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             clone._native_joins = merged_joins
             clone._native_state_mask |= _MASK_JOINS
         clone._native_multi_valued_joins = merged_mv
-        merged_sr = list(self._native_select_related)
-        for name in selected_names:
-            if name not in merged_sr:
-                merged_sr.append(name)
-        clone._native_select_related = tuple(merged_sr)
+        clone._native_select_related = tuple(selected_names)
         clone._native_select_related_restricted = False
         return clone
 
@@ -2153,6 +2184,9 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
     plan = _ensure_native_plan(self)
     schema = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_reverse(recovered)
         return _ORIG_METHODS["reverse"](self)
 
     if plan.is_sliced():
@@ -2180,6 +2214,9 @@ def _patched_defer(self: QuerySet, *fields) -> QuerySet:
         raise TypeError("Cannot call defer() after .values() or .values_list()")
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_defer(recovered, *fields)
         return _ORIG_METHODS["defer"](self, *fields)
 
     if fields == (None,):
@@ -2219,6 +2256,9 @@ def _patched_only(self: QuerySet, *fields) -> QuerySet:
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_only(recovered, *fields)
         return _ORIG_METHODS["only"](self, *fields)
 
     if any(not isinstance(f, str) for f in fields):
@@ -2260,6 +2300,15 @@ def _patched_select_for_update(
 
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_select_for_update(
+                recovered,
+                nowait=nowait,
+                skip_locked=skip_locked,
+                of=of,
+                no_key=no_key,
+            )
         return _ORIG_METHODS["select_for_update"](
             self, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
         )
@@ -2284,6 +2333,9 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_distinct(recovered, *field_names)
         return _ORIG_METHODS["distinct"](self, *field_names)
 
     if plan.is_sliced():
@@ -2331,6 +2383,9 @@ def _patched_none(self: QuerySet) -> QuerySet:
         return apply_combinator_none(self)
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_none(recovered)
         return _ORIG_METHODS["none"](self)
     next_plan = plan.with_empty()
     next_ops = self._native_ops + (("empty", None),)
@@ -2344,6 +2399,9 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         )
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_values(recovered, *fields, **expressions)
         return _ORIG_METHODS["values"](self, *fields, **expressions)
     has_agg = bool(self._native_has_agg_annotations)
     if has_agg and expressions:
@@ -2451,6 +2509,9 @@ def _patched_values_list(
 
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_values_list(recovered, *fields, flat=flat, named=named)
         return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
     has_agg = bool(self._native_has_agg_annotations)
     if has_agg and any(hasattr(f, "resolve_expression") for f in fields):
@@ -2618,6 +2679,9 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
 
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_getitem(recovered, k)
         return _ORIG_METHODS["__getitem__"](self, k)
 
     if isinstance(k, slice):
@@ -2711,6 +2775,9 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
         check_not_supported_on_combinator(self, "prefetch_related")
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_prefetch_related(recovered, *lookups)
         return _ORIG_METHODS["prefetch_related"](self, *lookups)
 
     clone = _clone_native_queryset(self, plan, self._native_ops)
@@ -3258,6 +3325,12 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 reason = "distinct_on_fields"
 
     if not ok:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            _patched_fetch_all(recovered)
+            self._result_cache = recovered._result_cache
+            self._prefetch_done = recovered._prefetch_done
+            return
         record_fallback_execution(reason or "direct_query_access")
         _ORIG_METHODS["_fetch_all"](self)
         return
@@ -3346,8 +3419,10 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
 
+    recovered = _try_recover_clean_clone(self)
+    target_qs = recovered if recovered is not None else self
     return native_queryset_iterator(
-        self, chunk_size, _ORIG_METHODS["iterator"], sys.modules[__name__]
+        target_qs, chunk_size, _ORIG_METHODS["iterator"], sys.modules[__name__]
     )
 
 
@@ -3425,6 +3500,9 @@ def _patched_count(self: QuerySet) -> int:
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_count(recovered)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["count"](self)
 
@@ -3596,6 +3674,9 @@ def _patched_exists(self: QuerySet) -> bool:
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_exists(recovered)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["exists"](self)
 
@@ -3706,6 +3787,9 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
         return execute_combinator_get(self, args, kwargs)
     plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_get(recovered, *args, **kwargs)
         return _ORIG_METHODS["get"](self, *args, **kwargs)
 
     if (
@@ -3883,6 +3967,9 @@ def _patched_first(self: QuerySet) -> Any:
         return execute_combinator_first(self)
     plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_first(recovered)
         return _ORIG_METHODS["first"](self)
     is_ordered = self.ordered
     if plan.has_group_by() and not is_ordered:
@@ -3919,6 +4006,9 @@ def _patched_last(self: QuerySet) -> Any:
         return execute_combinator_last(self)
     plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_last(recovered)
         return _ORIG_METHODS["last"](self)
     is_ordered = self.ordered
     if plan.has_group_by() and not is_ordered:
@@ -3958,6 +4048,9 @@ def _patched_last(self: QuerySet) -> Any:
 def _patched_earliest(self: QuerySet, *fields) -> Any:
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_earliest(recovered, *fields)
         return _ORIG_METHODS["earliest"](self, *fields)
     if plan.is_sliced():
         raise TypeError("Cannot change a query once a slice has been taken.")
@@ -3984,6 +4077,9 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
 def _patched_latest(self: QuerySet, *fields) -> Any:
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_latest(recovered, *fields)
         return _ORIG_METHODS["latest"](self, *fields)
     if plan.is_sliced():
         raise TypeError("Cannot change a query once a slice has been taken.")
@@ -4010,6 +4106,9 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
 def _patched_contains(self: QuerySet, obj: Any) -> bool:
     plan = _ensure_native_plan(self)
     if plan is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_contains(recovered, obj)
         return _ORIG_METHODS["contains"](self, obj)
     if self._fields is not None:
         raise TypeError(
@@ -4033,6 +4132,9 @@ def _patched_in_bulk(
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_in_bulk(recovered, id_list=id_list, field_name=field_name)
         return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
 
     if plan.is_sliced():
@@ -4770,6 +4872,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            res = _patched_update(recovered, **kwargs)
+            self._for_write = True
+            self._result_cache = None
+            return res
         if not _is_nested_fallback():
             record_fallback_execution(
                 self._native_fallback_reason or "direct_query_access"
@@ -4913,6 +5021,11 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            res = _patched_delete(recovered)
+            self._result_cache = None
+            return res
         if not _is_nested_fallback():
             record_fallback_execution(
                 self._native_fallback_reason or "direct_query_access"
@@ -5089,32 +5202,54 @@ def _has_qualify_in_combinator_args(qs: QuerySet, other_qs: tuple[Any, ...]) -> 
 
 
 def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
-    if _has_qualify_in_combinator_args(self, other_qs):
-        clone = self._chain()
+    primary = _try_recover_clean_clone(self) or self
+    recovered_others = tuple(
+        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
+    )
+    if _has_qualify_in_combinator_args(primary, recovered_others):
+        clone = primary._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["union"](clone, *other_qs, all=all)
+        return _ORIG_METHODS["union"](clone, *recovered_others, all=all)
     return combine_querysets(
-        self, "union", other_qs, all, _ORIG_METHODS["union"], _materialize_django_query
+        primary, "union", recovered_others, all, _ORIG_METHODS["union"], _materialize_django_query
     )
 
 
 def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
-    if _has_qualify_in_combinator_args(self, other_qs):
-        clone = self._chain()
+    primary = _try_recover_clean_clone(self) or self
+    recovered_others = tuple(
+        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
+    )
+    if _has_qualify_in_combinator_args(primary, recovered_others):
+        clone = primary._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["intersection"](clone, *other_qs)
+        return _ORIG_METHODS["intersection"](clone, *recovered_others)
     return combine_querysets(
-        self, "intersection", other_qs, False, _ORIG_METHODS["intersection"], _materialize_django_query
+        primary,
+        "intersection",
+        recovered_others,
+        False,
+        _ORIG_METHODS["intersection"],
+        _materialize_django_query,
     )
 
 
 def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
-    if _has_qualify_in_combinator_args(self, other_qs):
-        clone = self._chain()
+    primary = _try_recover_clean_clone(self) or self
+    recovered_others = tuple(
+        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
+    )
+    if _has_qualify_in_combinator_args(primary, recovered_others):
+        clone = primary._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["difference"](clone, *other_qs)
+        return _ORIG_METHODS["difference"](clone, *recovered_others)
     return combine_querysets(
-        self, "difference", other_qs, False, _ORIG_METHODS["difference"], _materialize_django_query
+        primary,
+        "difference",
+        recovered_others,
+        False,
+        _ORIG_METHODS["difference"],
+        _materialize_django_query,
     )
 
 
@@ -5299,6 +5434,7 @@ def install() -> None:
         "query": property(_patched_query_get, _patched_query_set),
         "_chain": _patched_chain,
         "_clone": _patched_clone,
+        "_has_filters": _patched_has_filters,
         "_not_support_combined_queries": _patched_not_support_combined_queries,
         "ordered": property(_patched_ordered_get),
         "_filter_or_exclude": _patched_filter_or_exclude,

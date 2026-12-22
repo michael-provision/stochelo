@@ -98,7 +98,28 @@ pub enum WireParam {
 
 pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
     match p {
-        WireParam::Null | WireParam::Str(_) | WireParam::Array(_) => 0,
+        WireParam::Null | WireParam::Str(_) => 0,
+        WireParam::Array(items) => {
+            let mut has_int = false;
+            let mut needs_int8 = false;
+            for item in items {
+                match item {
+                    WireParam::Null => {}
+                    WireParam::Int(n) => {
+                        has_int = true;
+                        if i32::try_from(*n).is_err() {
+                            needs_int8 = true;
+                        }
+                    }
+                    _ => return 0,
+                }
+            }
+            if has_int && needs_int8 {
+                Type::INT8_ARRAY.oid()
+            } else {
+                0
+            }
+        }
         WireParam::Bool(_) => Type::BOOL.oid(),
         WireParam::Int(n) => {
             if i16::try_from(*n).is_ok() {
@@ -140,6 +161,13 @@ pub(crate) fn pg_type_from_hint_oid(oid: u32) -> Type {
     } else {
         Type::new(String::new(), oid, Kind::Simple, String::new())
     }
+}
+
+pub(crate) fn is_pg_prepare_type_mismatch(err: &postgres::Error) -> bool {
+    matches!(
+        err.code().map(|c| c.code()),
+        Some("42883") | Some("42804")
+    )
 }
 
 pub(crate) fn build_pg_prepare_types(param_oids: &[u32]) -> Vec<Type> {
@@ -1329,6 +1357,9 @@ impl ToSql for PgBoundParam {
 }
 
 fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError> {
+    if let Kind::Domain(inner) = ty.kind() {
+        return bind_pg_param_one(p, inner);
+    }
     let item = match p {
         WireParam::Null => PgBoundParam::Null,
         WireParam::Bool(b) => match *ty {
@@ -1467,6 +1498,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                 "false" | "f" | "0" | "no" | "n" | "off" => PgBoundParam::Bool(false),
                 _ => return Err(WireError::UnsupportedParam),
             },
+            _ if matches!(ty.kind(), Kind::Enum(_)) => PgBoundParam::Text(s.clone()),
             _ => return Err(WireError::UnsupportedParam),
         },
         WireParam::Bytes(b) => match *ty {
@@ -1736,7 +1768,13 @@ impl PgConnEntry {
         let stmt = if prep_types.is_empty() {
             client.prepare(&pg_sql)
         } else {
-            client.prepare_typed(&pg_sql, &prep_types)
+            match client.prepare_typed(&pg_sql, &prep_types) {
+                Ok(s) => Ok(s),
+                Err(e) if is_pg_prepare_type_mismatch(&e) => {
+                    client.prepare(&pg_sql).or(Err(e))
+                }
+                Err(e) => Err(e),
+            }
         }
         .map_err(|e| WireError::QueryFailed(e.to_string()))?;
         let variants = stmts.entry(django_sql.to_owned()).or_default();
@@ -2798,10 +2836,15 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) => match coercion {
-                            COERCE_JSON | COERCE_JSON_KEY => {
+                            COERCE_NONE | COERCE_JSON | COERCE_JSON_KEY => {
                                 let s = std::str::from_utf8(&raw.0)
                                     .map_err(|_| WireError::CoercionFailed)?;
                                 cache.json_loads_str(py, s)
+                            }
+                            COERCE_STR => {
+                                let s = std::str::from_utf8(&raw.0)
+                                    .map_err(|_| WireError::CoercionFailed)?;
+                                py_str_from_rust(py, s)
                             }
                             _ => Err(WireError::UnsupportedColumnType),
                         },
@@ -2812,7 +2855,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) => match coercion {
-                            COERCE_JSON | COERCE_JSON_KEY => {
+                            COERCE_NONE | COERCE_JSON | COERCE_JSON_KEY => {
                                 let payload = raw
                                     .0
                                     .strip_prefix(&[1u8])
@@ -2820,6 +2863,15 @@ pub mod py_wire {
                                 let s = std::str::from_utf8(payload)
                                     .map_err(|_| WireError::CoercionFailed)?;
                                 cache.json_loads_str(py, s)
+                            }
+                            COERCE_STR => {
+                                let payload = raw
+                                    .0
+                                    .strip_prefix(&[1u8])
+                                    .ok_or(WireError::CoercionFailed)?;
+                                let s = std::str::from_utf8(payload)
+                                    .map_err(|_| WireError::CoercionFailed)?;
+                                py_str_from_rust(py, s)
                             }
                             _ => Err(WireError::UnsupportedColumnType),
                         },
@@ -2882,7 +2934,9 @@ pub mod py_wire {
                     | PgType::BOOL_ARRAY
                     | PgType::FLOAT4_ARRAY
                     | PgType::FLOAT8_ARRAY
-                    | PgType::UUID_ARRAY => {
+                    | PgType::UUID_ARRAY
+                    | PgType::JSON_ARRAY
+                    | PgType::JSONB_ARRAY => {
                         if coercion != COERCE_ARRAY {
                             return Err(WireError::UnsupportedColumnType);
                         }
@@ -2978,6 +3032,19 @@ pub mod py_wire {
                                                     .map_err(|_| WireError::CoercionFailed)?;
                                                 cache.uuid_from_bytes(py, &arr)?
                                             }
+                                            PgType::JSON_ARRAY => {
+                                                let s = std::str::from_utf8(bytes)
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                cache.json_loads_str(py, s)?
+                                            }
+                                            PgType::JSONB_ARRAY => {
+                                                let payload = bytes
+                                                    .strip_prefix(&[1u8])
+                                                    .ok_or(WireError::CoercionFailed)?;
+                                                let s = std::str::from_utf8(payload)
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                cache.json_loads_str(py, s)?
+                                            }
                                             _ => return Err(WireError::UnsupportedColumnType),
                                         },
                                     };
@@ -2999,6 +3066,17 @@ pub mod py_wire {
                             }
                         }
                     }
+                    _ if matches!(col.type_().kind(), postgres::types::Kind::Enum(_)) => match self
+                        .try_get::<_, Option<PgRawBytes>>(idx)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        None => coerce_null_to_py(py, coercion, cache),
+                        Some(raw) => {
+                            let s = std::str::from_utf8(&raw.0)
+                                .map_err(|_| WireError::CoercionFailed)?;
+                            coerce_str_to_py(py, s, coercion, cache)
+                        }
+                    },
                     _ => Err(WireError::UnsupportedColumnType),
                 }
             }
@@ -5029,6 +5107,70 @@ mod tests {
                 &[Type::INT2_ARRAY]
             ),
             Err(WireError::UnsupportedParam)
+        );
+    }
+
+    #[test]
+    fn infer_wire_param_oid_int_and_array_widening() {
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(1)), Type::INT2.oid());
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Int(100_000)),
+            Type::INT4.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Int(5_000_000_000)),
+            Type::INT8.oid()
+        );
+        assert_eq!(infer_wire_param_oid(&WireParam::Str("x".to_string())), 0);
+        assert_eq!(infer_wire_param_oid(&WireParam::Null), 0);
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Array(vec![WireParam::Int(1), WireParam::Int(2)])),
+            0
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Array(vec![
+                WireParam::Int(1),
+                WireParam::Int(100_000)
+            ])),
+            0
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Array(vec![
+                WireParam::Int(42),
+                WireParam::Null,
+                WireParam::Int(5_000_000_000)
+            ])),
+            Type::INT8_ARRAY.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Array(vec![
+                WireParam::Int(5_000_000_000),
+                WireParam::Str("a".to_string())
+            ])),
+            0
+        );
+        assert_eq!(infer_wire_param_oid(&WireParam::Array(vec![])), 0);
+
+        let enum_ty = Type::new(
+            "status_enum".to_string(),
+            999_001,
+            Kind::Enum(vec!["pending".to_string(), "running".to_string()]),
+            "public".to_string(),
+        );
+        assert_eq!(
+            bind_pg_params(&[WireParam::Str("running".to_string())], &[enum_ty]).unwrap(),
+            vec![PgBoundParam::Text("running".to_string())]
+        );
+
+        let domain_ty = Type::new(
+            "pos_int".to_string(),
+            999_002,
+            Kind::Domain(Type::INT4),
+            "public".to_string(),
+        );
+        assert_eq!(
+            bind_pg_params(&[WireParam::Int(7)], &[domain_ty]).unwrap(),
+            vec![PgBoundParam::Int4(7)]
         );
     }
 }
