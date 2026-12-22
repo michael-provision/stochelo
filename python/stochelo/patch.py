@@ -13,7 +13,8 @@ from weakref import WeakSet, ref as _weakref_ref
 
 from django.db import NotSupportedError, connections, models, router, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
-from django.db.models import F, Q, lookups as django_lookups, query as django_query, sql
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, lookups as django_lookups, query as django_query, sql
+from django.db.models.aggregates import AggregateFilter
 from django.db.models.base import ModelState
 from django.db.models.expressions import (
     BaseExpression,
@@ -26,6 +27,7 @@ from django.db.models.expressions import (
     Subquery,
 )
 from django.db.models.fields import related_lookups
+from django.db.models.functions import Coalesce
 from django.db.models.query import (
     FlatValuesListIterable,
     MAX_GET_RESULTS,
@@ -43,6 +45,7 @@ from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
+    FastAggTypes,
     FastFilterTypes,
     NativeExpr,
     NativeFilter,
@@ -69,6 +72,7 @@ from stochelo.bridge import (
     AggMeta,
     AggregateItemMeta,
     AnnotationMeta,
+    _SYNTH_DECIMAL_FIELD,
     _field_name_exists_on_related,
     _get_explicit_output_field,
     _group_by_identity_keys,
@@ -230,6 +234,10 @@ _UUID_CLS = uuid.UUID
 _DATETIME_CLS = datetime.datetime
 _DATE_CLS = datetime.date
 _DECIMAL_CLS = Decimal
+def _flush_deferred_filter_for_rust(qs: QuerySet) -> Any:
+    return _ensure_native_plan(qs)
+
+
 _FAST_FILTER_TYPES = FastFilterTypes(
     DeferredDbPrep,
     Q,
@@ -243,6 +251,45 @@ _FAST_FILTER_TYPES = FastFilterTypes(
     _DATETIME_CLS,
     _DATE_CLS,
     _DECIMAL_CLS,
+    _flush_deferred_filter_for_rust,
+)
+_FAST_AGG_TYPES = FastAggTypes(
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Coalesce,
+    AggregateFilter,
+    Value,
+    Star,
+    F,
+    _DECIMAL_CLS,
+    _SYNTH_DECIMAL_FIELD,
+    [
+        (models.IntegerField, 1),
+        (models.BigIntegerField, 1),
+        (models.SmallIntegerField, 1),
+        (models.PositiveIntegerField, 1),
+        (models.PositiveSmallIntegerField, 1),
+        (models.PositiveBigIntegerField, 1),
+        (models.AutoField, 1),
+        (models.BigAutoField, 1),
+        (models.SmallAutoField, 1),
+        (models.FloatField, 2),
+        (models.DecimalField, 3),
+        (models.CharField, 4),
+        (models.TextField, 4),
+        (models.SlugField, 4),
+        (models.EmailField, 4),
+        (models.URLField, 4),
+        (models.BooleanField, 5),
+        (models.DateField, 6),
+        (models.DateTimeField, 7),
+        (models.TimeField, 8),
+        (models.UUIDField, 9),
+    ],
+    models.DecimalField,
 )
 _MASK_JOINS = 1
 _MASK_FILTERED_RELS = 2
@@ -255,8 +302,6 @@ _MASK_OUTER_REF_DEFERRED = 128
 _MASK_FILTER_DISQUALIFY = (
     _MASK_FILTERED_RELS
     | _MASK_ANNOTATIONS
-    | _MASK_STICKY_FILTER
-    | _MASK_STICKY_MV
     | _MASK_OUTER_REF
 )
 _MASK_FAST_FILTER_DISQUALIFY = (
@@ -697,6 +742,7 @@ def _try_apply_filter_fast_inplace(
         rust_meta = get_rust_schema_meta(schema)
     annotations = qs._native_annotations if (mask & _MASK_ANNOTATIONS) else None
     existing_mv = qs._native_multi_valued_joins
+    sticky_used_mv = qs._native_sticky_used_mv
     fast_res = plan.apply_filter_fast(
         rust_meta,
         args,
@@ -705,6 +751,7 @@ def _try_apply_filter_fast_inplace(
         _FAST_FILTER_TYPES,
         annotations,
         existing_mv if existing_mv else None,
+        sticky_used_mv if sticky_used_mv else None,
     )
     if fast_res is None:
         if rust_meta.is_stale():
@@ -722,7 +769,6 @@ def _try_apply_filter_fast_inplace(
     ) = fast_res
     if next_plan is None:
         return True
-    sticky_used_mv = qs._native_sticky_used_mv
     op_kind = "filter_sticky" if sticky_used_mv else "filter"
     op_args = args if snap_args is None else snap_args
     op_kwargs = kwargs if snap_kwargs is None else snap_kwargs
@@ -1583,6 +1629,11 @@ def _patched_filter_or_exclude(
                         self._native_annotations if (mask & _MASK_ANNOTATIONS) else None
                     )
                     existing_mv = self._native_multi_valued_joins
+                    cur_sticky_mv = (
+                        self._native_sticky_used_mv
+                        if (mask & _MASK_STICKY_FILTER)
+                        else _EMPTY_FROZENSET
+                    )
                     fast_res = plan.apply_filter_fast(
                         rust_meta,
                         args,
@@ -1591,6 +1642,7 @@ def _patched_filter_or_exclude(
                         _FAST_FILTER_TYPES,
                         annotations,
                         existing_mv if existing_mv else None,
+                        cur_sticky_mv if cur_sticky_mv else None,
                     )
                     if fast_res is not None:
                         (
@@ -1605,11 +1657,6 @@ def _patched_filter_or_exclude(
                         ) = fast_res
                         if next_plan is None:
                             return _clone_native_queryset(self, plan, self._native_ops)
-                        cur_sticky_mv = (
-                            self._native_sticky_used_mv
-                            if (mask & _MASK_STICKY_FILTER)
-                            else _EMPTY_FROZENSET
-                        )
                         op_kind = "filter_sticky" if cur_sticky_mv else "filter"
                         op_args = args if snap_args is None else snap_args
                         op_kwargs = kwargs if snap_kwargs is None else snap_kwargs
@@ -2229,6 +2276,60 @@ def _execute_native_aggregate(
     return result
 
 
+def _execute_fast_native_aggregate(
+    conn: Any,
+    exec_plan: NativeQueryPlan,
+    rust_items: list[tuple[str, Any]],
+    aliases: tuple[str, ...],
+    coerce_value_pairs: tuple[tuple[str, str], ...],
+    empty_defaults: tuple[Any, ...],
+    elide_empty: bool,
+) -> dict[str, Any]:
+    if elide_empty and exec_plan.is_known_empty():
+        record_native_execution(empty_short_circuit=True)
+        return dict(zip(aliases, empty_defaults))
+
+    raw_meta = (aliases, coerce_value_pairs, empty_defaults)
+    wire_ok, wire_result = try_execute_wire_plan_aggregate(
+        conn, exec_plan, rust_items, raw_meta, elide_empty
+    )
+    if wire_ok and wire_result is not None:
+        record_native_execution()
+        return wire_result
+
+    is_empty, sql_str, params = exec_plan.compile_aggregate_items(
+        conn.vendor, rust_items, elide_empty
+    )
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return dict(zip(aliases, empty_defaults))
+
+    wire_ok, wire_result = try_execute_wire_aggregate(
+        conn, sql_str, params, raw_meta
+    )
+    if wire_ok and wire_result is not None:
+        record_native_execution()
+        return wire_result
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, conn))
+        row = cursor.fetchone()
+
+    is_sqlite = conn.vendor == "sqlite"
+    if row is None:
+        result = dict(zip(aliases, empty_defaults))
+    else:
+        result = {
+            aliases[idx]: coerce_output_value(
+                row[idx], coerce_value_pairs[idx][0], is_sqlite, conn=conn
+            )
+            for idx in range(len(aliases))
+        }
+
+    record_native_execution()
+    return result
+
+
 def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         if self._query is None:
@@ -2268,6 +2369,44 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if not args and not kwargs:
         record_native_execution(empty_short_circuit=True)
         return {}
+
+    filtered_relations = self._native_filtered_relations
+    if (
+        not _shadow._SHADOW_ENABLED
+        and not all_annotations
+        and not filtered_relations
+    ):
+        rust_meta = schema.__dict__.get("_rust_schema_meta")
+        if rust_meta is None:
+            rust_meta = get_rust_schema_meta(schema)
+        fast_agg = rust_meta.compile_agg_items_fast(
+            plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
+        )
+        if fast_agg is not None:
+            (
+                updated_plan,
+                rust_items,
+                aliases,
+                coerce_value_pairs,
+                empty_defaults,
+                elide_empty,
+                sub_dbs,
+            ) = fast_agg
+            if sub_dbs is not None and any(sdb != db_alias for sdb in sub_dbs):
+                record_fallback_execution("cross_db_subquery")
+                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+            exec_plan = plan if updated_plan is None else updated_plan
+            return _execute_fast_native_aggregate(
+                conn,
+                exec_plan,
+                rust_items,
+                aliases,
+                coerce_value_pairs,
+                empty_defaults,
+                elide_empty,
+            )
+        if rust_meta.is_stale():
+            schema.__dict__.pop("_rust_schema_meta", None)
 
     fast_simple_kwargs = False
     if not args and kwargs:
@@ -2337,7 +2476,6 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     else:
         annotations = _EMPTY_DICT
 
-    filtered_relations = self._native_filtered_relations
     use_simple_cache = not all_annotations and not filtered_relations
     simple_cache: dict[tuple[type, str, str, bool], AggregateItemMeta] | None = (
         schema.__dict__.get("_simple_agg_cache") if use_simple_cache else None
@@ -4692,7 +4830,6 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
         and len(kwargs) == 1
         and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY)
         and not self._defer_next_filter
-        and not self._sticky_filter
     ):
         schema: ModelNativeSchema | None = self._native_schema
         if schema is not None:
