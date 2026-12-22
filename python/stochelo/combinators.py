@@ -483,10 +483,10 @@ def materialize_combinator_query(qs: QuerySet, reason: str) -> Any:
     qs._native_ops = ()
     qs._native_fallback_reason = reason
 
-    primary_query = branches[0].query.clone()
+    primary_query = branches[0]._chain().query.clone()
     primary_query.clear_ordering(force=True)
     primary_query.clear_limits()
-    primary_query.combined_queries = tuple(b.query.clone() for b in branches)
+    primary_query.combined_queries = tuple(b._chain().query.clone() for b in branches)
     primary_query.combinator = comb_op
     primary_query.combinator_all = comb_all
 
@@ -726,7 +726,7 @@ def apply_combinator_values(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if expressions or comb_plan.is_sliced():
+    if expressions or comb_plan.is_sliced() or qs._fields is not None:
         clone = qs._chain()
         materialize_fn(clone, "has_annotations_or_expressions")
         return orig_values(clone, *fields, **expressions)
@@ -757,7 +757,7 @@ def apply_combinator_values(
         qs._native_combinator_op,
         qs._native_combinator_all,
         next_plan,
-        tuple(projected),
+        branches,
         qs._native_combinator_ops + (("values", fields),),
     )
     if comb_plan.is_ordered():
@@ -779,7 +779,7 @@ def apply_combinator_values_list(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if named or comb_plan.is_sliced():
+    if named or comb_plan.is_sliced() or qs._fields is not None:
         clone = qs._chain()
         materialize_fn(clone, "has_unsupported_lookup" if named else "has_annotations_or_expressions")
         return orig_values_list(clone, *fields, flat=flat, named=named)
@@ -810,7 +810,7 @@ def apply_combinator_values_list(
         qs._native_combinator_op,
         qs._native_combinator_all,
         next_plan,
-        tuple(projected),
+        branches,
         qs._native_combinator_ops + (("values", fields),),
     )
     if comb_plan.is_ordered():

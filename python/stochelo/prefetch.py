@@ -138,6 +138,17 @@ def _augment_deferred_for_required_attname(
     return (fields_set | {req_spec.attname}, False)
 
 
+def _maybe_recover_prefetch_qs(qs: QuerySet) -> QuerySet:
+    if getattr(qs, "_native_plan", None) is None and getattr(qs, "_query", None) is not None:
+        from stochelo.query_recovery import can_recover_queryset
+
+        if can_recover_queryset(qs, allow_cached=True) is not None:
+            recovered = qs._clone()
+            if getattr(recovered, "_native_plan", None) is not None:
+                return recovered
+    return qs
+
+
 def _is_compatible_custom_qs(
     qs: QuerySet,
     target_schema: ModelNativeSchema,
@@ -156,8 +167,6 @@ def _is_compatible_custom_qs(
     if qs._iterable_class is not ModelIterable:
         return False
     if not _is_standard_qs_subclass(type(qs)):
-        return False
-    if qs._result_cache is not None:
         return False
     if qs._fields is not None:
         return False
@@ -469,7 +478,9 @@ def _prefetch_forward_fk(
             base_ops = ()
             extra_lookups = ()
         else:
-            default_qs = mgr.db_manager(hints={"instance": instances[0]}).all()
+            default_qs = _maybe_recover_prefetch_qs(
+                mgr.db_manager(hints={"instance": instances[0]}).all()
+            )
             if not _is_compatible_custom_qs(
                 default_qs,
                 target_schema,
@@ -642,7 +653,9 @@ def _prefetch_reverse_o2o(
             base_ops = ()
             extra_lookups = ()
         else:
-            default_qs = mgr.db_manager(hints={"instance": instances[0]}).all()
+            default_qs = _maybe_recover_prefetch_qs(
+                mgr.db_manager(hints={"instance": instances[0]}).all()
+            )
             if not _is_compatible_custom_qs(
                 default_qs,
                 target_schema,
@@ -824,6 +837,7 @@ def _prefetch_reverse_fk(
             rel_mgr = rel_mgr_cls(instances[0])
             default_qs = super(rel_mgr_cls, rel_mgr).get_queryset()
             default_qs._add_hints(instance=instances[0])
+            default_qs = _maybe_recover_prefetch_qs(default_qs)
             if not _is_compatible_custom_qs(
                 default_qs,
                 target_schema,
@@ -1075,6 +1089,7 @@ def _prefetch_m2m(
             rel_mgr = rel_mgr_cls(instances[0])
             default_qs = super(rel_mgr_cls, rel_mgr).get_queryset()
             default_qs._add_hints(instance=instances[0])
+            default_qs = _maybe_recover_prefetch_qs(default_qs)
             if not _is_compatible_custom_qs(
                 default_qs,
                 target_schema,
@@ -1449,18 +1464,14 @@ def _prefetch_m2m(
 
 def _has_conflicting_or_duplicate_lookups(lookups: tuple[Any, ...]) -> bool:
     seen_to_prefixes: set[str] = set()
-    seen_custom_to: set[str] = set()
-    seen_to_attrs: set[tuple[str, str]] = set()
     for lkp in lookups:
         if isinstance(lkp, Prefetch):
             path = lkp.prefetch_through
             qs = lkp.queryset
-            to_attr = lkp.to_attr
             prefetch_to = lkp.prefetch_to
         elif isinstance(lkp, str):
             path = lkp
             qs = None
-            to_attr = None
             prefetch_to = lkp
         else:
             return True
@@ -1470,17 +1481,8 @@ def _has_conflicting_or_duplicate_lookups(lookups: tuple[Any, ...]) -> bool:
         to_parts = prefetch_to.split("__")
         to_prefixes = ["__".join(to_parts[: i + 1]) for i in range(len(to_parts))]
 
-        if qs is not None:
-            if prefetch_to in seen_to_prefixes or prefetch_to in seen_custom_to:
-                return True
-            seen_custom_to.add(prefetch_to)
-
-        if to_attr is not None:
-            parent_prefix = path.rsplit("__", 1)[0] if "__" in path else ""
-            key = (parent_prefix, to_attr)
-            if key in seen_to_attrs:
-                return True
-            seen_to_attrs.add(key)
+        if qs is not None and prefetch_to in seen_to_prefixes:
+            return True
 
         seen_to_prefixes.update(to_prefixes)
     return False
@@ -1499,6 +1501,8 @@ def run_native_prefetch_related(
     db_alias: str,
     *,
     _followed_auto: frozenset[tuple[type[Model], str]] | None = None,
+    _done_queries: dict[str, list[Model]] | None = None,
+    _done_prefix: str = "",
 ) -> None:
     if not instances or not lookups:
         return
@@ -1522,6 +1526,7 @@ def run_native_prefetch_related(
     for obj in instances:
         _ensure_prefetched_cache(obj)
 
+    done_queries: dict[str, list[Model]] = {} if _done_queries is None else _done_queries
     fallback_lookups: list[Any] = []
     failed_prefixes: set[str] = set()
 
@@ -1529,14 +1534,11 @@ def run_native_prefetch_related(
         if isinstance(lookup, Prefetch):
             through = lookup.prefetch_through
             prefetch_to = lookup.prefetch_to
-            custom_qs = lookup.queryset
-            if custom_qs is not None and getattr(custom_qs, "_native_plan", None) is None:
-                from stochelo.query_recovery import can_recover_clean_queryset
-
-                if can_recover_clean_queryset(custom_qs) is not None:
-                    recovered_pqs = custom_qs._clone()
-                    if getattr(recovered_pqs, "_native_plan", None) is not None:
-                        custom_qs = recovered_pqs
+            custom_qs = (
+                _maybe_recover_prefetch_qs(lookup.queryset)
+                if lookup.queryset is not None
+                else None
+            )
             leaf_to_attr = lookup.to_attr
         elif isinstance(lookup, str):
             through = lookup
@@ -1555,14 +1557,33 @@ def run_native_prefetch_related(
             failed_prefixes.add(prefetch_to)
             continue
 
+        full_prefetch_to = f"{_done_prefix}__{prefetch_to}" if _done_prefix else prefetch_to
+        if full_prefetch_to in done_queries:
+            if custom_qs is not None:
+                raise ValueError(
+                    "'%s' lookup was already seen with a different queryset. "
+                    "You may need to adjust the ordering of your lookups."
+                    % full_prefetch_to
+                )
+            continue
+
         parts = through.split("__")
+        prefetch_to_parts = prefetch_to.split("__")
         level_instances: list[Model] = instances
         handled = True
-        deferred_extra: list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str]]] = []
+        deferred_extra: list[
+            tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]
+        ] = []
 
         for idx, attr_name in enumerate(parts):
             if not level_instances:
                 break
+            cur_rel_to = "__".join(prefetch_to_parts[: idx + 1])
+            cur_full_to = f"{_done_prefix}__{cur_rel_to}" if _done_prefix else cur_rel_to
+            if cur_full_to in done_queries:
+                level_instances = done_queries[cur_full_to]
+                continue
+
             cur_model = type(level_instances[0])
             if not issubclass(cur_model, Model) or any(type(o) is not cur_model for o in level_instances):
                 handled = False
@@ -1606,8 +1627,9 @@ def run_native_prefetch_related(
                 if not ok:
                     handled = False
                     break
+                done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
                 level_instances = next_objs
                 continue
 
@@ -1644,8 +1666,9 @@ def run_native_prefetch_related(
                 if not ok:
                     handled = False
                     break
+                done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
                 level_instances = next_objs
                 continue
 
@@ -1669,8 +1692,9 @@ def run_native_prefetch_related(
                 if not ok:
                     handled = False
                     break
+                done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
                 level_instances = next_objs
                 continue
 
@@ -1703,12 +1727,17 @@ def run_native_prefetch_related(
             break
 
         if handled:
-            for e_objs, e_lkps, e_key in deferred_extra:
+            for e_objs, e_lkps, e_key, e_prefix in deferred_extra:
                 next_followed = (frozenset() if _followed_auto is None else _followed_auto) | {
                     e_key
                 }
                 run_native_prefetch_related(
-                    e_objs, e_lkps, db_alias, _followed_auto=next_followed
+                    e_objs,
+                    e_lkps,
+                    db_alias,
+                    _followed_auto=next_followed,
+                    _done_queries=done_queries,
+                    _done_prefix=e_prefix,
                 )
         else:
             fallback_lookups.append(lookup)

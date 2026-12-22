@@ -130,6 +130,7 @@ from stochelo.related_defer import (
 )
 from stochelo.query_recovery import (
     can_recover_clean_queryset,
+    can_recover_queryset,
     collect_unrestricted_select_related,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
@@ -715,7 +716,9 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
         or qs._query is None
     ):
         return None
-    if can_recover_clean_queryset(qs) is None:
+    if type(qs) is QuerySet:
+        return try_build_recovered_clone(qs, joins_mask=_MASK_JOINS)
+    if can_recover_queryset(qs) is None:
         return None
     recovered = qs._clone()
     if recovered._native_plan is None:
@@ -731,11 +734,11 @@ def _patched_clone(self: QuerySet) -> QuerySet:
     if plan is not None:
         return _clone_native_queryset(self, plan, self._native_ops, for_clone=True)
     if type(self) is QuerySet:
-        recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS)
+        recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, allow_cached=True)
         if recovered is not None:
             return recovered
     clone = _ORIG_METHODS["_clone"](self)
-    if not try_recover_native_plan_on_clone(self, clone, joins_mask=_MASK_JOINS):
+    if not try_recover_native_plan_on_clone(self, clone, joins_mask=_MASK_JOINS, allow_cached=True):
         clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
     return clone
 
@@ -5357,52 +5360,216 @@ def _patched_getstate(self: QuerySet) -> dict[str, Any]:
     return state
 
 
+_NATIVE_DEEPCOPY_IMMUTABLE_ATTRS = frozenset(
+    {
+        "_native_schema",
+        "_native_select_keys",
+        "_native_select_refs",
+        "_native_select_items",
+        "_native_multi_valued_joins",
+        "_native_filter_is_sticky",
+        "_native_sticky_used_mv",
+        "_native_select_related",
+        "_native_select_related_restricted",
+        "_native_has_agg_annotations",
+        "_native_has_expr_order",
+        "_native_has_outer_ref",
+        "_native_order_explicit",
+        "_native_deferred",
+        "_native_for_update",
+        "_native_distinct_fields",
+        "_native_group_by",
+        "_native_subquery_dbs",
+        "_native_fallback_reason",
+        "_native_state_mask",
+        "_native_combinator_op",
+        "_native_combinator_all",
+    }
+)
+_NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS = frozenset(
+    {
+        "_native_joins",
+        "_native_filtered_relations",
+        "_native_annotations",
+    }
+)
+
+
+def _deepcopy_native_into(src: QuerySet, obj: QuerySet, memo: dict[int, Any]) -> None:
+    new_dict: dict[str, Any] = {}
+    for k, v in src.__dict__.items():
+        if k == "_result_cache":
+            new_dict[k] = None
+        elif k == "_query":
+            new_dict[k] = None
+        elif k == "_prefetch_done":
+            new_dict[k] = False
+        elif k == "_native_plan":
+            new_dict[k] = v.clone_plan() if v is not None else None
+        elif k == "_native_combinator_plan":
+            new_dict[k] = v.clone_plan() if v is not None else None
+        elif k in _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS:
+            new_dict[k] = v
+        elif k in _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS:
+            new_dict[k] = v.copy() if isinstance(v, dict) else v
+        elif k == "_native_combinator_branches":
+            new_dict[k] = tuple(copy.deepcopy(b, memo) for b in v) if v else ()
+        else:
+            new_dict[k] = copy.deepcopy(v, memo)
+    new_dict["_result_cache"] = None
+    new_dict["_query"] = None
+    new_dict["_prefetch_done"] = False
+    new_dict.pop("_native_fallback_reason", None)
+    obj.__dict__.update(new_dict)
+
+
+def _deepcopy_django_into(
+    src: QuerySet,
+    obj: QuerySet,
+    memo: dict[int, Any],
+    *,
+    extra_source: QuerySet | None = None,
+) -> None:
+    obj.__dict__.clear()
+    for k, v in src.__dict__.items():
+        if k in _NATIVE_ATTRS:
+            continue
+        if k == "_result_cache":
+            obj.__dict__[k] = None
+        elif k == "_prefetch_done":
+            obj.__dict__[k] = False
+        else:
+            obj.__dict__[k] = copy.deepcopy(v, memo)
+    if extra_source is not None:
+        for k, v in extra_source.__dict__.items():
+            if k in _NATIVE_ATTRS or k in obj.__dict__ or k == "_query":
+                continue
+            if k == "_result_cache":
+                obj.__dict__[k] = None
+            elif k == "_prefetch_done":
+                obj.__dict__[k] = False
+            else:
+                obj.__dict__[k] = copy.deepcopy(v, memo)
+    obj._native_fallback_reason = getattr(src, "_native_fallback_reason", None) or "direct_query_access"
+
+
 def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
     if getattr(self, "_query", None) is None and (
         getattr(self, "_native_plan", None) is not None
         or getattr(self, "_native_combinator_plan", None) is not None
     ):
-        _materialize_django_query(self, "direct_query_access")
+        obj = self.__class__.__new__(self.__class__)
+        memo[id(self)] = obj
+        try:
+            _deepcopy_native_into(self, obj, memo)
+            return obj
+        except Exception:
+            tmp = self._clone()
+            _materialize_django_query(tmp, "direct_query_access")
+            fallback_memo = memo.copy()
+            fallback_memo[id(self)] = obj
+            fallback_memo[id(tmp)] = obj
+            _deepcopy_django_into(tmp, obj, fallback_memo, extra_source=self)
+            return obj
+
+    if (
+        getattr(self, "_query", None) is not None
+        and getattr(self, "_native_plan", None) is None
+        and getattr(self, "_native_combinator_plan", None) is None
+    ):
+        recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, allow_cached=True)
+        if recovered is not None:
+            obj = self.__class__.__new__(self.__class__)
+            memo[id(self)] = obj
+            try:
+                new_dict: dict[str, Any] = {}
+                for k, v in self.__dict__.items():
+                    if k in _NATIVE_ATTRS or k == "_query":
+                        continue
+                    if k == "_result_cache":
+                        new_dict[k] = None
+                    elif k == "_prefetch_done":
+                        new_dict[k] = False
+                    else:
+                        new_dict[k] = copy.deepcopy(v, memo)
+                for k, v in recovered.__dict__.items():
+                    if k not in _NATIVE_ATTRS:
+                        continue
+                    if k == "_native_plan":
+                        new_dict[k] = v.clone_plan() if v is not None else None
+                    elif k in _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS:
+                        new_dict[k] = v
+                    elif k in _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS:
+                        new_dict[k] = v.copy() if isinstance(v, dict) else v
+                    else:
+                        new_dict[k] = copy.deepcopy(v, memo)
+                new_dict["_result_cache"] = None
+                new_dict["_query"] = None
+                new_dict["_prefetch_done"] = False
+                new_dict.pop("_native_fallback_reason", None)
+                obj.__dict__.update(new_dict)
+                return obj
+            except Exception:
+                fallback_memo = memo.copy()
+                fallback_memo[id(self)] = obj
+                _deepcopy_django_into(self, obj, fallback_memo)
+                return obj
+
     obj = self.__class__.__new__(self.__class__)
     memo[id(self)] = obj
-    for k, v in self.__dict__.items():
-        if k in _NATIVE_ATTRS:
-            continue
-        if k == "_result_cache":
-            obj.__dict__[k] = None
-        else:
-            obj.__dict__[k] = copy.deepcopy(v, memo)
-    obj._native_fallback_reason = "direct_query_access"
+    _deepcopy_django_into(self, obj, memo)
     return obj
 
 
 def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra) -> None:
-    if (
-        isinstance(queryset, QuerySet)
-        and getattr(queryset, "_native_plan", None) is not None
-        and getattr(queryset, "_query", None) is None
-    ):
-        self.__dict__["_native_subquery_qs"] = queryset._chain()
-        self.__dict__["_native_subquery_is_exists"] = False
-        self.template = extra.pop("template", self.template)
-        self.extra = extra
-        BaseExpression.__init__(self, output_field)
-        _LAZY_SUBQUERIES.add(self)
-        return
+    if isinstance(queryset, QuerySet):
+        if (
+            getattr(queryset, "_native_plan", None) is not None
+            and getattr(queryset, "_query", None) is None
+        ):
+            self.__dict__["_native_subquery_qs"] = queryset._chain()
+            self.__dict__["_native_subquery_is_exists"] = False
+            self.template = extra.pop("template", self.template)
+            self.extra = extra
+            BaseExpression.__init__(self, output_field)
+            _LAZY_SUBQUERIES.add(self)
+            return
+        if (
+            getattr(queryset, "_native_plan", None) is None
+            and getattr(queryset, "_query", None) is not None
+        ):
+            recovered = _try_recover_clean_clone(queryset)
+            if recovered is not None:
+                self.__dict__["_native_subquery_qs"] = recovered
+                self.__dict__["_native_subquery_is_exists"] = False
+                self.template = extra.pop("template", self.template)
+                self.extra = extra
+                BaseExpression.__init__(self, output_field)
+                _LAZY_SUBQUERIES.add(self)
+                return
     self.__dict__["_native_subquery_qs"] = None
     self.__dict__["_native_subquery_is_exists"] = False
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"](self, queryset, output_field=output_field, **extra)
 
 
 def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
-    if (
-        isinstance(queryset, QuerySet)
-        and getattr(queryset, "_native_plan", None) is not None
-        and getattr(queryset, "_query", None) is None
-    ):
-        _patched_subquery_init(self, queryset, **kwargs)
-        self.__dict__["_native_subquery_is_exists"] = True
-        return
+    if isinstance(queryset, QuerySet):
+        if (
+            getattr(queryset, "_native_plan", None) is not None
+            and getattr(queryset, "_query", None) is None
+        ):
+            _patched_subquery_init(self, queryset, **kwargs)
+            self.__dict__["_native_subquery_is_exists"] = True
+            return
+        if (
+            getattr(queryset, "_native_plan", None) is None
+            and getattr(queryset, "_query", None) is not None
+        ):
+            recovered = _try_recover_clean_clone(queryset)
+            if recovered is not None:
+                _patched_subquery_init(self, recovered, **kwargs)
+                self.__dict__["_native_subquery_is_exists"] = True
+                return
     _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
 
 
@@ -5435,6 +5602,25 @@ def _patched_subquery_copy(self: Subquery) -> Subquery:
         _LAZY_SUBQUERIES.add(clone)
         return clone
     return _ORIG_SUBQUERY_METHODS["Subquery.copy"](self)
+
+
+def _patched_subquery_deepcopy(self: Subquery, memo: dict[int, Any]) -> Subquery:
+    qs = self.__dict__.get("_native_subquery_qs")
+    if "query" not in self.__dict__ and qs is not None:
+        clone = self.__class__.__new__(self.__class__)
+        memo[id(self)] = clone
+        for k, v in self.__dict__.items():
+            if k == "convert_value":
+                continue
+            clone.__dict__[k] = copy.deepcopy(v, memo)
+        _LAZY_SUBQUERIES.add(clone)
+        return clone
+    clone = self.__class__.__new__(self.__class__)
+    memo[id(self)] = clone
+    state = _patched_subquery_getstate(self)
+    for k, v in state.items():
+        clone.__dict__[k] = copy.deepcopy(v, memo)
+    return clone
 
 
 def _patched_subquery_getstate(self: Subquery) -> dict[str, Any]:
@@ -5568,11 +5754,13 @@ def install() -> None:
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"] = Subquery.__dict__["__init__"]
     _ORIG_SUBQUERY_METHODS["Subquery.copy"] = Subquery.__dict__["copy"]
     _ORIG_SUBQUERY_METHODS["Subquery.__getstate__"] = BaseExpression.__dict__["__getstate__"]
+    _ORIG_SUBQUERY_METHODS["Subquery.__deepcopy__"] = Subquery.__dict__.get("__deepcopy__")
     _ORIG_SUBQUERY_METHODS["Subquery.query"] = Subquery.__dict__.get("query")
     _ORIG_SUBQUERY_METHODS["Exists.__init__"] = Exists.__dict__["__init__"]
     Subquery.__init__ = _patched_subquery_init
     Subquery.copy = _patched_subquery_copy
     Subquery.__getstate__ = _patched_subquery_getstate
+    Subquery.__deepcopy__ = _patched_subquery_deepcopy
     Subquery.query = property(_patched_subquery_query_get, _patched_subquery_query_set)
     Exists.__init__ = _patched_exists_init
 
@@ -5599,6 +5787,10 @@ def uninstall() -> None:
     Subquery.__init__ = _ORIG_SUBQUERY_METHODS["Subquery.__init__"]
     Subquery.copy = _ORIG_SUBQUERY_METHODS["Subquery.copy"]
     del Subquery.__getstate__
+    if _ORIG_SUBQUERY_METHODS["Subquery.__deepcopy__"] is None:
+        del Subquery.__deepcopy__
+    else:
+        Subquery.__deepcopy__ = _ORIG_SUBQUERY_METHODS["Subquery.__deepcopy__"]
     if _ORIG_SUBQUERY_METHODS["Subquery.query"] is None:
         del Subquery.query
     else:
