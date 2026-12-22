@@ -385,7 +385,33 @@ impl CoverageExtExpr {
             Self::Mod { left, right, .. } | Self::Power { left, right } => {
                 left.contains_agg() || right.contains_agg()
             }
-            Self::BoolFilter(_) => false,
+            Self::BoolFilter(node) => node.contains_agg(),
+        }
+    }
+
+    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+        match self {
+            Self::DateExtract { expr, .. }
+            | Self::TruncDate { expr, .. }
+            | Self::TruncTime { expr, .. }
+            | Self::DateTrunc { expr, .. }
+            | Self::Reverse(expr)
+            | Self::Chr(expr)
+            | Self::PgTypeCast { expr, .. } => expr.collect_ungrouped_col_refs(out),
+            Self::Now => {}
+            Self::Repeat { expr, number } => {
+                expr.collect_ungrouped_col_refs(out);
+                number.collect_ungrouped_col_refs(out);
+            }
+            Self::StrIndex { expr, substr } => {
+                expr.collect_ungrouped_col_refs(out);
+                substr.collect_ungrouped_col_refs(out);
+            }
+            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+                left.collect_ungrouped_col_refs(out);
+                right.collect_ungrouped_col_refs(out);
+            }
+            Self::BoolFilter(node) => node.collect_ungrouped_col_refs(out),
         }
     }
 }
@@ -403,6 +429,30 @@ impl CoverageExtFilter {
 
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
+    }
+
+    pub fn contains_agg(&self) -> bool {
+        match self {
+            Self::ExprInList { lhs, .. }
+            | Self::ExprRange { lhs, .. }
+            | Self::ExprTextLookup { lhs, .. } => lhs.contains_agg(),
+            Self::JsonLookup { .. } => false,
+            Self::DecimalAggCmp { .. } => true,
+        }
+    }
+
+    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+        match self {
+            Self::ExprInList { lhs, .. }
+            | Self::ExprRange { lhs, .. }
+            | Self::ExprTextLookup { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
+            Self::JsonLookup { col_ref, .. } => {
+                if !out.contains(col_ref) {
+                    out.push(col_ref.clone());
+                }
+            }
+            Self::DecimalAggCmp { .. } => {}
+        }
     }
 }
 

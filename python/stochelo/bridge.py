@@ -1535,6 +1535,7 @@ def can_project_post_agg_values(
     had_values: bool,
     prev_select_items: tuple[tuple[str, Any], ...],
     has_expr_order: bool,
+    order_by_aliases: tuple[str, ...] | list[str] = (),
 ) -> bool:
     if not group_by_items:
         return False
@@ -1558,22 +1559,32 @@ def can_project_post_agg_values(
             ann = annotations.get(alias)
             if (
                 ann is None
-                or ann.uses_joins
                 or scalar_meta.contains_window
                 or not all_base_grouped
+                or (
+                    ann.uses_joins
+                    and (
+                        NativeQueryPlan(schema.native_schema)
+                        .with_select_items([("expr", ("_s", scalar_meta.native_expr))])
+                        .has_subquery()
+                        or not all(
+                            u_ref in group_by_col_set for u_ref in scalar_meta.ungrouped_col_refs
+                        )
+                    )
+                )
             ):
                 return False
         else:
             return False
     if has_expr_order:
-        prev_agg_aliases = (
-            {p.alias for k, p in prev_select_items if k == "agg"}
-            if had_values
-            else {a for a, m in annotations.items() if m.is_agg and m.selected}
-        )
-        new_agg_aliases = {p.alias for k, p in select_items if k == "agg"}
-        if not prev_agg_aliases.issubset(new_agg_aliases):
-            return False
+        if order_by_aliases:
+            new_selected_aliases = {
+                (p.alias if k == "agg" else p[0])
+                for k, p in select_items
+                if k in ("agg", "expr")
+            }
+            if not set(order_by_aliases).issubset(new_selected_aliases):
+                return False
         if group_by_expr_aliases:
             new_expr_aliases = {p[0] for k, p in select_items if k == "expr"}
             if not group_by_expr_aliases.issubset(new_expr_aliases):
@@ -3606,6 +3617,8 @@ def build_native_scalar_expr(
             if explicit_kind is None:
                 return None, "has_annotations_or_expressions"
         parsed_branches: list[tuple[NativeFilter, ScalarExprMeta]] = []
+        cond_has_agg = False
+        cond_ungrouped_refs: list[tuple[str | None, str]] = []
         for when_obj in expr.cases:
             if type(when_obj) is not When or getattr(when_obj, "extra", None):
                 return None, "has_annotations_or_expressions"
@@ -3613,12 +3626,13 @@ def build_native_scalar_expr(
                 schema,
                 (when_obj.condition,),
                 {},
-                annotations=annotations,
+                annotations=(filter_annotations if filter_annotations is not None else annotations),
                 under_negation=False,
                 existing_multi_valued_joins=frozenset(),
                 outer_ctx=outer_ctx,
                 allow_antijoin=False,
                 subquery_dbs=subquery_dbs,
+                merge_having_into_where=allow_aggregates,
             )
             if cond_reason is not None or cond_hf is not None or cond_empty or cond_wf is None:
                 return None, cond_reason or "has_annotations_or_expressions"
@@ -3630,6 +3644,11 @@ def build_native_scalar_expr(
                 for jk, edge in cond_joins.items()
             ):
                 return None, "has_joins_or_relations"
+            if cond_wf.contains_agg():
+                cond_has_agg = True
+            for u_ref in cond_wf.ungrouped_col_refs():
+                if u_ref not in cond_ungrouped_refs:
+                    cond_ungrouped_refs.append(u_ref)
             then_meta, then_reason = build_native_scalar_expr(
                 schema,
                 when_obj.result,
@@ -3686,9 +3705,9 @@ def build_native_scalar_expr(
             if len(non_null_kinds) != 1:
                 return None, "has_annotations_or_expressions"
             res_kind = next(iter(non_null_kinds))
-        has_agg = any(m.contains_agg for m in all_metas)
+        has_agg = cond_has_agg or any(m.contains_agg for m in all_metas)
         hw, he, hb = _merge_win_flags(*all_metas)
-        if has_agg and (hw or parsed_branches):
+        if has_agg and hw:
             return None, "has_annotations_or_expressions"
         res_nullable = default_meta.nullable or any(m.nullable for _, m in parsed_branches)
         out_coerce = explicit_kind or (
@@ -3706,6 +3725,11 @@ def build_native_scalar_expr(
         )
         if res_kind == "decimal":
             case_expr = NativeExpr.cast_numeric(case_expr)
+        merged_ungrouped: list[tuple[str | None, str]] = list(cond_ungrouped_refs)
+        for m in all_metas:
+            for r in m.ungrouped_col_refs:
+                if r not in merged_ungrouped:
+                    merged_ungrouped.append(r)
         return (
             ScalarExprMeta(
                 native_expr=case_expr,
@@ -3717,7 +3741,7 @@ def build_native_scalar_expr(
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
                 contains_agg=has_agg,
-                ungrouped_col_refs=tuple(r for m in all_metas for r in m.ungrouped_col_refs),
+                ungrouped_col_refs=tuple(merged_ungrouped),
             ),
             None,
         )
@@ -5483,6 +5507,10 @@ def _build_q_filter(
     subquery_dbs: set[str] | None = None,
     for_join_on: bool = False,
     qualify_refs: dict[str, NativeExpr] | None = None,
+    merge_having_into_where: bool = False,
+    promote_where_to_having_cols: frozenset[tuple[str | None, str]] | None = None,
+    force_having_on_mixed: bool = False,
+    subquery_seen: list[bool] | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, None, "has_annotations_or_expressions", False
@@ -5490,9 +5518,17 @@ def _build_q_filter(
         return None, None, None, "has_unsupported_lookup", False
 
     child_negated = under_negation or bool(q_obj.negated)
+    must_couple = (
+        force_having_on_mixed
+        or q_obj.connector != Q.AND
+        or bool(q_obj.negated)
+        or under_negation
+    )
     where_children: list[NativeFilter] = []
     having_children: list[NativeFilter] = []
     qualify_children: list[NativeFilter] = []
+    local_subquery_seen = [False]
+    joins_before = set(required_joins)
 
     for child in q_obj.children:
         if isinstance(child, Q):
@@ -5509,6 +5545,10 @@ def _build_q_filter(
                 subquery_dbs=subquery_dbs,
                 for_join_on=for_join_on,
                 qualify_refs=qualify_refs,
+                merge_having_into_where=merge_having_into_where,
+                promote_where_to_having_cols=promote_where_to_having_cols,
+                force_having_on_mixed=must_couple,
+                subquery_seen=local_subquery_seen,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -5516,7 +5556,10 @@ def _build_q_filter(
                 if w_sub is not None:
                     where_children.append(w_sub)
                 if h_sub is not None:
-                    having_children.append(h_sub)
+                    if merge_having_into_where:
+                        where_children.append(h_sub)
+                    else:
+                        having_children.append(h_sub)
                 if q_sub is not None:
                     qualify_children.append(q_sub)
         elif type(child) is Exists:
@@ -5533,6 +5576,7 @@ def _build_q_filter(
             if reason is not None or sub_plan is None:
                 return None, None, None, reason or "has_annotations_or_expressions", False
             where_children.append(NativeFilter.exists(sub_plan))
+            local_subquery_seen[0] = True
         elif type(child) is NegatedExpression and type(child.expression) is Exists:
             sub_plan, _, _, reason = build_native_subquery_plan(
                 child.expression,
@@ -5547,6 +5591,7 @@ def _build_q_filter(
             if reason is not None or sub_plan is None:
                 return None, None, None, reason or "has_annotations_or_expressions", False
             where_children.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
+            local_subquery_seen[0] = True
         elif isinstance(child, tuple) and len(child) == 2:
             key, val = child
             w_atom, h_atom, q_atom, reason = _build_atom_filter(
@@ -5568,12 +5613,20 @@ def _build_q_filter(
                 return None, None, None, reason, False
             if w_atom is not None:
                 where_children.append(w_atom)
+                if isinstance(val, (QuerySet, Subquery)):
+                    local_subquery_seen[0] = True
             if h_atom is not None:
-                having_children.append(h_atom)
+                if merge_having_into_where:
+                    where_children.append(h_atom)
+                else:
+                    having_children.append(h_atom)
             if q_atom is not None:
                 qualify_children.append(q_atom)
         else:
             return None, None, None, "has_annotations_or_expressions", False
+
+    if subquery_seen is not None and local_subquery_seen[0]:
+        subquery_seen[0] = True
 
     if not where_children and not having_children and not qualify_children:
         return None, None, None, None, True
@@ -5582,7 +5635,25 @@ def _build_q_filter(
         int(bool(where_children)) + int(bool(having_children)) + int(bool(qualify_children))
     )
     if non_empty_buckets > 1:
-        if q_obj.connector != Q.AND or q_obj.negated or under_negation:
+        if (
+            must_couple
+            and where_children
+            and having_children
+            and not qualify_children
+            and promote_where_to_having_cols is not None
+            and not local_subquery_seen[0]
+            and set(required_joins) == joins_before
+            and all(
+                ref in promote_where_to_having_cols
+                for w in where_children
+                for ref in w.ungrouped_col_refs()
+            )
+        ):
+            combined_h = _combine_filters(where_children + having_children, q_obj.connector)
+            if q_obj.negated:
+                combined_h = NativeFilter.negate(combined_h)
+            return None, combined_h, None, None, False
+        if must_couple:
             return None, None, None, "has_annotations_or_expressions", False
         return (
             _combine_filters(where_children, Q.AND) if where_children else None,
@@ -5623,6 +5694,8 @@ def build_native_filter(
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     for_join_on: bool = False,
     qualify_out: list[tuple[NativeFilter, dict[str, NativeExpr]]] | None = None,
+    merge_having_into_where: bool = False,
+    promote_where_to_having_cols: frozenset[tuple[str | None, str]] | None = None,
 ) -> tuple[
     NativeFilter | None,
     NativeFilter | None,
@@ -5646,6 +5719,8 @@ def build_native_filter(
                 subquery_dbs=subquery_dbs,
                 for_join_on=for_join_on,
                 qualify_out=qualify_out,
+                merge_having_into_where=merge_having_into_where,
+                promote_where_to_having_cols=promote_where_to_having_cols,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -5657,6 +5732,7 @@ def build_native_filter(
     qualify_refs: dict[str, NativeExpr] | None = {} if qualify_out is not None else None
     required_joins: dict[str, JoinEdge] = {}
     negated_mv_roots: set[str] = set()
+    local_subquery_seen = [False]
 
     for arg in args:
         if isinstance(arg, Q):
@@ -5673,6 +5749,10 @@ def build_native_filter(
                 subquery_dbs=subquery_dbs,
                 for_join_on=for_join_on,
                 qualify_refs=qualify_refs,
+                merge_having_into_where=merge_having_into_where,
+                promote_where_to_having_cols=promote_where_to_having_cols,
+                force_having_on_mixed=under_negation,
+                subquery_seen=local_subquery_seen,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -5680,7 +5760,10 @@ def build_native_filter(
                 if w_sub is not None:
                     where_parts.append(w_sub)
                 if h_sub is not None:
-                    having_parts.append(h_sub)
+                    if merge_having_into_where:
+                        where_parts.append(h_sub)
+                    else:
+                        having_parts.append(h_sub)
                 if q_sub is not None:
                     qualify_parts.append(q_sub)
         elif type(arg) is Exists:
@@ -5697,6 +5780,7 @@ def build_native_filter(
             if reason is not None or sub_plan is None:
                 return None, None, {}, reason or "has_annotations_or_expressions", False
             where_parts.append(NativeFilter.exists(sub_plan))
+            local_subquery_seen[0] = True
         elif type(arg) is NegatedExpression and type(arg.expression) is Exists:
             sub_plan, _, _, reason = build_native_subquery_plan(
                 arg.expression,
@@ -5711,6 +5795,7 @@ def build_native_filter(
             if reason is not None or sub_plan is None:
                 return None, None, {}, reason or "has_annotations_or_expressions", False
             where_parts.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
+            local_subquery_seen[0] = True
         else:
             return None, None, {}, "has_annotations_or_expressions", False
 
@@ -5734,8 +5819,13 @@ def build_native_filter(
             return None, None, {}, reason, False
         if w_atom is not None:
             where_parts.append(w_atom)
+            if isinstance(val, (QuerySet, Subquery)):
+                local_subquery_seen[0] = True
         if h_atom is not None:
-            having_parts.append(h_atom)
+            if merge_having_into_where:
+                where_parts.append(h_atom)
+            else:
+                having_parts.append(h_atom)
         if q_atom is not None:
             qualify_parts.append(q_atom)
 
@@ -5749,7 +5839,23 @@ def build_native_filter(
         int(bool(where_parts)) + int(bool(having_parts)) + int(bool(qualify_parts))
     )
     if under_negation and active_buckets > 1:
-        return None, None, {}, "has_annotations_or_expressions", False
+        if (
+            where_parts
+            and having_parts
+            and not qualify_parts
+            and promote_where_to_having_cols is not None
+            and not local_subquery_seen[0]
+            and not required_joins
+            and all(
+                ref in promote_where_to_having_cols
+                for w in where_parts
+                for ref in w.ungrouped_col_refs()
+            )
+        ):
+            having_parts = where_parts + having_parts
+            where_parts = []
+        else:
+            return None, None, {}, "has_annotations_or_expressions", False
 
     if qualify_parts and qualify_out is not None and qualify_refs is not None:
         qualify_out.append((_combine_filters(qualify_parts, Q.AND), qualify_refs))
@@ -5792,6 +5898,7 @@ def build_native_order_by(
 
     active_fr = getattr(_FR_TLS, "current", None)
     ann_map = annotations or {}
+    allow_agg_in_order = any(a.is_agg for a in ann_map.values())
     items: list[tuple[str, Any, bool]] = []
     required_joins: dict[str, JoinEdge] = {}
     has_non_col = False
@@ -5823,6 +5930,8 @@ def build_native_order_by(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_agg_in_order,
+                filter_annotations=ann_map,
             )
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -5887,6 +5996,8 @@ def build_native_order_by(
                 allow_multi_valued=False,
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_agg_in_order,
+                filter_annotations=ann_map,
             )
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
@@ -6051,12 +6162,25 @@ def build_native_distinct_fields(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
-) -> tuple[list[tuple[str | None, str]] | None, dict[str, JoinEdge], str | None]:
+    annotations: dict[str, AnnotationMeta] | None = None,
+) -> tuple[list[tuple[str, Any]] | None, dict[str, JoinEdge], str | None]:
     active_fr = _get_active_filtered_relations(filtered_relations)
-    cols: list[tuple[str | None, str]] = []
+    ann_map = annotations or {}
+    targets: list[tuple[str, Any]] = []
     required_joins: dict[str, JoinEdge] = {}
     for item in field_names:
         if not isinstance(item, str) or not item:
+            return None, {}, "distinct_on_fields"
+        if item in ann_map:
+            ann = ann_map[item]
+            if ann.is_agg or ann.scalar is None or ann.scalar.contains_window:
+                return None, {}, "distinct_on_fields"
+            if ann.scalar.col_ref is not None:
+                targets.append(("col", ann.scalar.col_ref))
+                continue
+            if ann.selected:
+                targets.append(("alias", item))
+                continue
             return None, {}, "distinct_on_fields"
         if "__" in item:
             parts = item.split("__")
@@ -6067,12 +6191,12 @@ def build_native_distinct_fields(
                     if t_schema is not None:
                         t_spec = t_schema.fields_by_lookup_name.get(parts[1])
                         if t_spec is not None and t_spec.column == fk_shortcut.target_join_col:
-                            cols.append((None, fk_shortcut.fk_col))
+                            targets.append(("col", (fk_shortcut.parent_join_key, fk_shortcut.fk_col)))
                             continue
             edges, target_schema, join_key, _, reason = resolve_join_path(
                 schema,
                 parts[:-1],
-                allow_multi_valued=bool(active_fr and parts[0] in active_fr),
+                allow_multi_valued=True,
                 for_select_related=False,
                 filtered_relations=active_fr or {},
             )
@@ -6082,13 +6206,13 @@ def build_native_distinct_fields(
             if target_spec is None:
                 return None, {}, "distinct_on_fields"
             _record_edges(required_joins, edges)
-            cols.append((join_key, target_spec.column))
+            targets.append(("col", (join_key, target_spec.column)))
             continue
         spec = schema.fields_by_lookup_name.get(item)
         if spec is None:
             return None, {}, "distinct_on_fields"
-        cols.append((spec.parent_join_key, spec.column))
-    return cols, required_joins, None
+        targets.append(("col", (spec.parent_join_key, spec.column)))
+    return targets, required_joins, None
 
 
 def build_native_select_fields(
