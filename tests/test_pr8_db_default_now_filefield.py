@@ -5,6 +5,7 @@ import os
 import tempfile
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 from django.core.exceptions import FieldError
@@ -487,7 +488,7 @@ def _pg_available() -> bool:
         with psycopg.connect(
             host=os.environ.get("PGHOST", "localhost"),
             port=os.environ.get("PGPORT", "5432"),
-            dbname=os.environ.get("PGDATABASE", "postgres"),
+            dbname=POSTGRES_TEST_DATABASE,
             user=os.environ.get("PGUSER", ""),
             password=os.environ.get("PGPASSWORD", ""),
             connect_timeout=2,
@@ -1098,7 +1099,7 @@ def test_postgres_now_filefield_hybrid_wire_and_oid_fallback():
         pg_alias,
         {
             "ENGINE": "stochelo.backends.postgresql",
-            "NAME": os.environ.get("PGDATABASE", "postgres"),
+            "NAME": POSTGRES_TEST_DATABASE,
             "HOST": os.environ.get("PGHOST", "localhost"),
             "PORT": os.environ.get("PGPORT", "5432"),
             "USER": os.environ.get("PGUSER", ""),

@@ -174,7 +174,7 @@ jobs:
       PGPORT: "5432"
       PGUSER: postgres
       PGPASSWORD: postgres
-      PGDATABASE: postgres
+      PGDATABASE: stochelo_test
     steps:
       - uses: actions/checkout@v4
 

@@ -142,3 +142,5 @@ cargo test --no-default-features
 cargo clippy --no-default-features -- -D warnings
 for f in tests/test_*.py; do .venv/bin/python -m pytest -q "$f"; done
 ```
+
+PostgreSQL tests and benchmarks create and drop tables in their own `stochelo_test` database. They refuse to run when `PGDATABASE` names a database that does not start with `stochelo`.

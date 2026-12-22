@@ -6,6 +6,8 @@ import statistics
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -14,7 +16,7 @@ BACKEND = sys.argv[1] if len(sys.argv) > 1 else "sqlite"
 if BACKEND == "postgres":
     db_cfg = {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": "postgres",
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": "localhost",
         "PORT": "5432",
     }
