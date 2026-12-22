@@ -76,3 +76,5 @@ import Stochelo.Wave8QueryExt
 import Stochelo.Wave8QueryExtProofs
 import Stochelo.Wave8ArrayPrefetch
 import Stochelo.Wave8ArrayPrefetchProofs
+import Stochelo.Wave8PerfInvariants
+import Stochelo.Wave8PerfInvariantsProofs

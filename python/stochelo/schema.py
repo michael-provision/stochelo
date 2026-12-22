@@ -31,9 +31,19 @@ from django.utils import timezone
 from stochelo._native import NativeSchema, compile_insert
 
 try:
-    from django.contrib.postgres.fields import ArrayField as _PgArrayField
+    from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
 except Exception:
-    _PgArrayField = None
+    _ImportedPgArrayField = None
+
+_PgArrayField = (
+    _ImportedPgArrayField
+    if (
+        _ImportedPgArrayField is not None
+        and getattr(_ImportedPgArrayField, "__module__", "") == "django.contrib.postgres.fields.array"
+        and hasattr(_ImportedPgArrayField, "get_placeholder")
+    )
+    else None
+)
 
 STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "exact": django_lookups.Exact,
@@ -582,7 +592,10 @@ def _has_custom_placeholder(field: models.Field) -> bool:
     gp = getattr(type(field), "get_placeholder", None)
     if gp is None:
         return False
-    if _PgArrayField is not None and gp is _PgArrayField.get_placeholder:
+    pg_array_gp = (
+        getattr(_PgArrayField, "get_placeholder", None) if _PgArrayField is not None else None
+    )
+    if pg_array_gp is not None and gp is pg_array_gp:
         return not _is_standard_pg_array_field(field)
     return gp is not models.BinaryField.get_placeholder
 
