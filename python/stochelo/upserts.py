@@ -280,6 +280,7 @@ def _extract_instance_params_any(
     *,
     all_fast: bool,
     load_deferred: bool = False,
+    pending_defaults: list[tuple[str, Any]] | None = None,
 ) -> tuple[Any, ...] | None:
     if all_fast:
         fast_params = extract_instance_field_params(instance, attnames, tags)
@@ -296,10 +297,17 @@ def _extract_instance_params_any(
         else:
             raw_val = inst_dict[spec.attname]
         if isinstance(raw_val, DatabaseDefault):
-            if not spec.has_const_db_default:
+            if (
+                not spec.has_const_db_default
+                or not spec.field.has_db_default()
+                or getattr(raw_val, "expression", None) != spec.field._db_default_expression
+            ):
                 return None
             raw_val = resolve_const_db_default(spec)
-            inst_dict[spec.attname] = raw_val
+            if pending_defaults is not None:
+                pending_defaults.append((spec.attname, raw_val))
+            else:
+                inst_dict[spec.attname] = raw_val
         ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
         if not ok:
             return None
@@ -358,6 +366,7 @@ def _prepare_bulk_create_extended_params(
     conn: Any,
     *,
     columnar: bool,
+    pending_defaults: list[tuple[Any, str, Any]] | None = None,
 ) -> tuple[Any, ...] | None:
     col_count = len(specs)
     if columnar:
@@ -371,10 +380,17 @@ def _prepare_bulk_create_extended_params(
                 return None
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
-                if not spec.has_const_db_default:
+                if (
+                    not spec.has_const_db_default
+                    or not spec.field.has_db_default()
+                    or getattr(raw_val, "expression", None) != spec.field._db_default_expression
+                ):
                     return None
                 raw_val = resolve_const_db_default(spec)
-                obj_dict[spec.attname] = raw_val
+                if pending_defaults is not None:
+                    pending_defaults.append((obj, spec.attname, raw_val))
+                else:
+                    obj_dict[spec.attname] = raw_val
             ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
             if not ok:
                 return None
@@ -472,6 +488,7 @@ def prepare_bulk_create_now_group(
     want_pk_returning: bool,
     on_conflict: Any,
     can_return: bool,
+    pending_defaults: list[tuple[Any, str, Any]] | None = None,
 ) -> tuple[
     tuple[FieldSpec, ...],
     frozenset[int],
@@ -513,10 +530,17 @@ def prepare_bulk_create_now_group(
                 if col_idx in mixed_col_indices:
                     rvals.append(_NOW_DEFAULT_MARKER)
                     continue
-                if not spec.has_const_db_default:
+                if (
+                    not spec.has_const_db_default
+                    or not spec.field.has_db_default()
+                    or getattr(raw_val, "expression", None) != spec.field._db_default_expression
+                ):
                     return None
                 raw_val = resolve_const_db_default(spec)
-                obj_dict[spec.attname] = raw_val
+                if pending_defaults is not None:
+                    pending_defaults.append((obj, spec.attname, raw_val))
+                else:
+                    obj_dict[spec.attname] = raw_val
             ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
             if not ok:
                 return None
@@ -1072,7 +1096,6 @@ def native_bulk_create_with_conflicts(
     objs_without_pk: list[Any] = []
 
     auto_fields = schema.auto_now_or_add_fields
-    db_def_fields = schema.const_db_default_fields
 
     for obj in objs_list:
         if type(obj) is not model_cls:
@@ -1086,11 +1109,6 @@ def native_bulk_create_with_conflicts(
         if auto_fields:
             for spec in auto_fields:
                 setattr(obj, spec.attname, compute_auto_now_value(spec))
-        if db_def_fields:
-            obj_dict = obj.__dict__
-            for spec in db_def_fields:
-                if isinstance(obj_dict.get(spec.attname), DatabaseDefault):
-                    obj_dict[spec.attname] = resolve_const_db_default(spec)
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -1100,13 +1118,17 @@ def native_bulk_create_with_conflicts(
         return _fallback("unsupported_write_option")
 
     has_non_unnest_field = any(
-        s.is_json or s.is_binary or s.is_custom_presave_ok for s in schema.concrete_fields
+        s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
+        for s in schema.concrete_fields
     )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     want_returning_without_pk = (
         can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
     )
+    apply_const_defaults_after = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
+    pending_const_defaults_with: list[tuple[Any, str, Any]] = []
+    pending_const_defaults_without: list[tuple[Any, str, Any]] = []
 
     now_plan_with = None
     params_with_pk = None
@@ -1120,6 +1142,7 @@ def native_bulk_create_with_conflicts(
                 want_pk_returning=False,
                 on_conflict=on_conflict,
                 can_return=can_return,
+                pending_defaults=pending_const_defaults_with,
             )
             if now_plan_with is None:
                 return _fallback("unsupported_filter_or_value")
@@ -1134,19 +1157,23 @@ def native_bulk_create_with_conflicts(
                     False,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                pending_const_defaults_with.clear()
                 params_with_pk = prepare_bulk_create_rich_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
+                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                pending_const_defaults_with.clear()
                 params_with_pk = _prepare_bulk_create_extended_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
+                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None:
                 return _fallback("unsupported_filter_or_value")
@@ -1163,6 +1190,7 @@ def native_bulk_create_with_conflicts(
                 want_pk_returning=want_returning_without_pk,
                 on_conflict=on_conflict,
                 can_return=can_return,
+                pending_defaults=pending_const_defaults_without,
             )
             if now_plan_without is None:
                 return _fallback("unsupported_filter_or_value")
@@ -1177,19 +1205,23 @@ def native_bulk_create_with_conflicts(
                     False,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                pending_const_defaults_without.clear()
                 params_without_pk = prepare_bulk_create_rich_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
+                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                pending_const_defaults_without.clear()
                 params_without_pk = _prepare_bulk_create_extended_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
+                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None:
                 return _fallback("unsupported_filter_or_value")
@@ -1351,6 +1383,12 @@ def native_bulk_create_with_conflicts(
                         returned_rows.extend(cursor.fetchall())
             if want_returning_without_pk:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+
+        if apply_const_defaults_after:
+            for obj, att, val in pending_const_defaults_with:
+                obj.__dict__[att] = val
+            for obj, att, val in pending_const_defaults_without:
+                obj.__dict__[att] = val
 
     record_native_execution(empty_short_circuit=False)
     return objs_list
@@ -2034,6 +2072,7 @@ def native_update_or_create(
         upd_specs_all = tuple(update_specs) + (schema.pk_spec,)
         upd_attnames = tuple(s.attname for s in upd_specs_all)
         upd_tags = [s.fast_type_tag for s in upd_specs_all]
+        pending_uoc_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
             obj,
             upd_specs_all,
@@ -2042,6 +2081,7 @@ def native_update_or_create(
             conn,
             all_fast=all(t != 0 for t in upd_tags),
             load_deferred=True,
+            pending_defaults=pending_uoc_defaults,
         )
         if upd_params is None or upd_params[-1] is None:
             record_fallback_execution("unsupported_filter_or_value")
@@ -2056,6 +2096,8 @@ def native_update_or_create(
             if not (cursor.rowcount and cursor.rowcount > 0):
                 raise obj.NotUpdated("Save with update_fields did not affect any rows.")
 
+        for att, val in pending_uoc_defaults:
+            obj.__dict__[att] = val
         obj._state.db = db_alias
         obj._state.adding = False
         record_native_execution(empty_short_circuit=False)
@@ -2267,6 +2309,7 @@ def native_model_save(
             upd_all_fast = write_meta.all_fields_fast
             sql_upd = write_meta.full_update_sql
 
+        pending_upd_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
             instance,
             upd_specs,
@@ -2275,6 +2318,7 @@ def native_model_save(
             conn,
             all_fast=upd_all_fast,
             load_deferred=True,
+            pending_defaults=pending_upd_defaults,
         )
         if upd_params is None or upd_params[-1] is None:
             return _fallback_after_pre_save("unsupported_filter_or_value")
@@ -2285,6 +2329,8 @@ def native_model_save(
                 updated = bool(cursor.rowcount and cursor.rowcount > 0)
 
         if updated:
+            for att, val in pending_upd_defaults:
+                instance.__dict__[att] = val
             instance._state.db = db_alias
             instance._state.adding = False
             record_native_execution(empty_short_circuit=False)
@@ -2307,11 +2353,6 @@ def native_model_save(
         if schema.auto_now_or_add_fields:
             for spec in schema.auto_now_or_add_fields:
                 setattr(instance, spec.attname, compute_auto_now_value(spec))
-        if schema.const_db_default_fields:
-            inst_dict = instance.__dict__
-            for spec in schema.const_db_default_fields:
-                if isinstance(inst_dict.get(spec.attname), DatabaseDefault):
-                    inst_dict[spec.attname] = resolve_const_db_default(spec)
 
         include_pk = pk_set or (not schema.pk_is_auto)
         insert_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
@@ -2326,6 +2367,7 @@ def native_model_save(
                 if s.has_now_db_default and isinstance(inst_dict.get(s.attname), DatabaseDefault)
             )
 
+        pending_ins_defaults: list[tuple[str, Any]] = []
         if omitted_now_specs:
             if not conn.features.can_return_columns_from_insert:
                 return _fallback_after_pre_save("unsupported_vendor")
@@ -2342,6 +2384,7 @@ def native_model_save(
                     conn,
                     all_fast=all(t != 0 for t in active_tags),
                     load_deferred=True,
+                    pending_defaults=pending_ins_defaults,
                 )
                 if ins_params is None:
                     return _fallback_after_pre_save("unsupported_filter_or_value")
@@ -2354,6 +2397,8 @@ def native_model_save(
                 )
                 for rspec, rval in returned_pairs:
                     instance.__dict__[rspec.attname] = rval
+                for att, val in pending_ins_defaults:
+                    instance.__dict__[att] = val
                 if not returning_pk and schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
                     for active_idx, active_spec in enumerate(active_insert_specs):
                         if active_spec.attname == pk_attname:
@@ -2379,6 +2424,7 @@ def native_model_save(
                 conn,
                 all_fast=ins_all_fast,
                 load_deferred=True,
+                pending_defaults=pending_ins_defaults,
             )
             if ins_params is None:
                 return _fallback_after_pre_save("unsupported_filter_or_value")
@@ -2395,6 +2441,8 @@ def native_model_save(
                         instance.__dict__[pk_attname] = row[0]
                     elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
                         instance.__dict__[pk_attname] = ins_params[schema.pk_index]
+                    for att, val in pending_ins_defaults:
+                        instance.__dict__[att] = val
 
         instance._state.db = db_alias
         instance._state.adding = False
