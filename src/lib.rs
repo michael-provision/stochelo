@@ -43,9 +43,13 @@ pub(crate) mod py_bindings {
         CompiledQuery,
     };
     use crate::coverage_ext::{
-        visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
-        CoverageExtFilter, DatePart, DateSourceKind, DateTruncKind, JsonLookupOp, PgLiteralType,
-        TextLookupKind,
+        find_sqlite_compile_error_in_agg, find_sqlite_compile_error_in_filter,
+        find_sqlite_compile_error_in_plan, find_sqlite_compile_error_in_scalar,
+        find_sqlite_compile_error_in_select_items, is_valid_collation_name,
+        is_valid_pg_array_type, is_valid_sql_func_name, visit_coverage_ext_expr_mut,
+        visit_coverage_ext_filter_mut, CoverageExtExpr, CoverageExtFilter, DatePart,
+        DateSourceKind, DateTruncKind, JsonLookupOp, MathFuncKind, PgArrayOp, PgLiteralType,
+        SqliteCompileError, TextFuncKind, TextLookupKind,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
@@ -1180,6 +1184,130 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        fn array_len(py: Python<'_>, expr: &Self) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::ArrayLen(Box::new(
+                    cloned.expr,
+                )))),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (kind, args, pg_float_mask=0, sqlite_neg_round=false))]
+        fn math_func(
+            py: Python<'_>,
+            kind: &str,
+            args: Vec<PyRef<'_, Self>>,
+            pg_float_mask: u8,
+            sqlite_neg_round: bool,
+        ) -> PyResult<Self> {
+            let parsed_kind = MathFuncKind::from_name(kind)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported math func: {kind}")))?;
+            if args.len() != parsed_kind.expected_arity() {
+                return Err(PyValueError::new_err(format!(
+                    "math func {kind} expects {} args, got {}",
+                    parsed_kind.expected_arity(),
+                    args.len()
+                )));
+            }
+            let mut opaque_values = Vec::new();
+            let mut parsed_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let mut cloned = arg.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed_args.push(cloned.expr);
+            }
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::MathFunc {
+                    kind: parsed_kind,
+                    args: parsed_args,
+                    pg_float_mask,
+                    sqlite_neg_round,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn text_func(py: Python<'_>, kind: &str, args: Vec<PyRef<'_, Self>>) -> PyResult<Self> {
+            let parsed_kind = TextFuncKind::from_name(kind)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported text func: {kind}")))?;
+            if args.len() != parsed_kind.expected_arity() {
+                return Err(PyValueError::new_err(format!(
+                    "text func {kind} expects {} args, got {}",
+                    parsed_kind.expected_arity(),
+                    args.len()
+                )));
+            }
+            let mut opaque_values = Vec::new();
+            let mut parsed_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let mut cloned = arg.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed_args.push(cloned.expr);
+            }
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TextFunc {
+                    kind: parsed_kind,
+                    args: parsed_args,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn collate(py: Python<'_>, expr: &Self, collation: String) -> PyResult<Self> {
+            if !is_valid_collation_name(&collation) {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid collation name: {collation:?}."
+                )));
+            }
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Collate {
+                    expr: Box::new(cloned.expr),
+                    collation,
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn generic_func(
+            py: Python<'_>,
+            function: String,
+            args: Vec<PyRef<'_, Self>>,
+        ) -> PyResult<Self> {
+            if !is_valid_sql_func_name(&function) {
+                return Err(PyValueError::new_err(format!(
+                    "invalid SQL function identifier: {function:?}"
+                )));
+            }
+            let mut opaque_values = Vec::new();
+            let mut parsed_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let mut cloned = arg.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed_args.push(cloned.expr);
+            }
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+                    function,
+                    args: parsed_args,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
         fn from_agg(py: Python<'_>, agg: &NativeAgg) -> Self {
             let cloned = agg.clone_with_py(py);
             Self {
@@ -1794,6 +1922,156 @@ pub(crate) mod py_bindings {
             }
         }
 
+        #[staticmethod]
+        #[pyo3(signature = (col, path, pg_val, join_key=None, guard_col_null=true))]
+        fn json_contains(
+            col: String,
+            path: Vec<String>,
+            pg_val: &Bound<'_, PyAny>,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let pg_param = py_to_sql_param(pg_val, &mut opaque_values)?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::Contains { pg_param },
+                    guard_col_null,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, pg_val, join_key=None, guard_col_null=true))]
+        fn json_contained_by(
+            col: String,
+            path: Vec<String>,
+            pg_val: &Bound<'_, PyAny>,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> PyResult<Self> {
+            let mut opaque_values = Vec::new();
+            let pg_param = py_to_sql_param(pg_val, &mut opaque_values)?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::ContainedBy { pg_param },
+                    guard_col_null,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, rhs, join_key=None, guard_col_null=true))]
+        fn json_contains_expr(
+            py: Python<'_>,
+            col: String,
+            path: Vec<String>,
+            rhs: &NativeExpr,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> Self {
+            let cloned = rhs.clone_with_py(py);
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::ContainsExpr {
+                        rhs: Box::new(cloned.expr),
+                    },
+                    guard_col_null,
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, rhs, join_key=None, guard_col_null=true))]
+        fn json_contained_by_expr(
+            py: Python<'_>,
+            col: String,
+            path: Vec<String>,
+            rhs: &NativeExpr,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> Self {
+            let cloned = rhs.clone_with_py(py);
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::ContainedByExpr {
+                        rhs: Box::new(cloned.expr),
+                    },
+                    guard_col_null,
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, op, pattern, join_key=None, guard_col_null=true))]
+        fn json_text_lookup(
+            col: String,
+            path: Vec<String>,
+            op: &str,
+            pattern: String,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> PyResult<Self> {
+            let kind = TextLookupKind::from_name(op).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported json text lookup op: {op}"))
+            })?;
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::TextLookup { op: kind, pattern },
+                    guard_col_null,
+                })),
+                opaque_values: Vec::new(),
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, op, elems, pg_array_type, join_key=None, guard_col_null=true))]
+        fn pg_array_lookup(
+            col: String,
+            op: &str,
+            elems: Vec<Bound<'_, PyAny>>,
+            pg_array_type: String,
+            join_key: Option<String>,
+            guard_col_null: bool,
+        ) -> PyResult<Self> {
+            let parsed_op = PgArrayOp::from_name(op)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported pg array op: {op}")))?;
+            if !is_valid_pg_array_type(&pg_array_type) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported pg array type: {pg_array_type}"
+                )));
+            }
+            let mut opaque_values = Vec::new();
+            let mut params = Vec::with_capacity(elems.len());
+            for el in elems {
+                params.push(py_to_sql_param(&el, &mut opaque_values)?);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::PgArrayLookup {
+                    col_ref: ColRef { join_key, col },
+                    op: parsed_op,
+                    elems: params,
+                    pg_array_type,
+                    guard_col_null,
+                })),
+                opaque_values,
+            })
+        }
+
         fn contains_agg(&self) -> bool {
             self.node.contains_agg()
         }
@@ -1987,7 +2265,50 @@ pub(crate) mod py_bindings {
             &self.opaque_values
         }
 
+        fn find_sqlite_compile_error(&self) -> Option<SqliteCompileError> {
+            find_sqlite_compile_error_in_plan(
+                &self.select_items,
+                &self.joins,
+                &self.filter,
+                &self.group_by,
+                &self.having,
+                self.effective_ordering(),
+            )
+            .or_else(|| find_sqlite_compile_error_in_filter(&self.qualify))
+            .or_else(|| {
+                self.qualify_exprs
+                    .iter()
+                    .find_map(|(_, e)| find_sqlite_compile_error_in_scalar(e))
+            })
+        }
+
+        fn sqlite_sentinel_compiled() -> CompiledQuery {
+            CompiledQuery {
+                sql: "SELECT __stochelo_sqlite_unsupported__()".to_string(),
+                params: Vec::new(),
+                empty_result_set: false,
+            }
+        }
+
+        fn raise_sqlite_compile_error(py: Python<'_>, err: SqliteCompileError) -> PyErr {
+            if err.is_not_supported() {
+                if let Ok(db_mod) = py.import("django.db")
+                    && let Ok(exc_cls) = db_mod.getattr("NotSupportedError")
+                {
+                    return PyErr::from_value(
+                        exc_cls
+                            .call1((err.message(),))
+                            .unwrap_or_else(|_| exc_cls),
+                    );
+                }
+            }
+            PyValueError::new_err(err.message())
+        }
+
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+                return Self::sqlite_sentinel_compiled();
+            }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
                 compile_qualify_select(
                     &self.schema,
@@ -2030,6 +2351,9 @@ pub(crate) mod py_bindings {
             order_pk: Option<(Option<String>, String, bool)>,
             reverse_existing: bool,
         ) -> CompiledQuery {
+            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+                return Self::sqlite_sentinel_compiled();
+            }
             let pk_term: [OrderTerm; 1];
             let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
                 if let Some((join_key, col, descending)) = order_pk {
@@ -2101,6 +2425,9 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+                return Self::sqlite_sentinel_compiled();
+            }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
                 compile_qualify_count(
                     &self.schema,
@@ -2137,6 +2464,9 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_exists_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+                return Self::sqlite_sentinel_compiled();
+            }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
                 compile_qualify_exists(
                     &self.schema,
@@ -2239,6 +2569,16 @@ pub(crate) mod py_bindings {
                         )))
                     }
                 }
+            }
+            if dialect == Dialect::Sqlite
+                && (self.find_sqlite_compile_error().is_some()
+                    || find_sqlite_compile_error_in_select_items(&parsed).is_some())
+            {
+                let opaque_ref = match owned_opaque {
+                    Some(v) => OpaqueValuesRef::Owned(v),
+                    None => OpaqueValuesRef::Borrowed(&self.opaque_values),
+                };
+                return Ok((Self::sqlite_sentinel_compiled(), opaque_ref));
             }
             let compiled = compile_aggregate_items(
                 &self.schema,
@@ -3214,6 +3554,11 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite
+                && let Some(err) = self.find_sqlite_compile_error()
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = self.compile_select_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
@@ -3228,6 +3573,11 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite
+                && let Some(err) = self.find_sqlite_compile_error()
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled =
                 self.compile_select_limit_one_inner(dialect, order_pk, reverse_existing);
             compiled_to_py(py, compiled, &self.opaque_values)
@@ -3254,6 +3604,15 @@ pub(crate) mod py_bindings {
                 opaque.extend(cloned.opaque_values);
                 specs.push(cloned.spec);
             }
+            if dialect == Dialect::Sqlite
+                && let Some(err) = self.find_sqlite_compile_error().or_else(|| {
+                    specs
+                        .iter()
+                        .find_map(find_sqlite_compile_error_in_agg)
+                })
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = compile_aggregate(
                 &self.schema,
                 &self.joins,
@@ -3275,6 +3634,34 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite {
+                if let Some(err) = self.find_sqlite_compile_error() {
+                    return Err(Self::raise_sqlite_compile_error(py, err));
+                }
+                let len = items.len()?;
+                for idx in 0..len {
+                    let entry = items.get_item(idx)?;
+                    let entry_tup = entry.cast::<PyTuple>()?;
+                    let kind_obj = entry_tup.get_item(0)?;
+                    let kind_str = kind_obj.cast::<PyString>()?.to_str()?;
+                    let payload = entry_tup.get_item(1)?;
+                    let item_err = match kind_str {
+                        "agg" => {
+                            let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                            find_sqlite_compile_error_in_agg(&agg_ref.spec)
+                        }
+                        "expr" => {
+                            let tup = payload.cast::<PyTuple>()?;
+                            let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
+                            find_sqlite_compile_error_in_scalar(&expr_ref.expr)
+                        }
+                        _ => None,
+                    };
+                    if let Some(err) = item_err {
+                        return Err(Self::raise_sqlite_compile_error(py, err));
+                    }
+                }
+            }
             let (compiled, opaque) =
                 self.compile_aggregate_items_compiled(py, dialect, items, elide_empty)?;
             compiled_to_py(py, compiled, opaque.as_slice())
@@ -3287,6 +3674,11 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite
+                && let Some(err) = self.find_sqlite_compile_error()
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = self.compile_count_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
@@ -3298,6 +3690,11 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite
+                && let Some(err) = self.find_sqlite_compile_error()
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = self.compile_exists_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
@@ -3328,6 +3725,16 @@ pub(crate) mod py_bindings {
                     parsed.push((col, UpdateValue::Literal(param)));
                 }
             }
+            if dialect == Dialect::Sqlite
+                && let Some(err) = find_sqlite_compile_error_in_filter(&self.filter).or_else(|| {
+                    parsed.iter().find_map(|(_, v)| match v {
+                        UpdateValue::Expr(e) => find_sqlite_compile_error_in_scalar(e),
+                        UpdateValue::Literal(_) => None,
+                    })
+                })
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = compile_update_with_joins(
                 &self.schema,
                 &self.joins,
@@ -3346,6 +3753,11 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
+            if dialect == Dialect::Sqlite
+                && let Some(err) = find_sqlite_compile_error_in_filter(&self.filter)
+            {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
             let compiled = compile_delete(&self.schema, dialect, &self.filter, self.force_empty);
             compiled_to_py(py, compiled, &self.opaque_values)
         }

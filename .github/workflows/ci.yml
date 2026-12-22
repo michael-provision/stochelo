@@ -144,6 +144,7 @@ jobs:
             tests/test_wave12_schema_clone_json.py \
             tests/test_wave13_fast_agg_filter_decouple.py \
             tests/test_wave13_fallback_coverage.py \
+            tests/test_wave13_json_func_mti.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -270,6 +271,7 @@ jobs:
             tests/test_wave12_schema_clone_json.py \
             tests/test_wave13_fast_agg_filter_decouple.py \
             tests/test_wave13_fallback_coverage.py \
+            tests/test_wave13_json_func_mti.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

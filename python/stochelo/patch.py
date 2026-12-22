@@ -6,6 +6,7 @@ from itertools import chain
 import keyword
 import math
 import operator
+import sys
 import time
 from typing import Any, Iterator
 import uuid
@@ -109,7 +110,11 @@ from stochelo.bridge import (
     resolve_join_path,
 )
 from stochelo.cascade import try_native_cascade_delete, try_native_model_delete
-from stochelo.coverage_ext import make_initial_plan, native_queryset_iterator
+from stochelo.coverage_ext import (
+    make_initial_plan,
+    native_mti_create,
+    native_queryset_iterator,
+)
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
     apply_combinator_getitem,
@@ -5590,6 +5595,14 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     if schema is None:
         schema = get_native_schema(self.model)
     if schema is None:
+        record_fallback_execution("model_inheritance_or_proxy")
+        with suppress_nested_fallback_telemetry():
+            return _ORIG_METHODS["create"](self, **kwargs)
+
+    if schema.is_mti:
+        ok_mti, mti_obj = native_mti_create(self, schema, kwargs, sys.modules[__name__])
+        if ok_mti:
+            return mti_obj
         record_fallback_execution("model_inheritance_or_proxy")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)

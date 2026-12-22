@@ -106,3 +106,5 @@ import Stochelo.Wave13FastAggFilterDecouple
 import Stochelo.Wave13FastAggFilterDecoupleProofs
 import Stochelo.Wave13FallbackCoverage
 import Stochelo.Wave13FallbackCoverageProofs
+import Stochelo.Wave13JsonFuncMti
+import Stochelo.Wave13JsonFuncMtiProofs

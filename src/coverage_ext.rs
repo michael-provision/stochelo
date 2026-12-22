@@ -1,11 +1,11 @@
 use crate::compiler::{
     col_ref_effective_nullable, compile_filter, escape_like, push_cmp_op, push_col_ref,
-    render_agg_expr_ctx, render_expr_ctx, render_scalar_expr_ctx, scalar_expr_can_be_null,
-    OuterCtx, SqlExpr,
+    quote_identifier, render_agg_expr_ctx, render_expr_ctx, render_scalar_expr_ctx,
+    scalar_expr_can_be_null, OuterCtx, SqlExpr,
 };
 use crate::ir::{
-    AggSpec, ColRef, Dialect, ExprCmpOp, FilterNode, JoinKind, JoinSpec, ScalarExpr, SqlParam,
-    TableSchema,
+    AggFunc, AggSpec, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinKind, JoinSpec,
+    OrderTarget, OrderTerm, ScalarExpr, SelectItem, SqlParam, SubqueryPlan, TableSchema,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +210,250 @@ impl PgLiteralType {
     }
 }
 
+pub fn is_valid_sql_func_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub fn is_valid_collation_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+pub fn is_valid_pg_array_type(ty: &str) -> bool {
+    if matches!(
+        ty,
+        "integer[]"
+            | "bigint[]"
+            | "smallint[]"
+            | "boolean[]"
+            | "double precision[]"
+            | "text[]"
+            | "uuid[]"
+    ) {
+        return true;
+    }
+    if let Some(rest) = ty.strip_prefix("varchar(")
+        && let Some(digits) = rest.strip_suffix(")[]")
+    {
+        return !digits.is_empty()
+            && digits.len() <= 9
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u32>().is_ok_and(|n| n > 0);
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathFuncKind {
+    Ceil,
+    Floor,
+    Round,
+    Sqrt,
+    Sign,
+    Exp,
+    Ln,
+    Log,
+    Radians,
+    Degrees,
+    Sin,
+    Cos,
+    Tan,
+    ASin,
+    ACos,
+    ATan,
+    ATan2,
+    Cot,
+    Pi,
+}
+
+impl MathFuncKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ceil" => Some(Self::Ceil),
+            "floor" => Some(Self::Floor),
+            "round" => Some(Self::Round),
+            "sqrt" => Some(Self::Sqrt),
+            "sign" => Some(Self::Sign),
+            "exp" => Some(Self::Exp),
+            "ln" => Some(Self::Ln),
+            "log" => Some(Self::Log),
+            "radians" => Some(Self::Radians),
+            "degrees" => Some(Self::Degrees),
+            "sin" => Some(Self::Sin),
+            "cos" => Some(Self::Cos),
+            "tan" => Some(Self::Tan),
+            "asin" => Some(Self::ASin),
+            "acos" => Some(Self::ACos),
+            "atan" => Some(Self::ATan),
+            "atan2" => Some(Self::ATan2),
+            "cot" => Some(Self::Cot),
+            "pi" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
+    pub fn as_sql_name(self) -> &'static str {
+        match self {
+            Self::Ceil => "CEILING",
+            Self::Floor => "FLOOR",
+            Self::Round => "ROUND",
+            Self::Sqrt => "SQRT",
+            Self::Sign => "SIGN",
+            Self::Exp => "EXP",
+            Self::Ln => "LN",
+            Self::Log => "LOG",
+            Self::Radians => "RADIANS",
+            Self::Degrees => "DEGREES",
+            Self::Sin => "SIN",
+            Self::Cos => "COS",
+            Self::Tan => "TAN",
+            Self::ASin => "ASIN",
+            Self::ACos => "ACOS",
+            Self::ATan => "ATAN",
+            Self::ATan2 => "ATAN2",
+            Self::Cot => "COT",
+            Self::Pi => "PI",
+        }
+    }
+
+    pub fn expected_arity(self) -> usize {
+        match self {
+            Self::Pi => 0,
+            Self::Log | Self::ATan2 | Self::Round => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFuncKind {
+    LPad,
+    RPad,
+    Ord,
+    MD5,
+    SHA1,
+    SHA224,
+    SHA256,
+    SHA384,
+    SHA512,
+}
+
+impl TextFuncKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "lpad" => Some(Self::LPad),
+            "rpad" => Some(Self::RPad),
+            "ord" => Some(Self::Ord),
+            "md5" => Some(Self::MD5),
+            "sha1" => Some(Self::SHA1),
+            "sha224" => Some(Self::SHA224),
+            "sha256" => Some(Self::SHA256),
+            "sha384" => Some(Self::SHA384),
+            "sha512" => Some(Self::SHA512),
+            _ => None,
+        }
+    }
+
+    pub fn expected_arity(self) -> usize {
+        match self {
+            Self::LPad | Self::RPad => 3,
+            _ => 1,
+        }
+    }
+
+    pub fn sqlite_sql_name(self) -> &'static str {
+        match self {
+            Self::LPad => "LPAD",
+            Self::RPad => "RPAD",
+            Self::Ord => "UNICODE",
+            Self::MD5 => "MD5",
+            Self::SHA1 => "SHA1",
+            Self::SHA224 => "SHA224",
+            Self::SHA256 => "SHA256",
+            Self::SHA384 => "SHA384",
+            Self::SHA512 => "SHA512",
+        }
+    }
+
+    pub fn pg_sha_algo(self) -> Option<&'static str> {
+        match self {
+            Self::SHA1 => Some("sha1"),
+            Self::SHA224 => Some("sha224"),
+            Self::SHA256 => Some("sha256"),
+            Self::SHA384 => Some("sha384"),
+            Self::SHA512 => Some("sha512"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgArrayOp {
+    Contains,
+    ContainedBy,
+    Overlap,
+}
+
+impl PgArrayOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "contains" => Some(Self::Contains),
+            "contained_by" => Some(Self::ContainedBy),
+            "overlap" => Some(Self::Overlap),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_op(self) -> &'static str {
+        match self {
+            Self::Contains => "@>",
+            Self::ContainedBy => "<@",
+            Self::Overlap => "&&",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteCompileError {
+    JsonContainsUnsupported,
+    JsonContainedByUnsupported,
+    NegativeRoundPrecision,
+}
+
+impl SqliteCompileError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::JsonContainsUnsupported => {
+                "contains lookup is not supported on this database backend."
+            }
+            Self::JsonContainedByUnsupported => {
+                "contained_by lookup is not supported on this database backend."
+            }
+            Self::NegativeRoundPrecision => "SQLite does not support negative precision.",
+        }
+    }
+
+    pub fn is_not_supported(self) -> bool {
+        matches!(
+            self,
+            Self::JsonContainsUnsupported | Self::JsonContainedByUnsupported
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoverageExtExpr {
     DateExtract {
@@ -259,6 +503,25 @@ pub enum CoverageExtExpr {
         pg_type: PgLiteralType,
     },
     BoolFilter(Box<FilterNode>),
+    ArrayLen(Box<ScalarExpr>),
+    MathFunc {
+        kind: MathFuncKind,
+        args: Vec<ScalarExpr>,
+        pg_float_mask: u8,
+        sqlite_neg_round: bool,
+    },
+    TextFunc {
+        kind: TextFuncKind,
+        args: Vec<ScalarExpr>,
+    },
+    Collate {
+        expr: Box<ScalarExpr>,
+        collation: String,
+    },
+    GenericFunc {
+        function: String,
+        args: Vec<ScalarExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,6 +549,22 @@ pub enum JsonLookupOp {
     },
     HasAnyKeys {
         keys: Vec<String>,
+    },
+    Contains {
+        pg_param: SqlParam,
+    },
+    ContainedBy {
+        pg_param: SqlParam,
+    },
+    ContainsExpr {
+        rhs: Box<ScalarExpr>,
+    },
+    ContainedByExpr {
+        rhs: Box<ScalarExpr>,
+    },
+    TextLookup {
+        op: TextLookupKind,
+        pattern: String,
     },
 }
 
@@ -319,6 +598,13 @@ pub enum CoverageExtFilter {
         op: ExprCmpOp,
         rhs: Option<SqlParam>,
     },
+    PgArrayLookup {
+        col_ref: ColRef,
+        op: PgArrayOp,
+        elems: Vec<SqlParam>,
+        pg_array_type: String,
+        guard_col_null: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -347,6 +633,12 @@ pub enum CoverageExtSqlExpr {
         op: ExprCmpOp,
         rhs: Option<SqlParam>,
     },
+    PgArrayLookup {
+        col_ref: ColRef,
+        op: PgArrayOp,
+        elems: Vec<SqlParam>,
+        pg_array_type: String,
+    },
 }
 
 impl CoverageExtExpr {
@@ -358,7 +650,9 @@ impl CoverageExtExpr {
             | Self::DateTrunc { expr, .. }
             | Self::Reverse(expr)
             | Self::Chr(expr)
-            | Self::PgTypeCast { expr, .. } => expr.subquery_depth(),
+            | Self::PgTypeCast { expr, .. }
+            | Self::ArrayLen(expr)
+            | Self::Collate { expr, .. } => expr.subquery_depth(),
             Self::Now => 0,
             Self::Repeat { expr, number } => expr.subquery_depth().max(number.subquery_depth()),
             Self::StrIndex { expr, substr } => expr.subquery_depth().max(substr.subquery_depth()),
@@ -366,6 +660,11 @@ impl CoverageExtExpr {
                 left.subquery_depth().max(right.subquery_depth())
             }
             Self::BoolFilter(node) => node.subquery_depth(),
+            Self::MathFunc { args, .. }
+            | Self::TextFunc { args, .. }
+            | Self::GenericFunc { args, .. } => {
+                args.iter().map(|a| a.subquery_depth()).max().unwrap_or(0)
+            }
         }
     }
 
@@ -381,7 +680,9 @@ impl CoverageExtExpr {
             | Self::DateTrunc { expr, .. }
             | Self::Reverse(expr)
             | Self::Chr(expr)
-            | Self::PgTypeCast { expr, .. } => expr.contains_agg(),
+            | Self::PgTypeCast { expr, .. }
+            | Self::ArrayLen(expr)
+            | Self::Collate { expr, .. } => expr.contains_agg(),
             Self::Now => false,
             Self::Repeat { expr, number } => expr.contains_agg() || number.contains_agg(),
             Self::StrIndex { expr, substr } => expr.contains_agg() || substr.contains_agg(),
@@ -389,6 +690,9 @@ impl CoverageExtExpr {
                 left.contains_agg() || right.contains_agg()
             }
             Self::BoolFilter(node) => node.contains_agg(),
+            Self::MathFunc { args, .. }
+            | Self::TextFunc { args, .. }
+            | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_agg()),
         }
     }
 
@@ -400,7 +704,9 @@ impl CoverageExtExpr {
             | Self::DateTrunc { expr, .. }
             | Self::Reverse(expr)
             | Self::Chr(expr)
-            | Self::PgTypeCast { expr, .. } => expr.collect_ungrouped_col_refs(out),
+            | Self::PgTypeCast { expr, .. }
+            | Self::ArrayLen(expr)
+            | Self::Collate { expr, .. } => expr.collect_ungrouped_col_refs(out),
             Self::Now => {}
             Self::Repeat { expr, number } => {
                 expr.collect_ungrouped_col_refs(out);
@@ -415,6 +721,13 @@ impl CoverageExtExpr {
                 right.collect_ungrouped_col_refs(out);
             }
             Self::BoolFilter(node) => node.collect_ungrouped_col_refs(out),
+            Self::MathFunc { args, .. }
+            | Self::TextFunc { args, .. }
+            | Self::GenericFunc { args, .. } => {
+                for a in args {
+                    a.collect_ungrouped_col_refs(out);
+                }
+            }
         }
     }
 
@@ -426,7 +739,9 @@ impl CoverageExtExpr {
             | Self::DateTrunc { expr, .. }
             | Self::Reverse(expr)
             | Self::Chr(expr)
-            | Self::PgTypeCast { expr, .. } => expr.contains_json_object(),
+            | Self::PgTypeCast { expr, .. }
+            | Self::ArrayLen(expr)
+            | Self::Collate { expr, .. } => expr.contains_json_object(),
             Self::Now => false,
             Self::Repeat { expr, number } => {
                 expr.contains_json_object() || number.contains_json_object()
@@ -438,6 +753,9 @@ impl CoverageExtExpr {
                 left.contains_json_object() || right.contains_json_object()
             }
             Self::BoolFilter(node) => node.contains_json_object(),
+            Self::MathFunc { args, .. }
+            | Self::TextFunc { args, .. }
+            | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_json_object()),
         }
     }
 }
@@ -448,8 +766,14 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.subquery_depth(),
-            Self::JsonLookup { .. } => 0,
+            Self::JsonLookup { op, .. } => match op {
+                JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
+                    rhs.subquery_depth()
+                }
+                _ => 0,
+            },
             Self::DecimalAggCmp { agg, .. } => agg.subquery_depth(),
+            Self::PgArrayLookup { .. } => 0,
         }
     }
 
@@ -462,8 +786,14 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.contains_agg(),
-            Self::JsonLookup { .. } => false,
+            Self::JsonLookup { op, .. } => match op {
+                JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
+                    rhs.contains_agg()
+                }
+                _ => false,
+            },
             Self::DecimalAggCmp { .. } => true,
+            Self::PgArrayLookup { .. } => false,
         }
     }
 
@@ -472,12 +802,22 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
-            Self::JsonLookup { col_ref, .. } => {
+            Self::JsonLookup { col_ref, op, .. } => {
+                if !out.contains(col_ref) {
+                    out.push(col_ref.clone());
+                }
+                if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
+                    op
+                {
+                    rhs.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::DecimalAggCmp { .. } => {}
+            Self::PgArrayLookup { col_ref, .. } => {
                 if !out.contains(col_ref) {
                     out.push(col_ref.clone());
                 }
             }
-            Self::DecimalAggCmp { .. } => {}
         }
     }
 
@@ -487,7 +827,13 @@ impl CoverageExtFilter {
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.contains_json_object(),
             Self::DecimalAggCmp { agg, .. } => agg.contains_json_object(),
-            Self::JsonLookup { .. } => false,
+            Self::JsonLookup { op, .. } => match op {
+                JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
+                    rhs.contains_json_object()
+                }
+                _ => false,
+            },
+            Self::PgArrayLookup { .. } => false,
         }
     }
 }
@@ -504,7 +850,9 @@ pub fn coverage_ext_expr_can_be_null(
         | CoverageExtExpr::DateTrunc { expr, .. }
         | CoverageExtExpr::Reverse(expr)
         | CoverageExtExpr::Chr(expr)
-        | CoverageExtExpr::PgTypeCast { expr, .. } => scalar_expr_can_be_null(schema, joins, expr),
+        | CoverageExtExpr::PgTypeCast { expr, .. }
+        | CoverageExtExpr::ArrayLen(expr)
+        | CoverageExtExpr::Collate { expr, .. } => scalar_expr_can_be_null(schema, joins, expr),
         CoverageExtExpr::Now => false,
         CoverageExtExpr::Repeat { expr, number } => {
             scalar_expr_can_be_null(schema, joins, expr)
@@ -514,7 +862,35 @@ pub fn coverage_ext_expr_can_be_null(
             scalar_expr_can_be_null(schema, joins, expr)
                 || scalar_expr_can_be_null(schema, joins, substr)
         }
-        CoverageExtExpr::Mod { .. } | CoverageExtExpr::Power { .. } => true,
+        CoverageExtExpr::Mod { .. }
+        | CoverageExtExpr::Power { .. }
+        | CoverageExtExpr::GenericFunc { .. } => true,
+        CoverageExtExpr::MathFunc { kind, args, .. } => match kind {
+            MathFuncKind::Pi => false,
+            MathFuncKind::Ceil
+            | MathFuncKind::Floor
+            | MathFuncKind::Round
+            | MathFuncKind::Sign
+            | MathFuncKind::Exp
+            | MathFuncKind::Radians
+            | MathFuncKind::Degrees
+            | MathFuncKind::Sin
+            | MathFuncKind::Cos
+            | MathFuncKind::Tan
+            | MathFuncKind::ATan => args
+                .iter()
+                .any(|a| scalar_expr_can_be_null(schema, joins, a)),
+            MathFuncKind::Sqrt
+            | MathFuncKind::Ln
+            | MathFuncKind::Log
+            | MathFuncKind::ASin
+            | MathFuncKind::ACos
+            | MathFuncKind::ATan2
+            | MathFuncKind::Cot => true,
+        },
+        CoverageExtExpr::TextFunc { args, .. } => args
+            .iter()
+            .any(|a| scalar_expr_can_be_null(schema, joins, a)),
         CoverageExtExpr::BoolFilter(node) => !matches!(
             node.as_ref(),
             FilterNode::AlwaysTrue
@@ -541,7 +917,14 @@ fn scalar_direct_col_join_key(expr: &ScalarExpr) -> Option<&str> {
             | CoverageExtExpr::TruncDate { expr, .. }
             | CoverageExtExpr::TruncTime { expr, .. }
             | CoverageExtExpr::DateTrunc { expr, .. }
-            | CoverageExtExpr::Reverse(expr) => scalar_direct_col_join_key(expr),
+            | CoverageExtExpr::Reverse(expr)
+            | CoverageExtExpr::ArrayLen(expr)
+            | CoverageExtExpr::Collate { expr, .. } => scalar_direct_col_join_key(expr),
+            CoverageExtExpr::MathFunc { args, .. } | CoverageExtExpr::TextFunc { args, .. }
+                if args.len() == 1 =>
+            {
+                scalar_direct_col_join_key(&args[0])
+            }
             _ => None,
         },
         _ => None,
@@ -562,6 +945,9 @@ pub fn coverage_ext_filter_join_strict(flt: &CoverageExtFilter, fk_name: &str) -
             col_ref.join_key.as_deref() == Some(fk_name) && !matches!(op, JsonLookupOp::IsNull(true))
         }
         CoverageExtFilter::DecimalAggCmp { .. } => false,
+        CoverageExtFilter::PgArrayLookup { col_ref, .. } => {
+            col_ref.join_key.as_deref() == Some(fk_name)
+        }
     }
 }
 
@@ -695,7 +1081,34 @@ pub fn compile_coverage_ext_filter(
                 && needs_col_not_null
                 && col_ref_effective_nullable(schema, joins, col_ref)
             {
-                SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())))
+                let mut guarded =
+                    SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())));
+                if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
+                    op
+                    && let ScalarExpr::Col(other_col) = rhs.as_ref()
+                    && other_col != col_ref
+                    && col_ref_effective_nullable(schema, joins, other_col)
+                {
+                    guarded = SqlExpr::And(
+                        Box::new(guarded),
+                        Box::new(SqlExpr::IsNotNull(other_col.clone())),
+                    );
+                }
+                guarded
+            } else if under_negation && needs_col_not_null {
+                if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
+                    op
+                    && let ScalarExpr::Col(other_col) = rhs.as_ref()
+                    && other_col != col_ref
+                    && col_ref_effective_nullable(schema, joins, other_col)
+                {
+                    SqlExpr::And(
+                        Box::new(base),
+                        Box::new(SqlExpr::IsNotNull(other_col.clone())),
+                    )
+                } else {
+                    base
+                }
             } else {
                 base
             }
@@ -720,6 +1133,28 @@ pub fn compile_coverage_ext_filter(
                 }
             }
             base
+        }
+        CoverageExtFilter::PgArrayLookup {
+            col_ref,
+            op,
+            elems,
+            pg_array_type,
+            guard_col_null,
+        } => {
+            let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgArrayLookup {
+                col_ref: col_ref.clone(),
+                op: *op,
+                elems: elems.clone(),
+                pg_array_type: pg_array_type.clone(),
+            }));
+            if under_negation
+                && *guard_col_null
+                && col_ref_effective_nullable(schema, joins, col_ref)
+            {
+                SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())))
+            } else {
+                base
+            }
         }
     }
 }
@@ -1435,6 +1870,185 @@ pub(crate) fn render_coverage_ext_expr(
             );
             out.push(')');
         }
+        CoverageExtExpr::ArrayLen(inner) => {
+            out.push_str("CASE WHEN ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str(" IS NULL THEN NULL ELSE coalesce(array_length(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str(", 1), 0) END");
+        }
+        CoverageExtExpr::MathFunc {
+            kind,
+            args,
+            pg_float_mask,
+            ..
+        } => {
+            out.push_str(kind.as_sql_name());
+            out.push('(');
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if dialect == Dialect::Postgres && idx < 8 && (pg_float_mask & (1u8 << idx)) != 0 {
+                    out.push('(');
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        arg,
+                    );
+                    out.push_str(")::numeric(1000, 15)");
+                } else {
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        arg,
+                    );
+                }
+            }
+            out.push(')');
+        }
+        CoverageExtExpr::TextFunc { kind, args } => match dialect {
+            Dialect::Sqlite => {
+                out.push_str(kind.sqlite_sql_name());
+                out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        arg,
+                    );
+                }
+                out.push(')');
+            }
+            Dialect::Postgres => {
+                if let Some(algo) = kind.pg_sha_algo() {
+                    out.push_str("ENCODE(DIGEST(");
+                    if let Some(arg) = args.first() {
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            arg,
+                        );
+                    }
+                    out.push_str(", '");
+                    out.push_str(algo);
+                    out.push_str("'), 'hex')");
+                } else {
+                    let fn_name = match kind {
+                        TextFuncKind::LPad => "LPAD",
+                        TextFuncKind::RPad => "RPAD",
+                        TextFuncKind::Ord => "ASCII",
+                        TextFuncKind::MD5 => "MD5",
+                        _ => unreachable!(),
+                    };
+                    out.push_str(fn_name);
+                    out.push('(');
+                    for (idx, arg) in args.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            arg,
+                        );
+                    }
+                    out.push(')');
+                }
+            }
+        },
+        CoverageExtExpr::Collate {
+            expr: inner,
+            collation,
+        } => {
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str(" COLLATE ");
+            quote_identifier(out, collation);
+        }
+        CoverageExtExpr::GenericFunc { function, args } => {
+            out.push_str(function);
+            out.push('(');
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    arg,
+                );
+            }
+            out.push(')');
+        }
     }
 }
 
@@ -1768,6 +2382,140 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         out.push(')');
                     }
                 }
+                JsonLookupOp::Contains { pg_param } => {
+                    out.push_str("JSON_CONTAINS(");
+                    if path.is_empty() {
+                        push_col_ref(out, base_qualifier, joins, col_ref);
+                    } else {
+                        let jpath = format_sqlite_json_path(path, false);
+                        push_sqlite_json_extract_lhs(
+                            out,
+                            params,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            &jpath,
+                        );
+                    }
+                    out.push_str(", %s)");
+                    params.push(pg_param.clone());
+                }
+                JsonLookupOp::ContainedBy { pg_param } => {
+                    out.push_str("JSON_CONTAINS(%s, ");
+                    params.push(pg_param.clone());
+                    if path.is_empty() {
+                        push_col_ref(out, base_qualifier, joins, col_ref);
+                    } else {
+                        let jpath = format_sqlite_json_path(path, false);
+                        push_sqlite_json_extract_lhs(
+                            out,
+                            params,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            &jpath,
+                        );
+                    }
+                    out.push(')');
+                }
+                JsonLookupOp::ContainsExpr { rhs } => {
+                    out.push_str("JSON_CONTAINS(");
+                    if path.is_empty() {
+                        push_col_ref(out, base_qualifier, joins, col_ref);
+                    } else {
+                        let jpath = format_sqlite_json_path(path, false);
+                        push_sqlite_json_extract_lhs(
+                            out,
+                            params,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            &jpath,
+                        );
+                    }
+                    out.push_str(", ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                    out.push(')');
+                }
+                JsonLookupOp::ContainedByExpr { rhs } => {
+                    out.push_str("JSON_CONTAINS(");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                    out.push_str(", ");
+                    if path.is_empty() {
+                        push_col_ref(out, base_qualifier, joins, col_ref);
+                    } else {
+                        let jpath = format_sqlite_json_path(path, false);
+                        push_sqlite_json_extract_lhs(
+                            out,
+                            params,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            &jpath,
+                        );
+                    }
+                    out.push(')');
+                }
+                JsonLookupOp::TextLookup {
+                    op: text_op,
+                    pattern,
+                } => {
+                    let jpath = format_sqlite_json_path(path, false);
+                    push_sqlite_json_extract_lhs(
+                        out,
+                        params,
+                        base_qualifier,
+                        joins,
+                        col_ref,
+                        &jpath,
+                    );
+                    match text_op {
+                        TextLookupKind::IExact => {
+                            out.push_str(" LIKE %s ESCAPE '\\'");
+                            params.push(SqlParam::Str(escape_like(pattern)));
+                        }
+                        TextLookupKind::Contains | TextLookupKind::IContains => {
+                            out.push_str(" LIKE %s ESCAPE '\\'");
+                            params.push(SqlParam::Str(format!("%{}%", escape_like(pattern))));
+                        }
+                        TextLookupKind::StartsWith | TextLookupKind::IStartsWith => {
+                            out.push_str(" LIKE %s ESCAPE '\\'");
+                            params.push(SqlParam::Str(format!("{}%", escape_like(pattern))));
+                        }
+                        TextLookupKind::EndsWith | TextLookupKind::IEndsWith => {
+                            out.push_str(" LIKE %s ESCAPE '\\'");
+                            params.push(SqlParam::Str(format!("%{}", escape_like(pattern))));
+                        }
+                        TextLookupKind::Regex => {
+                            out.push_str(" REGEXP %s");
+                            params.push(SqlParam::Str(pattern.clone()));
+                        }
+                        TextLookupKind::IRegex => {
+                            out.push_str(" REGEXP '(?i)' || %s");
+                            params.push(SqlParam::Str(pattern.clone()));
+                        }
+                    }
+                }
             },
             Dialect::Postgres => match op {
                 JsonLookupOp::Exact { pg_param, .. } => {
@@ -1830,6 +2578,150 @@ pub(crate) fn render_coverage_ext_sql_expr(
                     }
                     out.push_str("]::text[]");
                 }
+                JsonLookupOp::Contains { pg_param } => {
+                    push_pg_json_path_lhs(out, params, base_qualifier, joins, col_ref, path);
+                    if matches!(pg_param, SqlParam::Str(_)) {
+                        out.push_str(" @> %s::jsonb");
+                    } else {
+                        out.push_str(" @> %s");
+                    }
+                    params.push(pg_param.clone());
+                }
+                JsonLookupOp::ContainedBy { pg_param } => {
+                    push_pg_json_path_lhs(out, params, base_qualifier, joins, col_ref, path);
+                    if matches!(pg_param, SqlParam::Str(_)) {
+                        out.push_str(" <@ %s::jsonb");
+                    } else {
+                        out.push_str(" <@ %s");
+                    }
+                    params.push(pg_param.clone());
+                }
+                JsonLookupOp::ContainsExpr { rhs } => {
+                    push_pg_json_path_lhs(out, params, base_qualifier, joins, col_ref, path);
+                    out.push_str(" @> ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                }
+                JsonLookupOp::ContainedByExpr { rhs } => {
+                    push_pg_json_path_lhs(out, params, base_qualifier, joins, col_ref, path);
+                    out.push_str(" <@ ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                }
+                JsonLookupOp::TextLookup {
+                    op: text_op,
+                    pattern,
+                } => match text_op {
+                    TextLookupKind::IExact => {
+                        out.push_str("UPPER((");
+                        render_json_extract_expr(
+                            out,
+                            params,
+                            dialect,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            path,
+                            true,
+                        );
+                        out.push_str(")::text) = UPPER(%s)");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                    TextLookupKind::Contains
+                    | TextLookupKind::StartsWith
+                    | TextLookupKind::EndsWith => {
+                        let like_pat = match text_op {
+                            TextLookupKind::Contains => format!("%{}%", escape_like(pattern)),
+                            TextLookupKind::StartsWith => format!("{}%", escape_like(pattern)),
+                            TextLookupKind::EndsWith => format!("%{}", escape_like(pattern)),
+                            _ => unreachable!(),
+                        };
+                        out.push('(');
+                        render_json_extract_expr(
+                            out,
+                            params,
+                            dialect,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            path,
+                            true,
+                        );
+                        out.push_str(")::text LIKE %s");
+                        params.push(SqlParam::Str(like_pat));
+                    }
+                    TextLookupKind::IContains
+                    | TextLookupKind::IStartsWith
+                    | TextLookupKind::IEndsWith => {
+                        let like_pat = match text_op {
+                            TextLookupKind::IContains => format!("%{}%", escape_like(pattern)),
+                            TextLookupKind::IStartsWith => format!("{}%", escape_like(pattern)),
+                            TextLookupKind::IEndsWith => format!("%{}", escape_like(pattern)),
+                            _ => unreachable!(),
+                        };
+                        out.push_str("UPPER((");
+                        render_json_extract_expr(
+                            out,
+                            params,
+                            dialect,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            path,
+                            true,
+                        );
+                        out.push_str(")::text) LIKE UPPER(%s)");
+                        params.push(SqlParam::Str(like_pat));
+                    }
+                    TextLookupKind::Regex => {
+                        out.push('(');
+                        render_json_extract_expr(
+                            out,
+                            params,
+                            dialect,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            path,
+                            true,
+                        );
+                        out.push_str(")::text ~ %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                    TextLookupKind::IRegex => {
+                        out.push('(');
+                        render_json_extract_expr(
+                            out,
+                            params,
+                            dialect,
+                            base_qualifier,
+                            joins,
+                            col_ref,
+                            path,
+                            true,
+                        );
+                        out.push_str(")::text ~* %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                },
             },
         },
         CoverageExtSqlExpr::DecimalAggCmp { agg, op, rhs } => match dialect {
@@ -1895,6 +2787,36 @@ pub(crate) fn render_coverage_ext_sql_expr(
                 }
             }
         },
+        CoverageExtSqlExpr::PgArrayLookup {
+            col_ref,
+            op,
+            elems,
+            pg_array_type,
+        } => {
+            push_col_ref(out, base_qualifier, joins, col_ref);
+            out.push(' ');
+            out.push_str(op.as_pg_op());
+            out.push(' ');
+            if elems.is_empty() {
+                out.push_str("'{}'::");
+                out.push_str(pg_array_type);
+            } else {
+                out.push_str("ARRAY[");
+                for (idx, el) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if el.is_null() {
+                        out.push_str("NULL");
+                    } else {
+                        out.push_str("%s");
+                        params.push(el.clone());
+                    }
+                }
+                out.push_str("]::");
+                out.push_str(pg_array_type);
+            }
+        }
     }
 }
 
@@ -1910,7 +2832,9 @@ pub fn visit_coverage_ext_expr_mut(
         | CoverageExtExpr::DateTrunc { expr: inner, .. }
         | CoverageExtExpr::Reverse(inner)
         | CoverageExtExpr::Chr(inner)
-        | CoverageExtExpr::PgTypeCast { expr: inner, .. } => on_scalar(inner),
+        | CoverageExtExpr::PgTypeCast { expr: inner, .. }
+        | CoverageExtExpr::ArrayLen(inner)
+        | CoverageExtExpr::Collate { expr: inner, .. } => on_scalar(inner),
         CoverageExtExpr::Now => {}
         CoverageExtExpr::Repeat { expr, number } => {
             on_scalar(expr);
@@ -1925,6 +2849,13 @@ pub fn visit_coverage_ext_expr_mut(
             on_scalar(right);
         }
         CoverageExtExpr::BoolFilter(node) => on_filter(node),
+        CoverageExtExpr::MathFunc { args, .. }
+        | CoverageExtExpr::TextFunc { args, .. }
+        | CoverageExtExpr::GenericFunc { args, .. } => {
+            for arg in args {
+                on_scalar(arg);
+            }
+        }
     }
 }
 
@@ -1950,7 +2881,12 @@ pub fn visit_coverage_ext_filter_mut(
             on_scalar(lhs);
         }
         CoverageExtFilter::JsonLookup { op, .. } => match op {
-            JsonLookupOp::Exact { pg_param, .. } => on_param(pg_param),
+            JsonLookupOp::Exact { pg_param, .. }
+            | JsonLookupOp::Contains { pg_param }
+            | JsonLookupOp::ContainedBy { pg_param } => on_param(pg_param),
+            JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
+                on_scalar(rhs);
+            }
             JsonLookupOp::Cmp {
                 sqlite_param,
                 pg_param,
@@ -1967,7 +2903,8 @@ pub fn visit_coverage_ext_filter_mut(
             JsonLookupOp::IsNull(_)
             | JsonLookupOp::HasKey { .. }
             | JsonLookupOp::HasKeys { .. }
-            | JsonLookupOp::HasAnyKeys { .. } => {}
+            | JsonLookupOp::HasAnyKeys { .. }
+            | JsonLookupOp::TextLookup { .. } => {}
         },
         CoverageExtFilter::DecimalAggCmp { agg, rhs, .. } => {
             on_agg(agg);
@@ -1975,7 +2912,225 @@ pub fn visit_coverage_ext_filter_mut(
                 on_param(p);
             }
         }
+        CoverageExtFilter::PgArrayLookup { elems, .. } => {
+            for el in elems {
+                on_param(el);
+            }
+        }
     }
+}
+
+pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCompileError> {
+    match expr {
+        ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
+            CoverageExtExpr::MathFunc {
+                kind: MathFuncKind::Round,
+                args,
+                sqlite_neg_round: true,
+                ..
+            } => {
+                let _ = args;
+                Some(SqliteCompileError::NegativeRoundPrecision)
+            }
+            CoverageExtExpr::DateExtract { expr, .. }
+            | CoverageExtExpr::TruncDate { expr, .. }
+            | CoverageExtExpr::TruncTime { expr, .. }
+            | CoverageExtExpr::DateTrunc { expr, .. }
+            | CoverageExtExpr::Reverse(expr)
+            | CoverageExtExpr::Chr(expr)
+            | CoverageExtExpr::PgTypeCast { expr, .. }
+            | CoverageExtExpr::ArrayLen(expr)
+            | CoverageExtExpr::Collate { expr, .. } => find_sqlite_compile_error_in_scalar(expr),
+            CoverageExtExpr::Now => None,
+            CoverageExtExpr::Repeat { expr, number } => {
+                find_sqlite_compile_error_in_scalar(expr)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(number))
+            }
+            CoverageExtExpr::StrIndex { expr, substr } => {
+                find_sqlite_compile_error_in_scalar(expr)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(substr))
+            }
+            CoverageExtExpr::Mod { left, right, .. } | CoverageExtExpr::Power { left, right } => {
+                find_sqlite_compile_error_in_scalar(left)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(right))
+            }
+            CoverageExtExpr::BoolFilter(node) => find_sqlite_compile_error_in_filter(node),
+            CoverageExtExpr::MathFunc { args, .. }
+            | CoverageExtExpr::TextFunc { args, .. }
+            | CoverageExtExpr::GenericFunc { args, .. } => args
+                .iter()
+                .find_map(find_sqlite_compile_error_in_scalar),
+        },
+        ScalarExpr::BinOp { left, right, .. } => find_sqlite_compile_error_in_scalar(left)
+            .or_else(|| find_sqlite_compile_error_in_scalar(right)),
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => args
+            .iter()
+            .find_map(find_sqlite_compile_error_in_scalar),
+        ScalarExpr::UnaryFunc { arg, .. }
+        | ScalarExpr::CastNumeric(arg)
+        | ScalarExpr::Neg(arg)
+        | ScalarExpr::OuterExpr { expr: arg, .. } => find_sqlite_compile_error_in_scalar(arg),
+        ScalarExpr::NullIf { a, b } => find_sqlite_compile_error_in_scalar(a)
+            .or_else(|| find_sqlite_compile_error_in_scalar(b)),
+        ScalarExpr::Case { branches, default } => branches
+            .iter()
+            .find_map(|(cond, res)| {
+                find_sqlite_compile_error_in_filter(cond)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(res))
+            })
+            .or_else(|| find_sqlite_compile_error_in_scalar(default)),
+        ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
+            find_sqlite_compile_error_in_subquery(subq)
+        }
+        ScalarExpr::Agg(agg) => find_sqlite_compile_error_in_agg(agg),
+        ScalarExpr::ExtFunc(func) => match func.as_ref() {
+            crate::windows::ExtFuncExpr::Abs(e)
+            | crate::windows::ExtFuncExpr::Trim(e)
+            | crate::windows::ExtFuncExpr::LTrim(e)
+            | crate::windows::ExtFuncExpr::RTrim(e) => find_sqlite_compile_error_in_scalar(e),
+            crate::windows::ExtFuncExpr::Left { expr, length }
+            | crate::windows::ExtFuncExpr::Right { expr, length } => {
+                find_sqlite_compile_error_in_scalar(expr)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(length))
+            }
+            crate::windows::ExtFuncExpr::Substr { expr, pos, length } => {
+                find_sqlite_compile_error_in_scalar(expr)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(pos))
+                    .or_else(|| {
+                        length
+                            .as_deref()
+                            .and_then(find_sqlite_compile_error_in_scalar)
+                    })
+            }
+            crate::windows::ExtFuncExpr::Replace {
+                expr,
+                text,
+                replacement,
+            } => find_sqlite_compile_error_in_scalar(expr)
+                .or_else(|| find_sqlite_compile_error_in_scalar(text))
+                .or_else(|| find_sqlite_compile_error_in_scalar(replacement)),
+            crate::windows::ExtFuncExpr::Greatest(args)
+            | crate::windows::ExtFuncExpr::Least(args) => args
+                .iter()
+                .find_map(find_sqlite_compile_error_in_scalar),
+            crate::windows::ExtFuncExpr::Cast { expr, .. } => {
+                find_sqlite_compile_error_in_scalar(expr)
+            }
+        },
+        ScalarExpr::JsonObject(pairs) => pairs
+            .iter()
+            .find_map(|(_, v)| find_sqlite_compile_error_in_scalar(v)),
+        ScalarExpr::Window(_)
+        | ScalarExpr::Col(_)
+        | ScalarExpr::OuterCol { .. }
+        | ScalarExpr::Lit(_)
+        | ScalarExpr::JsonExtract { .. } => None,
+    }
+}
+
+pub fn find_sqlite_compile_error_in_agg(agg: &AggSpec) -> Option<SqliteCompileError> {
+    let func_err = match &agg.func {
+        AggFunc::CountStar => None,
+        AggFunc::Count { expr, .. }
+        | AggFunc::Sum(expr)
+        | AggFunc::SumDistinct(expr)
+        | AggFunc::Min(expr)
+        | AggFunc::Max(expr)
+        | AggFunc::Avg(expr)
+        | AggFunc::AvgDistinct(expr) => find_sqlite_compile_error_in_scalar(expr),
+    };
+    func_err.or_else(|| {
+        agg.filter
+            .as_deref()
+            .and_then(find_sqlite_compile_error_in_filter)
+    })
+}
+
+pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCompileError> {
+    match node {
+        FilterNode::CoverageExt(ext) => match ext.as_ref() {
+            CoverageExtFilter::JsonLookup { op, .. } => match op {
+                JsonLookupOp::Contains { .. } | JsonLookupOp::ContainsExpr { .. } => {
+                    Some(SqliteCompileError::JsonContainsUnsupported)
+                }
+                JsonLookupOp::ContainedBy { .. } | JsonLookupOp::ContainedByExpr { .. } => {
+                    Some(SqliteCompileError::JsonContainedByUnsupported)
+                }
+                _ => None,
+            },
+            CoverageExtFilter::ExprInList { lhs, .. }
+            | CoverageExtFilter::ExprRange { lhs, .. }
+            | CoverageExtFilter::ExprTextLookup { lhs, .. } => {
+                find_sqlite_compile_error_in_scalar(lhs)
+            }
+            CoverageExtFilter::DecimalAggCmp { agg, .. } => find_sqlite_compile_error_in_agg(agg),
+            CoverageExtFilter::PgArrayLookup { .. } => None,
+        },
+        FilterNode::ExprCmp { lhs, rhs, .. } => find_sqlite_compile_error_in_scalar(lhs)
+            .or_else(|| rhs.as_ref().and_then(find_sqlite_compile_error_in_scalar)),
+        FilterNode::AggCmp { agg, .. } => find_sqlite_compile_error_in_agg(agg),
+        FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
+            find_sqlite_compile_error_in_subquery(subq)
+        }
+        FilterNode::ExprInSubquery { lhs, subq, .. } => find_sqlite_compile_error_in_scalar(lhs)
+            .or_else(|| find_sqlite_compile_error_in_subquery(subq)),
+        FilterNode::And(l, r) | FilterNode::Or(l, r) => find_sqlite_compile_error_in_filter(l)
+            .or_else(|| find_sqlite_compile_error_in_filter(r)),
+        FilterNode::Not(inner) => find_sqlite_compile_error_in_filter(inner),
+        FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => None,
+    }
+}
+
+pub fn find_sqlite_compile_error_in_select_items(
+    items: &[SelectItem],
+) -> Option<SqliteCompileError> {
+    items.iter().find_map(|item| match item {
+        SelectItem::Col(_) => None,
+        SelectItem::Expr { expr, .. } => find_sqlite_compile_error_in_scalar(expr),
+        SelectItem::Agg(agg) => find_sqlite_compile_error_in_agg(agg),
+    })
+}
+
+pub fn find_sqlite_compile_error_in_subquery(subq: &SubqueryPlan) -> Option<SqliteCompileError> {
+    find_sqlite_compile_error_in_plan(
+        &subq.select_items,
+        &subq.joins,
+        &subq.filter,
+        &subq.group_by,
+        &subq.having,
+        &subq.order_by,
+    )
+}
+
+pub fn find_sqlite_compile_error_in_plan(
+    select_items: &[SelectItem],
+    joins: &[JoinSpec],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+) -> Option<SqliteCompileError> {
+    find_sqlite_compile_error_in_filter(filter)
+        .or_else(|| {
+            joins
+                .iter()
+                .find_map(|j| j.extra_on.as_ref().and_then(find_sqlite_compile_error_in_filter))
+        })
+        .or_else(|| find_sqlite_compile_error_in_select_items(select_items))
+        .or_else(|| {
+            group_by.iter().find_map(|g| match g {
+                GroupByTerm::Col(_) => None,
+                GroupByTerm::Expr(e) => find_sqlite_compile_error_in_scalar(e),
+            })
+        })
+        .or_else(|| find_sqlite_compile_error_in_filter(having))
+        .or_else(|| {
+            order_by.iter().find_map(|o| match &o.target {
+                OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
+                OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
+            })
+        })
 }
 
 #[cfg(test)]
@@ -3014,5 +4169,249 @@ mod tests {
         assert!(pg_neg.sql.contains(
             "WHERE NOT (((\"j1\".\"data\" #> ARRAY[%s, %s]::text[]) ?& ARRAY[%s, %s]::text[] AND \"j1\".\"data\" IS NOT NULL))"
         ));
+    }
+
+    #[test]
+    fn json_contains_contained_by_and_pg_array_compile() {
+        let schema = sample_schema();
+        let contains = FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+            col_ref: ColRef::base("payload"),
+            path: vec![],
+            op: JsonLookupOp::Contains {
+                pg_param: SqlParam::Str("{\"a\": 1}".to_string()),
+            },
+            guard_col_null: true,
+        }));
+        assert_eq!(
+            find_sqlite_compile_error_in_filter(&contains),
+            Some(SqliteCompileError::JsonContainsUnsupported)
+        );
+        let pg_c = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &contains,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_c.sql.contains("WHERE \"events\".\"payload\" @> %s::jsonb"));
+
+        let neg_contained_by = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
+            CoverageExtFilter::JsonLookup {
+                col_ref: ColRef::base("payload"),
+                path: vec!["nested".to_string()],
+                op: JsonLookupOp::ContainedBy {
+                    pg_param: SqlParam::Str("[1, 2]".to_string()),
+                },
+                guard_col_null: true,
+            },
+        ))));
+        assert_eq!(
+            find_sqlite_compile_error_in_filter(&neg_contained_by),
+            Some(SqliteCompileError::JsonContainedByUnsupported)
+        );
+        let pg_cb = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &neg_contained_by,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_cb.sql.contains(
+            "WHERE NOT (((\"events\".\"payload\" -> %s) <@ %s::jsonb AND \"events\".\"payload\" IS NOT NULL))"
+        ));
+
+        let arr_overlap = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
+            CoverageExtFilter::PgArrayLookup {
+                col_ref: ColRef::base("payload"),
+                op: PgArrayOp::Overlap,
+                elems: vec![SqlParam::Int(1), SqlParam::Int(2)],
+                pg_array_type: "integer[]".to_string(),
+                guard_col_null: true,
+            },
+        ))));
+        let pg_arr = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &arr_overlap,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_arr.sql.contains(
+            "WHERE NOT ((\"events\".\"payload\" && ARRAY[%s, %s]::integer[] AND \"events\".\"payload\" IS NOT NULL))"
+        ));
+
+        let arr_empty = FilterNode::CoverageExt(Box::new(CoverageExtFilter::PgArrayLookup {
+            col_ref: ColRef::base("payload"),
+            op: PgArrayOp::Contains,
+            elems: vec![],
+            pg_array_type: "varchar(32)[]".to_string(),
+            guard_col_null: true,
+        }));
+        let pg_empty = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &arr_empty,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_empty
+            .sql
+            .contains("WHERE \"events\".\"payload\" @> '{}'::varchar(32)[]"));
+    }
+
+    #[test]
+    fn extended_math_text_collate_generic_func_and_validators() {
+        assert!(is_valid_sql_func_name("json_array_length"));
+        assert!(is_valid_sql_func_name("_custom_fn2"));
+        assert!(!is_valid_sql_func_name(""));
+        assert!(!is_valid_sql_func_name("1abc"));
+        assert!(!is_valid_sql_func_name("a; DROP TABLE x"));
+        assert!(!is_valid_sql_func_name("schema.fn"));
+        assert!(is_valid_collation_name("en-x-icu"));
+        assert!(is_valid_collation_name("NOCASE"));
+        assert!(!is_valid_collation_name("bad\"coll"));
+        assert!(is_valid_pg_array_type("integer[]"));
+        assert!(is_valid_pg_array_type("varchar(64)[]"));
+        assert!(!is_valid_pg_array_type("varchar(0)[]"));
+        assert!(!is_valid_pg_array_type("integer[]; DROP TABLE x"));
+
+        let schema = sample_schema();
+        let items = vec![
+            SelectItem::Expr {
+                alias: "alen".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::ArrayLen(Box::new(
+                    ScalarExpr::Col(ColRef::base("payload")),
+                )))),
+            },
+            SelectItem::Expr {
+                alias: "rnd".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::MathFunc {
+                    kind: MathFuncKind::Round,
+                    args: vec![
+                        ScalarExpr::Col(ColRef::base("amt")),
+                        ScalarExpr::Lit(SqlParam::Int(2)),
+                    ],
+                    pg_float_mask: 1,
+                    sqlite_neg_round: false,
+                })),
+            },
+            SelectItem::Expr {
+                alias: "pi_v".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::MathFunc {
+                    kind: MathFuncKind::Pi,
+                    args: vec![],
+                    pg_float_mask: 0,
+                    sqlite_neg_round: false,
+                })),
+            },
+            SelectItem::Expr {
+                alias: "sha".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TextFunc {
+                    kind: TextFuncKind::SHA256,
+                    args: vec![ScalarExpr::Col(ColRef::base("name"))],
+                })),
+            },
+            SelectItem::Expr {
+                alias: "ord_v".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TextFunc {
+                    kind: TextFuncKind::Ord,
+                    args: vec![ScalarExpr::Col(ColRef::base("name"))],
+                })),
+            },
+            SelectItem::Expr {
+                alias: "col_v".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Collate {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("name"))),
+                    collation: "C".to_string(),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "gen_v".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+                    function: "json_array_length".to_string(),
+                    args: vec![ScalarExpr::Col(ColRef::base("payload"))],
+                })),
+            },
+        ];
+
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq.sql.contains("ROUND(\"events\".\"amt\", %s) AS \"rnd\""));
+        assert!(sq.sql.contains("PI() AS \"pi_v\""));
+        assert!(sq.sql.contains("SHA256(\"events\".\"name\") AS \"sha\""));
+        assert!(sq.sql.contains("UNICODE(\"events\".\"name\") AS \"ord_v\""));
+        assert!(sq.sql.contains("\"events\".\"name\" COLLATE \"C\" AS \"col_v\""));
+        assert!(sq
+            .sql
+            .contains("json_array_length(\"events\".\"payload\") AS \"gen_v\""));
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg.sql.contains(
+            "CASE WHEN \"events\".\"payload\" IS NULL THEN NULL ELSE coalesce(array_length(\"events\".\"payload\", 1), 0) END AS \"alen\""
+        ));
+        assert!(pg
+            .sql
+            .contains("ROUND((\"events\".\"amt\")::numeric(1000, 15), %s) AS \"rnd\""));
+        assert!(pg
+            .sql
+            .contains("ENCODE(DIGEST(\"events\".\"name\", 'sha256'), 'hex') AS \"sha\""));
+        assert!(pg.sql.contains("ASCII(\"events\".\"name\") AS \"ord_v\""));
+        assert!(pg.sql.contains("\"events\".\"name\" COLLATE \"C\" AS \"col_v\""));
+        assert!(pg
+            .sql
+            .contains("json_array_length(\"events\".\"payload\") AS \"gen_v\""));
     }
 }

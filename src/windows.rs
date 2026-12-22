@@ -335,7 +335,11 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtExpr::DateTrunc { expr, .. }
             | crate::coverage_ext::CoverageExtExpr::Reverse(expr)
             | crate::coverage_ext::CoverageExtExpr::Chr(expr)
-            | crate::coverage_ext::CoverageExtExpr::PgTypeCast { expr, .. } => scalar_window_flags(expr),
+            | crate::coverage_ext::CoverageExtExpr::PgTypeCast { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::ArrayLen(expr)
+            | crate::coverage_ext::CoverageExtExpr::Collate { expr, .. } => {
+                scalar_window_flags(expr)
+            }
             crate::coverage_ext::CoverageExtExpr::Now => (false, false, false),
             crate::coverage_ext::CoverageExtExpr::Repeat { expr, number } => {
                 merge_flags(scalar_window_flags(expr), scalar_window_flags(number))
@@ -348,6 +352,13 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
                 merge_flags(scalar_window_flags(left), scalar_window_flags(right))
             }
             crate::coverage_ext::CoverageExtExpr::BoolFilter(node) => filter_window_flags(node),
+            crate::coverage_ext::CoverageExtExpr::MathFunc { args, .. }
+            | crate::coverage_ext::CoverageExtExpr::TextFunc { args, .. }
+            | crate::coverage_ext::CoverageExtExpr::GenericFunc { args, .. } => args
+                .iter()
+                .fold((false, false, false), |acc, a| {
+                    merge_flags(acc, scalar_window_flags(a))
+                }),
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
         ScalarExpr::Neg(inner) => scalar_window_flags(inner),
@@ -405,10 +416,17 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtFilter::ExprTextLookup { lhs, .. } => {
                 scalar_window_flags(lhs)
             }
-            crate::coverage_ext::CoverageExtFilter::JsonLookup { .. } => (false, false, false),
+            crate::coverage_ext::CoverageExtFilter::JsonLookup { op, .. } => match op {
+                crate::coverage_ext::JsonLookupOp::ContainsExpr { rhs }
+                | crate::coverage_ext::JsonLookupOp::ContainedByExpr { rhs } => {
+                    scalar_window_flags(rhs)
+                }
+                _ => (false, false, false),
+            },
             crate::coverage_ext::CoverageExtFilter::DecimalAggCmp { agg, .. } => {
                 agg_window_flags(agg)
             }
+            crate::coverage_ext::CoverageExtFilter::PgArrayLookup { .. } => (false, false, false),
         },
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {
             (false, false, false)

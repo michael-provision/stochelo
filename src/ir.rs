@@ -1063,11 +1063,14 @@ pub fn rename_join_keys_in_filter(
             rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
         }
         FilterNode::CoverageExt(ext) => {
-            if subq_depth == 0
-                && let crate::coverage_ext::CoverageExtFilter::JsonLookup { col_ref, .. } =
-                    ext.as_mut()
-            {
-                rename_col_ref(col_ref, remap);
+            if subq_depth == 0 {
+                match ext.as_mut() {
+                    crate::coverage_ext::CoverageExtFilter::JsonLookup { col_ref, .. }
+                    | crate::coverage_ext::CoverageExtFilter::PgArrayLookup { col_ref, .. } => {
+                        rename_col_ref(col_ref, remap);
+                    }
+                    _ => {}
+                }
             }
             crate::coverage_ext::visit_coverage_ext_filter_mut(
                 ext,
