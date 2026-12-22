@@ -1266,6 +1266,58 @@ impl ToSql for PgDbapiBoundParam {
     to_sql_checked!();
 }
 
+#[cfg(any(feature = "python", test))]
+fn pg_fallback_exception_name(code: Option<&str>) -> &'static str {
+    match code {
+        Some(code) if code.starts_with("23") => "IntegrityError",
+        Some(code) if code.starts_with("22") => "DataError",
+        Some(code)
+            if code.starts_with("42") || code.starts_with("26") || code.starts_with("3F") =>
+        {
+            "ProgrammingError"
+        }
+        Some(code) if code.starts_with("0A") => "NotSupportedError",
+        Some(code) if code.starts_with("XX") => "InternalError",
+        Some(code)
+            if code.starts_with("08")
+                || code.starts_with("25")
+                || code.starts_with("40")
+                || code.starts_with("53")
+                || code.starts_with("54")
+                || code.starts_with("55")
+                || code.starts_with("57")
+                || code.starts_with("58") =>
+        {
+            "OperationalError"
+        }
+        None => "OperationalError",
+        Some(_) => "DatabaseError",
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+fn format_pg_db_error_message(
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+    where_: Option<&str>,
+) -> String {
+    let mut msg = message.to_string();
+    if let Some(d) = detail {
+        msg.push_str("\nDETAIL:  ");
+        msg.push_str(d);
+    }
+    if let Some(h) = hint {
+        msg.push_str("\nHINT:  ");
+        msg.push_str(h);
+    }
+    if let Some(w) = where_ {
+        msg.push_str("\nCONTEXT:  ");
+        msg.push_str(w);
+    }
+    msg
+}
+
 #[cfg(feature = "python")]
 mod py_wire_v2 {
     use std::panic::AssertUnwindSafe;
@@ -1290,14 +1342,14 @@ mod py_wire_v2 {
 
     use super::{
         close_all_async_pg_pools, contains_ascii_ignore_case, days_from_civil,
-        decode_pg_binary_array_1d, encode_pg_inet, first_sql_keyword, format_pg_inet,
-        has_multiple_sql_statements, invalidates_sqlite_stmt_cache,
+        decode_pg_binary_array_1d, encode_pg_inet, first_sql_keyword, format_pg_db_error_message,
+        format_pg_inet, has_multiple_sql_statements, invalidates_sqlite_stmt_cache,
         is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_rollback_to_savepoint, is_valid_ymd,
         parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd,
-        pg_interval_to_dsu, pg_micros_to_ymdhmsu, pipeline_ordered, run_async_pg_query,
-        scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit,
-        PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes, PgSessionCore,
-        SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
+        pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu, pipeline_ordered,
+        run_async_pg_query, scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid,
+        ymdhmsu_to_pg_micros, Limit, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
+        PgSessionCore, SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
     };
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_params,
@@ -1510,42 +1562,111 @@ mod py_wire_v2 {
         PyRuntimeError::new_err(msg)
     }
 
-    fn pg_err_to_py(py: Python<'_>, err: postgres::Error) -> PyErr {
-        let msg = if let Some(db_err) = err.as_db_error() {
-            match db_err.detail() {
-                Some(d) => format!("{}: {d}", db_err.message()),
-                None => db_err.message().to_string(),
+    fn build_pg_error_info_dict<'py>(
+        py: Python<'py>,
+        db_err: &postgres::error::DbError,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let info = PyDict::new(py);
+        let set_str = |field: u8, value: &str| -> PyResult<()> {
+            info.set_item(field as u32, PyBytes::new(py, value.as_bytes()))
+        };
+        set_str(b'S', db_err.severity())?;
+        if let Some(parsed) = db_err.parsed_severity() {
+            set_str(b'V', &parsed.to_string())?;
+        }
+        set_str(b'C', db_err.code().code())?;
+        set_str(b'M', db_err.message())?;
+        if let Some(detail) = db_err.detail() {
+            set_str(b'D', detail)?;
+        }
+        if let Some(hint) = db_err.hint() {
+            set_str(b'H', hint)?;
+        }
+        match db_err.position() {
+            Some(postgres::error::ErrorPosition::Original(pos)) => {
+                set_str(b'P', &pos.to_string())?;
             }
+            Some(postgres::error::ErrorPosition::Internal { position, query }) => {
+                set_str(b'p', &position.to_string())?;
+                set_str(b'q', query)?;
+            }
+            None => {}
+        }
+        if let Some(where_) = db_err.where_() {
+            set_str(b'W', where_)?;
+        }
+        if let Some(schema) = db_err.schema() {
+            set_str(b's', schema)?;
+        }
+        if let Some(table) = db_err.table() {
+            set_str(b't', table)?;
+        }
+        if let Some(column) = db_err.column() {
+            set_str(b'c', column)?;
+        }
+        if let Some(datatype) = db_err.datatype() {
+            set_str(b'd', datatype)?;
+        }
+        if let Some(constraint) = db_err.constraint() {
+            set_str(b'n', constraint)?;
+        }
+        if let Some(file) = db_err.file() {
+            set_str(b'F', file)?;
+        }
+        if let Some(line) = db_err.line() {
+            set_str(b'L', &line.to_string())?;
+        }
+        if let Some(routine) = db_err.routine() {
+            set_str(b'R', routine)?;
+        }
+        Ok(info)
+    }
+
+    fn pg_err_to_py(py: Python<'_>, err: postgres::Error) -> PyErr {
+        let db_err = err.as_db_error();
+        let msg = if let Some(db_err) = db_err {
+            format_pg_db_error_message(
+                db_err.message(),
+                db_err.detail(),
+                db_err.hint(),
+                db_err.where_(),
+            )
         } else {
             err.to_string()
         };
         let Ok(psycopg_mod) = py.import("psycopg") else {
             return PyRuntimeError::new_err(msg);
         };
-        let cls_name = match err.code().map(|s| s.code()) {
-            Some(code) if code.starts_with("23") => "IntegrityError",
-            Some(code) if code.starts_with("22") => "DataError",
-            Some(code) if code.starts_with("42") || code.starts_with("26") || code.starts_with("3F") => {
-                "ProgrammingError"
+        let sqlstate = err.code().map(|s| s.code());
+        let exc_cls = sqlstate
+            .and_then(|code| {
+                let errors_mod = py.import("psycopg.errors").ok()?;
+                errors_mod
+                    .getattr("lookup")
+                    .and_then(|f| f.call1((code,)))
+                    .or_else(|_| {
+                        errors_mod
+                            .getattr("get_base_exception")
+                            .and_then(|f| f.call1((code,)))
+                    })
+                    .ok()
+            })
+            .or_else(|| {
+                psycopg_mod
+                    .getattr(pg_fallback_exception_name(sqlstate))
+                    .ok()
+            });
+        if let Some(exc_cls) = exc_cls {
+            if let Some(db_err) = db_err {
+                if let Ok(info) = build_pg_error_info_dict(py, db_err) {
+                    let kwargs = PyDict::new(py);
+                    if kwargs.set_item("info", info).is_ok() {
+                        if let Ok(val) = exc_cls.call((msg.clone(),), Some(&kwargs)) {
+                            return PyErr::from_value(val);
+                        }
+                    }
+                }
             }
-            Some(code) if code.starts_with("0A") => "NotSupportedError",
-            Some(code) if code.starts_with("XX") => "InternalError",
-            Some(code)
-                if code.starts_with("08")
-                    || code.starts_with("25")
-                    || code.starts_with("40")
-                    || code.starts_with("53")
-                    || code.starts_with("54")
-                    || code.starts_with("55")
-                    || code.starts_with("57")
-                    || code.starts_with("58") =>
-            {
-                "OperationalError"
-            }
-            None => "OperationalError",
-            Some(_) => "DatabaseError",
-        };
-        if let Ok(exc_cls) = psycopg_mod.getattr(cls_name) {
             if let Ok(val) = exc_cls.call1((msg.clone(),)) {
                 return PyErr::from_value(val);
             }
@@ -5439,5 +5560,31 @@ mod tests {
         assert_eq!(elems.len(), 2);
         assert_eq!(elems[0], None);
         assert_eq!(elems[1], Some(&42u32.to_be_bytes()[..]));
+    }
+
+    #[test]
+    fn pg_error_fallback_and_message_formatting() {
+        assert_eq!(pg_fallback_exception_name(Some("23505")), "IntegrityError");
+        assert_eq!(pg_fallback_exception_name(Some("22012")), "DataError");
+        assert_eq!(pg_fallback_exception_name(Some("42P01")), "ProgrammingError");
+        assert_eq!(pg_fallback_exception_name(Some("0A000")), "NotSupportedError");
+        assert_eq!(pg_fallback_exception_name(Some("XX000")), "InternalError");
+        assert_eq!(pg_fallback_exception_name(Some("40P01")), "OperationalError");
+        assert_eq!(pg_fallback_exception_name(None), "OperationalError");
+        assert_eq!(pg_fallback_exception_name(Some("P0001")), "DatabaseError");
+
+        assert_eq!(
+            format_pg_db_error_message("duplicate key", None, None, None),
+            "duplicate key"
+        );
+        assert_eq!(
+            format_pg_db_error_message(
+                "duplicate key",
+                Some("Key (id)=(1) already exists."),
+                Some("Use another key."),
+                Some("PL/pgSQL function inline_code_block line 1 at RAISE")
+            ),
+            "duplicate key\nDETAIL:  Key (id)=(1) already exists.\nHINT:  Use another key.\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE"
+        );
     }
 }
