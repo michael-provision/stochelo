@@ -13,7 +13,7 @@ pub mod wire_v2;
 pub mod writes_ext;
 
 #[cfg(feature = "python")]
-pub(crate) use py_bindings::NativeQueryPlan;
+pub(crate) use py_bindings::{rebase_opaque_subquery, NativeFilter, NativeQueryPlan};
 
 #[cfg(feature = "python")]
 pub(crate) mod py_bindings {
@@ -342,7 +342,7 @@ pub(crate) mod py_bindings {
         }
     }
 
-    fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
+    pub(crate) fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
         if offset > 0 {
             map_opaque_subquery(subq, &|i| i + offset);
         }
@@ -1320,6 +1320,15 @@ pub(crate) mod py_bindings {
         }
     }
 
+    impl NativeFilter {
+        pub(crate) fn from_parts(node: FilterNode, opaque_values: Vec<Py<PyAny>>) -> Self {
+            Self {
+                node,
+                opaque_values,
+            }
+        }
+    }
+
     #[pymethods]
     impl NativeFilter {
         #[staticmethod]
@@ -1826,6 +1835,7 @@ pub(crate) mod py_bindings {
         slice: SliceSpec,
         force_empty: bool,
         for_update: Option<SelectForUpdateSpec>,
+        unbound_outer_refs: Vec<(String, u8)>,
     }
 
     impl NativeQueryPlan {
@@ -1848,6 +1858,7 @@ pub(crate) mod py_bindings {
                 slice: self.slice,
                 force_empty: self.force_empty,
                 for_update: self.for_update.clone(),
+                unbound_outer_refs: self.unbound_outer_refs.clone(),
             }
         }
 
@@ -1861,7 +1872,7 @@ pub(crate) mod py_bindings {
             }
         }
 
-        fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
+        pub(crate) fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
             let subq = SubqueryPlan {
                 schema: (*self.schema).clone(),
                 joins: self.joins.clone(),
@@ -1877,6 +1888,51 @@ pub(crate) mod py_bindings {
             };
             let opaque = self.opaque_values.iter().map(|v| v.clone_ref(py)).collect();
             (subq, opaque)
+        }
+
+        #[inline]
+        pub(crate) fn plan_has_distinct_on(&self) -> bool {
+            !self.distinct_on.is_empty()
+        }
+
+        #[inline]
+        pub(crate) fn plan_has_qualify(&self) -> bool {
+            !matches!(self.qualify, FilterNode::AlwaysTrue)
+        }
+
+        #[inline]
+        pub(crate) fn plan_is_sliced(&self) -> bool {
+            self.slice.is_sliced()
+        }
+
+        #[inline]
+        pub(crate) fn plan_is_distinct(&self) -> bool {
+            self.distinct
+        }
+
+        #[inline]
+        pub(crate) fn plan_has_group_by(&self) -> bool {
+            !self.group_by.is_empty()
+        }
+
+        #[inline]
+        pub(crate) fn plan_subquery_depth(&self) -> usize {
+            self.subquery_depth()
+        }
+
+        #[inline]
+        pub(crate) fn plan_joins(&self) -> &[JoinSpec] {
+            &self.joins
+        }
+
+        #[inline]
+        pub(crate) fn plan_having(&self) -> &FilterNode {
+            &self.having
+        }
+
+        #[inline]
+        pub(crate) fn plan_unbound_outer_refs(&self) -> &[(String, u8)] {
+            &self.unbound_outer_refs
         }
 
         #[inline]
@@ -2098,6 +2154,7 @@ pub(crate) mod py_bindings {
                 slice: SliceSpec::default(),
                 force_empty: false,
                 for_update: None,
+                unbound_outer_refs: Vec::new(),
             }
         }
 
@@ -2579,6 +2636,7 @@ pub(crate) mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        #[pyo3(signature = (rust_schema, args, kwargs, negate, types, annotations=None, existing_mv=None))]
         fn apply_filter_fast<'py>(
             &self,
             py: Python<'py>,
@@ -2586,17 +2644,17 @@ pub(crate) mod py_bindings {
             args: &Bound<'py, PyAny>,
             kwargs: &Bound<'py, PyAny>,
             negate: bool,
-            deferred_db_prep_cls: &Bound<'py, PyAny>,
-            q_cls: &Bound<'py, PyAny>,
-            model_cls: &Bound<'py, PyAny>,
-            uuid_cls: &Bound<'py, PyAny>,
-            datetime_cls: &Bound<'py, PyAny>,
-            date_cls: &Bound<'py, PyAny>,
-            decimal_cls: &Bound<'py, PyAny>,
+            types: &crate::fast_filter::py_fast_filter::FastFilterTypes,
+            annotations: Option<&Bound<'py, PyDict>>,
+            existing_mv: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<
             Option<(
                 Option<Self>,
                 Option<Bound<'py, PyDict>>,
+                Option<Bound<'py, pyo3::types::PyFrozenSet>>,
+                Option<Bound<'py, pyo3::types::PyFrozenSet>>,
+                bool,
+                bool,
                 Option<Bound<'py, PyTuple>>,
                 Option<Bound<'py, PyDict>>,
             )>,
@@ -2609,26 +2667,26 @@ pub(crate) mod py_bindings {
                 args,
                 kwargs,
                 negate,
-                deferred_db_prep_cls,
-                q_cls,
-                model_cls,
-                uuid_cls,
-                datetime_cls,
-                date_cls,
-                decimal_cls,
+                types,
+                annotations,
+                existing_mv,
             )?
             else {
                 return Ok(None);
             };
             let Some(node) = out.filter_node else {
-                return Ok(Some((None, None, None, None)));
+                return Ok(Some((None, None, None, None, false, false, None, None)));
             };
+            let has_outer_ref = !out.unbound_outer_refs.is_empty();
             let mut next = self.clone_with_py(py);
             if !out.added_joins.is_empty() {
                 next.joins.extend(out.added_joins);
             }
             if !out.new_opaque_values.is_empty() {
                 next.opaque_values.extend(out.new_opaque_values);
+            }
+            if has_outer_ref {
+                next.unbound_outer_refs.extend(out.unbound_outer_refs);
             }
             next.filter = match next.filter {
                 FilterNode::AlwaysTrue => node,
@@ -2637,6 +2695,10 @@ pub(crate) mod py_bindings {
             Ok(Some((
                 Some(next),
                 out.added_join_edges,
+                out.added_mv_entries,
+                out.subquery_dbs,
+                has_outer_ref,
+                out.has_window,
                 out.snap_args,
                 out.snap_kwargs,
             )))
@@ -3366,6 +3428,7 @@ pub(crate) mod py_bindings {
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<NativeSchema>()?;
         m.add_class::<crate::fast_filter::py_fast_filter::RustSchemaMeta>()?;
+        m.add_class::<crate::fast_filter::py_fast_filter::FastFilterTypes>()?;
         m.add_class::<NativeExpr>()?;
         m.add_class::<NativeAgg>()?;
         m.add_class::<NativeFilter>()?;

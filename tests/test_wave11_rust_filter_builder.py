@@ -433,6 +433,8 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
 
         base_plan = W11Book.objects.all()._native_plan
 
+        import stochelo.patch as _sp
+
         def _call(args, kwargs, negate=False, plan=None):
             p = base_plan if plan is None else plan
             return p.apply_filter_fast(
@@ -440,13 +442,9 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
                 args,
                 kwargs,
                 negate,
-                DeferredDbPrep,
-                Q,
-                models.Model,
-                uuid.UUID,
-                datetime.datetime,
-                datetime.date,
-                Decimal,
+                _sp._FAST_FILTER_TYPES,
+                None,
+                None,
             )
 
         # Positive hits across Q trees, multi-hop FKs, text lookups, range, rich types.
@@ -470,10 +468,10 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
         assert res_3hop_reuse[1] is None
 
         # Empty Q() and ~Q() return empty no-op sentinel (None plan inside Some tuple).
-        assert _call((Q(),), {}) == (None, None, None, None)
-        assert _call((~Q(),), {}) == (None, None, None, None)
+        assert _call((Q(),), {}) == (None, None, None, None, False, False, None, None)
+        assert _call((~Q(),), {}) == (None, None, None, None, False, False, None, None)
 
-        # Range + date + datetime + Decimal + UUID + Model FK hit directly.
+        # Range + date + datetime + Decimal + UUID + Model FK + Wave 12 MV/Exists/F hit directly.
         for args, kwargs in [
             ((), {"score__range": (10, 30)}),
             ((), {"pub_date__range": (d1, d2)}),
@@ -483,6 +481,10 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
             ((), {"author": a1}),
             ((), {"author_by_code": a1}),
             ((), {"author__department__organization": org1}),
+            ((Exists(W11Tag.objects.filter(name="rust")),), {}),
+            ((), {"score": F("small_rank")}),
+            ((), {"tags__name": "rust"}),
+            ((), {"author__books__title": "Alpha"}),
         ]:
             r = _call(args, kwargs)
             assert r is not None and r[0] is not None, f"Expected fast hit for {args}, {kwargs}"
@@ -492,13 +494,11 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
         fallback_inputs = [
             ((Q(published=True) ^ Q(score=10),), {}),
             ((W11CustomQ(published=True),), {}),
-            ((Exists(W11Tag.objects.filter(name="rust")),), {}),
             ((), {"_connector": "OR"}),
             ((), {"_negated": True}),
-            ((), {"score": F("small_rank")}),
+            ((), {"score": F("small_rank") * 2}),
             ((), {"score": Value(10)}),
             ((), {"id__in": Subquery(W11Book.objects.values("id"))}),
-            ((), {"tags__name": "rust"}),
             ((), {"meta": {"kind": "guide"}}),
             ((), {"meta__kind": "guide"}),
             ((), {"raw_blob": b"blob1"}),
@@ -518,10 +518,10 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
             ((), {"author": W11Author(name="Unsaved", code="u")}),
             ((), {"author": org1}),
             ((), {"author_by_code": W11Author(name="Unsaved", code="auth-1")}),
-            ((), {"author__books__title": "Alpha"}),
         ]
         for args, kwargs in fallback_inputs:
             assert _call(args, kwargs) is None, f"Expected fallback for {args}, {kwargs}"
+        assert _call((), {"tags__name": "rust"}, negate=True) is None
 
         # Mutable list/set snapshotting inside both kwargs and nested Q trees!
         ids_kw = [data["books"][0].pk, data["books"][1].pk]

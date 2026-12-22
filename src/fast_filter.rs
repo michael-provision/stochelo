@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::ir::{ColRef, ExprCmpOp, FilterNode, OrderTarget, OrderTerm, ScalarExpr};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StdLookup {
@@ -78,6 +80,17 @@ impl StdLookup {
                 | Self::IEndsWith
         )
     }
+
+    pub const fn to_expr_cmp_op(self) -> Option<ExprCmpOp> {
+        match self {
+            Self::Exact => Some(ExprCmpOp::Eq),
+            Self::Gt => Some(ExprCmpOp::Gt),
+            Self::Gte => Some(ExprCmpOp::Gte),
+            Self::Lt => Some(ExprCmpOp::Lt),
+            Self::Lte => Some(ExprCmpOp::Lte),
+            _ => None,
+        }
+    }
 }
 
 pub const FIELD_FLAG_NULLABLE: u16 = 1 << 0;
@@ -90,6 +103,145 @@ pub const FIELD_FLAG_DECIMAL: u16 = 1 << 6;
 pub const FIELD_FLAG_JSON: u16 = 1 << 7;
 pub const FIELD_FLAG_PG_ARRAY: u16 = 1 << 8;
 pub const FIELD_FLAG_BINARY: u16 = 1 << 9;
+pub const FIELD_FLAG_TIME: u16 = 1 << 10;
+
+pub const VAL_KIND_OTHER: u8 = 0;
+pub const VAL_KIND_INT: u8 = 1;
+pub const VAL_KIND_FLOAT: u8 = 2;
+pub const VAL_KIND_DECIMAL: u8 = 3;
+pub const VAL_KIND_STR: u8 = 4;
+pub const VAL_KIND_BOOL: u8 = 5;
+pub const VAL_KIND_DATE: u8 = 6;
+pub const VAL_KIND_DATETIME: u8 = 7;
+pub const VAL_KIND_TIME: u8 = 8;
+pub const VAL_KIND_UUID: u8 = 9;
+
+pub const MASK_HAS_WINDOW: u64 = 64;
+pub const MASK_OUTER_REF_DEFERRED: u64 = 128;
+
+pub const fn kinds_comparable(left: u8, right: u8) -> bool {
+    if left == VAL_KIND_OTHER || right == VAL_KIND_OTHER {
+        return false;
+    }
+    if (left == VAL_KIND_INT || left == VAL_KIND_FLOAT)
+        && (right == VAL_KIND_INT || right == VAL_KIND_FLOAT)
+    {
+        return true;
+    }
+    left == right
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MvJoinSig {
+    pub join_key: String,
+    pub parent_join_key: Option<String>,
+    pub left_col: String,
+    pub target_table: String,
+    pub right_col: String,
+}
+
+pub fn is_join_key_prefix(prefix: &str, full: &str) -> bool {
+    full.len() >= prefix.len() + 2
+        && full.starts_with(prefix)
+        && &full.as_bytes()[prefix.len()..prefix.len() + 2] == b"__"
+}
+
+pub fn mv_sig_overlaps(candidate: &MvJoinSig, existing: &[MvJoinSig]) -> bool {
+    for e in existing {
+        if e.join_key == candidate.join_key {
+            return true;
+        }
+        if is_join_key_prefix(&candidate.join_key, &e.join_key)
+            || is_join_key_prefix(&e.join_key, &candidate.join_key)
+        {
+            return true;
+        }
+        if e.parent_join_key == candidate.parent_join_key
+            && e.left_col == candidate.left_col
+            && e.target_table == candidate.target_table
+            && e.right_col == candidate.right_col
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn m2m_through_join_key(join_key: &str) -> String {
+    let mut s = String::with_capacity(join_key.len() + 9);
+    s.push_str(join_key);
+    s.push_str("__through");
+    s
+}
+
+pub fn scalar_contains_outer_ref(expr: &ScalarExpr) -> bool {
+    match expr {
+        ScalarExpr::OuterCol { .. } | ScalarExpr::OuterExpr { .. } => true,
+        ScalarExpr::Col(_) | ScalarExpr::Lit(_) | ScalarExpr::JsonExtract { .. } => false,
+        ScalarExpr::BinOp { left, right, .. } => {
+            scalar_contains_outer_ref(left) || scalar_contains_outer_ref(right)
+        }
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+            args.iter().any(scalar_contains_outer_ref)
+        }
+        ScalarExpr::UnaryFunc { arg, .. }
+        | ScalarExpr::CastNumeric(arg)
+        | ScalarExpr::Neg(arg) => scalar_contains_outer_ref(arg),
+        ScalarExpr::NullIf { a, b } => scalar_contains_outer_ref(a) || scalar_contains_outer_ref(b),
+        ScalarExpr::JsonObject(pairs) => pairs.iter().any(|(_, v)| scalar_contains_outer_ref(v)),
+        ScalarExpr::Case { .. }
+        | ScalarExpr::Subquery(_)
+        | ScalarExpr::Exists(_)
+        | ScalarExpr::Window(_)
+        | ScalarExpr::ExtFunc(_)
+        | ScalarExpr::CoverageExt(_)
+        | ScalarExpr::Agg(_) => true,
+    }
+}
+
+pub fn bind_outer_cols_in_filter(
+    node: &mut FilterNode,
+    mapping: &HashMap<String, ColRef>,
+) -> bool {
+    match node {
+        FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => true,
+        FilterNode::ExprCmp { lhs, rhs, .. } => {
+            if scalar_contains_outer_ref(lhs) {
+                return false;
+            }
+            match rhs {
+                None => true,
+                Some(ScalarExpr::OuterCol { col_ref, depth }) => {
+                    if *depth != 1 || col_ref.join_key.is_some() {
+                        return false;
+                    }
+                    let Some(bound) = mapping.get(&col_ref.col) else {
+                        return false;
+                    };
+                    *col_ref = bound.clone();
+                    true
+                }
+                Some(other) => !scalar_contains_outer_ref(other),
+            }
+        }
+        FilterNode::And(l, r) | FilterNode::Or(l, r) => {
+            bind_outer_cols_in_filter(l, mapping) && bind_outer_cols_in_filter(r, mapping)
+        }
+        FilterNode::Not(inner) => bind_outer_cols_in_filter(inner, mapping),
+        FilterNode::AggCmp { .. }
+        | FilterNode::Exists(_)
+        | FilterNode::InSubquery { .. }
+        | FilterNode::ExprInSubquery { .. }
+        | FilterNode::CoverageExt(_) => false,
+    }
+}
+
+pub fn distinct_order_compatible_with_col(order_by: &[OrderTerm], selected_col: &ColRef) -> bool {
+    order_by.iter().all(|term| match &term.target {
+        OrderTarget::Col(cref) => cref == selected_col,
+        OrderTarget::Alias(_) | OrderTarget::Expr(_) | OrderTarget::Agg(_) => false,
+    })
+}
 
 pub fn is_prohibited_filter_kwarg(key: &str) -> bool {
     key == "_connector" || key == "_negated"
@@ -112,14 +264,14 @@ pub fn split_lookup_parts(key: &str) -> Option<Vec<&str>> {
 }
 
 #[allow(dead_code)]
-pub fn fold_filter_nodes(nodes: Vec<crate::ir::FilterNode>, is_or: bool) -> Option<crate::ir::FilterNode> {
+pub fn fold_filter_nodes(nodes: Vec<FilterNode>, is_or: bool) -> Option<FilterNode> {
     let mut iter = nodes.into_iter();
     let first = iter.next()?;
     let combined = iter.fold(first, |acc, nxt| {
         if is_or {
-            crate::ir::FilterNode::Or(Box::new(acc), Box::new(nxt))
+            FilterNode::Or(Box::new(acc), Box::new(nxt))
         } else {
-            crate::ir::FilterNode::And(Box::new(acc), Box::new(nxt))
+            FilterNode::And(Box::new(acc), Box::new(nxt))
         }
     });
     Some(combined)
@@ -144,6 +296,7 @@ pub mod py_fast_filter {
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use pyo3::exceptions::PyValueError;
     use pyo3::intern;
     use pyo3::prelude::*;
     use pyo3::types::{
@@ -151,15 +304,111 @@ pub mod py_fast_filter {
     };
 
     use super::{
-        build_local_nullable_map, build_related_name_set, fold_filter_nodes,
-        is_prohibited_filter_kwarg, lookup_allowed_by_mask, StdLookup, FIELD_FLAG_BINARY,
-        FIELD_FLAG_DATE, FIELD_FLAG_DATETIME, FIELD_FLAG_DECIMAL, FIELD_FLAG_FILE, FIELD_FLAG_FK,
-        FIELD_FLAG_JSON, FIELD_FLAG_NULLABLE, FIELD_FLAG_PG_ARRAY, FIELD_FLAG_UUID,
+        bind_outer_cols_in_filter, build_local_nullable_map, build_related_name_set,
+        distinct_order_compatible_with_col, fold_filter_nodes, is_prohibited_filter_kwarg,
+        kinds_comparable, lookup_allowed_by_mask, m2m_through_join_key, mv_sig_overlaps, MvJoinSig,
+        StdLookup, FIELD_FLAG_BINARY, FIELD_FLAG_DATE, FIELD_FLAG_DATETIME, FIELD_FLAG_DECIMAL,
+        FIELD_FLAG_FILE, FIELD_FLAG_FK, FIELD_FLAG_JSON, FIELD_FLAG_NULLABLE, FIELD_FLAG_PG_ARRAY,
+        FIELD_FLAG_TIME, FIELD_FLAG_UUID, MASK_HAS_WINDOW, MASK_OUTER_REF_DEFERRED, VAL_KIND_BOOL,
+        VAL_KIND_DATE, VAL_KIND_DATETIME, VAL_KIND_DECIMAL, VAL_KIND_FLOAT, VAL_KIND_INT,
+        VAL_KIND_OTHER, VAL_KIND_STR, VAL_KIND_TIME, VAL_KIND_UUID,
     };
-    use crate::ir::{ColRef, FilterNode, JoinSpec, Lookup, SqlParam};
+    use crate::ir::{ColRef, FilterNode, JoinSpec, Lookup, ScalarExpr, SelectItem, SqlParam};
 
     const MAX_Q_DEPTH: usize = 64;
+    const MAX_SUBQUERY_DEPTH: usize = 40;
     const JOIN_EDGE_CACHE_MAX: usize = 256;
+
+    #[pyclass(frozen)]
+    pub struct FastFilterTypes {
+        pub deferred_db_prep_cls: Py<PyAny>,
+        pub q_cls: Py<PyAny>,
+        pub model_cls: Py<PyAny>,
+        pub queryset_cls: Py<PyAny>,
+        pub exists_cls: Py<PyAny>,
+        pub negated_expr_cls: Py<PyAny>,
+        pub f_cls: Py<PyAny>,
+        pub outer_ref_cls: Py<PyAny>,
+        pub uuid_cls: Py<PyAny>,
+        pub datetime_cls: Py<PyAny>,
+        pub date_cls: Py<PyAny>,
+        pub decimal_cls: Py<PyAny>,
+        pub exists_default_template: String,
+        pub int_type_addr: usize,
+        pub str_type_addr: usize,
+        pub float_type_addr: usize,
+        pub tuple_type_addr: usize,
+        pub list_type_addr: usize,
+        pub set_type_addr: usize,
+        pub frozenset_type_addr: usize,
+        pub q_type_addr: usize,
+        pub queryset_type_addr: usize,
+        pub exists_type_addr: usize,
+        pub negated_expr_type_addr: usize,
+        pub f_type_addr: usize,
+        pub outer_ref_type_addr: usize,
+        pub uuid_type_addr: usize,
+        pub datetime_type_addr: usize,
+        pub date_type_addr: usize,
+        pub decimal_type_addr: usize,
+    }
+
+    #[pymethods]
+    impl FastFilterTypes {
+        #[new]
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            py: Python<'_>,
+            deferred_db_prep_cls: Bound<'_, PyAny>,
+            q_cls: Bound<'_, PyAny>,
+            model_cls: Bound<'_, PyAny>,
+            queryset_cls: Bound<'_, PyAny>,
+            exists_cls: Bound<'_, PyAny>,
+            negated_expr_cls: Bound<'_, PyAny>,
+            f_cls: Bound<'_, PyAny>,
+            outer_ref_cls: Bound<'_, PyAny>,
+            uuid_cls: Bound<'_, PyAny>,
+            datetime_cls: Bound<'_, PyAny>,
+            date_cls: Bound<'_, PyAny>,
+            decimal_cls: Bound<'_, PyAny>,
+        ) -> PyResult<Self> {
+            let exists_default_template: String = exists_cls
+                .getattr(intern!(py, "template"))?
+                .extract()?;
+            Ok(Self {
+                q_type_addr: q_cls.as_ptr() as usize,
+                queryset_type_addr: queryset_cls.as_ptr() as usize,
+                exists_type_addr: exists_cls.as_ptr() as usize,
+                negated_expr_type_addr: negated_expr_cls.as_ptr() as usize,
+                f_type_addr: f_cls.as_ptr() as usize,
+                outer_ref_type_addr: outer_ref_cls.as_ptr() as usize,
+                uuid_type_addr: uuid_cls.as_ptr() as usize,
+                datetime_type_addr: datetime_cls.as_ptr() as usize,
+                date_type_addr: date_cls.as_ptr() as usize,
+                decimal_type_addr: decimal_cls.as_ptr() as usize,
+                int_type_addr: py.get_type::<PyInt>().as_ptr() as usize,
+                str_type_addr: py.get_type::<PyString>().as_ptr() as usize,
+                float_type_addr: py.get_type::<PyFloat>().as_ptr() as usize,
+                tuple_type_addr: py.get_type::<PyTuple>().as_ptr() as usize,
+                list_type_addr: py.get_type::<PyList>().as_ptr() as usize,
+                set_type_addr: py.get_type::<PySet>().as_ptr() as usize,
+                frozenset_type_addr: py.get_type::<PyFrozenSet>().as_ptr() as usize,
+                deferred_db_prep_cls: deferred_db_prep_cls.unbind(),
+                q_cls: q_cls.unbind(),
+                model_cls: model_cls.unbind(),
+                queryset_cls: queryset_cls.unbind(),
+                exists_cls: exists_cls.unbind(),
+                negated_expr_cls: negated_expr_cls.unbind(),
+                f_cls: f_cls.unbind(),
+                outer_ref_cls: outer_ref_cls.unbind(),
+                uuid_cls: uuid_cls.unbind(),
+                datetime_cls: datetime_cls.unbind(),
+                date_cls: date_cls.unbind(),
+                decimal_cls: decimal_cls.unbind(),
+                exists_default_template,
+            })
+        }
+    }
 
     pub struct FastFieldMeta {
         pub field_name: String,
@@ -174,18 +423,49 @@ pub mod py_fast_filter {
         pub is_file: bool,
         pub is_date: bool,
         pub is_datetime: bool,
+        pub is_time: bool,
         pub is_decimal: bool,
         pub is_json: bool,
         pub is_pg_array: bool,
         pub is_binary: bool,
         pub fk_rel_model: Option<Py<PyAny>>,
         pub fk_target_att: Option<Py<PyString>>,
+        pub fk_target_col: Option<String>,
         pub fk_related_field_names: HashSet<String>,
         pub target_field: Py<PyAny>,
         pub field_dict: Py<PyDict>,
         pub class_lookups_fn: Option<Py<PyAny>>,
         pub expected_class_lookups: Option<Py<PyAny>>,
         pub std_lookup_mask: u32,
+    }
+
+    impl FastFieldMeta {
+        #[inline]
+        pub fn value_kind(&self) -> u8 {
+            match self.fast_type_tag {
+                1 => VAL_KIND_INT,
+                4 => VAL_KIND_FLOAT,
+                2 => VAL_KIND_STR,
+                3 => VAL_KIND_BOOL,
+                _ => {
+                    if self.is_file {
+                        VAL_KIND_STR
+                    } else if self.is_decimal {
+                        VAL_KIND_DECIMAL
+                    } else if self.is_date {
+                        VAL_KIND_DATE
+                    } else if self.is_datetime {
+                        VAL_KIND_DATETIME
+                    } else if self.is_time {
+                        VAL_KIND_TIME
+                    } else if self.is_uuid {
+                        VAL_KIND_UUID
+                    } else {
+                        VAL_KIND_OTHER
+                    }
+                }
+            }
+        }
     }
 
     pub struct FastFkMeta {
@@ -202,6 +482,40 @@ pub mod py_fast_filter {
         pub related_field_names: HashSet<String>,
     }
 
+    pub struct FastReverseFkMeta {
+        pub query_name: String,
+        pub cache_name: String,
+        pub local_col: String,
+        pub source_join_key: Option<String>,
+        pub target_table: String,
+        pub target_fk_col: String,
+        pub is_one_to_one: bool,
+        pub reverse_cache_name: Option<String>,
+        pub target_model: Py<PyAny>,
+        pub target_model_dict: Py<PyAny>,
+        pub target_model_meta: Py<PyAny>,
+        pub related_field_names: HashSet<String>,
+    }
+
+    pub struct FastM2mMeta {
+        pub query_name: String,
+        pub cache_name: String,
+        pub local_col: String,
+        pub source_join_key: Option<String>,
+        pub through_table: String,
+        pub through_local_col: String,
+        pub through_target_col: String,
+        pub through_model: Py<PyAny>,
+        pub through_model_dict: Py<PyAny>,
+        pub through_model_meta: Py<PyAny>,
+        pub target_table: String,
+        pub target_pk_col: String,
+        pub target_model: Py<PyAny>,
+        pub target_model_dict: Py<PyAny>,
+        pub target_model_meta: Py<PyAny>,
+        pub related_field_names: HashSet<String>,
+    }
+
     #[pyclass(frozen)]
     pub struct RustSchemaMeta {
         pub table: String,
@@ -209,7 +523,16 @@ pub mod py_fast_filter {
         pub local_nullable_by_col: HashMap<String, bool>,
         pub field_metas: Vec<FastFieldMeta>,
         pub field_indices: HashMap<String, usize>,
+        pub field_indices_by_col: HashMap<String, usize>,
+        pub pk_field_idx: usize,
         pub forward_fks: HashMap<String, FastFkMeta>,
+        pub reverse_fks: HashMap<String, FastReverseFkMeta>,
+        pub m2m_rels: HashMap<String, FastM2mMeta>,
+        pub model: Py<PyAny>,
+        pub model_meta_dict: Py<PyDict>,
+        pub expected_rel_objs: Py<PyAny>,
+        pub expected_m2m_fields: Py<PyAny>,
+        pub pk_attname: Py<PyString>,
         pub join_edge_cls: Py<PyAny>,
         pub get_target_schema_fn: Py<PyAny>,
         pub django_settings: Py<PyAny>,
@@ -229,13 +552,21 @@ pub mod py_fast_filter {
             field_specs: Vec<Bound<'_, PyTuple>>,
             field_indices: HashMap<String, usize>,
             forward_fk_specs: Vec<Bound<'_, PyTuple>>,
+            reverse_fk_specs: Vec<Bound<'_, PyTuple>>,
+            m2m_rel_specs: Vec<Bound<'_, PyTuple>>,
+            model: Py<PyAny>,
+            model_meta_dict: Bound<'_, PyDict>,
+            expected_rel_objs: Py<PyAny>,
+            expected_m2m_fields: Py<PyAny>,
+            pk_attname: Bound<'_, PyString>,
             join_edge_cls: Py<PyAny>,
             get_target_schema_fn: Py<PyAny>,
             django_settings: Py<PyAny>,
         ) -> PyResult<Self> {
             let local_nullable_by_col = build_local_nullable_map(local_cols);
             let mut field_metas = Vec::with_capacity(field_specs.len());
-            for tup in field_specs {
+            let mut field_indices_by_col = HashMap::with_capacity(field_specs.len());
+            for (idx, tup) in field_specs.into_iter().enumerate() {
                 let field_name: String = tup.get_item(0)?.extract()?;
                 let column: String = tup.get_item(1)?.extract()?;
                 let parent_join_key: Option<String> = tup.get_item(2)?.extract()?;
@@ -271,6 +602,15 @@ pub mod py_fast_filter {
                     Some(exp_cl_any.unbind())
                 };
                 let std_lookup_mask: u32 = tup.get_item(14)?.extract()?;
+                let fk_target_col: Option<String> = if tup.len() > 15 {
+                    tup.get_item(15)?.extract()?
+                } else {
+                    None
+                };
+
+                if parent_join_key.is_none() || !field_indices_by_col.contains_key(&column) {
+                    field_indices_by_col.insert(column.clone(), idx);
+                }
 
                 field_metas.push(FastFieldMeta {
                     field_name,
@@ -285,12 +625,14 @@ pub mod py_fast_filter {
                     is_file: (flags & FIELD_FLAG_FILE) != 0,
                     is_date: (flags & FIELD_FLAG_DATE) != 0,
                     is_datetime: (flags & FIELD_FLAG_DATETIME) != 0,
+                    is_time: (flags & FIELD_FLAG_TIME) != 0,
                     is_decimal: (flags & FIELD_FLAG_DECIMAL) != 0,
                     is_json: (flags & FIELD_FLAG_JSON) != 0,
                     is_pg_array: (flags & FIELD_FLAG_PG_ARRAY) != 0,
                     is_binary: (flags & FIELD_FLAG_BINARY) != 0,
                     fk_rel_model,
                     fk_target_att,
+                    fk_target_col,
                     fk_related_field_names: build_related_name_set(fk_rel_names_vec),
                     target_field,
                     field_dict,
@@ -299,6 +641,10 @@ pub mod py_fast_filter {
                     std_lookup_mask,
                 });
             }
+
+            let pk_field_idx = *field_indices
+                .get("pk")
+                .ok_or_else(|| PyValueError::new_err("missing pk entry in field_indices"))?;
 
             let mut forward_fks = HashMap::with_capacity(forward_fk_specs.len());
             for tup in forward_fk_specs {
@@ -331,13 +677,96 @@ pub mod py_fast_filter {
                 );
             }
 
+            let mut reverse_fks = HashMap::with_capacity(reverse_fk_specs.len());
+            for tup in reverse_fk_specs {
+                let query_name: String = tup.get_item(0)?.extract()?;
+                let cache_name: String = tup.get_item(1)?.extract()?;
+                let local_col: String = tup.get_item(2)?.extract()?;
+                let source_join_key: Option<String> = tup.get_item(3)?.extract()?;
+                let target_table: String = tup.get_item(4)?.extract()?;
+                let target_fk_col: String = tup.get_item(5)?.extract()?;
+                let is_one_to_one: bool = tup.get_item(6)?.extract()?;
+                let reverse_cache_name: Option<String> = tup.get_item(7)?.extract()?;
+                let target_model = tup.get_item(8)?.unbind();
+                let target_model_dict = tup.get_item(9)?.unbind();
+                let target_model_meta = tup.get_item(10)?.unbind();
+                let rel_names_vec: Vec<String> = tup.get_item(11)?.extract()?;
+                reverse_fks.insert(
+                    query_name.clone(),
+                    FastReverseFkMeta {
+                        query_name,
+                        cache_name,
+                        local_col,
+                        source_join_key,
+                        target_table,
+                        target_fk_col,
+                        is_one_to_one,
+                        reverse_cache_name,
+                        target_model,
+                        target_model_dict,
+                        target_model_meta,
+                        related_field_names: build_related_name_set(rel_names_vec),
+                    },
+                );
+            }
+
+            let mut m2m_rels = HashMap::with_capacity(m2m_rel_specs.len());
+            for tup in m2m_rel_specs {
+                let query_name: String = tup.get_item(0)?.extract()?;
+                let cache_name: String = tup.get_item(1)?.extract()?;
+                let local_col: String = tup.get_item(2)?.extract()?;
+                let source_join_key: Option<String> = tup.get_item(3)?.extract()?;
+                let through_table: String = tup.get_item(4)?.extract()?;
+                let through_local_col: String = tup.get_item(5)?.extract()?;
+                let through_target_col: String = tup.get_item(6)?.extract()?;
+                let through_model = tup.get_item(7)?.unbind();
+                let through_model_dict = tup.get_item(8)?.unbind();
+                let through_model_meta = tup.get_item(9)?.unbind();
+                let target_table: String = tup.get_item(10)?.extract()?;
+                let target_pk_col: String = tup.get_item(11)?.extract()?;
+                let target_model = tup.get_item(12)?.unbind();
+                let target_model_dict = tup.get_item(13)?.unbind();
+                let target_model_meta = tup.get_item(14)?.unbind();
+                let rel_names_vec: Vec<String> = tup.get_item(15)?.extract()?;
+                m2m_rels.insert(
+                    query_name.clone(),
+                    FastM2mMeta {
+                        query_name,
+                        cache_name,
+                        local_col,
+                        source_join_key,
+                        through_table,
+                        through_local_col,
+                        through_target_col,
+                        through_model,
+                        through_model_dict,
+                        through_model_meta,
+                        target_table,
+                        target_pk_col,
+                        target_model,
+                        target_model_dict,
+                        target_model_meta,
+                        related_field_names: build_related_name_set(rel_names_vec),
+                    },
+                );
+            }
+
             Ok(Self {
                 table,
                 is_mti,
                 local_nullable_by_col,
                 field_metas,
                 field_indices,
+                field_indices_by_col,
+                pk_field_idx,
                 forward_fks,
+                reverse_fks,
+                m2m_rels,
+                model,
+                model_meta_dict: model_meta_dict.unbind(),
+                expected_rel_objs,
+                expected_m2m_fields,
+                pk_attname: pk_attname.unbind(),
                 join_edge_cls,
                 get_target_schema_fn,
                 django_settings,
@@ -346,8 +775,8 @@ pub mod py_fast_filter {
             })
         }
 
-        pub fn is_stale(&self) -> bool {
-            self.stale.load(Ordering::Relaxed)
+        pub fn is_stale(&self, py: Python<'_>) -> bool {
+            !self.check_relations_fresh(py)
         }
 
         fn field_count(&self) -> usize {
@@ -357,19 +786,124 @@ pub mod py_fast_filter {
         fn forward_fk_count(&self) -> usize {
             self.forward_fks.len()
         }
+
+        fn reverse_fk_count(&self) -> usize {
+            self.reverse_fks.len()
+        }
+
+        fn m2m_rel_count(&self) -> usize {
+            self.m2m_rels.len()
+        }
+
+        #[allow(clippy::type_complexity)]
+        #[pyo3(signature = (q_obj, types, annotations=None, allow_multi_valued=true, allow_subquery_dbs=true))]
+        fn compile_q_filter_fast<'py>(
+            &self,
+            py: Python<'py>,
+            q_obj: &Bound<'py, PyAny>,
+            types: &FastFilterTypes,
+            annotations: Option<&Bound<'py, PyDict>>,
+            allow_multi_valued: bool,
+            allow_subquery_dbs: bool,
+        ) -> PyResult<
+            Option<(
+                Option<crate::NativeFilter>,
+                Option<Bound<'py, PyDict>>,
+                Option<Bound<'py, PyFrozenSet>>,
+                bool,
+            )>,
+        > {
+            if !self.check_relations_fresh(py) {
+                return Ok(None);
+            }
+            let eff_ann = annotations.filter(|d| !d.is_empty());
+            let mut ctx = FilterBuildCtx {
+                py,
+                base_schema: self,
+                existing_joins: &[],
+                existing_mv_sigs: Vec::new(),
+                opaque_offset: 0,
+                pending_joins: Vec::new(),
+                added_mv_sigs: Vec::new(),
+                new_opaque_values: Vec::new(),
+                subquery_dbs: Vec::new(),
+                unbound_outer_refs: Vec::new(),
+                has_window: false,
+                types,
+                annotations: eff_ann,
+                allow_mv: allow_multi_valued,
+                for_join_on: allow_multi_valued,
+                allow_outer_ref: false,
+                allow_subquery_dbs,
+            };
+            match ctx.compile_q(q_obj, 0, false)? {
+                QCompileResult::Fallback => Ok(None),
+                QCompileResult::Empty => Ok(Some((None, None, None, false))),
+                QCompileResult::Node(node, _) => {
+                    let added_join_edges = ctx.build_added_join_edges()?;
+                    let subquery_dbs = ctx.build_subquery_dbs_frozenset()?;
+                    let nf = crate::NativeFilter::from_parts(node, ctx.new_opaque_values);
+                    Ok(Some((
+                        Some(nf),
+                        added_join_edges,
+                        subquery_dbs,
+                        ctx.has_window,
+                    )))
+                }
+            }
+        }
     }
 
     impl RustSchemaMeta {
         #[inline]
-        fn get_field(&self, lookup_name: &str) -> Option<&FastFieldMeta> {
+        pub fn get_field(&self, lookup_name: &str) -> Option<&FastFieldMeta> {
             self.field_indices
                 .get(lookup_name)
                 .map(|&idx| &self.field_metas[idx])
         }
 
         #[inline]
-        fn mark_stale(&self) {
+        pub fn get_field_by_col(&self, col: &str) -> Option<&FastFieldMeta> {
+            self.field_indices_by_col
+                .get(col)
+                .map(|&idx| &self.field_metas[idx])
+        }
+
+        #[inline]
+        pub fn pk_field(&self) -> &FastFieldMeta {
+            &self.field_metas[self.pk_field_idx]
+        }
+
+        #[inline]
+        pub fn mark_stale(&self) {
             self.stale.store(true, Ordering::Relaxed);
+        }
+
+        #[inline]
+        pub fn check_relations_fresh(&self, py: Python<'_>) -> bool {
+            if self.stale.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mdict = self.model_meta_dict.bind(py);
+            let rel_ok = mdict
+                .get_item(intern!(py, "related_objects"))
+                .ok()
+                .flatten()
+                .is_some_and(|cur| cur.is(self.expected_rel_objs.bind(py)));
+            if !rel_ok {
+                self.mark_stale();
+                return false;
+            }
+            let m2m_ok = mdict
+                .get_item(intern!(py, "many_to_many"))
+                .ok()
+                .flatten()
+                .is_some_and(|cur| cur.is(self.expected_m2m_fields.bind(py)));
+            if !m2m_ok {
+                self.mark_stale();
+                return false;
+            }
+            true
         }
     }
 
@@ -377,6 +911,10 @@ pub mod py_fast_filter {
         pub filter_node: Option<FilterNode>,
         pub added_joins: Vec<JoinSpec>,
         pub added_join_edges: Option<Bound<'py, PyDict>>,
+        pub added_mv_entries: Option<Bound<'py, PyFrozenSet>>,
+        pub subquery_dbs: Option<Bound<'py, PyFrozenSet>>,
+        pub unbound_outer_refs: Vec<(String, u8)>,
+        pub has_window: bool,
         pub new_opaque_values: Vec<Py<PyAny>>,
         pub snap_args: Option<Bound<'py, PyTuple>>,
         pub snap_kwargs: Option<Bound<'py, PyDict>>,
@@ -385,11 +923,12 @@ pub mod py_fast_filter {
     struct ResolvedHop<'py> {
         join_key: String,
         parent_join_key: Option<String>,
-        fk_name: String,
-        fk_col: String,
+        left_col: String,
         target_table: String,
-        target_join_col: String,
+        right_col: String,
         nullable: bool,
+        is_multi_valued: bool,
+        cache_name: String,
         reverse_cache_name: Option<String>,
         target_schema: Bound<'py, PyAny>,
         target_rust_meta: Py<RustSchemaMeta>,
@@ -397,7 +936,8 @@ pub mod py_fast_filter {
 
     struct PendingJoin<'py> {
         join_spec: JoinSpec,
-        fk_name: String,
+        is_multi_valued: bool,
+        cache_name: String,
         reverse_cache_name: Option<String>,
         target_schema: Bound<'py, PyAny>,
     }
@@ -406,25 +946,20 @@ pub mod py_fast_filter {
         py: Python<'py>,
         base_schema: &'a RustSchemaMeta,
         existing_joins: &'a [JoinSpec],
+        existing_mv_sigs: Vec<MvJoinSig>,
         opaque_offset: usize,
         pending_joins: Vec<PendingJoin<'py>>,
+        added_mv_sigs: Vec<MvJoinSig>,
         new_opaque_values: Vec<Py<PyAny>>,
-        deferred_db_prep_cls: &'a Bound<'py, PyAny>,
-        q_cls: &'a Bound<'py, PyAny>,
-        model_cls: &'a Bound<'py, PyAny>,
-        decimal_cls: &'a Bound<'py, PyAny>,
-        int_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        str_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        float_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        tuple_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        list_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        set_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        frozenset_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        q_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        uuid_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        datetime_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        date_type_ptr: *mut pyo3::ffi::PyTypeObject,
-        decimal_type_ptr: *mut pyo3::ffi::PyTypeObject,
+        subquery_dbs: Vec<String>,
+        unbound_outer_refs: Vec<(String, u8)>,
+        has_window: bool,
+        types: &'a FastFilterTypes,
+        annotations: Option<&'a Bound<'py, PyDict>>,
+        allow_mv: bool,
+        for_join_on: bool,
+        allow_outer_ref: bool,
+        allow_subquery_dbs: bool,
     }
 
     enum QCompileResult<'py> {
@@ -471,12 +1006,14 @@ pub mod py_fast_filter {
         Ok(false)
     }
 
-    fn resolve_fk_target<'py>(
+    fn resolve_model_target<'py>(
         py: Python<'py>,
         base_schema: &RustSchemaMeta,
-        fk: &FastFkMeta,
+        target_model: &Py<PyAny>,
+        target_model_dict: &Py<PyAny>,
+        target_model_meta: &Py<PyAny>,
     ) -> PyResult<Option<(Bound<'py, PyAny>, Py<RustSchemaMeta>)>> {
-        let mp = fk.target_model_dict.bind(py);
+        let mp = target_model_dict.bind(py);
         if let Ok(entry_any) = mp.get_item(intern!(py, "_stochelo_schema_entry"))
             && let Ok(entry) = entry_any.cast::<PyTuple>()
             && entry.len() == 3
@@ -487,8 +1024,7 @@ pub mod py_fast_filter {
                 && deps.is_empty()
                 && let Ok(ord_snap) = entry.get_item(1)?.cast::<PyTuple>()
             {
-                let cur_ord = fk
-                    .target_model_meta
+                let cur_ord = target_model_meta
                     .bind(py)
                     .getattr(intern!(py, "ordering"))?;
                 if ordering_matches(&cur_ord, ord_snap)?
@@ -498,7 +1034,7 @@ pub mod py_fast_filter {
                     && let Ok(rm_bound) = rm_any.cast::<RustSchemaMeta>()
                 {
                     let rm_ref = rm_bound.get();
-                    if !rm_ref.is_mti && !rm_ref.stale.load(Ordering::Relaxed) {
+                    if !rm_ref.is_mti && rm_ref.check_relations_fresh(py) {
                         return Ok(Some((schema_obj, rm_bound.clone().unbind())));
                     }
                 }
@@ -508,7 +1044,7 @@ pub mod py_fast_filter {
         let res = base_schema
             .get_target_schema_fn
             .bind(py)
-            .call1((fk.target_model.bind(py),))?;
+            .call1((target_model.bind(py),))?;
         if res.is_none() {
             return Ok(None);
         }
@@ -522,12 +1058,126 @@ pub mod py_fast_filter {
         Ok(Some((schema_obj, rm_bound.clone().unbind())))
     }
 
+    fn resolve_schema_obj_rust_meta<'py>(
+        py: Python<'py>,
+        base_schema: &RustSchemaMeta,
+        schema_obj: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Py<RustSchemaMeta>>> {
+        if let Ok(sdict_any) = schema_obj.getattr(intern!(py, "__dict__"))
+            && let Ok(sdict) = sdict_any.cast::<PyDict>()
+            && let Some(rm_any) = sdict.get_item(intern!(py, "_rust_schema_meta"))?
+            && let Ok(rm_bound) = rm_any.cast::<RustSchemaMeta>()
+            && rm_bound.get().check_relations_fresh(py)
+        {
+            return Ok(Some(rm_bound.clone().unbind()));
+        }
+        let model = schema_obj.getattr(intern!(py, "model"))?;
+        let res = base_schema.get_target_schema_fn.bind(py).call1((model,))?;
+        if res.is_none() {
+            return Ok(None);
+        }
+        let pair = res.cast::<PyTuple>()?;
+        let rm_item = pair.get_item(1)?;
+        let rm_bound = rm_item.cast::<RustSchemaMeta>()?;
+        Ok(Some(rm_bound.clone().unbind()))
+    }
+
+    fn parse_existing_mv(existing_mv: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<MvJoinSig>>> {
+        let Some(mv_obj) = existing_mv else {
+            return Ok(Some(Vec::new()));
+        };
+        if mv_obj.is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        let Ok(fset) = mv_obj.cast::<PyFrozenSet>() else {
+            return Ok(None);
+        };
+        if fset.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::with_capacity(fset.len());
+        for item in fset.iter() {
+            let Ok(tup) = item.cast::<PyTuple>() else {
+                return Ok(None);
+            };
+            if tup.len() != 5 {
+                return Ok(None);
+            }
+            let join_key: String = tup.get_item(0)?.extract()?;
+            let parent_join_key: Option<String> = tup.get_item(1)?.extract()?;
+            let left_col: String = tup.get_item(2)?.extract()?;
+            let target_table: String = tup.get_item(3)?.extract()?;
+            let right_col: String = tup.get_item(4)?.extract()?;
+            out.push(MvJoinSig {
+                join_key,
+                parent_join_key,
+                left_col,
+                target_table,
+                right_col,
+            });
+        }
+        Ok(Some(out))
+    }
+
     impl<'a, 'py> FilterBuildCtx<'a, 'py> {
         #[inline]
         fn push_opaque(&mut self, obj: Py<PyAny>) -> SqlParam {
             let idx = self.opaque_offset + self.new_opaque_values.len();
             self.new_opaque_values.push(obj);
             SqlParam::OpaqueIndex(idx)
+        }
+
+        #[inline]
+        fn is_queryset(&self, val: &Bound<'py, PyAny>) -> PyResult<bool> {
+            if val.get_type_ptr() as usize == self.types.queryset_type_addr {
+                return Ok(true);
+            }
+            val.is_instance(self.types.queryset_cls.bind(self.py))
+        }
+
+        #[inline]
+        fn is_annotated_name(&self, name: &str) -> PyResult<bool> {
+            match self.annotations {
+                Some(ann) => ann.contains(name),
+                None => Ok(false),
+            }
+        }
+
+        fn push_subquery_db(&mut self, db: String) {
+            if !self.subquery_dbs.iter().any(|existing| existing == &db) {
+                self.subquery_dbs.push(db);
+            }
+        }
+
+        fn collect_qs_subquery_dbs(&mut self, inner_qs: &Bound<'py, PyAny>) -> PyResult<bool> {
+            let mut local_dbs: Vec<String> = Vec::new();
+            let inner_db = inner_qs.getattr(intern!(self.py, "_db"))?;
+            if !inner_db.is_none() {
+                let Ok(s) = inner_db.extract::<String>() else {
+                    return Ok(false);
+                };
+                local_dbs.push(s);
+            }
+            let nested = inner_qs.getattr(intern!(self.py, "_native_subquery_dbs"))?;
+            if nested.is_truthy()? {
+                if let Ok(fs) = nested.cast::<PyFrozenSet>() {
+                    for item in fs.iter() {
+                        let Ok(s) = item.extract::<String>() else {
+                            return Ok(false);
+                        };
+                        local_dbs.push(s);
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+            if !local_dbs.is_empty() && !self.allow_subquery_dbs {
+                return Ok(false);
+            }
+            for db in local_dbs {
+                self.push_subquery_db(db);
+            }
+            Ok(true)
         }
 
         fn validate_field_lookup(
@@ -563,7 +1213,7 @@ pub mod py_fast_filter {
             val: &Bound<'py, PyAny>,
             lookup: StdLookup,
         ) -> PyResult<SqlParam> {
-            let prep = self.deferred_db_prep_cls.call1((
+            let prep = self.types.deferred_db_prep_cls.bind(self.py).call1((
                 field.target_field.bind(self.py),
                 val,
                 lookup.as_str(),
@@ -578,12 +1228,12 @@ pub mod py_fast_filter {
             lookup: StdLookup,
         ) -> PyResult<Option<SqlParam>> {
             let owned_unwrapped: Bound<'py, PyAny>;
-            let raw_vt = raw_val.get_type_ptr();
+            let raw_vt = raw_val.get_type_ptr() as usize;
             let val: &Bound<'py, PyAny> = if field.is_fk
-                && raw_vt != self.int_type_ptr
-                && raw_vt != self.str_type_ptr
-                && raw_vt != self.uuid_type_ptr
-                && raw_val.is_instance(self.model_cls)?
+                && raw_vt != self.types.int_type_addr
+                && raw_vt != self.types.str_type_addr
+                && raw_vt != self.types.uuid_type_addr
+                && raw_val.is_instance(self.types.model_cls.bind(self.py))?
             {
                 let Some(rel_model) = &field.fk_rel_model else {
                     return Ok(None);
@@ -611,10 +1261,10 @@ pub mod py_fast_filter {
                 raw_val
             };
 
-            let vt_ptr = val.get_type_ptr();
+            let vt_addr = val.get_type_ptr() as usize;
             match field.fast_type_tag {
                 1 => {
-                    if vt_ptr != self.int_type_ptr
+                    if vt_addr != self.types.int_type_addr
                         && (!val.is_instance_of::<PyInt>() || val.is_instance_of::<PyBool>())
                     {
                         return Ok(None);
@@ -635,10 +1285,10 @@ pub mod py_fast_filter {
                     return Ok(Some(SqlParam::Int(n)));
                 }
                 2 => {
-                    if vt_ptr == self.str_type_ptr {
+                    if vt_addr == self.types.str_type_addr {
                         return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
                     }
-                    if val.is_instance_of::<PyString>() || vt_ptr == self.uuid_type_ptr {
+                    if val.is_instance_of::<PyString>() || vt_addr == self.types.uuid_type_addr {
                         return Ok(Some(SqlParam::Str(val.str()?.extract::<String>()?)));
                     }
                     return Ok(None);
@@ -650,7 +1300,8 @@ pub mod py_fast_filter {
                     return Ok(Some(SqlParam::Bool(val.extract::<bool>()?)));
                 }
                 4 => {
-                    if vt_ptr == self.float_type_ptr || vt_ptr == self.int_type_ptr {
+                    if vt_addr == self.types.float_type_addr || vt_addr == self.types.int_type_addr
+                    {
                         let Ok(f) = val.extract::<f64>() else {
                             return Ok(None);
                         };
@@ -664,10 +1315,10 @@ pub mod py_fast_filter {
             }
 
             if field.is_uuid {
-                if vt_ptr == self.uuid_type_ptr {
+                if vt_addr == self.types.uuid_type_addr {
                     return Ok(Some(self.make_deferred_prep(field, val, lookup)?));
                 }
-                if vt_ptr == self.str_type_ptr
+                if vt_addr == self.types.str_type_addr
                     && val
                         .cast::<PyString>()?
                         .to_str()
@@ -680,14 +1331,15 @@ pub mod py_fast_filter {
             }
 
             if field.is_date {
-                if vt_ptr == self.date_type_ptr || vt_ptr == self.datetime_type_ptr {
+                if vt_addr == self.types.date_type_addr || vt_addr == self.types.datetime_type_addr
+                {
                     return Ok(Some(self.make_deferred_prep(field, val, lookup)?));
                 }
                 return Ok(None);
             }
 
             if field.is_datetime {
-                if vt_ptr != self.datetime_type_ptr {
+                if vt_addr != self.types.datetime_type_addr {
                     return Ok(None);
                 }
                 let tzinfo = val.getattr(intern!(self.py, "tzinfo"))?;
@@ -711,7 +1363,7 @@ pub mod py_fast_filter {
             }
 
             if field.is_decimal {
-                if vt_ptr == self.decimal_type_ptr {
+                if vt_addr == self.types.decimal_type_addr {
                     if val
                         .call_method0(intern!(self.py, "is_finite"))?
                         .is_truthy()?
@@ -720,11 +1372,11 @@ pub mod py_fast_filter {
                     }
                     return Ok(None);
                 }
-                if vt_ptr == self.int_type_ptr {
-                    let dec_val = self.decimal_cls.call1((val,))?;
+                if vt_addr == self.types.int_type_addr {
+                    let dec_val = self.types.decimal_cls.bind(self.py).call1((val,))?;
                     return Ok(Some(self.make_deferred_prep(field, &dec_val, lookup)?));
                 }
-                if vt_ptr == self.float_type_ptr {
+                if vt_addr == self.types.float_type_addr {
                     let f: f64 = val.extract()?;
                     if f.is_finite() {
                         return Ok(Some(self.make_deferred_prep(field, val, lookup)?));
@@ -734,13 +1386,41 @@ pub mod py_fast_filter {
             }
 
             if field.is_file {
-                if vt_ptr == self.str_type_ptr {
+                if vt_addr == self.types.str_type_addr {
                     return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
                 }
                 return Ok(None);
             }
 
             Ok(None)
+        }
+
+        fn prep_target_pk(
+            &mut self,
+            target_meta: &RustSchemaMeta,
+            raw_val: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<SqlParam>> {
+            let pk_field = target_meta.pk_field();
+            let raw_vt = raw_val.get_type_ptr() as usize;
+            let owned_unwrapped: Bound<'py, PyAny>;
+            let val: &Bound<'py, PyAny> = if raw_vt != self.types.int_type_addr
+                && raw_vt != self.types.str_type_addr
+                && raw_vt != self.types.uuid_type_addr
+                && raw_val.is_instance(self.types.model_cls.bind(self.py))?
+            {
+                if !raw_val.is_instance(target_meta.model.bind(self.py))? {
+                    return Ok(None);
+                }
+                let pk_val = raw_val.getattr(target_meta.pk_attname.bind(self.py))?;
+                if pk_val.is_none() {
+                    return Ok(None);
+                }
+                owned_unwrapped = pk_val;
+                &owned_unwrapped
+            } else {
+                raw_val
+            };
+            self.prep_scalar(pk_field, val, StdLookup::Exact)
         }
 
         fn prep_text_value(
@@ -751,22 +1431,37 @@ pub mod py_fast_filter {
             if field.fast_type_tag != 2 && !field.is_file {
                 return Ok(None);
             }
-            let vt_ptr = val.get_type_ptr();
-            if vt_ptr == self.str_type_ptr {
+            let vt_addr = val.get_type_ptr() as usize;
+            if vt_addr == self.types.str_type_addr {
                 return Ok(Some(val.extract::<String>()?));
             }
             if val.is_instance_of::<PyString>()
-                || vt_ptr == self.int_type_ptr
+                || vt_addr == self.types.int_type_addr
                 || (val.is_instance_of::<PyInt>() && !val.is_instance_of::<PyBool>())
-                || vt_ptr == self.uuid_type_ptr
+                || vt_addr == self.types.uuid_type_addr
             {
                 return Ok(Some(val.str()?.extract::<String>()?));
             }
             Ok(None)
         }
 
+        fn record_mv_sig(&mut self, sig: MvJoinSig) {
+            if !self.added_mv_sigs.iter().any(|existing| existing == &sig) {
+                self.added_mv_sigs.push(sig);
+            }
+        }
+
         fn commit_hops(&mut self, hops: Vec<ResolvedHop<'py>>) {
             for hop in hops {
+                if hop.is_multi_valued {
+                    self.record_mv_sig(MvJoinSig {
+                        join_key: hop.join_key.clone(),
+                        parent_join_key: hop.parent_join_key.clone(),
+                        left_col: hop.left_col.clone(),
+                        target_table: hop.target_table.clone(),
+                        right_col: hop.right_col.clone(),
+                    });
+                }
                 let exists = self
                     .existing_joins
                     .iter()
@@ -787,27 +1482,1049 @@ pub mod py_fast_filter {
                 let join_spec = JoinSpec {
                     fk_name: hop.join_key,
                     parent_join_key: hop.parent_join_key,
-                    fk_col: hop.fk_col,
+                    fk_col: hop.left_col,
                     target_table: hop.target_table,
                     target_alias: alias,
-                    target_pk_col: hop.target_join_col,
+                    target_pk_col: hop.right_col,
                     fk_nullable: hop.nullable,
                     target_nullable_by_col,
                     extra_on: None,
                 };
                 self.pending_joins.push(PendingJoin {
                     join_spec,
-                    fk_name: hop.fk_name,
+                    is_multi_valued: hop.is_multi_valued,
+                    cache_name: hop.cache_name,
                     reverse_cache_name: hop.reverse_cache_name,
                     target_schema: hop.target_schema,
                 });
             }
         }
 
+        fn check_mv_hop_allowed(&self, sig: &MvJoinSig, allow_mv: bool, under_negation: bool) -> bool {
+            if !allow_mv {
+                return false;
+            }
+            if !self.for_join_on && under_negation {
+                return false;
+            }
+            if !self.for_join_on && mv_sig_overlaps(sig, &self.existing_mv_sigs) {
+                return false;
+            }
+            true
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn resolve_hop_chain(
+            &self,
+            segments: &[&str],
+            allow_mv: bool,
+            under_negation: bool,
+        ) -> PyResult<Option<(Vec<ResolvedHop<'py>>, Py<RustSchemaMeta>, String, bool)>> {
+            if segments.is_empty() {
+                return Ok(None);
+            }
+            let mut hops: Vec<ResolvedHop<'py>> = Vec::with_capacity(segments.len() + 1);
+            let mut owned_cur_meta: Option<Py<RustSchemaMeta>> = None;
+            let mut cur_join_key: Option<String> = None;
+            let mut last_is_rev_or_m2m = false;
+
+            for &seg in segments {
+                let cur_meta_ref: &RustSchemaMeta = match &owned_cur_meta {
+                    Some(rm) => rm.get(),
+                    None => self.base_schema,
+                };
+
+                if let Some(fk) = cur_meta_ref.forward_fks.get(seg) {
+                    let Some((target_schema, target_rust_meta)) = resolve_model_target(
+                        self.py,
+                        self.base_schema,
+                        &fk.target_model,
+                        &fk.target_model_dict,
+                        &fk.target_model_meta,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let next_key = match &cur_join_key {
+                        None => seg.to_owned(),
+                        Some(prev) => {
+                            let mut s = String::with_capacity(prev.len() + 2 + seg.len());
+                            s.push_str(prev);
+                            s.push_str("__");
+                            s.push_str(seg);
+                            s
+                        }
+                    };
+                    let edge_parent_key = match &cur_join_key {
+                        None => fk.parent_join_key.clone(),
+                        Some(prev) => Some(prev.clone()),
+                    };
+                    hops.push(ResolvedHop {
+                        join_key: next_key.clone(),
+                        parent_join_key: edge_parent_key,
+                        left_col: fk.fk_col.clone(),
+                        target_table: target_rust_meta.get().table.clone(),
+                        right_col: fk.target_join_col.clone(),
+                        nullable: fk.nullable,
+                        is_multi_valued: false,
+                        cache_name: fk.fk_name.clone(),
+                        reverse_cache_name: fk.reverse_cache_name.clone(),
+                        target_schema,
+                        target_rust_meta: target_rust_meta.clone_ref(self.py),
+                    });
+                    owned_cur_meta = Some(target_rust_meta);
+                    cur_join_key = Some(next_key);
+                    last_is_rev_or_m2m = false;
+                    continue;
+                }
+
+                if !cur_meta_ref.check_relations_fresh(self.py) {
+                    return Ok(None);
+                }
+
+                if let Some(rev) = cur_meta_ref.reverse_fks.get(seg) {
+                    let is_mv = !rev.is_one_to_one;
+                    let next_key = match &cur_join_key {
+                        None => seg.to_owned(),
+                        Some(prev) => {
+                            let mut s = String::with_capacity(prev.len() + 2 + seg.len());
+                            s.push_str(prev);
+                            s.push_str("__");
+                            s.push_str(seg);
+                            s
+                        }
+                    };
+                    let edge_parent_key = match &cur_join_key {
+                        None => rev.source_join_key.clone(),
+                        Some(prev) => Some(prev.clone()),
+                    };
+                    let Some((target_schema, target_rust_meta)) = resolve_model_target(
+                        self.py,
+                        self.base_schema,
+                        &rev.target_model,
+                        &rev.target_model_dict,
+                        &rev.target_model_meta,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let target_table = target_rust_meta.get().table.clone();
+                    if is_mv {
+                        let sig = MvJoinSig {
+                            join_key: next_key.clone(),
+                            parent_join_key: edge_parent_key.clone(),
+                            left_col: rev.local_col.clone(),
+                            target_table: target_table.clone(),
+                            right_col: rev.target_fk_col.clone(),
+                        };
+                        if !self.check_mv_hop_allowed(&sig, allow_mv, under_negation) {
+                            return Ok(None);
+                        }
+                    }
+                    hops.push(ResolvedHop {
+                        join_key: next_key.clone(),
+                        parent_join_key: edge_parent_key,
+                        left_col: rev.local_col.clone(),
+                        target_table,
+                        right_col: rev.target_fk_col.clone(),
+                        nullable: true,
+                        is_multi_valued: is_mv,
+                        cache_name: rev.cache_name.clone(),
+                        reverse_cache_name: rev.reverse_cache_name.clone(),
+                        target_schema,
+                        target_rust_meta: target_rust_meta.clone_ref(self.py),
+                    });
+                    owned_cur_meta = Some(target_rust_meta);
+                    cur_join_key = Some(next_key);
+                    last_is_rev_or_m2m = true;
+                    continue;
+                }
+
+                if let Some(m2m) = cur_meta_ref.m2m_rels.get(seg) {
+                    let next_key = match &cur_join_key {
+                        None => seg.to_owned(),
+                        Some(prev) => {
+                            let mut s = String::with_capacity(prev.len() + 2 + seg.len());
+                            s.push_str(prev);
+                            s.push_str("__");
+                            s.push_str(seg);
+                            s
+                        }
+                    };
+                    let through_key = m2m_through_join_key(&next_key);
+                    let edge_parent_key = match &cur_join_key {
+                        None => m2m.source_join_key.clone(),
+                        Some(prev) => Some(prev.clone()),
+                    };
+                    let Some((through_schema, through_rust_meta)) = resolve_model_target(
+                        self.py,
+                        self.base_schema,
+                        &m2m.through_model,
+                        &m2m.through_model_dict,
+                        &m2m.through_model_meta,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let through_table = through_rust_meta.get().table.clone();
+                    let sig = MvJoinSig {
+                        join_key: through_key.clone(),
+                        parent_join_key: edge_parent_key.clone(),
+                        left_col: m2m.local_col.clone(),
+                        target_table: through_table.clone(),
+                        right_col: m2m.through_local_col.clone(),
+                    };
+                    if !self.check_mv_hop_allowed(&sig, allow_mv, under_negation) {
+                        return Ok(None);
+                    }
+                    let Some((target_schema, target_rust_meta)) = resolve_model_target(
+                        self.py,
+                        self.base_schema,
+                        &m2m.target_model,
+                        &m2m.target_model_dict,
+                        &m2m.target_model_meta,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let target_table = target_rust_meta.get().table.clone();
+                    hops.push(ResolvedHop {
+                        join_key: through_key.clone(),
+                        parent_join_key: edge_parent_key,
+                        left_col: m2m.local_col.clone(),
+                        target_table: through_table,
+                        right_col: m2m.through_local_col.clone(),
+                        nullable: true,
+                        is_multi_valued: true,
+                        cache_name: through_key.clone(),
+                        reverse_cache_name: None,
+                        target_schema: through_schema,
+                        target_rust_meta: through_rust_meta,
+                    });
+                    hops.push(ResolvedHop {
+                        join_key: next_key.clone(),
+                        parent_join_key: Some(through_key),
+                        left_col: m2m.through_target_col.clone(),
+                        target_table,
+                        right_col: m2m.target_pk_col.clone(),
+                        nullable: true,
+                        is_multi_valued: false,
+                        cache_name: m2m.cache_name.clone(),
+                        reverse_cache_name: None,
+                        target_schema,
+                        target_rust_meta: target_rust_meta.clone_ref(self.py),
+                    });
+                    owned_cur_meta = Some(target_rust_meta);
+                    cur_join_key = Some(next_key);
+                    last_is_rev_or_m2m = true;
+                    continue;
+                }
+
+                return Ok(None);
+            }
+
+            let (Some(final_meta), Some(final_key)) = (owned_cur_meta, cur_join_key) else {
+                return Ok(None);
+            };
+            Ok(Some((hops, final_meta, final_key, last_is_rev_or_m2m)))
+        }
+
+        fn resolve_forward_fk_chain_only(
+            &self,
+            segments: &[&str],
+        ) -> PyResult<Option<(Vec<ResolvedHop<'py>>, Py<RustSchemaMeta>, String)>> {
+            if segments.is_empty() {
+                return Ok(None);
+            }
+            let mut hops: Vec<ResolvedHop<'py>> = Vec::with_capacity(segments.len());
+            let mut owned_cur_meta: Option<Py<RustSchemaMeta>> = None;
+            let mut cur_join_key: Option<String> = None;
+
+            for &seg in segments {
+                let cur_meta_ref: &RustSchemaMeta = match &owned_cur_meta {
+                    Some(rm) => rm.get(),
+                    None => self.base_schema,
+                };
+                let Some(fk) = cur_meta_ref.forward_fks.get(seg) else {
+                    return Ok(None);
+                };
+                let Some((target_schema, target_rust_meta)) = resolve_model_target(
+                    self.py,
+                    self.base_schema,
+                    &fk.target_model,
+                    &fk.target_model_dict,
+                    &fk.target_model_meta,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let next_key = match &cur_join_key {
+                    None => seg.to_owned(),
+                    Some(prev) => {
+                        let mut s = String::with_capacity(prev.len() + 2 + seg.len());
+                        s.push_str(prev);
+                        s.push_str("__");
+                        s.push_str(seg);
+                        s
+                    }
+                };
+                let edge_parent_key = match &cur_join_key {
+                    None => fk.parent_join_key.clone(),
+                    Some(prev) => Some(prev.clone()),
+                };
+                hops.push(ResolvedHop {
+                    join_key: next_key.clone(),
+                    parent_join_key: edge_parent_key,
+                    left_col: fk.fk_col.clone(),
+                    target_table: target_rust_meta.get().table.clone(),
+                    right_col: fk.target_join_col.clone(),
+                    nullable: fk.nullable,
+                    is_multi_valued: false,
+                    cache_name: fk.fk_name.clone(),
+                    reverse_cache_name: fk.reverse_cache_name.clone(),
+                    target_schema,
+                    target_rust_meta: target_rust_meta.clone_ref(self.py),
+                });
+                owned_cur_meta = Some(target_rust_meta);
+                cur_join_key = Some(next_key);
+            }
+            let (Some(final_meta), Some(final_key)) = (owned_cur_meta, cur_join_key) else {
+                return Ok(None);
+            };
+            Ok(Some((hops, final_meta, final_key)))
+        }
+
+        fn compile_f_or_outer_ref_rhs(
+            &mut self,
+            lhs_field: &FastFieldMeta,
+            lookup: StdLookup,
+            col_join_key: Option<String>,
+            hops: Vec<ResolvedHop<'py>>,
+            val: &Bound<'py, PyAny>,
+        ) -> PyResult<AtomCompileResult<'py>> {
+            let Some(cmp_op) = lookup.to_expr_cmp_op() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            let lhs_kind = lhs_field.value_kind();
+            if lhs_kind == VAL_KIND_OTHER {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let vt_addr = val.get_type_ptr() as usize;
+
+            if vt_addr == self.types.f_type_addr {
+                let name_any = val.getattr(intern!(self.py, "name"))?;
+                if name_any.get_type_ptr() as usize != self.types.str_type_addr {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let f_name = name_any.cast::<PyString>()?.to_str()?;
+                if f_name.is_empty() {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                if !f_name.contains("__") {
+                    if self.is_annotated_name(f_name)? {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                    let Some(rhs_field) = self.base_schema.get_field(f_name) else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    if !kinds_comparable(lhs_kind, rhs_field.value_kind()) {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                    let rhs_col_ref = ColRef {
+                        join_key: rhs_field.parent_join_key.clone(),
+                        col: rhs_field.column.clone(),
+                    };
+                    let guard_rhs_null = rhs_field.nullable;
+                    self.commit_hops(hops);
+                    return Ok(AtomCompileResult::Node(
+                        FilterNode::ExprCmp {
+                            lhs: ScalarExpr::Col(ColRef {
+                                join_key: col_join_key,
+                                col: lhs_field.column.clone(),
+                            }),
+                            op: cmp_op,
+                            rhs: Some(ScalarExpr::Col(rhs_col_ref)),
+                            guard_lhs_null: true,
+                            guard_rhs_null,
+                        },
+                        None,
+                    ));
+                }
+
+                let f_parts: Vec<&str> = f_name.split("__").collect();
+                if f_parts.iter().any(|p| p.is_empty()) {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                if self.is_annotated_name(f_parts[0])? {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let Some((rhs_hops, rhs_target_meta, rhs_join_key)) =
+                    self.resolve_forward_fk_chain_only(&f_parts[..f_parts.len() - 1])?
+                else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let rhs_meta_ref = rhs_target_meta.get();
+                let Some(rhs_field) = rhs_meta_ref.get_field(f_parts[f_parts.len() - 1]) else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                if !kinds_comparable(lhs_kind, rhs_field.value_kind()) {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let last_hop = rhs_hops.last().unwrap();
+                let is_trimmed_fk = rhs_field.column == last_hop.right_col;
+                let guard_rhs_null = if is_trimmed_fk {
+                    last_hop.nullable
+                } else {
+                    rhs_field.nullable
+                };
+                let rhs_col_ref = ColRef {
+                    join_key: Some(rhs_join_key),
+                    col: rhs_field.column.clone(),
+                };
+                self.commit_hops(hops);
+                self.commit_hops(rhs_hops);
+                return Ok(AtomCompileResult::Node(
+                    FilterNode::ExprCmp {
+                        lhs: ScalarExpr::Col(ColRef {
+                            join_key: col_join_key,
+                            col: lhs_field.column.clone(),
+                        }),
+                        op: cmp_op,
+                        rhs: Some(ScalarExpr::Col(rhs_col_ref)),
+                        guard_lhs_null: true,
+                        guard_rhs_null,
+                    },
+                    None,
+                ));
+            }
+
+            if vt_addr == self.types.outer_ref_type_addr {
+                if !self.allow_outer_ref {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let name_any = val.getattr(intern!(self.py, "name"))?;
+                if name_any.get_type_ptr() as usize != self.types.str_type_addr {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let ref_name = name_any.cast::<PyString>()?.to_str()?;
+                if ref_name.is_empty() || ref_name.contains("__") {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                self.unbound_outer_refs.push((ref_name.to_owned(), lhs_kind));
+                self.commit_hops(hops);
+                return Ok(AtomCompileResult::Node(
+                    FilterNode::ExprCmp {
+                        lhs: ScalarExpr::Col(ColRef {
+                            join_key: col_join_key,
+                            col: lhs_field.column.clone(),
+                        }),
+                        op: cmp_op,
+                        rhs: Some(ScalarExpr::OuterCol {
+                            col_ref: ColRef {
+                                join_key: None,
+                                col: ref_name.to_owned(),
+                            },
+                            depth: 1,
+                        }),
+                        guard_lhs_null: true,
+                        guard_rhs_null: false,
+                    },
+                    None,
+                ));
+            }
+
+            Ok(AtomCompileResult::Fallback)
+        }
+
+        fn check_inner_qs_sliced_guards(
+            &self,
+            inner_qs: &Bound<'py, PyAny>,
+            inner_schema: &Bound<'py, PyAny>,
+            inner_plan: &crate::NativeQueryPlan,
+            is_for_exists: bool,
+            has_values: bool,
+        ) -> PyResult<Option<(bool, bool)>> {
+            let order_explicit = inner_qs
+                .getattr(intern!(self.py, "_native_order_explicit"))?
+                .is_truthy()?;
+            let has_expr_order = inner_qs
+                .getattr(intern!(self.py, "_native_has_expr_order"))?
+                .is_truthy()?;
+
+            if !inner_plan.plan_is_sliced() {
+                return Ok(Some((order_explicit, has_expr_order)));
+            }
+
+            if is_for_exists && inner_plan.plan_is_distinct() {
+                return Ok(None);
+            }
+            if (is_for_exists || !has_values) && has_expr_order {
+                return Ok(None);
+            }
+            let has_unsupported_ord = inner_schema
+                .getattr(intern!(self.py, "has_unsupported_default_ordering"))?
+                .is_truthy()?;
+            if has_unsupported_ord && !order_explicit && !inner_plan.plan_has_group_by() {
+                return Ok(None);
+            }
+            if order_explicit {
+                let order_joins = inner_qs.getattr(intern!(self.py, "_native_order_joins"))?;
+                if order_joins.is_truthy()? {
+                    return Ok(None);
+                }
+            } else if !inner_plan.plan_has_group_by() {
+                let def_edges = inner_schema.getattr(intern!(self.py, "default_ordering_edges"))?;
+                if def_edges.is_truthy()? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((order_explicit, has_expr_order)))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compile_in_subquery(
+            &mut self,
+            lhs_field: &FastFieldMeta,
+            field_lookup_name: &str,
+            is_reverse_rel: bool,
+            reverse_target_model: Option<&Py<PyAny>>,
+            col_join_key: Option<String>,
+            hops: Vec<ResolvedHop<'py>>,
+            inner_qs: &Bound<'py, PyAny>,
+        ) -> PyResult<AtomCompileResult<'py>> {
+            let lhs_kind = lhs_field.value_kind();
+            if lhs_kind == VAL_KIND_OTHER {
+                return Ok(AtomCompileResult::Fallback);
+            }
+
+            if !inner_qs.getattr(intern!(self.py, "_query"))?.is_none() {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let plan_any = inner_qs.getattr(intern!(self.py, "_native_plan"))?;
+            let Ok(inner_plan_bound) = plan_any.cast::<crate::NativeQueryPlan>() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            if !inner_qs
+                .getattr(intern!(self.py, "_native_combinator_plan"))?
+                .is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_deferred_filter"))?
+                .is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_result_cache"))?
+                .is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if inner_qs
+                .getattr(intern!(self.py, "_native_has_outer_ref"))?
+                .is_truthy()?
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_native_for_update"))?
+                .is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let inner_schema = inner_qs.getattr(intern!(self.py, "_native_schema"))?;
+            if inner_schema.is_none() {
+                return Ok(AtomCompileResult::Fallback);
+            }
+
+            let inner_plan = inner_plan_bound.borrow();
+            if inner_plan.plan_has_distinct_on()
+                || inner_plan.plan_has_qualify()
+                || inner_plan.plan_subquery_depth() > MAX_SUBQUERY_DEPTH
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+
+            let inner_fields = inner_qs.getattr(intern!(self.py, "_fields"))?;
+            let has_values = !inner_fields.is_none();
+            let Some((_order_explicit, has_expr_order)) = self.check_inner_qs_sliced_guards(
+                inner_qs,
+                &inner_schema,
+                &inner_plan,
+                false,
+                has_values,
+            )?
+            else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+
+            let inner_model = inner_qs.getattr(intern!(self.py, "model"))?;
+            let mut in_target_column: Option<&str> = None;
+
+            if !has_values {
+                if is_reverse_rel {
+                    let Some(rev_model) = reverse_target_model else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let Ok(inner_type) = inner_model.cast::<pyo3::types::PyType>() else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    if !inner_type.is_subclass(rev_model.bind(self.py))? {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                } else if lhs_field.is_fk {
+                    let Some(rel_model) = &lhs_field.fk_rel_model else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let Ok(inner_type) = inner_model.cast::<pyo3::types::PyType>() else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let is_sub = inner_type.is_subclass(rel_model.bind(self.py))?;
+                    if field_lookup_name == lhs_field.field_name && !is_sub {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                    if is_sub {
+                        in_target_column = lhs_field.fk_target_col.as_deref();
+                    }
+                }
+            }
+
+            let Some(inner_rust_meta) =
+                resolve_schema_obj_rust_meta(self.py, self.base_schema, &inner_schema)?
+            else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            let inner_rm_ref = inner_rust_meta.get();
+
+            let (mut subq, sub_opaque) = inner_plan.to_subquery_plan(self.py);
+            let inner_is_sliced = inner_plan.plan_is_sliced();
+            drop(inner_plan);
+
+            if !inner_is_sliced {
+                subq.order_by.clear();
+            }
+
+            if !has_values {
+                let target_field = match in_target_column {
+                    Some(col) => {
+                        let Some(tf) = inner_rm_ref.get_field_by_col(col) else {
+                            return Ok(AtomCompileResult::Fallback);
+                        };
+                        tf
+                    }
+                    None => inner_rm_ref.pk_field(),
+                };
+                if !kinds_comparable(lhs_kind, target_field.value_kind()) {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let sel_cref = ColRef {
+                    join_key: target_field.parent_join_key.clone(),
+                    col: target_field.column.clone(),
+                };
+                if subq.distinct
+                    && (has_expr_order
+                        || !distinct_order_compatible_with_col(&subq.order_by, &sel_cref))
+                {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                subq.select_items = vec![SelectItem::Col(sel_cref)];
+            } else {
+                if subq.select_items.len() != 1 {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let SelectItem::Col(sel_cref) = &subq.select_items[0] else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let sub_kind = if let Some(jk) = &sel_cref.join_key {
+                    let joins_any = inner_qs.getattr(intern!(self.py, "_native_joins"))?;
+                    let Ok(joins_dict) = joins_any.cast::<PyDict>() else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let Some(edge_any) = joins_dict.get_item(jk.as_str())? else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let edge_target_schema = edge_any.getattr(intern!(self.py, "target_schema"))?;
+                    let Some(j_rm) = resolve_schema_obj_rust_meta(
+                        self.py,
+                        self.base_schema,
+                        &edge_target_schema,
+                    )?
+                    else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let Some(jf) = j_rm.get().get_field_by_col(&sel_cref.col) else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    jf.value_kind()
+                } else {
+                    let Some(tf) = inner_rm_ref.get_field_by_col(&sel_cref.col) else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    tf.value_kind()
+                };
+                if !kinds_comparable(lhs_kind, sub_kind) {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                if subq.distinct
+                    && (has_expr_order
+                        || !distinct_order_compatible_with_col(&subq.order_by, sel_cref))
+                {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+            }
+
+            if !self.collect_qs_subquery_dbs(inner_qs)? {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let inner_mask: u64 = inner_qs
+                .getattr(intern!(self.py, "_native_state_mask"))?
+                .extract()
+                .unwrap_or(0);
+            if (inner_mask & MASK_HAS_WINDOW) != 0 {
+                self.has_window = true;
+            }
+
+            if subq.is_statically_empty() {
+                return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
+            }
+
+            let offset = self.opaque_offset + self.new_opaque_values.len();
+            crate::rebase_opaque_subquery(&mut subq, offset);
+            self.new_opaque_values.extend(sub_opaque);
+            self.commit_hops(hops);
+            Ok(AtomCompileResult::Node(
+                FilterNode::InSubquery {
+                    col_ref: ColRef {
+                        join_key: col_join_key,
+                        col: lhs_field.column.clone(),
+                    },
+                    subq: Box::new(subq),
+                },
+                None,
+            ))
+        }
+
+        fn compile_exists(
+            &mut self,
+            exists_obj: &Bound<'py, PyAny>,
+            outer_negated: bool,
+        ) -> PyResult<Option<FilterNode>> {
+            if exists_obj.get_type_ptr() as usize != self.types.exists_type_addr {
+                return Ok(None);
+            }
+            let edict_any = exists_obj.getattr(intern!(self.py, "__dict__"))?;
+            let Ok(edict) = edict_any.cast::<PyDict>() else {
+                return Ok(None);
+            };
+            if edict.contains(intern!(self.py, "query"))? {
+                return Ok(None);
+            }
+            if let Some(extra_any) = edict.get_item(intern!(self.py, "extra"))?
+                && extra_any.is_truthy()?
+            {
+                return Ok(None);
+            }
+            if let Some(tmpl_any) = edict.get_item(intern!(self.py, "template"))? {
+                let Ok(tmpl) = tmpl_any.extract::<&str>() else {
+                    return Ok(None);
+                };
+                if tmpl != self.types.exists_default_template {
+                    return Ok(None);
+                }
+            }
+            let inner_negated = match edict.get_item(intern!(self.py, "negated"))? {
+                Some(n) => n.is_truthy()?,
+                None => false,
+            };
+            let eff_negated = outer_negated ^ inner_negated;
+
+            let Some(inner_qs) = edict.get_item(intern!(self.py, "_native_subquery_qs"))? else {
+                return Ok(None);
+            };
+            if inner_qs.is_none() {
+                return Ok(None);
+            }
+
+            if !inner_qs.getattr(intern!(self.py, "_query"))?.is_none() {
+                return Ok(None);
+            }
+            let plan_any = inner_qs.getattr(intern!(self.py, "_native_plan"))?;
+            let Ok(inner_plan_bound) = plan_any.cast::<crate::NativeQueryPlan>() else {
+                return Ok(None);
+            };
+            if !inner_qs
+                .getattr(intern!(self.py, "_native_combinator_plan"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_deferred_filter"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_result_cache"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_native_for_update"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let inner_schema = inner_qs.getattr(intern!(self.py, "_native_schema"))?;
+            if inner_schema.is_none() {
+                return Ok(None);
+            }
+
+            let inner_plan = inner_plan_bound.borrow();
+            if inner_plan.plan_has_distinct_on()
+                || inner_plan.plan_has_qualify()
+                || inner_plan.plan_subquery_depth() > MAX_SUBQUERY_DEPTH
+            {
+                return Ok(None);
+            }
+
+            if self
+                .check_inner_qs_sliced_guards(&inner_qs, &inner_schema, &inner_plan, true, false)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+
+            let inner_mask: u64 = inner_qs
+                .getattr(intern!(self.py, "_native_state_mask"))?
+                .extract()
+                .unwrap_or(0);
+            let inner_has_outer = inner_qs
+                .getattr(intern!(self.py, "_native_has_outer_ref"))?
+                .is_truthy()?;
+
+            let (mut subq, sub_opaque) = if inner_has_outer {
+                if (inner_mask & MASK_OUTER_REF_DEFERRED) != 0 {
+                    return Ok(None);
+                }
+                let unbound = inner_plan.plan_unbound_outer_refs();
+                if unbound.is_empty()
+                    || inner_plan.plan_subquery_depth() != 0
+                    || inner_plan.plan_has_group_by()
+                    || !matches!(inner_plan.plan_having(), FilterNode::AlwaysTrue)
+                    || inner_plan.plan_joins().iter().any(|j| j.extra_on.is_some())
+                {
+                    return Ok(None);
+                }
+                let mut mapping: HashMap<String, ColRef> = HashMap::with_capacity(unbound.len());
+                for (ref_name, lhs_kind) in unbound {
+                    if ref_name.contains("__") || self.is_annotated_name(ref_name)? {
+                        return Ok(None);
+                    }
+                    let Some(outer_field) = self.base_schema.get_field(ref_name) else {
+                        return Ok(None);
+                    };
+                    if !kinds_comparable(*lhs_kind, outer_field.value_kind()) {
+                        return Ok(None);
+                    }
+                    mapping.entry(ref_name.clone()).or_insert_with(|| ColRef {
+                        join_key: outer_field.parent_join_key.clone(),
+                        col: outer_field.column.clone(),
+                    });
+                }
+                let (mut s, opq) = inner_plan.to_subquery_plan(self.py);
+                if !bind_outer_cols_in_filter(&mut s.filter, &mapping) {
+                    return Ok(None);
+                }
+                (s, opq)
+            } else {
+                inner_plan.to_subquery_plan(self.py)
+            };
+            drop(inner_plan);
+
+            if !self.collect_qs_subquery_dbs(&inner_qs)? {
+                return Ok(None);
+            }
+            if (inner_mask & MASK_HAS_WINDOW) != 0 {
+                self.has_window = true;
+            }
+
+            if subq.is_statically_empty() {
+                return Ok(Some(if eff_negated {
+                    FilterNode::AlwaysTrue
+                } else {
+                    FilterNode::AlwaysFalse
+                }));
+            }
+
+            let offset = self.opaque_offset + self.new_opaque_values.len();
+            crate::rebase_opaque_subquery(&mut subq, offset);
+            self.new_opaque_values.extend(sub_opaque);
+            let exists_node = FilterNode::Exists(Box::new(subq));
+            Ok(Some(if eff_negated {
+                FilterNode::Not(Box::new(exists_node))
+            } else {
+                exists_node
+            }))
+        }
+
+        fn build_reverse_rel_atom(
+            &mut self,
+            target_meta: &RustSchemaMeta,
+            lookup_name: &str,
+            join_key: String,
+            hops: Vec<ResolvedHop<'py>>,
+            val: &Bound<'py, PyAny>,
+        ) -> PyResult<AtomCompileResult<'py>> {
+            let pk_field = target_meta.pk_field();
+            let vt_addr = val.get_type_ptr() as usize;
+
+            match lookup_name {
+                "isnull" => {
+                    if !val.is_instance_of::<PyBool>() {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                    let is_null: bool = val.extract()?;
+                    self.commit_hops(hops);
+                    Ok(AtomCompileResult::Node(
+                        FilterNode::Atom {
+                            col_ref: ColRef {
+                                join_key: Some(join_key),
+                                col: pk_field.column.clone(),
+                            },
+                            lookup: Lookup::IsNull(is_null),
+                        },
+                        None,
+                    ))
+                }
+                "exact" => {
+                    if vt_addr == self.types.f_type_addr
+                        || vt_addr == self.types.outer_ref_type_addr
+                    {
+                        if !self.validate_field_lookup(target_meta, pk_field, StdLookup::Exact)? {
+                            return Ok(AtomCompileResult::Fallback);
+                        }
+                        return self.compile_f_or_outer_ref_rhs(
+                            pk_field,
+                            StdLookup::Exact,
+                            Some(join_key),
+                            hops,
+                            val,
+                        );
+                    }
+                    let compiled_lookup = if val.is_none() {
+                        Lookup::IsNull(true)
+                    } else {
+                        let Some(param) = self.prep_target_pk(target_meta, val)? else {
+                            return Ok(AtomCompileResult::Fallback);
+                        };
+                        Lookup::Exact(param)
+                    };
+                    self.commit_hops(hops);
+                    Ok(AtomCompileResult::Node(
+                        FilterNode::Atom {
+                            col_ref: ColRef {
+                                join_key: Some(join_key),
+                                col: pk_field.column.clone(),
+                            },
+                            lookup: compiled_lookup,
+                        },
+                        None,
+                    ))
+                }
+                "in" => {
+                    if self.is_queryset(val)? {
+                        return self.compile_in_subquery(
+                            pk_field,
+                            "pk",
+                            true,
+                            Some(&target_meta.model),
+                            Some(join_key),
+                            hops,
+                            val,
+                        );
+                    }
+                    let (raw_items, needs_snapshot) = if vt_addr == self.types.list_type_addr {
+                        let lst = val.cast::<PyList>()?;
+                        let mut items = Vec::with_capacity(lst.len());
+                        for item in lst.iter() {
+                            items.push(item);
+                        }
+                        (items, true)
+                    } else if vt_addr == self.types.tuple_type_addr {
+                        let tup = val.cast::<PyTuple>()?;
+                        let mut items = Vec::with_capacity(tup.len());
+                        for item in tup.iter() {
+                            items.push(item);
+                        }
+                        (items, false)
+                    } else if vt_addr == self.types.set_type_addr {
+                        let s = val.cast::<PySet>()?;
+                        let mut items = Vec::with_capacity(s.len());
+                        for item in s.iter() {
+                            items.push(item);
+                        }
+                        (items, true)
+                    } else if vt_addr == self.types.frozenset_type_addr {
+                        let fs = val.cast::<PyFrozenSet>()?;
+                        let mut items = Vec::with_capacity(fs.len());
+                        for item in fs.iter() {
+                            items.push(item);
+                        }
+                        (items, false)
+                    } else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+
+                    let mut params = Vec::with_capacity(raw_items.len());
+                    let mut has_non_null = false;
+                    for item in &raw_items {
+                        if item.is_none() {
+                            params.push(SqlParam::Null);
+                            continue;
+                        }
+                        let Some(p) = self.prep_target_pk(target_meta, item)? else {
+                            return Ok(AtomCompileResult::Fallback);
+                        };
+                        has_non_null = true;
+                        params.push(p);
+                    }
+
+                    let snap_val = if needs_snapshot {
+                        Some(PyTuple::new(self.py, &raw_items)?.into_any())
+                    } else {
+                        None
+                    };
+
+                    if !has_non_null {
+                        return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, snap_val));
+                    }
+
+                    self.commit_hops(hops);
+                    Ok(AtomCompileResult::Node(
+                        FilterNode::Atom {
+                            col_ref: ColRef {
+                                join_key: Some(join_key),
+                                col: pk_field.column.clone(),
+                            },
+                            lookup: Lookup::InList(params),
+                        },
+                        snap_val,
+                    ))
+                }
+                _ => Ok(AtomCompileResult::Fallback),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn build_atom_from_resolved(
             &mut self,
             owner_schema: &RustSchemaMeta,
             field: &FastFieldMeta,
+            field_lookup_name: &str,
             lookup: StdLookup,
             col_join_key: Option<String>,
             hops: Vec<ResolvedHop<'py>>,
@@ -837,6 +2554,13 @@ pub mod py_fast_filter {
 
             if field.is_json || field.is_pg_array || field.is_binary {
                 return Ok(AtomCompileResult::Fallback);
+            }
+
+            let vt_addr = val.get_type_ptr() as usize;
+            if (vt_addr == self.types.f_type_addr || vt_addr == self.types.outer_ref_type_addr)
+                && lookup.to_expr_cmp_op().is_some()
+            {
+                return self.compile_f_or_outer_ref_rhs(field, lookup, col_join_key, hops, val);
             }
 
             match lookup {
@@ -888,35 +2612,44 @@ pub mod py_fast_filter {
                     ))
                 }
                 StdLookup::In => {
-                    let vt_ptr = val.get_type_ptr();
-                    let (raw_items, needs_snapshot) = if vt_ptr == self.list_type_ptr {
+                    let (raw_items, needs_snapshot) = if vt_addr == self.types.list_type_addr {
                         let lst = val.cast::<PyList>()?;
                         let mut items = Vec::with_capacity(lst.len());
                         for item in lst.iter() {
                             items.push(item);
                         }
                         (items, true)
-                    } else if vt_ptr == self.tuple_type_ptr {
+                    } else if vt_addr == self.types.tuple_type_addr {
                         let tup = val.cast::<PyTuple>()?;
                         let mut items = Vec::with_capacity(tup.len());
                         for item in tup.iter() {
                             items.push(item);
                         }
                         (items, false)
-                    } else if vt_ptr == self.set_type_ptr {
+                    } else if vt_addr == self.types.set_type_addr {
                         let s = val.cast::<PySet>()?;
                         let mut items = Vec::with_capacity(s.len());
                         for item in s.iter() {
                             items.push(item);
                         }
                         (items, true)
-                    } else if vt_ptr == self.frozenset_type_ptr {
+                    } else if vt_addr == self.types.frozenset_type_addr {
                         let fs = val.cast::<PyFrozenSet>()?;
                         let mut items = Vec::with_capacity(fs.len());
                         for item in fs.iter() {
                             items.push(item);
                         }
                         (items, false)
+                    } else if self.is_queryset(val)? {
+                        return self.compile_in_subquery(
+                            field,
+                            field_lookup_name,
+                            false,
+                            None,
+                            col_join_key,
+                            hops,
+                            val,
+                        );
                     } else {
                         return Ok(AtomCompileResult::Fallback);
                     };
@@ -958,14 +2691,14 @@ pub mod py_fast_filter {
                     ))
                 }
                 StdLookup::Range => {
-                    let vt_ptr = val.get_type_ptr();
-                    let (lo_raw, hi_raw, needs_snapshot) = if vt_ptr == self.tuple_type_ptr {
+                    let (lo_raw, hi_raw, needs_snapshot) = if vt_addr == self.types.tuple_type_addr
+                    {
                         let tup = val.cast::<PyTuple>()?;
                         if tup.len() != 2 {
                             return Ok(AtomCompileResult::Fallback);
                         }
                         (tup.get_item(0)?, tup.get_item(1)?, false)
-                    } else if vt_ptr == self.list_type_ptr {
+                    } else if vt_addr == self.types.list_type_addr {
                         let lst = val.cast::<PyList>()?;
                         if lst.len() != 2 {
                             return Ok(AtomCompileResult::Fallback);
@@ -1036,149 +2769,200 @@ pub mod py_fast_filter {
             &mut self,
             key: &str,
             val: &Bound<'py, PyAny>,
+            under_negation: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
             if key.is_empty() || is_prohibited_filter_kwarg(key) {
                 return Ok(AtomCompileResult::Fallback);
             }
 
             if !key.contains("__") {
-                let Some(field) = self.base_schema.get_field(key) else {
+                if self.is_annotated_name(key)? {
                     return Ok(AtomCompileResult::Fallback);
-                };
-                return self.build_atom_from_resolved(
-                    self.base_schema,
-                    field,
-                    StdLookup::Exact,
-                    field.parent_join_key.clone(),
-                    Vec::new(),
-                    val,
-                );
+                }
+                if let Some(field) = self.base_schema.get_field(key) {
+                    return self.build_atom_from_resolved(
+                        self.base_schema,
+                        field,
+                        key,
+                        StdLookup::Exact,
+                        field.parent_join_key.clone(),
+                        Vec::new(),
+                        val,
+                    );
+                }
+                if !self.is_queryset(val)?
+                    && let Some((hops, target_meta, join_key, last_is_rev_or_m2m)) =
+                        self.resolve_hop_chain(&[key], self.allow_mv, under_negation)?
+                    && last_is_rev_or_m2m
+                {
+                    return self.build_reverse_rel_atom(
+                        target_meta.get(),
+                        "exact",
+                        join_key,
+                        hops,
+                        val,
+                    );
+                }
+                return Ok(AtomCompileResult::Fallback);
             }
 
             let parts: Vec<&str> = key.split("__").collect();
             if parts.iter().any(|p| p.is_empty()) {
                 return Ok(AtomCompileResult::Fallback);
             }
-
-            let n = parts.len();
-            let mut hops: Vec<ResolvedHop<'py>> = Vec::with_capacity(n - 1);
-            let mut owned_cur_meta: Option<Py<RustSchemaMeta>> = None;
-            let mut cur_join_key: Option<String> = None;
-
-            for &seg in &parts[..n - 2] {
-                let cur_meta_ref: &RustSchemaMeta = match &owned_cur_meta {
-                    Some(rm) => rm.get(),
-                    None => self.base_schema,
-                };
-                let Some(fk) = cur_meta_ref.forward_fks.get(seg) else {
-                    return Ok(AtomCompileResult::Fallback);
-                };
-                let Some((target_schema, target_rust_meta)) =
-                    resolve_fk_target(self.py, self.base_schema, fk)?
-                else {
-                    return Ok(AtomCompileResult::Fallback);
-                };
-                let next_key = match &cur_join_key {
-                    None => seg.to_owned(),
-                    Some(prev) => {
-                        let mut s = String::with_capacity(prev.len() + 2 + seg.len());
-                        s.push_str(prev);
-                        s.push_str("__");
-                        s.push_str(seg);
-                        s
-                    }
-                };
-                let edge_parent_key = match &cur_join_key {
-                    None => fk.parent_join_key.clone(),
-                    Some(prev) => Some(prev.clone()),
-                };
-                hops.push(ResolvedHop {
-                    join_key: next_key.clone(),
-                    parent_join_key: edge_parent_key,
-                    fk_name: fk.fk_name.clone(),
-                    fk_col: fk.fk_col.clone(),
-                    target_table: target_rust_meta.get().table.clone(),
-                    target_join_col: fk.target_join_col.clone(),
-                    nullable: fk.nullable,
-                    reverse_cache_name: fk.reverse_cache_name.clone(),
-                    target_schema,
-                    target_rust_meta: target_rust_meta.clone_ref(self.py),
-                });
-                owned_cur_meta = Some(target_rust_meta);
-                cur_join_key = Some(next_key);
+            if self.is_annotated_name(parts[0])? {
+                return Ok(AtomCompileResult::Fallback);
             }
 
-            let penult = parts[n - 2];
-            let last = parts[n - 1];
-            let cur_meta_ref: &RustSchemaMeta = match &owned_cur_meta {
-                Some(rm) => rm.get(),
-                None => self.base_schema,
-            };
-
-            // Option A: `penult` is a forward FK and `last` is a concrete field on the target model (`exact`).
-            if let Some(fk) = cur_meta_ref.forward_fks.get(penult)
-                && let Some((target_schema, target_rust_meta)) =
-                    resolve_fk_target(self.py, self.base_schema, fk)?
-            {
-                let target_ref = target_rust_meta.get();
-                if let Some(target_field) = target_ref.get_field(last) {
-                    let next_key = match &cur_join_key {
-                        None => penult.to_owned(),
-                        Some(prev) => {
-                            let mut s = String::with_capacity(prev.len() + 2 + penult.len());
-                            s.push_str(prev);
-                            s.push_str("__");
-                            s.push_str(penult);
-                            s
+            let n = parts.len();
+            if n == 2 {
+                let part0 = parts[0];
+                let part1 = parts[1];
+                if let Some(fk) = self.base_schema.forward_fks.get(part0) {
+                    if let Some((target_schema, target_rust_meta)) = resolve_model_target(
+                        self.py,
+                        self.base_schema,
+                        &fk.target_model,
+                        &fk.target_model_dict,
+                        &fk.target_model_meta,
+                    )? {
+                        let target_ref = target_rust_meta.get();
+                        if let Some(target_field) = target_ref.get_field(part1) {
+                            let hop = ResolvedHop {
+                                join_key: part0.to_owned(),
+                                parent_join_key: fk.parent_join_key.clone(),
+                                left_col: fk.fk_col.clone(),
+                                target_table: target_ref.table.clone(),
+                                right_col: fk.target_join_col.clone(),
+                                nullable: fk.nullable,
+                                is_multi_valued: false,
+                                cache_name: fk.fk_name.clone(),
+                                reverse_cache_name: fk.reverse_cache_name.clone(),
+                                target_schema,
+                                target_rust_meta: target_rust_meta.clone_ref(self.py),
+                            };
+                            return self.build_atom_from_resolved(
+                                target_ref,
+                                target_field,
+                                part1,
+                                StdLookup::Exact,
+                                Some(part0.to_owned()),
+                                vec![hop],
+                                val,
+                            );
                         }
+                    }
+                    if let Some(local_field) = self.base_schema.get_field(part0)
+                        && !local_field.fk_related_field_names.contains(part1)
+                    {
+                        let Some(lookup) = StdLookup::from_name(part1) else {
+                            return Ok(AtomCompileResult::Fallback);
+                        };
+                        return self.build_atom_from_resolved(
+                            self.base_schema,
+                            local_field,
+                            part0,
+                            lookup,
+                            local_field.parent_join_key.clone(),
+                            Vec::new(),
+                            val,
+                        );
+                    }
+                } else if let Some(local_field) = self.base_schema.get_field(part0)
+                    && !(local_field.is_fk && local_field.fk_related_field_names.contains(part1))
+                {
+                    let Some(lookup) = StdLookup::from_name(part1) else {
+                        return Ok(AtomCompileResult::Fallback);
                     };
-                    let edge_parent_key = match &cur_join_key {
-                        None => fk.parent_join_key.clone(),
-                        Some(prev) => Some(prev.clone()),
-                    };
-                    hops.push(ResolvedHop {
-                        join_key: next_key.clone(),
-                        parent_join_key: edge_parent_key,
-                        fk_name: fk.fk_name.clone(),
-                        fk_col: fk.fk_col.clone(),
-                        target_table: target_ref.table.clone(),
-                        target_join_col: fk.target_join_col.clone(),
-                        nullable: fk.nullable,
-                        reverse_cache_name: fk.reverse_cache_name.clone(),
-                        target_schema,
-                        target_rust_meta: target_rust_meta.clone_ref(self.py),
-                    });
+                    return self.build_atom_from_resolved(
+                        self.base_schema,
+                        local_field,
+                        part0,
+                        lookup,
+                        local_field.parent_join_key.clone(),
+                        Vec::new(),
+                        val,
+                    );
+                }
+            }
+
+            // Priority 1 & Priority 2: `parts[..n-1]` is a join path.
+            if let Some((hops, target_meta, join_key, last_is_rev_or_m2m)) =
+                self.resolve_hop_chain(&parts[..n - 1], self.allow_mv, under_negation)?
+            {
+                let target_ref = target_meta.get();
+                let last = parts[n - 1];
+                if let Some(target_field) = target_ref.get_field(last) {
                     return self.build_atom_from_resolved(
                         target_ref,
                         target_field,
+                        last,
                         StdLookup::Exact,
-                        Some(next_key),
+                        Some(join_key),
+                        hops,
+                        val,
+                    );
+                }
+                if last_is_rev_or_m2m
+                    && matches!(last, "isnull" | "exact" | "in")
+                    && target_ref.check_relations_fresh(self.py)
+                    && !target_ref.field_indices.contains_key(last)
+                    && !target_ref.reverse_fks.contains_key(last)
+                    && !target_ref.m2m_rels.contains_key(last)
+                {
+                    return self.build_reverse_rel_atom(target_ref, last, join_key, hops, val);
+                }
+            }
+
+            // Priority 3: `parts[..n-2]` is a join path, `parts[n-2]` is a concrete field, `parts[n-1]` is a lookup.
+            if n >= 3
+                && let Some((hops, target_meta, join_key, _)) =
+                    self.resolve_hop_chain(&parts[..n - 2], self.allow_mv, under_negation)?
+            {
+                let target_ref = target_meta.get();
+                let penult = parts[n - 2];
+                let last = parts[n - 1];
+                if let Some(field) = target_ref.get_field(penult)
+                    && !(field.is_fk && field.fk_related_field_names.contains(last))
+                    && let Some(lookup) = StdLookup::from_name(last)
+                {
+                    return self.build_atom_from_resolved(
+                        target_ref,
+                        field,
+                        penult,
+                        lookup,
+                        Some(join_key),
                         hops,
                         val,
                     );
                 }
             }
 
-            // Option B: `penult` is a concrete field on `cur_meta_ref` and `last` is a standard lookup.
-            let Some(field) = cur_meta_ref.get_field(penult) else {
-                return Ok(AtomCompileResult::Fallback);
-            };
-            if field.is_fk && field.fk_related_field_names.contains(last) {
-                return Ok(AtomCompileResult::Fallback);
+            // Priority 4: entire `parts` is a multi-hop path ending in a reverse/M2M relation exact filter.
+            if !self.is_queryset(val)?
+                && let Some((hops, target_meta, join_key, last_is_rev_or_m2m)) =
+                    self.resolve_hop_chain(&parts, self.allow_mv, under_negation)?
+                && last_is_rev_or_m2m
+            {
+                return self.build_reverse_rel_atom(
+                    target_meta.get(),
+                    "exact",
+                    join_key,
+                    hops,
+                    val,
+                );
             }
-            let Some(lookup) = StdLookup::from_name(last) else {
-                return Ok(AtomCompileResult::Fallback);
-            };
-            let col_join_key = cur_join_key.or_else(|| field.parent_join_key.clone());
-            self.build_atom_from_resolved(cur_meta_ref, field, lookup, col_join_key, hops, val)
+
+            Ok(AtomCompileResult::Fallback)
         }
 
         fn compile_q(
             &mut self,
             q_obj: &Bound<'py, PyAny>,
             depth: usize,
+            under_negation: bool,
         ) -> PyResult<QCompileResult<'py>> {
-            if depth > MAX_Q_DEPTH || q_obj.get_type_ptr() != self.q_type_ptr {
+            if depth > MAX_Q_DEPTH || q_obj.get_type_ptr() as usize != self.types.q_type_addr {
                 return Ok(QCompileResult::Fallback);
             }
             let connector_obj = q_obj.getattr(intern!(self.py, "connector"))?;
@@ -1191,6 +2975,7 @@ pub mod py_fast_filter {
                 _ => return Ok(QCompileResult::Fallback),
             };
             let negated = q_obj.getattr(intern!(self.py, "negated"))?.is_truthy()?;
+            let child_negated = under_negation || negated;
             let children_any = q_obj.getattr(intern!(self.py, "children"))?;
 
             let mut compiled_nodes: Vec<FilterNode> = Vec::new();
@@ -1201,8 +2986,9 @@ pub mod py_fast_filter {
                 compiled_nodes.reserve(len);
                 for idx in 0..len {
                     let child = children_list.get_item(idx)?;
-                    if child.get_type_ptr() == self.q_type_ptr {
-                        match self.compile_q(&child, depth + 1)? {
+                    let c_addr = child.get_type_ptr() as usize;
+                    if c_addr == self.types.q_type_addr {
+                        match self.compile_q(&child, depth + 1, child_negated)? {
                             QCompileResult::Fallback => return Ok(QCompileResult::Fallback),
                             QCompileResult::Empty => {
                                 if let Some(sc) = &mut snap_children {
@@ -1227,17 +3013,34 @@ pub mod py_fast_filter {
                                 }
                             }
                         }
+                    } else if c_addr == self.types.exists_type_addr {
+                        let Some(ex_node) = self.compile_exists(&child, false)? else {
+                            return Ok(QCompileResult::Fallback);
+                        };
+                        compiled_nodes.push(ex_node);
+                        if let Some(sc) = &mut snap_children {
+                            sc.push(child);
+                        }
+                    } else if c_addr == self.types.negated_expr_type_addr {
+                        let inner_expr = child.getattr(intern!(self.py, "expression"))?;
+                        let Some(ex_node) = self.compile_exists(&inner_expr, true)? else {
+                            return Ok(QCompileResult::Fallback);
+                        };
+                        compiled_nodes.push(ex_node);
+                        if let Some(sc) = &mut snap_children {
+                            sc.push(child);
+                        }
                     } else if let Ok(pair) = child.cast::<PyTuple>() {
                         if pair.len() != 2 {
                             return Ok(QCompileResult::Fallback);
                         }
                         let k_obj = pair.get_item(0)?;
-                        if k_obj.get_type_ptr() != self.str_type_ptr {
+                        if k_obj.get_type_ptr() as usize != self.types.str_type_addr {
                             return Ok(QCompileResult::Fallback);
                         }
                         let k_str = k_obj.cast::<PyString>()?.to_str()?;
                         let v_obj = pair.get_item(1)?;
-                        match self.compile_atom(k_str, &v_obj)? {
+                        match self.compile_atom(k_str, &v_obj, child_negated)? {
                             AtomCompileResult::Fallback => return Ok(QCompileResult::Fallback),
                             AtomCompileResult::Node(atom_node, snap_val) => {
                                 compiled_nodes.push(atom_node);
@@ -1281,7 +3084,9 @@ pub mod py_fast_filter {
                     kw.set_item(intern!(self.py, "connector"), connector_obj)?;
                     kw.set_item(intern!(self.py, "negated"), negated)?;
                     Some(
-                        self.q_cls
+                        self.types
+                            .q_cls
+                            .bind(self.py)
                             .call_method(intern!(self.py, "create"), (py_children,), Some(&kw))?,
                     )
                 }
@@ -1315,8 +3120,8 @@ pub mod py_fast_filter {
                     &pj.target_schema,
                     pj.join_spec.target_pk_col.as_str(),
                     pj.join_spec.fk_nullable,
-                    false,
-                    pj.fk_name.as_str(),
+                    pj.is_multi_valued,
+                    pj.cache_name.as_str(),
                     pj.reverse_cache_name.as_deref(),
                 ))?;
                 if cache.len() >= JOIN_EDGE_CACHE_MAX {
@@ -1327,6 +3132,38 @@ pub mod py_fast_filter {
                 out.set_item(jk, edge)?;
             }
             Ok(Some(out))
+        }
+
+        fn build_added_mv_frozenset(&self) -> PyResult<Option<Bound<'py, PyFrozenSet>>> {
+            if self.added_mv_sigs.is_empty() {
+                return Ok(None);
+            }
+            let mut py_entries: Vec<Bound<'py, PyAny>> =
+                Vec::with_capacity(self.added_mv_sigs.len());
+            for sig in &self.added_mv_sigs {
+                let tup = (
+                    sig.join_key.as_str(),
+                    sig.parent_join_key.as_deref(),
+                    sig.left_col.as_str(),
+                    sig.target_table.as_str(),
+                    sig.right_col.as_str(),
+                )
+                    .into_pyobject(self.py)?
+                    .into_any();
+                py_entries.push(tup);
+            }
+            Ok(Some(PyFrozenSet::new(self.py, &py_entries)?))
+        }
+
+        fn build_subquery_dbs_frozenset(&self) -> PyResult<Option<Bound<'py, PyFrozenSet>>> {
+            if self.subquery_dbs.is_empty() {
+                return Ok(None);
+            }
+            let mut py_dbs: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.subquery_dbs.len());
+            for db in &self.subquery_dbs {
+                py_dbs.push(PyString::new(self.py, db).into_any());
+            }
+            Ok(Some(PyFrozenSet::new(self.py, &py_dbs)?))
         }
     }
 
@@ -1339,44 +3176,42 @@ pub mod py_fast_filter {
         args: &Bound<'py, PyAny>,
         kwargs: &Bound<'py, PyAny>,
         negate: bool,
-        deferred_db_prep_cls: &Bound<'py, PyAny>,
-        q_cls: &Bound<'py, PyAny>,
-        model_cls: &Bound<'py, PyAny>,
-        uuid_cls: &Bound<'py, PyAny>,
-        datetime_cls: &Bound<'py, PyAny>,
-        date_cls: &Bound<'py, PyAny>,
-        decimal_cls: &Bound<'py, PyAny>,
+        types: &FastFilterTypes,
+        annotations: Option<&Bound<'py, PyDict>>,
+        existing_mv: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<FastFilterOutput<'py>>> {
+        if !rust_schema.check_relations_fresh(py) {
+            return Ok(None);
+        }
         let Ok(args_tup) = args.cast::<PyTuple>() else {
             return Ok(None);
         };
         let Ok(kwargs_dict) = kwargs.cast::<PyDict>() else {
             return Ok(None);
         };
+        let Some(existing_mv_sigs) = parse_existing_mv(existing_mv)? else {
+            return Ok(None);
+        };
+        let eff_ann = annotations.filter(|d| !d.is_empty());
 
         let mut ctx = FilterBuildCtx {
             py,
             base_schema: rust_schema,
             existing_joins,
+            existing_mv_sigs,
             opaque_offset,
             pending_joins: Vec::new(),
+            added_mv_sigs: Vec::new(),
             new_opaque_values: Vec::new(),
-            deferred_db_prep_cls,
-            q_cls,
-            model_cls,
-            decimal_cls,
-            int_type_ptr: py.get_type::<PyInt>().as_ptr().cast(),
-            str_type_ptr: py.get_type::<PyString>().as_ptr().cast(),
-            float_type_ptr: py.get_type::<PyFloat>().as_ptr().cast(),
-            tuple_type_ptr: py.get_type::<PyTuple>().as_ptr().cast(),
-            list_type_ptr: py.get_type::<PyList>().as_ptr().cast(),
-            set_type_ptr: py.get_type::<PySet>().as_ptr().cast(),
-            frozenset_type_ptr: py.get_type::<PyFrozenSet>().as_ptr().cast(),
-            q_type_ptr: q_cls.as_ptr().cast(),
-            uuid_type_ptr: uuid_cls.as_ptr().cast(),
-            datetime_type_ptr: datetime_cls.as_ptr().cast(),
-            date_type_ptr: date_cls.as_ptr().cast(),
-            decimal_type_ptr: decimal_cls.as_ptr().cast(),
+            subquery_dbs: Vec::new(),
+            unbound_outer_refs: Vec::new(),
+            has_window: false,
+            types,
+            annotations: eff_ann,
+            allow_mv: true,
+            for_join_on: false,
+            allow_outer_ref: true,
+            allow_subquery_dbs: true,
         };
 
         let n_args = args_tup.len();
@@ -1386,43 +3221,62 @@ pub mod py_fast_filter {
 
         for idx in 0..n_args {
             let arg = args_tup.get_item(idx)?;
-            if arg.get_type_ptr() != ctx.q_type_ptr {
-                return Ok(None);
-            }
-            match ctx.compile_q(&arg, 0)? {
-                QCompileResult::Fallback => return Ok(None),
-                QCompileResult::Empty => {
-                    if let Some(sa) = &mut snap_args_vec {
-                        sa.push(arg);
+            let a_addr = arg.get_type_ptr() as usize;
+            if a_addr == types.q_type_addr {
+                match ctx.compile_q(&arg, 0, negate)? {
+                    QCompileResult::Fallback => return Ok(None),
+                    QCompileResult::Empty => {
+                        if let Some(sa) = &mut snap_args_vec {
+                            sa.push(arg);
+                        }
                     }
-                }
-                QCompileResult::Node(q_node, snap_q) => {
-                    top_nodes.push(q_node);
-                    if let Some(sq) = snap_q {
-                        let sa = snap_args_vec.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(n_args);
-                            for prev in 0..idx {
-                                if let Ok(p_item) = args_tup.get_item(prev) {
-                                    v.push(p_item);
+                    QCompileResult::Node(q_node, snap_q) => {
+                        top_nodes.push(q_node);
+                        if let Some(sq) = snap_q {
+                            let sa = snap_args_vec.get_or_insert_with(|| {
+                                let mut v = Vec::with_capacity(n_args);
+                                for prev in 0..idx {
+                                    if let Ok(p_item) = args_tup.get_item(prev) {
+                                        v.push(p_item);
+                                    }
                                 }
-                            }
-                            v
-                        });
-                        sa.push(sq);
-                    } else if let Some(sa) = &mut snap_args_vec {
-                        sa.push(arg);
+                                v
+                            });
+                            sa.push(sq);
+                        } else if let Some(sa) = &mut snap_args_vec {
+                            sa.push(arg);
+                        }
                     }
                 }
+            } else if a_addr == types.exists_type_addr {
+                let Some(ex_node) = ctx.compile_exists(&arg, false)? else {
+                    return Ok(None);
+                };
+                top_nodes.push(ex_node);
+                if let Some(sa) = &mut snap_args_vec {
+                    sa.push(arg);
+                }
+            } else if a_addr == types.negated_expr_type_addr {
+                let inner_expr = arg.getattr(intern!(py, "expression"))?;
+                let Some(ex_node) = ctx.compile_exists(&inner_expr, true)? else {
+                    return Ok(None);
+                };
+                top_nodes.push(ex_node);
+                if let Some(sa) = &mut snap_args_vec {
+                    sa.push(arg);
+                }
+            } else {
+                return Ok(None);
             }
         }
 
         let mut snap_kwargs: Option<Bound<'py, PyDict>> = None;
         for (k_obj, v_obj) in kwargs_dict.iter() {
-            if k_obj.get_type_ptr() != ctx.str_type_ptr {
+            if k_obj.get_type_ptr() as usize != types.str_type_addr {
                 return Ok(None);
             }
             let k_str = k_obj.cast::<PyString>()?.to_str()?;
-            match ctx.compile_atom(k_str, &v_obj)? {
+            match ctx.compile_atom(k_str, &v_obj, negate)? {
                 AtomCompileResult::Fallback => return Ok(None),
                 AtomCompileResult::Node(atom_node, snap_val) => {
                     top_nodes.push(atom_node);
@@ -1446,6 +3300,10 @@ pub mod py_fast_filter {
                 filter_node: None,
                 added_joins: Vec::new(),
                 added_join_edges: None,
+                added_mv_entries: None,
+                subquery_dbs: None,
+                unbound_outer_refs: Vec::new(),
+                has_window: false,
                 new_opaque_values: Vec::new(),
                 snap_args: None,
                 snap_kwargs: None,
@@ -1457,6 +3315,8 @@ pub mod py_fast_filter {
         }
 
         let added_join_edges = ctx.build_added_join_edges()?;
+        let added_mv_entries = ctx.build_added_mv_frozenset()?;
+        let subquery_dbs = ctx.build_subquery_dbs_frozenset()?;
         let added_joins = ctx
             .pending_joins
             .into_iter()
@@ -1471,6 +3331,10 @@ pub mod py_fast_filter {
             filter_node: Some(combined),
             added_joins,
             added_join_edges,
+            added_mv_entries,
+            subquery_dbs,
+            unbound_outer_refs: ctx.unbound_outer_refs,
+            has_window: ctx.has_window,
             new_opaque_values: ctx.new_opaque_values,
             snap_args,
             snap_kwargs,
@@ -1481,7 +3345,7 @@ pub mod py_fast_filter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ColRef, FilterNode, Lookup, SqlParam};
+    use crate::ir::{ColRef, ExprCmpOp, FilterNode, Lookup, OrderTarget, OrderTerm, ScalarExpr, SqlParam};
 
     #[test]
     fn test_std_lookup_roundtrip_and_distinct_bits() {
@@ -1571,5 +3435,163 @@ mod tests {
         );
         let folded_or = fold_filter_nodes(vec![a.clone(), b.clone()], true).unwrap();
         assert_eq!(folded_or, FilterNode::Or(Box::new(a), Box::new(b)));
+    }
+
+    #[test]
+    fn test_kinds_comparable_and_expr_cmp_op() {
+        assert!(kinds_comparable(VAL_KIND_INT, VAL_KIND_INT));
+        assert!(kinds_comparable(VAL_KIND_INT, VAL_KIND_FLOAT));
+        assert!(kinds_comparable(VAL_KIND_FLOAT, VAL_KIND_INT));
+        assert!(!kinds_comparable(VAL_KIND_INT, VAL_KIND_DECIMAL));
+        assert!(kinds_comparable(VAL_KIND_DECIMAL, VAL_KIND_DECIMAL));
+        assert!(kinds_comparable(VAL_KIND_UUID, VAL_KIND_UUID));
+        assert!(!kinds_comparable(VAL_KIND_STR, VAL_KIND_INT));
+        assert!(!kinds_comparable(VAL_KIND_OTHER, VAL_KIND_OTHER));
+
+        assert_eq!(StdLookup::Exact.to_expr_cmp_op(), Some(ExprCmpOp::Eq));
+        assert_eq!(StdLookup::Gt.to_expr_cmp_op(), Some(ExprCmpOp::Gt));
+        assert_eq!(StdLookup::Gte.to_expr_cmp_op(), Some(ExprCmpOp::Gte));
+        assert_eq!(StdLookup::Lt.to_expr_cmp_op(), Some(ExprCmpOp::Lt));
+        assert_eq!(StdLookup::Lte.to_expr_cmp_op(), Some(ExprCmpOp::Lte));
+        assert_eq!(StdLookup::In.to_expr_cmp_op(), None);
+        assert_eq!(StdLookup::IsNull.to_expr_cmp_op(), None);
+    }
+
+    #[test]
+    fn test_mv_sig_overlap_and_disjoint_detection() {
+        let rev_items = MvJoinSig {
+            join_key: "items".to_owned(),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_item".to_owned(),
+            right_col: "org_id".to_owned(),
+        };
+        let rev_events = MvJoinSig {
+            join_key: "events".to_owned(),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_event".to_owned(),
+            right_col: "org_id".to_owned(),
+        };
+        let m2m_roles_through = MvJoinSig {
+            join_key: m2m_through_join_key("roles"),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_membership".to_owned(),
+            right_col: "member_id".to_owned(),
+        };
+        let rev_memberships = MvJoinSig {
+            join_key: "memberships".to_owned(),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_membership".to_owned(),
+            right_col: "member_id".to_owned(),
+        };
+        let nested_items_tags = MvJoinSig {
+            join_key: "items__tags__through".to_owned(),
+            parent_join_key: Some("items".to_owned()),
+            left_col: "id".to_owned(),
+            target_table: "app_item_tags".to_owned(),
+            right_col: "item_id".to_owned(),
+        };
+
+        assert!(!mv_sig_overlaps(&rev_events, &[rev_items.clone()]));
+        assert!(mv_sig_overlaps(&rev_items, &[rev_items.clone()]));
+        assert!(mv_sig_overlaps(&nested_items_tags, &[rev_items.clone()]));
+        assert!(mv_sig_overlaps(&rev_items, &[nested_items_tags]));
+        assert!(mv_sig_overlaps(&rev_memberships, &[m2m_roles_through]));
+        assert!(!is_join_key_prefix("item", "items__tags"));
+        assert!(is_join_key_prefix("items", "items__tags"));
+    }
+
+    #[test]
+    fn test_bind_outer_cols_in_filter_rewrites_and_rejects_invalid() {
+        let mut mapping = HashMap::new();
+        mapping.insert("pk".to_owned(), ColRef::base("id"));
+
+        let mut ok_node = FilterNode::And(
+            Box::new(FilterNode::ExprCmp {
+                lhs: ScalarExpr::Col(ColRef::base("org_id")),
+                op: ExprCmpOp::Eq,
+                rhs: Some(ScalarExpr::OuterCol {
+                    col_ref: ColRef::base("pk"),
+                    depth: 1,
+                }),
+                guard_lhs_null: true,
+                guard_rhs_null: false,
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("active"),
+                lookup: Lookup::Exact(SqlParam::Bool(true)),
+            }),
+        );
+        assert!(bind_outer_cols_in_filter(&mut ok_node, &mapping));
+        if let FilterNode::And(left, _) = &ok_node {
+            if let FilterNode::ExprCmp {
+                rhs: Some(ScalarExpr::OuterCol { col_ref, depth }),
+                ..
+            } = left.as_ref()
+            {
+                assert_eq!(col_ref, &ColRef::base("id"));
+                assert_eq!(*depth, 1);
+            } else {
+                panic!("expected bound OuterCol");
+            }
+        }
+
+        let mut bad_depth = FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("org_id")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::OuterCol {
+                col_ref: ColRef::base("pk"),
+                depth: 2,
+            }),
+            guard_lhs_null: true,
+            guard_rhs_null: false,
+        };
+        assert!(!bind_outer_cols_in_filter(&mut bad_depth, &mapping));
+
+        let mut unknown_ref = FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("org_id")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::OuterCol {
+                col_ref: ColRef::base("missing"),
+                depth: 1,
+            }),
+            guard_lhs_null: true,
+            guard_rhs_null: false,
+        };
+        assert!(!bind_outer_cols_in_filter(&mut unknown_ref, &mapping));
+    }
+
+    #[test]
+    fn test_distinct_order_compatible_with_col() {
+        let col = ColRef::base("id");
+        let other = ColRef::base("name");
+        assert!(distinct_order_compatible_with_col(&[], &col));
+        assert!(distinct_order_compatible_with_col(
+            &[OrderTerm {
+                target: OrderTarget::Col(col.clone()),
+                descending: true,
+                nulls_first: None,
+            }],
+            &col
+        ));
+        assert!(!distinct_order_compatible_with_col(
+            &[OrderTerm {
+                target: OrderTarget::Col(other),
+                descending: false,
+                nulls_first: None,
+            }],
+            &col
+        ));
+        assert!(!distinct_order_compatible_with_col(
+            &[OrderTerm {
+                target: OrderTarget::Alias("a".to_owned()),
+                descending: false,
+                nulls_first: None,
+            }],
+            &col
+        ));
     }
 }
