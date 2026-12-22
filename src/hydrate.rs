@@ -178,14 +178,31 @@ pub fn hydrate_values_list<'py>(
     }
 
     let has_bool = bool_mask.iter().any(|b| *b);
+    let field_count = bool_mask.len();
     if !has_bool {
         for row_idx in 0..row_count {
-            result.append(rows.get_item(row_idx)?)?;
+            let row = rows.get_item(row_idx)?;
+            let row_tuple = row.cast::<PyTuple>()?;
+            if row_tuple.len() == field_count {
+                result.append(row)?;
+            } else {
+                unsafe {
+                    let out_tuple = ffi::PyTuple_New(field_count as isize);
+                    if out_tuple.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    for col_idx in 0..field_count {
+                        let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
+                        ffi::Py_INCREF(raw_ptr);
+                        ffi::PyTuple_SET_ITEM(out_tuple, col_idx as isize, raw_ptr);
+                    }
+                    ffi::PyList_Append(result.as_ptr(), out_tuple);
+                    ffi::Py_DECREF(out_tuple);
+                }
+            }
         }
         return Ok(result);
     }
-
-    let field_count = bool_mask.len();
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
@@ -846,12 +863,29 @@ pub fn hydrate_named_values_list<'py>(
 
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
+        let row_tuple = row.cast::<PyTuple>()?;
         if !has_bool {
-            let named_row = tuple_new.call1((tuple_cls, &row))?;
-            result.append(named_row)?;
+            if row_tuple.len() == field_count {
+                let named_row = tuple_new.call1((tuple_cls, &row))?;
+                result.append(named_row)?;
+            } else {
+                let out_tuple = unsafe {
+                    let tup_ptr = ffi::PyTuple_New(field_count as isize);
+                    if tup_ptr.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    for col_idx in 0..field_count {
+                        let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
+                        ffi::Py_INCREF(raw_ptr);
+                        ffi::PyTuple_SET_ITEM(tup_ptr, col_idx as isize, raw_ptr);
+                    }
+                    Bound::from_owned_ptr(py, tup_ptr)
+                };
+                let named_row = tuple_new.call1((tuple_cls, out_tuple))?;
+                result.append(named_row)?;
+            }
             continue;
         }
-        let row_tuple = row.cast::<PyTuple>()?;
         let out_tuple = unsafe {
             let tup_ptr = ffi::PyTuple_New(field_count as isize);
             if tup_ptr.is_null() {

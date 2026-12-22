@@ -1564,11 +1564,6 @@ def native_queryset_iterator(
             ):
                 ok = False
                 reason = "distinct_on_fields"
-        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on() and (
-            selected_annotations or has_expr_order
-        ):
-            ok = False
-            reason = "distinct_on_fields"
         if ok:
             ok_fu, for_update_args, fu_reason = _resolve_iterator_for_update(
                 for_update, conn, iterable_cls, plan_check, select_related_keys
@@ -1599,18 +1594,6 @@ def native_queryset_iterator(
         ):
             ok = False
             reason = "has_custom_init_or_signals"
-        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
-            if iterable_cls is ModelIterable:
-                assert base_specs is not None and rel_specs_by_key is not None
-                selected_set = {(s.parent_join_key, s.column) for s in base_specs}
-                for jk in select_related_keys:
-                    for t_spec in rel_specs_by_key[jk]:
-                        selected_set.add((jk, t_spec.column))
-            else:
-                selected_set = set(qs._native_select_refs)
-            if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
-                ok = False
-                reason = "distinct_on_fields"
 
     if not ok:
         record_fallback_execution(reason or "direct_query_access")

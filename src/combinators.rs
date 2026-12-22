@@ -466,6 +466,7 @@ mod tests {
             vec![OrderTerm {
                 target: OrderTarget::Col(ColRef::base("num")),
                 descending: false,
+                nulls_first: None,
             }],
             SliceSpec::default(),
         );

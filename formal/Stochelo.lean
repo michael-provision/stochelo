@@ -78,3 +78,5 @@ import Stochelo.Wave8ArrayPrefetch
 import Stochelo.Wave8ArrayPrefetchProofs
 import Stochelo.Wave8PerfInvariants
 import Stochelo.Wave8PerfInvariantsProofs
+import Stochelo.Wave9QueryPlans
+import Stochelo.Wave9QueryPlansProofs

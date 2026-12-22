@@ -172,6 +172,7 @@ mod py_bindings {
     fn map_opaque_scalar(expr: &mut ScalarExpr, map_idx: &impl Fn(usize) -> usize) {
         match expr {
             ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } | ScalarExpr::JsonExtract { .. } => {}
+            ScalarExpr::OuterExpr { expr, .. } => map_opaque_scalar(expr, map_idx),
             ScalarExpr::Lit(p) => map_opaque_param(p, map_idx),
             ScalarExpr::BinOp { left, right, .. } => {
                 map_opaque_scalar(left, map_idx);
@@ -370,6 +371,7 @@ mod py_bindings {
                 .map(|(join_key, col, descending)| OrderTerm {
                     target: OrderTarget::Col(ColRef { join_key, col }),
                     descending,
+                    nulls_first: None,
                 })
                 .collect();
             Self {
@@ -419,6 +421,19 @@ mod py_bindings {
                     depth: depth.max(1),
                 },
                 opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (expr, depth=1))]
+        fn outer_expr(py: Python<'_>, expr: &Self, depth: usize) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::OuterExpr {
+                    expr: Box::new(cloned.expr),
+                    depth: depth.max(1),
+                },
+                opaque_values: cloned.opaque_values,
             }
         }
 
@@ -2162,6 +2177,7 @@ mod py_bindings {
                 .map(|(join_key, col, descending)| OrderTerm {
                     target: OrderTarget::Col(ColRef { join_key, col }),
                     descending,
+                    nulls_first: None,
                 })
                 .collect();
             next.order_by_explicit = true;
@@ -2172,11 +2188,25 @@ mod py_bindings {
         fn with_order_by_items(
             &self,
             py: Python<'_>,
-            items: Vec<(String, Bound<'_, PyAny>, bool)>,
+            items: Vec<Bound<'_, PyTuple>>,
         ) -> PyResult<Self> {
             let mut next = self.clone_with_py(py);
             let mut terms = Vec::with_capacity(items.len());
-            for (kind, payload, descending) in items {
+            for item in items {
+                let item_len = item.len();
+                if item_len != 3 && item_len != 4 {
+                    return Err(PyValueError::new_err(
+                        "order_by item must be a 3-tuple or 4-tuple",
+                    ));
+                }
+                let kind: String = item.get_item(0)?.extract()?;
+                let payload = item.get_item(1)?;
+                let descending: bool = item.get_item(2)?.extract()?;
+                let nulls_first: Option<bool> = if item_len == 4 {
+                    item.get_item(3)?.extract()?
+                } else {
+                    None
+                };
                 let target = match kind.as_str() {
                     "col" => {
                         let (jk, col): (Option<String>, String) = payload.extract()?;
@@ -2203,7 +2233,11 @@ mod py_bindings {
                         )))
                     }
                 };
-                terms.push(OrderTerm { target, descending });
+                terms.push(OrderTerm {
+                    target,
+                    descending,
+                    nulls_first,
+                });
             }
             next.order_by = terms;
             next.order_by_explicit = true;
@@ -2217,6 +2251,7 @@ mod py_bindings {
                 next.order_by = vec![OrderTerm {
                     target: OrderTarget::Col(ColRef::base(next.schema.pk_column.clone())),
                     descending: false,
+                    nulls_first: None,
                 }];
                 next.order_by_explicit = true;
             }
@@ -2560,6 +2595,7 @@ mod py_bindings {
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
+                    self.distinct,
                     &self.distinct_on,
                     self.slice,
                     self.force_empty,

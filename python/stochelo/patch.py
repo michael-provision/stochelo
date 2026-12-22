@@ -998,7 +998,10 @@ def _apply_native_annotate(
     if not args and not kwargs:
         return _clone_native_queryset(self, plan, self._native_ops)
 
-    if plan.is_sliced() or plan.has_qualify():
+    is_post_slice_or_qualify = plan.is_sliced() or plan.has_qualify()
+    if is_post_slice_or_qualify and (
+        self._native_has_agg_annotations or plan.has_group_by()
+    ):
         return _fallback("has_annotations_or_expressions")
 
     for val in (*args, *kwargs.values()):
@@ -1055,6 +1058,8 @@ def _apply_native_annotate(
                     clone._native_state_mask |= _MASK_OUTER_REF
                     return clone
                 return _fallback(fr_reason or "has_annotations_or_expressions")
+            if is_post_slice_or_qualify and fr_meta.has_multi_valued:
+                return _fallback("has_annotations_or_expressions")
             merged_filtered_relations[alias] = fr_meta
             added_fr_aliases.add(alias)
             continue
@@ -1067,6 +1072,17 @@ def _apply_native_annotate(
             and not merged_annotations[alias].selected
         ):
             existing_ann = merged_annotations[alias]
+            if is_post_slice_or_qualify and (
+                existing_ann.is_agg
+                or (
+                    existing_ann.scalar is not None
+                    and (
+                        existing_ann.scalar.contains_agg
+                        or existing_ann.scalar.contains_window
+                    )
+                )
+            ):
+                return _fallback("has_annotations_or_expressions")
             merged_annotations[alias] = AnnotationMeta(
                 alias=alias,
                 is_agg=existing_ann.is_agg,
@@ -1081,6 +1097,8 @@ def _apply_native_annotate(
 
         is_agg = type(expr) in SUPPORTED_AGG_TYPES
         if is_agg:
+            if is_post_slice_or_qualify:
+                return _fallback("has_annotations_or_expressions")
             agg_meta, reason = build_native_agg(
                 schema,
                 alias,
@@ -1125,6 +1143,12 @@ def _apply_native_annotate(
                     clone._native_state_mask |= _MASK_OUTER_REF
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
+            if is_post_slice_or_qualify and (
+                scalar_meta.contains_agg
+                or scalar_meta.contains_window
+                or any(edge.is_multi_valued for edge in expr_joins.values())
+            ):
+                return _fallback("has_annotations_or_expressions")
             for jk, edge in expr_joins.items():
                 if jk not in required_joins:
                     required_joins[jk] = edge
@@ -2891,11 +2915,6 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 )
             if plan_check.has_group_by() or self._native_has_agg_annotations:
                 raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
-        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on() and (
-            selected_annotations or has_expr_order
-        ):
-            ok = False
-            reason = "distinct_on_fields"
         if ok:
             ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
                 for_update, conn, iterable_cls, plan_check, select_related_keys
@@ -2932,18 +2951,6 @@ def _patched_fetch_all(self: QuerySet) -> None:
         ):
             ok = False
             reason = "has_custom_init_or_signals"
-        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
-            if iterable_cls is ModelIterable:
-                assert base_specs is not None and rel_specs_by_key is not None
-                selected_set = {(s.parent_join_key, s.column) for s in base_specs}
-                for jk in select_related_keys:
-                    for t_spec in rel_specs_by_key[jk]:
-                        selected_set.add((jk, t_spec.column))
-            else:
-                selected_set = set(self._native_select_refs)
-            if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
-                ok = False
-                reason = "distinct_on_fields"
 
     if not ok:
         record_fallback_execution(reason or "direct_query_access")
@@ -3127,19 +3134,6 @@ def _patched_count(self: QuerySet) -> int:
             )
         if plan.has_group_by() or self._native_has_agg_annotations:
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
-    elif plan.is_distinct() and (
-        any(v.selected for v in self._native_annotations.values())
-        or self._native_has_expr_order
-        or (
-            plan.is_sliced()
-            and any(
-                ref not in set(self._native_select_refs)
-                for ref in plan.effective_order_refs()
-            )
-        )
-    ):
-        record_fallback_execution("distinct_on_fields")
-        return _ORIG_METHODS["count"](self)
 
     exec_plan = plan
     distinct_aliases = exec_plan.distinct_on_aliases()
@@ -3151,6 +3145,46 @@ def _patched_count(self: QuerySet) -> int:
                 ann_select_items.append(("expr", (alias, ann.scalar)))
         if ann_select_items:
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(ann_select_items)))
+    elif plan.is_distinct() and not plan.has_distinct_on() and self._fields is None:
+        selected_annotations_cnt = {
+            k: v for k, v in self._native_annotations.items() if v.selected
+        }
+        deferred_cnt = self._native_deferred
+        is_def_cnt = bool(deferred_cnt[0])
+        if is_def_cnt or (selected_annotations_cnt and not plan.has_group_by()):
+            schema_cnt = self._native_schema
+            if is_def_cnt:
+                if plan.has_group_by() and any(k != "col" for k, _ in self._native_group_by):
+                    record_fallback_execution("has_unsupported_lookup")
+                    return _ORIG_METHODS["count"](self)
+                ok_def_cnt, base_specs_cnt, _ = _resolve_deferred_projection(
+                    schema_cnt,
+                    deferred_cnt,
+                    (),
+                    self._native_joins,
+                    select_related_restricted=False,
+                    filtered_relations=self._native_filtered_relations,
+                )
+                if not ok_def_cnt or base_specs_cnt is None:
+                    record_fallback_execution("has_unsupported_lookup")
+                    return _ORIG_METHODS["count"](self)
+                col_refs_cnt = [(s.parent_join_key, s.column) for s in base_specs_cnt]
+            else:
+                col_refs_cnt = list(schema_cnt.select_refs)
+            model_items_cnt: list[tuple[str, Any]] = [("col", ref) for ref in col_refs_cnt]
+            for alias, ann in selected_annotations_cnt.items():
+                if ann.is_agg and ann.agg is not None:
+                    model_items_cnt.append(("agg", ann.agg))
+                elif ann.scalar is not None:
+                    model_items_cnt.append(("expr", (alias, ann.scalar)))
+            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
+            if is_def_cnt and plan.has_group_by():
+                mti_keys_cnt = frozenset(s.parent_join_key for s in schema_cnt.concrete_fields)
+                full_group_cnt = list(col_refs_cnt)
+                for k_g, p_g in self._native_group_by:
+                    if k_g == "col" and p_g[0] not in mti_keys_cnt and p_g not in full_group_cnt:
+                        full_group_cnt.append(p_g)
+                exec_plan = exec_plan.with_group_by(full_group_cnt)
     if (
         (plan.is_sliced() or plan.has_distinct_on())
         and self._native_schema.default_ordering_edges
@@ -3298,12 +3332,6 @@ def _patched_exists(self: QuerySet) -> bool:
             )
         if plan.has_group_by() or self._native_has_agg_annotations:
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
-    elif plan.is_distinct() and plan.is_sliced():
-        record_fallback_execution("distinct_on_fields")
-        return _ORIG_METHODS["exists"](self)
-    if plan.is_sliced() and self._native_has_expr_order:
-        record_fallback_execution("has_annotations_or_expressions")
-        return _ORIG_METHODS["exists"](self)
 
     for_update = self._native_for_update
     exec_plan = plan
@@ -3318,6 +3346,46 @@ def _patched_exists(self: QuerySet) -> bool:
             exec_plan = exec_plan.with_select_items(
                 _to_rust_select_items(tuple(ann_select_items_ex))
             )
+    elif plan.is_distinct() and not plan.has_distinct_on() and plan.is_sliced() and self._fields is None:
+        selected_annotations_ex = {
+            k: v for k, v in self._native_annotations.items() if v.selected
+        }
+        deferred_ex = self._native_deferred
+        is_def_ex = bool(deferred_ex[0])
+        if is_def_ex or (selected_annotations_ex and not plan.has_group_by()):
+            schema_ex = self._native_schema
+            if is_def_ex:
+                if plan.has_group_by() and any(k != "col" for k, _ in self._native_group_by):
+                    record_fallback_execution("has_unsupported_lookup")
+                    return _ORIG_METHODS["exists"](self)
+                ok_def_ex, base_specs_ex, _ = _resolve_deferred_projection(
+                    schema_ex,
+                    deferred_ex,
+                    (),
+                    self._native_joins,
+                    select_related_restricted=False,
+                    filtered_relations=self._native_filtered_relations,
+                )
+                if not ok_def_ex or base_specs_ex is None:
+                    record_fallback_execution("has_unsupported_lookup")
+                    return _ORIG_METHODS["exists"](self)
+                col_refs_ex = [(s.parent_join_key, s.column) for s in base_specs_ex]
+            else:
+                col_refs_ex = list(schema_ex.select_refs)
+            model_items_ex: list[tuple[str, Any]] = [("col", ref) for ref in col_refs_ex]
+            for alias, ann in selected_annotations_ex.items():
+                if ann.is_agg and ann.agg is not None:
+                    model_items_ex.append(("agg", ann.agg))
+                elif ann.scalar is not None:
+                    model_items_ex.append(("expr", (alias, ann.scalar)))
+            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_ex)))
+            if is_def_ex and plan.has_group_by():
+                mti_keys_ex = frozenset(s.parent_join_key for s in schema_ex.concrete_fields)
+                full_group_ex = list(col_refs_ex)
+                for k_g, p_g in self._native_group_by:
+                    if k_g == "col" and p_g[0] not in mti_keys_ex and p_g not in full_group_ex:
+                        full_group_ex.append(p_g)
+                exec_plan = exec_plan.with_group_by(full_group_ex)
     if (
         plan.is_sliced()
         and self._native_schema.default_ordering_edges
@@ -3777,11 +3845,6 @@ def _patched_in_bulk(
         and not is_deferred_active
         and not plan.has_group_by()
         and not plan.has_qualify()
-        and not (
-            plan.is_distinct()
-            and not plan.has_distinct_on()
-            and any(ref not in set(schema.select_refs) for ref in plan.effective_order_refs())
-        )
     )
 
     if id_tuple is not None:

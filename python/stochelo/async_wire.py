@@ -253,21 +253,6 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     annotations = getattr(qs, "_native_annotations", {})
     selected_annotations = {k: v for k, v in annotations.items() if v.selected}
 
-    if plan.is_distinct() and not plan.has_distinct_on():
-        if selected_annotations or getattr(qs, "_native_has_expr_order", False):
-            _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-            return False, None
-        if iterable_cls is ModelIterable:
-            selected_set = set(schema.select_refs)
-            for jk in select_related_keys:
-                for t_spec in joins_by_key[jk].target_schema.concrete_fields:
-                    selected_set.add((jk, t_spec.column))
-        else:
-            selected_set = set(qs._native_select_refs)
-        if any(ref not in selected_set for ref in plan.effective_order_refs()):
-            _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-            return False, None
-
     rel_offsets: list[tuple[str, JoinEdge, int, int | None]] = []
     ann_aliases: tuple[str, ...] = ()
 
@@ -491,29 +476,29 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, 0
 
-    if plan.is_distinct() and (
-        any(v.selected for v in getattr(qs, "_native_annotations", {}).values())
-        or getattr(qs, "_native_has_expr_order", False)
-        or (
-            plan.is_sliced()
-            and any(
-                ref not in set(qs._native_select_refs)
-                for ref in plan.effective_order_refs()
-            )
-        )
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-        return False, 0
-
     dsn, conn, reason = _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
 
     exec_plan = plan
+    if plan.is_distinct() and not plan.has_distinct_on() and qs._fields is None:
+        selected_anns_cnt = {
+            k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
+        }
+        if selected_anns_cnt and not plan.has_group_by():
+            model_items_cnt: list[tuple[str, Any]] = [
+                ("col", ref) for ref in schema.select_refs
+            ]
+            for alias, ann in selected_anns_cnt.items():
+                if ann.is_agg and ann.agg is not None:
+                    model_items_cnt.append(("agg", ann.agg))
+                elif ann.scalar is not None:
+                    model_items_cnt.append(("expr", (alias, ann.scalar)))
+            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
     if plan.is_sliced() or plan.has_distinct_on():
         exec_plan, _ = attach_default_ordering_joins(
-            plan, schema, getattr(qs, "_native_joins", {}), order_explicit
+            exec_plan, schema, getattr(qs, "_native_joins", {}), order_explicit
         )
 
     is_empty, sql_str, params = exec_plan.compile_count("postgresql")
@@ -581,12 +566,6 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, False
-    if plan.is_distinct() and plan.is_sliced():
-        _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-        return False, False
-    if plan.is_sliced() and getattr(qs, "_native_has_expr_order", False):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
-        return False, False
 
     dsn, conn, reason = _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
@@ -594,9 +573,28 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         return False, False
 
     exec_plan = plan
+    if (
+        plan.is_distinct()
+        and not plan.has_distinct_on()
+        and plan.is_sliced()
+        and qs._fields is None
+    ):
+        selected_anns_ex = {
+            k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
+        }
+        if selected_anns_ex and not plan.has_group_by():
+            model_items_ex: list[tuple[str, Any]] = [
+                ("col", ref) for ref in schema.select_refs
+            ]
+            for alias, ann in selected_anns_ex.items():
+                if ann.is_agg and ann.agg is not None:
+                    model_items_ex.append(("agg", ann.agg))
+                elif ann.scalar is not None:
+                    model_items_ex.append(("expr", (alias, ann.scalar)))
+            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_ex)))
     if plan.is_sliced():
         exec_plan, _ = attach_default_ordering_joins(
-            plan, schema, getattr(qs, "_native_joins", {}), order_explicit
+            exec_plan, schema, getattr(qs, "_native_joins", {}), order_explicit
         )
 
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")

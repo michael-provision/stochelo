@@ -809,10 +809,13 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
             return datetime.date.fromisoformat(val)
         return val
     if coerce_kind == "datetime":
-        if isinstance(val, str):
+        if isinstance(val, (str, datetime.datetime)):
             if conn is not None:
-                return conn.ops.convert_datetimefield_value(val, None, conn)
-            return datetime.datetime.fromisoformat(val)
+                conv = getattr(conn.ops, "convert_datetimefield_value", None)
+                if conv is not None:
+                    return conv(val, None, conn)
+            if isinstance(val, str):
+                return datetime.datetime.fromisoformat(val)
         return val
     if coerce_kind == "time":
         if type(val) is datetime.time:
@@ -1728,6 +1731,9 @@ def _replay_inner_ops_with_outer(
             has_values = True
         elif op_kind in ("annotate", "alias"):
             is_selected = op_kind == "annotate"
+            is_post_slice = plan.is_sliced()
+            if is_post_slice and (has_agg or plan.has_group_by()):
+                return None, None, {}, False, False, False, "has_annotations_or_expressions"
             a_args, a_kwargs = payload
             incoming: dict[str, Any] = {}
             for a_arg in a_args:
@@ -1755,6 +1761,8 @@ def _replay_inner_ops_with_outer(
                     )
                     if fr_reason is not None or fr_meta is None:
                         return None, None, {}, False, False, False, fr_reason or "has_annotations_or_expressions"
+                    if is_post_slice and fr_meta.has_multi_valued:
+                        return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     filtered_relations[alias] = fr_meta
                     added_fr_aliases.add(alias)
                     continue
@@ -1766,6 +1774,17 @@ def _replay_inner_ops_with_outer(
                     and not annotations[alias].selected
                 ):
                     existing_ann = annotations[alias]
+                    if is_post_slice and (
+                        existing_ann.is_agg
+                        or (
+                            existing_ann.scalar is not None
+                            and (
+                                existing_ann.scalar.contains_agg
+                                or existing_ann.scalar.contains_window
+                            )
+                        )
+                    ):
+                        return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     annotations[alias] = AnnotationMeta(
                         alias=alias,
                         is_agg=existing_ann.is_agg,
@@ -1778,6 +1797,8 @@ def _replay_inner_ops_with_outer(
                         added_agg = True
                     continue
                 if type(a_expr) in SUPPORTED_AGG_TYPES:
+                    if is_post_slice:
+                        return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     agg_m, reason = build_native_agg(
                         inner_schema,
                         alias,
@@ -1811,6 +1832,12 @@ def _replay_inner_ops_with_outer(
                     )
                     if reason is not None or sc_m is None or sc_m.value_kind == "null":
                         return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
+                    if is_post_slice and (
+                        sc_m.contains_agg
+                        or sc_m.contains_window
+                        or any(edge.is_multi_valued for edge in expr_joins.values())
+                    ):
+                        return None, None, {}, False, False, False, "has_annotations_or_expressions"
                     _record_edges(req_joins, list(expr_joins.values()))
                     is_expr_agg = sc_m.contains_agg
                     prior_joined = any(
@@ -2557,15 +2584,27 @@ def build_native_scalar_expr(
             return None, "has_outer_ref"
         if ref_name in target_ctx.annotations:
             ann = target_ctx.annotations[ref_name]
-            if ann.is_agg or ann.scalar is None or ann.scalar.col_ref is None or ann.scalar.contains_window:
+            if ann.is_agg or ann.scalar is None or ann.scalar.contains_window:
                 return None, "has_annotations_or_expressions"
-            outer_jk, outer_col = ann.scalar.col_ref
+            if ann.scalar.col_ref is not None:
+                outer_jk, outer_col = ann.scalar.col_ref
+                return (
+                    ScalarExprMeta(
+                        native_expr=NativeExpr.outer_col(outer_col, outer_jk, depth),
+                        value_kind=ann.scalar.value_kind,
+                        is_col=True,
+                        nullable=ann.scalar.nullable,
+                        coerce_kind=ann.scalar.coerce_kind,
+                    ),
+                    None,
+                )
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.outer_col(outer_col, outer_jk, depth),
+                    native_expr=NativeExpr.outer_expr(ann.scalar.native_expr, depth),
                     value_kind=ann.scalar.value_kind,
-                    is_col=True,
+                    is_col=False,
                     nullable=ann.scalar.nullable,
+                    coerce_kind=ann.scalar.coerce_kind,
                 ),
                 None,
             )
@@ -5905,18 +5944,36 @@ def build_native_order_by(
 
     for item in field_names:
         if isinstance(item, OrderBy):
-            if item.nulls_first is not None or item.nulls_last is not None:
+            if item.nulls_first is True:
+                nulls_first: bool | None = True
+            elif item.nulls_last is True:
+                nulls_first = False
+            elif item.nulls_first is None and item.nulls_last is None:
+                nulls_first = None
+            else:
                 return None, {}, "has_annotations_or_expressions", False
             inner = item.expression
             desc = bool(item.descending)
             if type(inner) is F and inner.name in ann_map and ann_map[inner.name].is_agg:
                 agg_ann = ann_map[inner.name]
                 if inner.name in selected_agg_aliases:
-                    items.append(("alias", inner.name, desc))
+                    items.append(
+                        ("alias", inner.name, desc)
+                        if nulls_first is None
+                        else ("alias", inner.name, desc, nulls_first)
+                    )
                 elif agg_ann.agg is not None:
-                    items.append(("agg", agg_ann.agg.native_agg, desc))
+                    items.append(
+                        ("agg", agg_ann.agg.native_agg, desc)
+                        if nulls_first is None
+                        else ("agg", agg_ann.agg.native_agg, desc, nulls_first)
+                    )
                 elif agg_ann.scalar is not None:
-                    items.append(("expr", agg_ann.scalar.native_expr, desc))
+                    items.append(
+                        ("expr", agg_ann.scalar.native_expr, desc)
+                        if nulls_first is None
+                        else ("expr", agg_ann.scalar.native_expr, desc, nulls_first)
+                    )
                 else:
                     return None, {}, "has_annotations_or_expressions", False
                 has_non_col = True
@@ -5936,7 +5993,11 @@ def build_native_order_by(
             if reason is not None or expr_meta is None or expr_meta.is_literal:
                 return None, {}, reason or "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
-                items.append(("col", expr_meta.col_ref, desc))
+                if nulls_first is None:
+                    items.append(("col", expr_meta.col_ref, desc))
+                else:
+                    items.append(("col", expr_meta.col_ref, desc, nulls_first))
+                    has_non_col = True
             else:
                 if (
                     allowed_grouped_expr_aliases is not None
@@ -5944,7 +6005,11 @@ def build_native_order_by(
                     and not (type(inner) is F and inner.name in allowed_grouped_expr_aliases)
                 ):
                     return None, {}, "has_annotations_or_expressions", False
-                items.append(("expr", expr_meta.native_expr, desc))
+                items.append(
+                    ("expr", expr_meta.native_expr, desc)
+                    if nulls_first is None
+                    else ("expr", expr_meta.native_expr, desc, nulls_first)
+                )
                 has_non_col = True
             continue
 
