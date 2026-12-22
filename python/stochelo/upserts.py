@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
+import math
 import operator
 import threading
 from typing import Any, Iterator
@@ -109,6 +111,7 @@ class _ModelWriteMeta:
     standard_base_manager: bool
     standard_returning_fields: bool
     extra_uoc_update_fields: frozenset[str] = frozenset()
+    extra_uoc_specs: tuple[FieldSpec, ...] = ()
     update_fields_plan_cache: dict[
         frozenset[str],
         tuple[tuple[FieldSpec, ...], tuple[str, ...], list[int], str, bool],
@@ -162,12 +165,15 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
         f == concrete_opts.pk or f in allowed_ret for f in concrete_opts.db_returning_fields
     )
     extra_uoc: set[str] = set()
+    extra_uoc_specs_list: list[FieldSpec] = []
     pk_fields_set = set(concrete_opts.pk_fields)
-    for f in concrete_opts.local_concrete_fields:
+    for s in non_pk_fields:
+        f = s.field
         if not (f in pk_fields_set or f.__class__.pre_save is models.Field.pre_save):
             extra_uoc.add(f.name)
             if f.name != f.attname:
                 extra_uoc.add(f.attname)
+            extra_uoc_specs_list.append(s)
 
     meta = _ModelWriteMeta(
         schema=schema,
@@ -191,6 +197,7 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
         standard_base_manager=is_standard_base_manager(concrete_cls),
         standard_returning_fields=standard_returning_fields,
         extra_uoc_update_fields=frozenset(extra_uoc),
+        extra_uoc_specs=tuple(extra_uoc_specs_list),
     )
     setattr(model, _WRITE_META_CACHE_ATTR, meta)
     return meta
@@ -222,6 +229,48 @@ def _get_exact_lookup_sql(
     return sql
 
 
+def _prep_upsert_write_scalar(
+    spec: FieldSpec,
+    value: Any,
+    conn: Any,
+) -> tuple[bool, Any]:
+    ok, db_param, _ = _prep_write_scalar(spec, value)
+    if ok:
+        if type(db_param) is DeferredDbPrep:
+            return True, db_param.field.get_db_prep_save(db_param.value, connection=conn)
+        return True, db_param
+    if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+        return False, None
+    if spec.is_fast_str:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return True, str(value)
+        return False, None
+    if spec.is_fast_float:
+        if isinstance(value, int) and not isinstance(value, bool):
+            fv = float(value)
+            return (True, fv) if math.isfinite(fv) else (False, None)
+        if isinstance(value, Decimal) and value.is_finite():
+            fv = float(value)
+            return (True, fv) if math.isfinite(fv) else (False, None)
+        if isinstance(value, str):
+            try:
+                fv = float(value)
+            except ValueError:
+                return False, None
+            return (True, fv) if math.isfinite(fv) else (False, None)
+        return False, None
+    if spec.is_decimal:
+        if isinstance(value, int) and not isinstance(value, bool):
+            target = spec.field.target_field if spec.is_foreign_key else spec.field
+            return True, target.get_db_prep_save(Decimal(int(value)), connection=conn)
+        return False, None
+    if spec.is_boolean and spec.fast_type_tag == 3:
+        if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+            return True, bool(value)
+        return False, None
+    return False, None
+
+
 def _extract_instance_params_any(
     instance: models.Model,
     specs: tuple[FieldSpec, ...],
@@ -230,6 +279,7 @@ def _extract_instance_params_any(
     conn: Any,
     *,
     all_fast: bool,
+    load_deferred: bool = False,
 ) -> tuple[Any, ...] | None:
     if all_fast:
         fast_params = extract_instance_field_params(instance, attnames, tags)
@@ -240,20 +290,20 @@ def _extract_instance_params_any(
     out: list[Any] = []
     for spec in specs:
         if spec.attname not in inst_dict:
-            return None
-        raw_val = inst_dict[spec.attname]
+            if not load_deferred:
+                return None
+            raw_val = getattr(instance, spec.attname)
+        else:
+            raw_val = inst_dict[spec.attname]
         if isinstance(raw_val, DatabaseDefault):
             if not spec.has_const_db_default:
                 return None
             raw_val = resolve_const_db_default(spec)
             inst_dict[spec.attname] = raw_val
-        ok, db_param, _ = _prep_write_scalar(spec, raw_val)
+        ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
         if not ok:
             return None
-        if type(db_param) is DeferredDbPrep:
-            out.append(db_param.field.get_db_prep_save(db_param.value, connection=conn))
-        else:
-            out.append(db_param)
+        out.append(db_param)
     return tuple(out)
 
 
@@ -274,11 +324,9 @@ def _extract_bulk_update_batches_rich(
             raw_pk = obj.__dict__.get(pk_att)
             if raw_pk is None:
                 return None
-            ok, pk_p, _ = _prep_write_scalar(pk_spec, raw_pk)
+            ok, pk_p = _prep_upsert_write_scalar(pk_spec, raw_pk, conn)
             if not ok:
                 return None
-            if type(pk_p) is DeferredDbPrep:
-                pk_p = pk_p.field.get_db_prep_save(pk_p.value, connection=conn)
             pk_params.append(pk_p)
 
         params: list[Any] = []
@@ -286,23 +334,57 @@ def _extract_bulk_update_batches_rich(
             att = spec.attname
             for idx, obj in enumerate(chunk):
                 if att not in obj.__dict__:
-                    return None
-                raw_val = obj.__dict__[att]
+                    raw_val = getattr(obj, att)
+                else:
+                    raw_val = obj.__dict__[att]
                 if isinstance(raw_val, DatabaseDefault):
                     if not spec.has_const_db_default:
                         return None
                     raw_val = resolve_const_db_default(spec)
                     obj.__dict__[att] = raw_val
-                ok, val_p, _ = _prep_write_scalar(spec, raw_val)
+                ok, val_p = _prep_upsert_write_scalar(spec, raw_val, conn)
                 if not ok:
                     return None
-                if type(val_p) is DeferredDbPrep:
-                    val_p = val_p.field.get_db_prep_save(val_p.value, connection=conn)
                 params.append(pk_params[idx])
                 params.append(val_p)
         params.extend(pk_params)
         batches.append(tuple(params))
     return batches
+
+
+def _prepare_bulk_create_extended_params(
+    objs: list[Any],
+    specs: tuple[FieldSpec, ...],
+    conn: Any,
+    *,
+    columnar: bool,
+) -> tuple[Any, ...] | None:
+    col_count = len(specs)
+    if columnar:
+        col_lists: list[list[Any]] = [[] for _ in range(col_count)]
+    else:
+        flat_params: list[Any] = []
+    for obj in objs:
+        obj_dict = obj.__dict__
+        for col_idx, spec in enumerate(specs):
+            if spec.attname not in obj_dict:
+                return None
+            raw_val = obj_dict[spec.attname]
+            if isinstance(raw_val, DatabaseDefault):
+                if not spec.has_const_db_default:
+                    return None
+                raw_val = resolve_const_db_default(spec)
+                obj_dict[spec.attname] = raw_val
+            ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            if not ok:
+                return None
+            if columnar:
+                col_lists[col_idx].append(prepped)
+            else:
+                flat_params.append(prepped)
+    if columnar:
+        return tuple(col_lists)
+    return tuple(flat_params)
 
 
 def _convert_returning_row(
@@ -435,13 +517,9 @@ def prepare_bulk_create_now_group(
                     return None
                 raw_val = resolve_const_db_default(spec)
                 obj_dict[spec.attname] = raw_val
-            ok, db_param, _ = _prep_write_scalar(spec, raw_val)
+            ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
             if not ok:
                 return None
-            if type(db_param) is DeferredDbPrep:
-                prepped = db_param.field.get_db_prep_save(db_param.value, connection=conn)
-            else:
-                prepped = db_param
             rvals.append(prepped)
         row_values.append(rvals)
 
@@ -547,9 +625,40 @@ def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) ->
     return types
 
 
-def _has_active_deferred(qs: QuerySet) -> bool:
-    deferred = getattr(qs, "_native_deferred", None)
-    return bool(deferred is not None and (deferred[0] or not deferred[1]))
+def _resolve_upsert_deferred_specs(
+    schema: ModelNativeSchema,
+    deferred: tuple[frozenset[str], bool] | None,
+) -> tuple[bool, bool, tuple[FieldSpec, ...]]:
+    if deferred is None:
+        return True, False, schema.concrete_fields
+    fields_set, is_defer = deferred
+    if not fields_set:
+        return True, False, schema.concrete_fields
+    for entry in fields_set:
+        if "__" in entry:
+            return False, False, ()
+        if is_defer and entry == "pk" and schema.pk_spec.name != "pk":
+            return False, False, ()
+        if entry not in schema.fields_by_lookup_name:
+            return False, False, ()
+    target_attnames = {schema.fields_by_lookup_name[n].attname for n in fields_set}
+    pk_att = schema.pk_spec.attname
+    if is_defer:
+        selected = tuple(
+            s for s in schema.concrete_fields if s.attname == pk_att or s.attname not in target_attnames
+        )
+    else:
+        selected = tuple(
+            s for s in schema.concrete_fields if s.attname == pk_att or s.attname in target_attnames
+        )
+    return True, len(selected) < len(schema.concrete_fields), selected
+
+
+def _has_non_defer_ops(qs: QuerySet, plan: Any) -> bool:
+    if plan.is_force_empty():
+        return True
+    ops = getattr(qs, "_native_ops", ())
+    return any(op[0] not in ("only", "defer") for op in ops)
 
 
 def _has_standard_qs_methods(qs: QuerySet, names: tuple[str, ...]) -> bool:
@@ -632,6 +741,7 @@ def _compile_upsert_lookup(
     db_alias: str,
     *,
     force_for_update: bool,
+    select_refs: tuple[tuple[str | None, str], ...] | None = None,
 ) -> tuple[bool, bool, str, tuple[Any, ...], str | None]:
     if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
         return False, False, "", (), "unsupported_filter_or_value"
@@ -660,7 +770,7 @@ def _compile_upsert_lookup(
 
     lookup_plan = (
         lookup_plan.with_order_by([])
-        .with_select_columns(list(schema.select_refs))
+        .with_select_columns(list(select_refs) if select_refs is not None else list(schema.select_refs))
         .with_slice(0, MAX_GET_RESULTS)
     )
 
@@ -1031,6 +1141,13 @@ def native_bulk_create_with_conflicts(
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
                 )
+            if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                params_with_pk = _prepare_bulk_create_extended_params(
+                    objs_with_pk,
+                    schema.insert_fields_with_pk,
+                    conn,
+                    columnar=want_columnar,
+                )
             if params_with_pk is None:
                 return _fallback("unsupported_filter_or_value")
 
@@ -1066,6 +1183,13 @@ def native_bulk_create_with_conflicts(
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
+                )
+            if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                params_without_pk = _prepare_bulk_create_extended_params(
+                    objs_without_pk,
+                    schema.insert_fields_without_pk,
+                    conn,
+                    columnar=want_columnar,
                 )
             if params_without_pk is None:
                 return _fallback("unsupported_filter_or_value")
@@ -1301,31 +1425,48 @@ def _hydrate_fetched_rows(
     db_alias: str,
     conn: Any,
     rows: list[tuple[Any, ...]],
+    selected_specs: tuple[FieldSpec, ...] | None = None,
 ) -> list[Any]:
-    if write_meta.all_fields_fast:
-        bool_mask = (
-            list(write_meta.sqlite_bool_mask)
-            if conn.vendor == "sqlite"
-            else list(write_meta.pg_bool_mask)
-        )
+    if selected_specs is None:
+        attnames = schema.attnames
+        if write_meta.all_fields_fast:
+            bool_mask = (
+                list(write_meta.sqlite_bool_mask)
+                if conn.vendor == "sqlite"
+                else list(write_meta.pg_bool_mask)
+            )
+        else:
+            bool_mask_t, converters = resolve_colref_converters(schema, schema.select_refs, {}, conn)
+            bool_mask = list(bool_mask_t)
+            if converters:
+                rows = apply_row_converters(rows, converters, conn)
     else:
-        bool_mask_t, converters = resolve_colref_converters(schema, schema.select_refs, {}, conn)
-        bool_mask = list(bool_mask_t)
-        if converters:
-            rows = apply_row_converters(rows, converters, conn)
+        attnames = tuple(s.attname for s in selected_specs)
+        if all(s.fast_type_tag != 0 for s in selected_specs):
+            bool_mask = (
+                [s.is_boolean for s in selected_specs]
+                if conn.vendor == "sqlite"
+                else [False] * len(selected_specs)
+            )
+        else:
+            refs = tuple((s.parent_join_key, s.column) for s in selected_specs)
+            bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+            bool_mask = list(bool_mask_t)
+            if converters:
+                rows = apply_row_converters(rows, converters, conn)
     if can_hydrate_model_natively(schema):
         return hydrate_models(
             schema.model,
             ModelState,
             db_alias,
-            schema.attnames,
+            attnames,
             bool_mask,
             rows,
         )
     return hydrate_models_from_db(
         schema.model,
         db_alias,
-        schema.attnames,
+        attnames,
         bool_mask,
         rows,
     )
@@ -1521,13 +1662,23 @@ def native_get_or_create(
         or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
         or getattr(qs, "_native_select_related", ())
-        or _has_active_deferred(qs)
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
         or not _has_standard_qs_methods(qs, ("get", "create"))
     ):
         return _fallback("direct_query_access")
+
+    ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
+        schema, getattr(qs, "_native_deferred", None)
+    )
+    if not ok_def:
+        qs._for_write = True
+        fb_qs = qs._clone()
+        _ = fb_qs.query
+        record_fallback_execution("direct_query_access")
+        with suppress_nested_fallback_telemetry():
+            return orig_get_or_create(fb_qs, defaults=defaults, **kwargs)
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -1544,7 +1695,15 @@ def native_get_or_create(
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor")
 
-    has_qs_ops = bool(getattr(qs, "_native_ops", ())) or plan.is_force_empty()
+    select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
+    select_refs = (
+        tuple((s.parent_join_key, s.column) for s in selected_specs)
+        if is_deferred_active
+        else schema.select_refs
+    )
+    hydrate_specs = selected_specs if is_deferred_active else None
+
+    has_qs_ops = _has_non_defer_ops(qs, plan)
     for_update_spec = getattr(qs, "_native_for_update", None)
     lookup_is_empty = False
     sql_sel = ""
@@ -1555,7 +1714,7 @@ def native_get_or_create(
         ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
         if ok_lookup and filter_terms is not None and filter_params is not None:
             sql_sel = _get_exact_lookup_sql(
-                schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, False
+                schema.table, select_cols, filter_terms, MAX_GET_RESULTS, False
             )
             resolved_filter_params = resolve_db_params(filter_params, conn)
             used_fast_lookup = True
@@ -1563,7 +1722,14 @@ def native_get_or_create(
     if not used_fast_lookup:
         ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
             _compile_upsert_lookup(
-                qs, plan, schema, kwargs, conn, db_alias, force_for_update=False
+                qs,
+                plan,
+                schema,
+                kwargs,
+                conn,
+                db_alias,
+                force_for_update=False,
+                select_refs=select_refs,
             )
         )
         if not ok_plan:
@@ -1578,7 +1744,9 @@ def native_get_or_create(
             rows = cursor.fetchall()
 
     if len(rows) == 1:
-        hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)
+        hydrated = _hydrate_fetched_rows(
+            schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+        )
         _apply_known_related_objects(qs, hydrated)
         record_native_execution(empty_short_circuit=False)
         return hydrated[0], False
@@ -1607,7 +1775,9 @@ def native_get_or_create(
             cursor.execute(sql_sel, resolved_filter_params)
             retry_rows = cursor.fetchall()
         if len(retry_rows) == 1:
-            hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
+            hydrated = _hydrate_fetched_rows(
+                schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
+            )
             _apply_known_related_objects(qs, hydrated)
             record_native_execution(empty_short_circuit=False)
             return hydrated[0], False
@@ -1672,13 +1842,25 @@ def native_update_or_create(
         or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
         or getattr(qs, "_native_select_related", ())
-        or _has_active_deferred(qs)
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
         or not _has_standard_qs_methods(qs, ("get", "create", "select_for_update"))
     ):
         return _fallback("direct_query_access")
+
+    ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
+        schema, getattr(qs, "_native_deferred", None)
+    )
+    if not ok_def:
+        qs._for_write = True
+        fb_qs = qs._clone()
+        _ = fb_qs.query
+        record_fallback_execution("direct_query_access")
+        with suppress_nested_fallback_telemetry():
+            return orig_update_or_create(
+                fb_qs, defaults=defaults, create_defaults=create_defaults, **kwargs
+            )
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -1710,8 +1892,16 @@ def native_update_or_create(
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor")
 
+    select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
+    select_refs = (
+        tuple((s.parent_join_key, s.column) for s in selected_specs)
+        if is_deferred_active
+        else schema.select_refs
+    )
+    hydrate_specs = selected_specs if is_deferred_active else None
+
     use_for_update = bool(conn.features.has_select_for_update)
-    has_qs_ops = bool(getattr(qs, "_native_ops", ())) or plan.is_force_empty()
+    has_qs_ops = _has_non_defer_ops(qs, plan)
     lookup_is_empty = False
     sql_sel = ""
     resolved_filter_params: tuple[Any, ...] = ()
@@ -1721,7 +1911,7 @@ def native_update_or_create(
         ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
         if ok_lookup and filter_terms is not None and filter_params is not None:
             sql_sel = _get_exact_lookup_sql(
-                schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, use_for_update
+                schema.table, select_cols, filter_terms, MAX_GET_RESULTS, use_for_update
             )
             resolved_filter_params = resolve_db_params(filter_params, conn)
             used_fast_lookup = True
@@ -1729,7 +1919,14 @@ def native_update_or_create(
     if not used_fast_lookup:
         ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
             _compile_upsert_lookup(
-                qs, plan, schema, kwargs, conn, db_alias, force_for_update=use_for_update
+                qs,
+                plan,
+                schema,
+                kwargs,
+                conn,
+                db_alias,
+                force_for_update=use_for_update,
+                select_refs=select_refs,
             )
         )
         if not ok_plan:
@@ -1745,7 +1942,9 @@ def native_update_or_create(
 
         obj = None
         if len(rows) == 1:
-            hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)
+            hydrated = _hydrate_fetched_rows(
+                schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+            )
             _apply_known_related_objects(qs, hydrated)
             obj = hydrated[0]
         elif len(rows) > 1:
@@ -1773,7 +1972,9 @@ def native_update_or_create(
                     cursor.execute(sql_sel, resolved_filter_params)
                     retry_rows = cursor.fetchall()
                 if len(retry_rows) == 1:
-                    hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
+                    hydrated = _hydrate_fetched_rows(
+                        schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
+                    )
                     _apply_known_related_objects(qs, hydrated)
                     obj = hydrated[0]
                 elif len(retry_rows) > 1:
@@ -1804,31 +2005,24 @@ def native_update_or_create(
                 )
             return obj, False
 
-        if not update_defaults and not schema.auto_now_fields and not write_meta.extra_uoc_update_fields:
+        if not update_defaults and not write_meta.extra_uoc_specs:
             record_native_execution(empty_short_circuit=False)
             return obj, False
 
         for k, v in resolve_callables(update_defaults):
             setattr(obj, k, v)
 
-        update_specs: list[FieldSpec] = []
-        seen_cols: set[str] = set()
-        for key in update_defaults:
-            spec = schema.fields_by_lookup_name.get(key)
-            if spec is not None and spec.column not in seen_cols:
-                seen_cols.add(spec.column)
-                update_specs.append(spec)
-        for spec in schema.auto_now_fields:
-            setattr(obj, spec.attname, compute_auto_now_value(spec))
-            if spec.column not in seen_cols:
-                seen_cols.add(spec.column)
-                update_specs.append(spec)
+        uoc_names = set(update_defaults)
         if write_meta.extra_uoc_update_fields:
-            for key in write_meta.extra_uoc_update_fields:
-                spec = schema.fields_by_lookup_name.get(key)
-                if spec is not None and spec.is_file and spec.column not in seen_cols:
-                    seen_cols.add(spec.column)
-                    update_specs.append(spec)
+            uoc_names.update(write_meta.extra_uoc_update_fields)
+        update_specs: list[FieldSpec] = [
+            s
+            for s in write_meta.non_pk_fields
+            if s.name in uoc_names or s.attname in uoc_names
+        ]
+        for spec in update_specs:
+            if spec.auto_now:
+                setattr(obj, spec.attname, compute_auto_now_value(spec))
 
         if not update_specs:
             record_native_execution(empty_short_circuit=False)
@@ -1847,16 +2041,12 @@ def native_update_or_create(
             upd_tags,
             conn,
             all_fast=all(t != 0 for t in upd_tags),
+            load_deferred=True,
         )
         if upd_params is None or upd_params[-1] is None:
             record_fallback_execution("unsupported_filter_or_value")
-            fallback_upd_fields = set(update_defaults)
-            if write_meta.extra_uoc_update_fields:
-                fallback_upd_fields.update(write_meta.extra_uoc_update_fields)
-            for s in schema.auto_now_fields:
-                fallback_upd_fields.add(s.name)
             with suppress_nested_fallback_telemetry():
-                orig_model_save(obj, using=db_alias, update_fields=fallback_upd_fields)
+                orig_model_save(obj, using=db_alias, update_fields=uoc_names)
             return obj, False
 
         upd_cols = tuple(s.column for s in update_specs)
@@ -2078,7 +2268,13 @@ def native_model_save(
             sql_upd = write_meta.full_update_sql
 
         upd_params = _extract_instance_params_any(
-            instance, upd_specs, upd_attnames, upd_tags, conn, all_fast=upd_all_fast
+            instance,
+            upd_specs,
+            upd_attnames,
+            upd_tags,
+            conn,
+            all_fast=upd_all_fast,
+            load_deferred=True,
         )
         if upd_params is None or upd_params[-1] is None:
             return _fallback_after_pre_save("unsupported_filter_or_value")
@@ -2145,6 +2341,7 @@ def native_model_save(
                     active_tags,
                     conn,
                     all_fast=all(t != 0 for t in active_tags),
+                    load_deferred=True,
                 )
                 if ins_params is None:
                     return _fallback_after_pre_save("unsupported_filter_or_value")
@@ -2175,7 +2372,13 @@ def native_model_save(
                 schema.all_fields_with_pk_fast if include_pk else schema.all_fields_without_pk_fast
             )
             ins_params = _extract_instance_params_any(
-                instance, insert_specs, insert_attnames, insert_tags, conn, all_fast=ins_all_fast
+                instance,
+                insert_specs,
+                insert_attnames,
+                insert_tags,
+                conn,
+                all_fast=ins_all_fast,
+                load_deferred=True,
             )
             if ins_params is None:
                 return _fallback_after_pre_save("unsupported_filter_or_value")

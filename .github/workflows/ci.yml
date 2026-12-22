@@ -125,6 +125,7 @@ jobs:
             tests/test_pr17_in_iterables_neg_subq_having.py \
             tests/test_pr18_wire_decimal_ip_perf.py \
             tests/test_pr19_pg_dbapi_typed_introspection.py \
+            tests/test_pr20_deferred_upserts_joined_iterator.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -231,6 +232,7 @@ jobs:
             tests/test_pr17_in_iterables_neg_subq_having.py \
             tests/test_pr18_wire_decimal_ip_perf.py \
             tests/test_pr19_pg_dbapi_typed_introspection.py \
+            tests/test_pr20_deferred_upserts_joined_iterator.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
