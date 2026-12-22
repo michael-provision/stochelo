@@ -3,145 +3,145 @@
   "workloads": {
     "atomic_select_models_100": {
       "django_stock_backend": {
-        "median_us": 482.56,
-        "ops_per_sec": 2072.3
+        "median_us": 400.82,
+        "ops_per_sec": 2494.9
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 229.95,
-        "ops_per_sec": 4348.7
+        "median_us": 200.22,
+        "ops_per_sec": 4994.6
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 182.17,
-        "ops_per_sec": 5489.5
+        "median_us": 168.47,
+        "ops_per_sec": 5935.9
       },
-      "unified_vs_stock_x": 2.65,
-      "unified_vs_slice11_x": 1.26
+      "unified_vs_stock_x": 2.38,
+      "unified_vs_slice11_x": 1.19
     },
     "atomic_select_related_100_rows_300_models": {
       "django_stock_backend": {
-        "median_us": 1505.08,
-        "ops_per_sec": 664.4
+        "median_us": 953.31,
+        "ops_per_sec": 1049.0
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 819.03,
-        "ops_per_sec": 1221.0
+        "median_us": 457.05,
+        "ops_per_sec": 2187.9
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 612.69,
-        "ops_per_sec": 1632.1
+        "median_us": 379.26,
+        "ops_per_sec": 2636.7
       },
-      "unified_vs_stock_x": 2.46,
-      "unified_vs_slice11_x": 1.34
+      "unified_vs_stock_x": 2.51,
+      "unified_vs_slice11_x": 1.21
     },
     "atomic_read_write_cycle": {
       "django_stock_backend": {
-        "median_us": 1048.94,
-        "ops_per_sec": 953.3
+        "median_us": 827.79,
+        "ops_per_sec": 1208.0
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 544.77,
-        "ops_per_sec": 1835.6
+        "median_us": 471.57,
+        "ops_per_sec": 2120.6
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 416.81,
-        "ops_per_sec": 2399.2
+        "median_us": 413.33,
+        "ops_per_sec": 2419.4
       },
-      "unified_vs_stock_x": 2.52,
-      "unified_vs_slice11_x": 1.31
+      "unified_vs_stock_x": 2.0,
+      "unified_vs_slice11_x": 1.14
     },
     "atomic_request_batch_5_queries": {
       "django_stock_backend": {
-        "median_us": 1649.9,
-        "ops_per_sec": 606.1
+        "median_us": 1442.02,
+        "ops_per_sec": 693.5
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 797.67,
-        "ops_per_sec": 1253.6
+        "median_us": 687.07,
+        "ops_per_sec": 1455.5
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 603.58,
-        "ops_per_sec": 1656.8
+        "median_us": 580.34,
+        "ops_per_sec": 1723.1
       },
-      "unified_vs_stock_x": 2.73,
-      "unified_vs_slice11_x": 1.32
+      "unified_vs_stock_x": 2.48,
+      "unified_vs_slice11_x": 1.18
     },
     "atomic_values_list_flat_100": {
       "django_stock_backend": {
-        "median_us": 242.24,
-        "ops_per_sec": 4128.1
+        "median_us": 221.38,
+        "ops_per_sec": 4517.1
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 161.26,
-        "ops_per_sec": 6201.0
+        "median_us": 145.63,
+        "ops_per_sec": 6866.6
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 135.36,
-        "ops_per_sec": 7387.6
+        "median_us": 136.22,
+        "ops_per_sec": 7341.3
       },
-      "unified_vs_stock_x": 1.79,
-      "unified_vs_slice11_x": 1.19
+      "unified_vs_stock_x": 1.63,
+      "unified_vs_slice11_x": 1.07
     },
     "atomic_aggregate_multi": {
       "django_stock_backend": {
-        "median_us": 436.53,
-        "ops_per_sec": 2290.8
+        "median_us": 336.18,
+        "ops_per_sec": 2974.6
       },
       "stochelo_slice11_stock_backend": {
-        "median_us": 207.64,
-        "ops_per_sec": 4816.0
+        "median_us": 168.64,
+        "ops_per_sec": 5929.8
       },
       "stochelo_slice13_unified_backend": {
-        "median_us": 171.37,
-        "ops_per_sec": 5835.5
+        "median_us": 159.26,
+        "ops_per_sec": 6279.0
       },
-      "unified_vs_stock_x": 2.55,
-      "unified_vs_slice11_x": 1.21
+      "unified_vs_stock_x": 2.11,
+      "unified_vs_slice11_x": 1.06
     }
   },
   "async_workloads": {
     "async_gather_20_aget": {
       "django_stock_async": {
-        "median_us": 4174.62,
-        "ops_per_sec": 239.5
+        "median_us": 3637.42,
+        "ops_per_sec": 274.9
       },
       "stochelo_tokio_pg_async_wire": {
-        "median_us": 1301.29,
-        "ops_per_sec": 768.5
+        "median_us": 1193.14,
+        "ops_per_sec": 838.1
       },
-      "async_wire_vs_stock_x": 3.21
+      "async_wire_vs_stock_x": 3.05
     },
     "async_gather_20_acount": {
       "django_stock_async": {
-        "median_us": 5230.47,
-        "ops_per_sec": 191.2
+        "median_us": 5200.42,
+        "ops_per_sec": 192.3
       },
       "stochelo_tokio_pg_async_wire": {
-        "median_us": 1443.28,
-        "ops_per_sec": 692.9
+        "median_us": 1289.92,
+        "ops_per_sec": 775.2
       },
-      "async_wire_vs_stock_x": 3.62
+      "async_wire_vs_stock_x": 4.03
     },
     "async_gather_20_aexists": {
       "django_stock_async": {
-        "median_us": 4416.96,
-        "ops_per_sec": 226.4
+        "median_us": 4099.16,
+        "ops_per_sec": 244.0
       },
       "stochelo_tokio_pg_async_wire": {
-        "median_us": 1121.33,
-        "ops_per_sec": 891.8
+        "median_us": 1126.22,
+        "ops_per_sec": 887.9
       },
-      "async_wire_vs_stock_x": 3.94
+      "async_wire_vs_stock_x": 3.64
     },
     "async_gather_20_alist_select_related_25": {
       "django_stock_async": {
-        "median_us": 15521.18,
-        "ops_per_sec": 64.4
+        "median_us": 13558.53,
+        "ops_per_sec": 73.8
       },
       "stochelo_tokio_pg_async_wire": {
-        "median_us": 2844.33,
-        "ops_per_sec": 351.6
+        "median_us": 2679.63,
+        "ops_per_sec": 373.2
       },
-      "async_wire_vs_stock_x": 5.46
+      "async_wire_vs_stock_x": 5.06
     }
   }
 }
