@@ -8,6 +8,7 @@ import struct
 import subprocess
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -310,7 +311,7 @@ def pg_unified():
     alias = "s13_pg_unified"
     cfg = {
         "ENGINE": "stochelo.backends.postgresql",
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": os.environ.get("PGHOST", "localhost"),
         "PORT": os.environ.get("PGPORT", "5432"),
     }

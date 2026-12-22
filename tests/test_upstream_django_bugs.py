@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -17,7 +18,7 @@ SQLITE_DB_CONFIG = {
 }
 POSTGRES_DB_CONFIG = {
     "ENGINE": "django.db.backends.postgresql",
-    "NAME": os.environ.get("PGDATABASE", "postgres"),
+    "NAME": POSTGRES_TEST_DATABASE,
     "HOST": os.environ.get("PGHOST", "localhost"),
     "PORT": os.environ.get("PGPORT", "5432"),
 }

@@ -8,6 +8,9 @@ import tempfile
 
 import psycopg
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from postgres_test_database import POSTGRES_TEST_DATABASE
+
 ROOT = Path(__file__).resolve().parent.parent
 DJANGO_TESTS_DIR = ROOT / "vendor" / "django" / "tests"
 
@@ -40,7 +43,7 @@ def _pg_conn_params() -> dict[str, str]:
     params: dict[str, str] = {
         "host": os.environ.get("PGHOST", "localhost"),
         "port": os.environ.get("PGPORT", "5432"),
-        "dbname": os.environ.get("PGDATABASE", "postgres"),
+        "dbname": POSTGRES_TEST_DATABASE,
     }
     user = os.environ.get("PGUSER", "")
     password = os.environ.get("PGPASSWORD", "")
@@ -71,7 +74,7 @@ def _write_temp_pg_settings(
     module_name = "stochelo_pg_test_settings"
     host = os.environ.get("PGHOST", "localhost")
     port = os.environ.get("PGPORT", "5432")
-    dbname = os.environ.get("PGDATABASE", "postgres")
+    dbname = POSTGRES_TEST_DATABASE
     user = os.environ.get("PGUSER", "")
     password = os.environ.get("PGPASSWORD", "")
 

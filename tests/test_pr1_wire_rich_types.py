@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -301,7 +302,7 @@ def _make_sqlite_fixture(alias: str, engine: str, db_name: str):
 def _pg_settings(engine: str) -> dict:
     cfg = {
         "ENGINE": engine,
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": os.environ.get("PGHOST", "localhost"),
         "PORT": os.environ.get("PGPORT", "5432"),
     }

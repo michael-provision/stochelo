@@ -5,6 +5,8 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -14,7 +16,7 @@ _TEMP_DIR = None
 if BACKEND == "postgres":
     db_cfg = {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": "postgres",
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": "localhost",
         "PORT": "5432",
     }

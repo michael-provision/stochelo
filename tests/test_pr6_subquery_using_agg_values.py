@@ -2,6 +2,7 @@ import os
 import uuid
 from decimal import Decimal
 
+from postgres_test_database import POSTGRES_TEST_DATABASE, require_own_database
 import django
 from django.conf import settings
 
@@ -13,8 +14,8 @@ def _detect_pg_config():
         return None
     dsn = os.environ.get("STOCHELO_PG_DSN")
     candidates = [dsn] if dsn else [
-        "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
-        "postgresql://postgres@127.0.0.1:5432/postgres",
+        f"postgresql://postgres:postgres@127.0.0.1:5432/{POSTGRES_TEST_DATABASE}",
+        f"postgresql://postgres@127.0.0.1:5432/{POSTGRES_TEST_DATABASE}",
     ]
     for url in candidates:
         if not url:
@@ -29,7 +30,7 @@ def _detect_pg_config():
         parsed = urlparse(url)
         cfg = {
             "ENGINE": "django.db.backends.postgresql",
-            "NAME": (parsed.path or "/postgres").lstrip("/") or "postgres",
+            "NAME": require_own_database(parsed.path.lstrip("/") or POSTGRES_TEST_DATABASE),
             "HOST": parsed.hostname or "127.0.0.1",
             "PORT": str(parsed.port or 5432),
         }

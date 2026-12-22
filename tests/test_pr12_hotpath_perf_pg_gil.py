@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -179,7 +180,7 @@ def _unregister_alias(alias: str) -> None:
 def _pg_settings(engine: str) -> dict:
     cfg = {
         "ENGINE": engine,
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": os.environ.get("PGHOST", "localhost"),
         "PORT": os.environ.get("PGPORT", "5432"),
     }
@@ -193,7 +194,7 @@ def _pg_settings(engine: str) -> dict:
 def _pg_dsn() -> str:
     host = os.environ.get("PGHOST", "localhost")
     port = os.environ.get("PGPORT", "5432")
-    dbname = os.environ.get("PGDATABASE", "postgres")
+    dbname = POSTGRES_TEST_DATABASE
     parts = [f"host='{host}'", f"port='{port}'", f"dbname='{dbname}'"]
     if os.environ.get("PGUSER"):
         parts.append(f"user='{os.environ['PGUSER']}'")

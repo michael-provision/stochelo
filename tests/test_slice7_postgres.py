@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -13,7 +14,7 @@ if not settings.configured:
         DATABASES={
             "default": {
                 "ENGINE": "django.db.backends.postgresql",
-                "NAME": "postgres",
+                "NAME": POSTGRES_TEST_DATABASE,
                 "HOST": "localhost",
                 "PORT": "5432",
             }
@@ -366,7 +367,7 @@ def test_pg_select_for_update_variants_transaction_guard_and_live_contention():
 
         # Live 2-connection PostgreSQL row-lock contention test (NOWAIT raises, SKIP LOCKED skips R1!)
         r1_id = S7PgRecord.objects.get(code="R1").id
-        raw_conn = psycopg.connect(dbname="postgres", host="localhost", port=5432, autocommit=False)
+        raw_conn = psycopg.connect(dbname=POSTGRES_TEST_DATABASE, host="localhost", port=5432, autocommit=False)
         try:
             with raw_conn.cursor() as raw_cur:
                 raw_cur.execute(

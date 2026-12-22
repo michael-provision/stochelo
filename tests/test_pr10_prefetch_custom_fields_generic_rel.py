@@ -4,6 +4,7 @@ import json
 import os
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 from django.db import connection, connections, models
@@ -1185,7 +1186,7 @@ def _pg_available() -> bool:
         with psycopg.connect(
             host=os.environ.get("PGHOST", "localhost"),
             port=os.environ.get("PGPORT", "5432"),
-            dbname=os.environ.get("PGDATABASE", "postgres"),
+            dbname=POSTGRES_TEST_DATABASE,
             user=os.environ.get("PGUSER", ""),
             password=os.environ.get("PGPASSWORD", ""),
             connect_timeout=2,
@@ -1202,7 +1203,7 @@ def test_postgres_prefetch_custom_fields_and_generic_relation_cascade():
         pg_alias,
         {
             "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.environ.get("PGDATABASE", "postgres"),
+            "NAME": POSTGRES_TEST_DATABASE,
             "HOST": os.environ.get("PGHOST", "localhost"),
             "PORT": os.environ.get("PGPORT", "5432"),
             "USER": os.environ.get("PGUSER", ""),

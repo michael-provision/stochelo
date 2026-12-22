@@ -6,6 +6,7 @@ import struct
 import subprocess
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -279,7 +280,7 @@ def pg_db():
         alias,
         {
             "ENGINE": "django.db.backends.postgresql",
-            "NAME": "postgres",
+            "NAME": POSTGRES_TEST_DATABASE,
             "HOST": "localhost",
             "PORT": "5432",
         },

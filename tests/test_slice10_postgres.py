@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -10,7 +11,7 @@ if not settings.configured:
         DATABASES={
             "default": {
                 "ENGINE": "django.db.backends.postgresql",
-                "NAME": "postgres",
+                "NAME": POSTGRES_TEST_DATABASE,
                 "HOST": "localhost",
                 "PORT": "5432",
             }
