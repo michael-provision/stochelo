@@ -80,5 +80,7 @@ import Stochelo.Wave8PerfInvariants
 import Stochelo.Wave8PerfInvariantsProofs
 import Stochelo.Wave9HotPath
 import Stochelo.Wave9HotPathProofs
+import Stochelo.Wave9QueryPlans
+import Stochelo.Wave9QueryPlansProofs
 import Stochelo.Wave9Recovery
 import Stochelo.Wave9RecoveryProofs

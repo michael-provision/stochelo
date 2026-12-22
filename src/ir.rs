@@ -165,6 +165,10 @@ pub enum ScalarExpr {
         col_ref: ColRef,
         depth: usize,
     },
+    OuterExpr {
+        expr: Box<ScalarExpr>,
+        depth: usize,
+    },
     Lit(SqlParam),
     BinOp {
         op: ArithOp,
@@ -340,6 +344,7 @@ impl ScalarExpr {
             Self::CoverageExt(c) => c.subquery_depth(),
             Self::Agg(agg) => agg.subquery_depth(),
             Self::Neg(inner) => inner.subquery_depth(),
+            Self::OuterExpr { expr, .. } => expr.subquery_depth(),
             Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) | Self::JsonExtract { .. } => 0,
         }
     }
@@ -370,6 +375,7 @@ impl ScalarExpr {
             | Self::Window(_)
             | Self::Col(_)
             | Self::OuterCol { .. }
+            | Self::OuterExpr { .. }
             | Self::Lit(_)
             | Self::JsonExtract { .. } => false,
         }
@@ -409,6 +415,7 @@ impl ScalarExpr {
             Self::CoverageExt(ext) => ext.collect_ungrouped_col_refs(out),
             Self::Agg(_)
             | Self::OuterCol { .. }
+            | Self::OuterExpr { .. }
             | Self::Lit(_)
             | Self::Subquery(_)
             | Self::Exists(_)
@@ -709,6 +716,7 @@ pub enum OrderTarget {
 pub struct OrderTerm {
     pub target: OrderTarget,
     pub descending: bool,
+    pub nulls_first: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -306,6 +306,7 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
         ScalarExpr::Neg(inner) => scalar_window_flags(inner),
+        ScalarExpr::OuterExpr { expr, .. } => scalar_window_flags(expr),
         ScalarExpr::Col(_)
         | ScalarExpr::OuterCol { .. }
         | ScalarExpr::Lit(_)
