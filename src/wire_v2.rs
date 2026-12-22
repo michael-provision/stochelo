@@ -5215,6 +5215,7 @@ mod py_wire_v2 {
                             &param_oids,
                             begin_opt,
                             in_tx,
+                            true,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
@@ -5234,6 +5235,7 @@ mod py_wire_v2 {
                                     &param_oids,
                                     retry_begin,
                                     in_tx,
+                                    true,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),

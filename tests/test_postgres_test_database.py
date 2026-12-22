@@ -2,7 +2,7 @@ import pytest
 from postgres_test_database import get_postgres_test_database
 
 
-@pytest.mark.parametrize("name", ["postgres", "provision", "template1", "my_stochelo"])
+@pytest.mark.parametrize("name", ["postgres", "app_primary", "template1", "my_stochelo"])
 def test_refuses_a_database_that_may_hold_other_data(monkeypatch, name):
     monkeypatch.setenv("PGDATABASE", name)
     with pytest.raises(RuntimeError, match="these tests drop tables"):

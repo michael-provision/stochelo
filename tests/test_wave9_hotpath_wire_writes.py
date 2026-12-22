@@ -1,13 +1,12 @@
+import base64
 import datetime
 from decimal import Decimal
-import io
 import os
 import shutil
 import sqlite3
 import tempfile
 import uuid
 
-from PIL import Image
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
@@ -48,11 +47,14 @@ def _dynamic_upload_path(instance, filename: str) -> str:
     return f"by_cat/{instance.category}/{filename}"
 
 
+_TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGNg"
+    "YGBgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC"
+)
+
+
 def _tiny_png_bytes() -> bytes:
-    buf = io.BytesIO()
-    img = Image.new("RGB", (2, 2), color=(10, 20, 30))
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    return base64.b64decode(_TINY_PNG_B64)
 
 
 class W9Author(models.Model):
