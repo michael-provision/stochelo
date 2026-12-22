@@ -3262,7 +3262,9 @@ def _patched_bulk_create(
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
 
-    has_non_unnest_field = any(s.is_json or s.is_binary for s in schema.concrete_fields)
+    has_non_unnest_field = any(
+        s.is_json or s.is_binary or s.is_custom_presave_ok for s in schema.concrete_fields
+    )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
     def _pg_cast_types(specs) -> list[str]:

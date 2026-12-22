@@ -115,6 +115,7 @@ jobs:
             tests/test_pr7_expr_wrapped_aggs.py \
             tests/test_pr8_db_default_now_filefield.py \
             tests/test_pr9_negated_annotation_wire_regexp.py \
+            tests/test_pr10_prefetch_custom_fields_generic_rel.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -211,6 +212,7 @@ jobs:
             tests/test_pr7_expr_wrapped_aggs.py \
             tests/test_pr8_db_default_now_filefield.py \
             tests/test_pr9_negated_annotation_wire_regexp.py \
+            tests/test_pr10_prefetch_custom_fields_generic_rel.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

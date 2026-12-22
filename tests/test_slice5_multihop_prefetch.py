@@ -472,13 +472,12 @@ def test_native_prefetch_related_reverse_fk_forward_fk_o2o_m2m_and_custom_prefet
 
 def test_prefetch_sound_fallbacks_custom_manager_sliced_and_conflicts():
     with stochelo.patch_django():
-        # Target model with custom filtering default manager MUST fall back so hidden rows stay hidden!
+        # Target model with custom filtering default manager runs natively while keeping hidden rows hidden
         stochelo.reset_telemetry()
         writers = list(Writer.objects.prefetch_related("filtered_notes").order_by("id"))
         assert [n.text for n in writers[0].filtered_notes.all()] == ["visible"]
-        # Outer Writer query runs natively; inner filtered_notes falls back to Django
-        assert stochelo.get_telemetry().native_executions >= 1
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert stochelo.get_telemetry().native_executions >= 2
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # Sliced Prefetch falls back cleanly to Django
         stochelo.reset_telemetry()

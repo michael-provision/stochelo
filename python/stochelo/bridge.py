@@ -4299,6 +4299,8 @@ def _prep_write_scalar(
     if value is None:
         if spec.is_file and not for_queryset_update:
             return True, "", None
+        if spec.is_custom_presave_ok:
+            return True, DeferredDbPrep(spec.field, None, "save", for_save=True), None
         return True, None, None
     if spec.is_fast_int:
         if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
@@ -4326,7 +4328,7 @@ def _prep_write_scalar(
         if isinstance(value, uuid.UUID) or type(value) is int:
             return True, str(value), value
         return False, None, None
-    if spec.is_boolean:
+    if spec.is_boolean and spec.fast_type_tag == 3:
         if type(value) is bool:
             return True, value, value
         return False, None, None
@@ -4396,6 +4398,14 @@ def _prep_write_scalar(
                 return False, None, None
             return True, value.name or "", value
         return False, None, None
+    if spec.is_custom_presave_ok:
+        if (
+            hasattr(value, "resolve_expression")
+            or hasattr(value, "as_sql")
+            or hasattr(value, "prepare_database_save")
+        ):
+            return False, None, None
+        return True, DeferredDbPrep(spec.field, value, "save", for_save=True), value
     return False, None, None
 
 
@@ -4563,6 +4573,10 @@ def prepare_create_payload(
             spec = schema.fields_by_lookup_name.get(key)
             if spec is None or spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
+            if spec.auto_now or spec.auto_now_add:
+                provided_py_by_attname[spec.attname] = val
+                provided_db_by_attname[spec.attname] = None
+                continue
             if spec.has_now_db_default:
                 explicit_now_default_attnames.add(spec.attname)
                 continue
@@ -4655,7 +4669,7 @@ def prepare_create_payload(
                 if not spec.has_const_db_default:
                     return False, None, None, None, False, (), "custom_field_presave_or_default"
                 def_val = resolve_const_db_default(spec)
-            if def_val is not None or spec.is_file:
+            if def_val is not None or spec.is_file or spec.is_custom_presave_ok:
                 ok, db_val, py_val = _prep_write_scalar(spec, def_val)
                 if not ok:
                     return False, None, None, None, False, (), "custom_field_presave_or_default"
