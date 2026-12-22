@@ -1912,6 +1912,38 @@ mod py_bindings {
             next
         }
 
+        #[pyo3(signature = (join_key, col, val, negate))]
+        fn with_simple_eq_filter(
+            &self,
+            py: Python<'_>,
+            join_key: Option<String>,
+            col: String,
+            val: &Bound<'_, PyAny>,
+            negate: bool,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let lookup = if val.is_none() {
+                Lookup::IsNull(true)
+            } else {
+                let param = py_to_sql_param(val, &mut next.opaque_values)?;
+                Lookup::Exact(param)
+            };
+            let atom = FilterNode::Atom {
+                col_ref: ColRef { join_key, col },
+                lookup,
+            };
+            let node = if negate {
+                FilterNode::Not(Box::new(atom))
+            } else {
+                atom
+            };
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            Ok(next)
+        }
+
         fn with_having(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
             let mut next = self.clone_with_py(py);
             let mut added = expr.clone_with_py(py);
