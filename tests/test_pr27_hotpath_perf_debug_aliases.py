@@ -185,6 +185,25 @@ class Pr27SignalRecord(models.Model):
         ordering = ["id"]
 
 
+class Pr27BaseItem(models.Model):
+    author = models.ForeignKey(Pr27Author, on_delete=models.CASCADE, related_name="base_items")
+    label = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_pr27_base_item"
+        ordering = ["id"]
+
+
+class Pr27SpecialItem(Pr27BaseItem):
+    badge = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_pr27_special_item"
+        ordering = ["id"]
+
+
 PR27_MODELS = [
     Pr27Org,
     Pr27Author,
@@ -195,9 +214,13 @@ PR27_MODELS = [
     Pr27RichDefaults,
     Pr27CustomQsRecord,
     Pr27SignalRecord,
+    Pr27BaseItem,
+    Pr27SpecialItem,
 ]
 
 PR27_DROP_TABLES = [
+    "stochelo_pr27_special_item",
+    "stochelo_pr27_base_item",
     "stochelo_pr27_book_tags",
     "stochelo_pr27_book",
     "stochelo_pr27_tag",
@@ -563,6 +586,50 @@ def test_fast_get_first_last_update_delete_and_atomic_rollback():
         snap = stochelo.get_telemetry()
         assert snap.native_executions >= 10
         assert snap.fallback_executions == 0
+
+
+def test_mti_select_related_and_prefetched_first_cache():
+    seeded = _seed_library("default")
+    a1 = seeded["authors"][0]
+    special = Pr27SpecialItem.objects.create(author=a1, label="Edition", badge="gold")
+
+    with stochelo.patch_django():
+        # 1) MTI child model select_related over parent-inherited FK (__mti_0 parent join key)
+        with CaptureQueriesContext(connection) as ctx:
+            fetched = Pr27SpecialItem.objects.select_related("author", "author__org").get(
+                pk=special.pk
+            )
+            assert fetched.label == "Edition"
+            assert fetched.badge == "gold"
+            assert fetched.author.name == "Ada"
+            assert fetched.author.org.name == "North Press"
+        assert len(ctx) == 1
+
+        # 2) Nested prefetch_related: .first() on prefetched reverse-FK queryset hits cache (0 queries)
+        authors = list(
+            Pr27Author.objects.prefetch_related("books", "books__author").order_by("id")
+        )
+        with CaptureQueriesContext(connection) as ctx:
+            first_book = authors[0].books.first()
+            assert first_book is not None
+            assert first_book.title == "Engines"
+            assert first_book.author.name == "Ada"
+        assert len(ctx) == 0
+
+        # 3) M2M prefetch_related: .first() on prefetched M2M queryset hits cache (0 queries)
+        books = list(Pr27Book.objects.prefetch_related("tags").order_by("id"))
+        with CaptureQueriesContext(connection) as ctx:
+            first_tag = books[0].tags.first()
+            assert first_tag is not None
+            assert first_tag.label == "systems"
+        assert len(ctx) == 0
+
+        # 4) Evaluated ordered QuerySet: .first() reads _result_cache directly (0 queries)
+        evaluated = Pr27Book.objects.order_by("id")
+        rows = list(evaluated)
+        with CaptureQueriesContext(connection) as ctx:
+            assert evaluated.first().pk == rows[0].pk
+        assert len(ctx) == 0
 
 
 def test_fast_prepare_create_payload_equivalence_and_signals():

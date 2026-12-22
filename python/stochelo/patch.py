@@ -1718,7 +1718,7 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
 
     new_joins = {}
     added_names: list[str] = []
-    use_sr_cache = not self._native_filtered_relations
+    use_sr_cache = not self._native_filtered_relations and not schema.is_mti
     sr_cached = None
     if use_sr_cache:
         sr_cache = schema.__dict__.get("_sr_path_cache")
@@ -1766,11 +1766,14 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             edges_t = tuple(new_joins.values())
             forward_only = True
             for edge in edges_t:
-                p_schema = (
-                    schema
-                    if edge.parent_join_key is None
-                    else new_joins[edge.parent_join_key].target_schema
-                )
+                if edge.parent_join_key is None:
+                    p_schema = schema
+                else:
+                    p_edge = new_joins.get(edge.parent_join_key)
+                    if p_edge is None:
+                        forward_only = False
+                        break
+                    p_schema = p_edge.target_schema
                 if edge.cache_name not in p_schema.forward_fks_by_name:
                     forward_only = False
                     break
@@ -3563,6 +3566,8 @@ def _patched_first(self: QuerySet) -> Any:
         return _ORIG_METHODS["first"](self)
     if type(self) is QuerySet and not _shadow._SHADOW_ENABLED and self._query is None:
         if is_ordered:
+            if self._result_cache is not None:
+                return self._result_cache[0] if self._result_cache else None
             next_plan = plan.with_slice(0, 1)
             next_ops = self._native_ops + (("slice", (0, 1)),)
             clone = _clone_native_queryset(self, next_plan, next_ops)
