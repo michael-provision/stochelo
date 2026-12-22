@@ -683,8 +683,15 @@ def native_queryset_iterator(
         ):
             ok = False
             reason = "has_custom_init_or_signals"
-        elif ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
-            selected_set = set(qs._native_select_refs)
+        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
+            if iterable_cls is ModelIterable:
+                assert base_specs is not None and rel_specs_by_key is not None
+                selected_set = {(s.parent_join_key, s.column) for s in base_specs}
+                for jk in select_related_keys:
+                    for t_spec in rel_specs_by_key[jk]:
+                        selected_set.add((jk, t_spec.column))
+            else:
+                selected_set = set(qs._native_select_refs)
             if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
                 ok = False
                 reason = "distinct_on_fields"
@@ -775,6 +782,13 @@ def _stream_native_iterator(
     else:
         exec_items = qs._native_select_items
         exec_plan = plan
+
+    exec_plan, joins_by_key = patch_mod.attach_default_ordering_joins(
+        exec_plan,
+        schema,
+        joins_by_key,
+        bool(getattr(qs, "_native_order_explicit", False)),
+    )
 
     if for_update_args is not None:
         exec_plan = exec_plan.with_for_update(*for_update_args)

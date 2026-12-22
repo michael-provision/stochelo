@@ -20,7 +20,12 @@ from stochelo._native import (
     hydrate_and_group_by_key,
     hydrate_models,
 )
-from stochelo.bridge import _prep_scalar_value, apply_row_converters, resolve_db_params
+from stochelo.bridge import (
+    _prep_scalar_value,
+    apply_row_converters,
+    attach_default_ordering_joins,
+    resolve_db_params,
+)
 from stochelo.schema import (
     FieldSpec,
     ForwardFkSpec,
@@ -789,6 +794,12 @@ def _prefetch_reverse_fk(
                     if parent_obj is not None:
                         child._state.fields_cache[rev.target_fk_name] = parent_obj
         else:
+            exec_plan, _ = attach_default_ordering_joins(
+                exec_plan,
+                target_schema,
+                getattr(source_qs, "_native_joins", {}) if source_qs is not None else {},
+                bool(order_explicit),
+            )
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:
                 with conn.cursor() as cursor:
@@ -1008,6 +1019,12 @@ def _prefetch_m2m(
         ]
         in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
         exec_plan = joined_plan.with_select_columns(select_cols).with_filter(in_filter, False)
+        exec_plan, _ = attach_default_ordering_joins(
+            exec_plan,
+            target_schema,
+            getattr(source_qs, "_native_joins", {}) if source_qs is not None else {},
+            bool(order_explicit),
+        )
         is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
         if not is_empty:
             with conn.cursor() as cursor:

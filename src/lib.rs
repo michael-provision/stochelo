@@ -38,9 +38,9 @@ mod py_bindings {
         hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
-        AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, JoinSpec, Lookup,
-        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem, SliceSpec,
-        SqlParam, SubqueryPlan, TableSchema, UpdateValue,
+        AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinSpec,
+        Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem,
+        SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
     use crate::windows::{
@@ -113,164 +113,210 @@ mod py_bindings {
         Ok((compiled.empty_result_set, compiled.sql, tuple))
     }
 
-    fn rebase_opaque_param(param: &mut SqlParam, offset: usize) {
+    fn merge_opaque_values(
+        target: &mut Vec<Py<PyAny>>,
+        incoming: Vec<Py<PyAny>>,
+    ) -> Vec<usize> {
+        let mut map = Vec::with_capacity(incoming.len());
+        for val in incoming {
+            if let Some(existing_idx) = target.iter().position(|e| e.is(&val)) {
+                map.push(existing_idx);
+            } else {
+                let idx = target.len();
+                target.push(val);
+                map.push(idx);
+            }
+        }
+        map
+    }
+
+    fn map_opaque_param(param: &mut SqlParam, map_idx: &impl Fn(usize) -> usize) {
         if let SqlParam::OpaqueIndex(idx) = param {
-            *idx += offset;
+            *idx = map_idx(*idx);
         }
     }
 
-    fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
-        if offset == 0 {
-            return;
-        }
+    fn map_opaque_subquery(subq: &mut SubqueryPlan, map_idx: &impl Fn(usize) -> usize) {
         for item in &mut subq.select_items {
             match item {
                 SelectItem::Col(_) => {}
-                SelectItem::Expr { expr, .. } => rebase_opaque_scalar(expr, offset),
-                SelectItem::Agg(agg) => rebase_opaque_agg(agg, offset),
+                SelectItem::Expr { expr, .. } => map_opaque_scalar(expr, map_idx),
+                SelectItem::Agg(agg) => map_opaque_agg(agg, map_idx),
             }
         }
-        rebase_opaque_node(&mut subq.filter, offset);
-        rebase_opaque_node(&mut subq.having, offset);
+        map_opaque_node(&mut subq.filter, map_idx);
+        for term in &mut subq.group_by {
+            if let GroupByTerm::Expr(e) = term {
+                map_opaque_scalar(e, map_idx);
+            }
+        }
+        map_opaque_node(&mut subq.having, map_idx);
         for term in &mut subq.order_by {
             match &mut term.target {
-                OrderTarget::Expr(e) => rebase_opaque_scalar(e, offset),
-                OrderTarget::Agg(a) => rebase_opaque_agg(a, offset),
+                OrderTarget::Expr(e) => map_opaque_scalar(e, map_idx),
+                OrderTarget::Agg(a) => map_opaque_agg(a, map_idx),
                 OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
             }
         }
     }
 
-    fn rebase_opaque_scalar(expr: &mut ScalarExpr, offset: usize) {
-        if offset == 0 {
-            return;
-        }
+    fn map_opaque_scalar(expr: &mut ScalarExpr, map_idx: &impl Fn(usize) -> usize) {
         match expr {
             ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } => {}
-            ScalarExpr::Lit(p) => rebase_opaque_param(p, offset),
+            ScalarExpr::Lit(p) => map_opaque_param(p, map_idx),
             ScalarExpr::BinOp { left, right, .. } => {
-                rebase_opaque_scalar(left, offset);
-                rebase_opaque_scalar(right, offset);
+                map_opaque_scalar(left, map_idx);
+                map_opaque_scalar(right, map_idx);
             }
             ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
                 for a in args {
-                    rebase_opaque_scalar(a, offset);
+                    map_opaque_scalar(a, map_idx);
                 }
             }
             ScalarExpr::UnaryFunc { arg, .. } | ScalarExpr::CastNumeric(arg) => {
-                rebase_opaque_scalar(arg, offset)
+                map_opaque_scalar(arg, map_idx)
             }
             ScalarExpr::NullIf { a, b } => {
-                rebase_opaque_scalar(a, offset);
-                rebase_opaque_scalar(b, offset);
+                map_opaque_scalar(a, map_idx);
+                map_opaque_scalar(b, map_idx);
             }
             ScalarExpr::Case { branches, default } => {
                 for (cond, res) in branches {
-                    rebase_opaque_node(cond, offset);
-                    rebase_opaque_scalar(res, offset);
+                    map_opaque_node(cond, map_idx);
+                    map_opaque_scalar(res, map_idx);
                 }
-                rebase_opaque_scalar(default, offset);
+                map_opaque_scalar(default, map_idx);
             }
             ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
-                rebase_opaque_subquery(subq, offset);
+                map_opaque_subquery(subq, map_idx);
             }
             ScalarExpr::Window(spec) => {
                 visit_window_mut(
                     spec,
-                    &mut |e| rebase_opaque_scalar(e, offset),
-                    &mut |a| rebase_opaque_agg(a, offset),
+                    &mut |e| map_opaque_scalar(e, map_idx),
+                    &mut |a| map_opaque_agg(a, map_idx),
                 );
             }
             ScalarExpr::ExtFunc(func) => {
-                visit_ext_func_mut(func, &mut |e| rebase_opaque_scalar(e, offset));
+                visit_ext_func_mut(func, &mut |e| map_opaque_scalar(e, map_idx));
             }
             ScalarExpr::CoverageExt(ext) => {
                 visit_coverage_ext_expr_mut(
                     ext,
-                    &mut |e| rebase_opaque_scalar(e, offset),
-                    &mut |f| rebase_opaque_node(f, offset),
+                    &mut |e| map_opaque_scalar(e, map_idx),
+                    &mut |f| map_opaque_node(f, map_idx),
                 );
             }
-            ScalarExpr::Agg(agg) => rebase_opaque_agg(agg, offset),
-            ScalarExpr::Neg(inner) => rebase_opaque_scalar(inner, offset),
+            ScalarExpr::Agg(agg) => map_opaque_agg(agg, map_idx),
+            ScalarExpr::Neg(inner) => map_opaque_scalar(inner, map_idx),
         }
     }
 
-    fn rebase_opaque_agg(agg: &mut AggSpec, offset: usize) {
-        if offset == 0 {
-            return;
-        }
+    fn map_opaque_agg(agg: &mut AggSpec, map_idx: &impl Fn(usize) -> usize) {
         match &mut agg.func {
             AggFunc::CountStar => {}
             AggFunc::Count { expr, .. }
             | AggFunc::Sum(expr)
             | AggFunc::Min(expr)
             | AggFunc::Max(expr)
-            | AggFunc::Avg(expr) => rebase_opaque_scalar(expr, offset),
+            | AggFunc::Avg(expr) => map_opaque_scalar(expr, map_idx),
         }
         if let Some(p) = &mut agg.default_val {
-            rebase_opaque_param(p, offset);
+            map_opaque_param(p, map_idx);
         }
         if let Some(flt) = &mut agg.filter {
-            rebase_opaque_node(flt, offset);
+            map_opaque_node(flt, map_idx);
         }
     }
 
-    fn rebase_opaque_node(node: &mut FilterNode, offset: usize) {
-        if offset == 0 {
-            return;
-        }
+    fn map_opaque_node(node: &mut FilterNode, map_idx: &impl Fn(usize) -> usize) {
         match node {
             FilterNode::Atom { lookup, .. } => match lookup {
                 Lookup::Exact(p)
                 | Lookup::Gt(p)
                 | Lookup::Gte(p)
                 | Lookup::Lt(p)
-                | Lookup::Lte(p) => rebase_opaque_param(p, offset),
+                | Lookup::Lte(p) => map_opaque_param(p, map_idx),
                 Lookup::InList(vals) => {
                     for p in vals {
-                        rebase_opaque_param(p, offset);
+                        map_opaque_param(p, map_idx);
                     }
                 }
                 Lookup::Range(lo, hi) => {
-                    rebase_opaque_param(lo, offset);
-                    rebase_opaque_param(hi, offset);
+                    map_opaque_param(lo, map_idx);
+                    map_opaque_param(hi, map_idx);
                 }
                 _ => {}
             },
             FilterNode::ExprCmp { lhs, rhs, .. } => {
-                rebase_opaque_scalar(lhs, offset);
+                map_opaque_scalar(lhs, map_idx);
                 if let Some(r) = rhs {
-                    rebase_opaque_scalar(r, offset);
+                    map_opaque_scalar(r, map_idx);
                 }
             }
             FilterNode::AggCmp { agg, rhs, .. } => {
-                rebase_opaque_agg(agg, offset);
+                map_opaque_agg(agg, map_idx);
                 if let Some(p) = rhs {
-                    rebase_opaque_param(p, offset);
+                    map_opaque_param(p, map_idx);
                 }
             }
             FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
-                rebase_opaque_subquery(subq, offset);
+                map_opaque_subquery(subq, map_idx);
             }
             FilterNode::ExprInSubquery { lhs, subq, .. } => {
-                rebase_opaque_scalar(lhs, offset);
-                rebase_opaque_subquery(subq, offset);
+                map_opaque_scalar(lhs, map_idx);
+                map_opaque_subquery(subq, map_idx);
             }
             FilterNode::CoverageExt(ext) => {
                 visit_coverage_ext_filter_mut(
                     ext,
-                    &mut |e| rebase_opaque_scalar(e, offset),
-                    &mut |a| rebase_opaque_agg(a, offset),
-                    &mut |p| rebase_opaque_param(p, offset),
+                    &mut |e| map_opaque_scalar(e, map_idx),
+                    &mut |a| map_opaque_agg(a, map_idx),
+                    &mut |p| map_opaque_param(p, map_idx),
                 );
             }
             FilterNode::And(l, r) | FilterNode::Or(l, r) => {
-                rebase_opaque_node(l, offset);
-                rebase_opaque_node(r, offset);
+                map_opaque_node(l, map_idx);
+                map_opaque_node(r, map_idx);
             }
-            FilterNode::Not(inner) => rebase_opaque_node(inner, offset),
+            FilterNode::Not(inner) => map_opaque_node(inner, map_idx),
             FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
+        }
+    }
+
+    fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
+        if offset > 0 {
+            map_opaque_subquery(subq, &|i| i + offset);
+        }
+    }
+
+    fn rebase_opaque_scalar(expr: &mut ScalarExpr, offset: usize) {
+        if offset > 0 {
+            map_opaque_scalar(expr, &|i| i + offset);
+        }
+    }
+
+    fn rebase_opaque_agg(agg: &mut AggSpec, offset: usize) {
+        if offset > 0 {
+            map_opaque_agg(agg, &|i| i + offset);
+        }
+    }
+
+    fn rebase_opaque_node(node: &mut FilterNode, offset: usize) {
+        if offset > 0 {
+            map_opaque_node(node, &|i| i + offset);
+        }
+    }
+
+    fn remap_opaque_scalar(expr: &mut ScalarExpr, map: &[usize]) {
+        if !map.is_empty() {
+            map_opaque_scalar(expr, &|i| map[i]);
+        }
+    }
+
+    fn remap_opaque_agg(agg: &mut AggSpec, map: &[usize]) {
+        if !map.is_empty() {
+            map_opaque_agg(agg, &|i| map[i]);
         }
     }
 
@@ -1394,7 +1440,7 @@ mod py_bindings {
         joins: Vec<JoinSpec>,
         select_items: Vec<SelectItem>,
         filter: FilterNode,
-        group_by: Vec<ColRef>,
+        group_by: Vec<GroupByTerm>,
         having: FilterNode,
         opaque_values: Vec<Py<PyAny>>,
         order_by: Vec<OrderTerm>,
@@ -1536,6 +1582,11 @@ mod py_bindings {
                 };
                 depth = depth.max(d);
             }
+            for term in &self.group_by {
+                if let GroupByTerm::Expr(e) = term {
+                    depth = depth.max(e.subquery_depth());
+                }
+            }
             for term in &self.order_by {
                 let d = match &term.target {
                     OrderTarget::Expr(e) => e.subquery_depth(),
@@ -1652,9 +1703,40 @@ mod py_bindings {
             let mut next = self.clone_with_py(py);
             next.group_by = cols
                 .into_iter()
-                .map(|(join_key, col)| ColRef { join_key, col })
+                .map(|(join_key, col)| GroupByTerm::Col(ColRef { join_key, col }))
                 .collect();
             next
+        }
+
+        fn with_group_by_items(
+            &self,
+            py: Python<'_>,
+            items: Vec<(String, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let mut parsed = Vec::with_capacity(items.len());
+            for (kind, payload) in items {
+                match kind.as_str() {
+                    "col" => {
+                        let (jk, col): (Option<String>, String) = payload.extract()?;
+                        parsed.push(GroupByTerm::Col(ColRef { join_key: jk, col }));
+                    }
+                    "expr" => {
+                        let expr_ref: PyRef<'_, NativeExpr> = payload.extract()?;
+                        let mut cloned = expr_ref.clone_with_py(py);
+                        let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                        remap_opaque_scalar(&mut cloned.expr, &map);
+                        parsed.push(GroupByTerm::Expr(cloned.expr));
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported group_by item kind: {other}"
+                        )))
+                    }
+                }
+            }
+            next.group_by = parsed;
+            Ok(next)
         }
 
         fn with_order_by(&self, py: Python<'_>, terms: Vec<(Option<String>, String, bool)>) -> Self {
@@ -1688,17 +1770,15 @@ mod py_bindings {
                     "expr" => {
                         let e_ref: PyRef<'_, NativeExpr> = payload.extract()?;
                         let mut cloned = e_ref.clone_with_py(py);
-                        let offset = next.opaque_values.len();
-                        rebase_opaque_scalar(&mut cloned.expr, offset);
-                        next.opaque_values.extend(cloned.opaque_values);
+                        let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                        remap_opaque_scalar(&mut cloned.expr, &map);
                         OrderTarget::Expr(cloned.expr)
                     }
                     "agg" => {
                         let a_ref: PyRef<'_, NativeAgg> = payload.extract()?;
                         let mut cloned = a_ref.clone_with_py(py);
-                        let offset = next.opaque_values.len();
-                        rebase_opaque_agg(&mut cloned.spec, offset);
-                        next.opaque_values.extend(cloned.opaque_values);
+                        let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                        remap_opaque_agg(&mut cloned.spec, &map);
                         OrderTarget::Agg(cloned.spec)
                     }
                     other => {
@@ -1790,9 +1870,8 @@ mod py_bindings {
                         let alias: String = tup.get_item(0)?.extract()?;
                         let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
                         let mut cloned = expr_ref.clone_with_py(py);
-                        let offset = next.opaque_values.len();
-                        rebase_opaque_scalar(&mut cloned.expr, offset);
-                        next.opaque_values.extend(cloned.opaque_values);
+                        let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                        remap_opaque_scalar(&mut cloned.expr, &map);
                         parsed.push(SelectItem::Expr {
                             alias,
                             expr: cloned.expr,
@@ -1801,9 +1880,8 @@ mod py_bindings {
                     "agg" => {
                         let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
                         let mut cloned = agg_ref.clone_with_py(py);
-                        let offset = next.opaque_values.len();
-                        rebase_opaque_agg(&mut cloned.spec, offset);
-                        next.opaque_values.extend(cloned.opaque_values);
+                        let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                        remap_opaque_agg(&mut cloned.spec, &map);
                         parsed.push(SelectItem::Agg(cloned.spec));
                     }
                     other => {

@@ -95,12 +95,18 @@ pub enum ScalarFunc {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum GroupByTerm {
+    Col(ColRef),
+    Expr(ScalarExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubqueryPlan {
     pub schema: TableSchema,
     pub joins: Vec<JoinSpec>,
     pub select_items: Vec<SelectItem>,
     pub filter: FilterNode,
-    pub group_by: Vec<ColRef>,
+    pub group_by: Vec<GroupByTerm>,
     pub having: FilterNode,
     pub order_by: Vec<OrderTerm>,
     pub reversed: bool,
@@ -126,6 +132,11 @@ impl SubqueryPlan {
                 SelectItem::Agg(agg) => agg.subquery_depth(),
             };
             depth = depth.max(d);
+        }
+        for term in &self.group_by {
+            if let GroupByTerm::Expr(e) = term {
+                depth = depth.max(e.subquery_depth());
+            }
         }
         for term in &self.order_by {
             let d = match &term.target {

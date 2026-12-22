@@ -796,6 +796,8 @@ def _trim_m2m_pk_hop(
     if (
         len(edges) >= 2
         and edges[-2].is_multi_valued
+        and edges[-2].join_key == f"{edges[-1].join_key}__through"
+        and edges[-2].target_schema.model._meta.auto_created
         and edges[-1].parent_join_key == edges[-2].join_key
         and edges[-1].right_col == target_schema.pk_column
         and edges[-1].left_col in edges[-2].target_schema.fields_by_column
@@ -839,6 +841,46 @@ def _attach_joins_local(
                 edge.parent_join_key,
             )
     return next_plan, merged, frozenset(mv_set)
+
+
+def attach_default_ordering_joins(
+    plan: NativeQueryPlan,
+    schema: ModelNativeSchema,
+    existing_joins: dict[str, JoinEdge],
+    order_explicit: bool,
+) -> tuple[NativeQueryPlan, dict[str, JoinEdge]]:
+    if (
+        not schema.default_ordering_edges
+        or order_explicit
+        or plan.has_group_by()
+    ):
+        return plan, existing_joins
+    ord_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
+    next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, ord_joins)
+    return next_plan, merged_joins
+
+
+def _group_by_items_to_rust(items: list[tuple[str, Any]] | tuple[tuple[str, Any], ...]) -> list[tuple[str, Any]]:
+    rust_items: list[tuple[str, Any]] = []
+    for kind, payload in items:
+        if kind == "col":
+            rust_items.append(("col", payload))
+        elif kind == "expr":
+            _, scalar_meta = payload
+            rust_items.append(("expr", scalar_meta.native_expr))
+    return rust_items
+
+
+def _group_by_identity_keys(
+    items: list[tuple[str, Any]] | tuple[tuple[str, Any], ...],
+) -> set[tuple[str, Any]]:
+    keys: set[tuple[str, Any]] = set()
+    for kind, payload in items:
+        if kind == "col":
+            keys.add(("col", payload))
+        elif kind == "expr":
+            keys.add(("expr", payload[0]))
+    return keys
 
 
 def _select_items_to_rust(items: tuple[tuple[str, Any], ...]) -> list[tuple[str, Any]]:
@@ -893,25 +935,32 @@ def _single_select_item_meta(
 
 def can_project_post_agg_values(
     select_items: tuple[tuple[str, Any], ...],
-    group_by_cols: tuple[tuple[str | None, str], ...],
+    group_by_items: tuple[tuple[str, Any], ...],
     schema: ModelNativeSchema,
     annotations: dict[str, AnnotationMeta],
     had_values: bool,
     prev_select_items: tuple[tuple[str, Any], ...],
     has_expr_order: bool,
 ) -> bool:
-    if not group_by_cols:
+    if not group_by_items:
         return False
-    group_by_set = set(group_by_cols)
-    all_base_grouped = all(ref in group_by_set for ref in schema.select_refs)
+    group_by_col_set = {payload for kind, payload in group_by_items if kind == "col"}
+    group_by_expr_aliases = {payload[0] for kind, payload in group_by_items if kind == "expr"}
+    all_base_grouped = all(ref in group_by_col_set for ref in schema.select_refs)
     for kind, payload in select_items:
         if kind == "col":
-            if payload not in group_by_set:
+            if payload not in group_by_col_set:
                 return False
         elif kind == "agg":
             continue
         elif kind == "expr":
             alias, scalar_meta = payload
+            if alias in group_by_expr_aliases:
+                continue
+            if scalar_meta.contains_agg:
+                if all(u_ref in group_by_col_set for u_ref in scalar_meta.ungrouped_col_refs):
+                    continue
+                return False
             ann = annotations.get(alias)
             if (
                 ann is None
@@ -931,6 +980,10 @@ def can_project_post_agg_values(
         new_agg_aliases = {p.alias for k, p in select_items if k == "agg"}
         if not prev_agg_aliases.issubset(new_agg_aliases):
             return False
+        if group_by_expr_aliases:
+            new_expr_aliases = {p[0] for k, p in select_items if k == "expr"}
+            if not group_by_expr_aliases.issubset(new_expr_aliases):
+                return False
     return True
 
 
@@ -953,7 +1006,7 @@ def _replay_inner_ops_with_outer(
     annotations: dict[str, AnnotationMeta] = {}
     select_items: tuple[tuple[str, Any], ...] = tuple(("col", ref) for ref in inner_schema.select_refs)
     select_keys: tuple[str, ...] = inner_schema.attnames
-    group_by_cols: tuple[tuple[str | None, str], ...] = ()
+    group_by_items: tuple[tuple[str, Any], ...] = ()
     has_values = False
     has_agg = False
     order_explicit = False
@@ -990,6 +1043,15 @@ def _replay_inner_ops_with_outer(
                 if has_values
                 else frozenset(a for a, m in annotations.items() if m.is_agg)
             )
+            allowed_grp_exprs: frozenset[str] | None = None
+            if plan.has_group_by():
+                grp_col_set = {p for k, p in group_by_items if k == "col"}
+                if not all(ref in grp_col_set for ref in inner_schema.select_refs):
+                    selected_expr_aliases = {
+                        p[0] for k, p in select_items if k == "expr" and not p[1].contains_agg
+                    }
+                    grp_expr_aliases = {p[0] for k, p in group_by_items if k == "expr"}
+                    allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
             order_items, req_joins, reason, non_col = build_native_order_by(
                 inner_schema,
                 payload,
@@ -997,6 +1059,7 @@ def _replay_inner_ops_with_outer(
                 selected_agg_aliases,
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
+                allowed_grouped_expr_aliases=allowed_grp_exprs,
             )
             if reason is not None or order_items is None:
                 return None, None, {}, False, False, False, reason or "has_annotations_or_expressions"
@@ -1039,7 +1102,7 @@ def _replay_inner_ops_with_outer(
                 return None, None, {}, False, False, False, reason or "has_joins_or_relations"
             if has_agg and not can_project_post_agg_values(
                 items,
-                group_by_cols,
+                group_by_items,
                 inner_schema,
                 annotations,
                 has_values,
@@ -1156,24 +1219,45 @@ def _replay_inner_ops_with_outer(
                             keys_list.append(alias)
                             items_list.append(new_item)
                 if has_agg:
-                    group_cols: list[tuple[str | None, str]] = []
+                    group_terms: list[tuple[str, Any]] = []
+                    seen_cols: set[tuple[str | None, str]] = set()
+                    seen_expr_aliases: set[str] = set()
+                    agg_expr_metas: list[Any] = []
                     for k_i, p_i in items_list:
                         if k_i == "col":
-                            if p_i not in group_cols:
-                                group_cols.append(p_i)
+                            if p_i not in seen_cols:
+                                seen_cols.add(p_i)
+                                group_terms.append(("col", p_i))
                         elif k_i == "expr":
-                            _, expr_meta = p_i
-                            if not expr_meta.contains_agg:
-                                return None, None, {}, False, False, False, "has_annotations_or_expressions"
-                            for u_ref in expr_meta.ungrouped_col_refs:
-                                if u_ref not in group_cols:
-                                    group_cols.append(u_ref)
-                    if not group_cols:
+                            e_alias, expr_meta = p_i
+                            if expr_meta.contains_agg:
+                                agg_expr_metas.append(expr_meta)
+                            else:
+                                if expr_meta.contains_window or expr_meta.is_literal:
+                                    return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                                if e_alias not in seen_expr_aliases:
+                                    seen_expr_aliases.add(e_alias)
+                                    group_terms.append(("expr", (e_alias, expr_meta)))
+                    for expr_meta in agg_expr_metas:
+                        for u_ref in expr_meta.ungrouped_col_refs:
+                            if u_ref not in seen_cols:
+                                if seen_expr_aliases:
+                                    return None, None, {}, False, False, False, "has_annotations_or_expressions"
+                                seen_cols.add(u_ref)
+                                group_terms.append(("col", u_ref))
+                    if not group_terms:
                         return None, None, {}, False, False, False, "has_annotations_or_expressions"
-                    if was_agg and not is_selected and set(group_cols) != set(group_by_cols):
+                    if (
+                        was_agg
+                        and not is_selected
+                        and _group_by_identity_keys(group_terms) != _group_by_identity_keys(group_by_items)
+                    ):
                         return None, None, {}, False, False, False, "has_annotations_or_expressions"
-                    plan = plan.with_group_by(group_cols)
-                    group_by_cols = tuple(group_cols)
+                    if all(k == "col" for k, _ in group_terms):
+                        plan = plan.with_group_by([p for _, p in group_terms])
+                    else:
+                        plan = plan.with_group_by_items(_group_by_items_to_rust(group_terms))
+                    group_by_items = tuple(group_terms)
                 select_keys = tuple(keys_list)
                 select_items = tuple(items_list)
                 plan = plan.with_select_items(_select_items_to_rust(select_items))
@@ -1201,7 +1285,7 @@ def _replay_inner_ops_with_outer(
                 plan = plan.with_group_by(base_group).with_select_items(
                     _select_items_to_rust(tuple(m_items))
                 )
-                group_by_cols = tuple(base_group)
+                group_by_items = tuple(("col", ref) for ref in base_group)
         elif op_kind in ("only", "defer"):
             if op_kind == "defer" and payload == (None,):
                 continue
@@ -1327,6 +1411,10 @@ def build_native_subquery_plan(
             return None, None, True, "distinct_on_fields"
         if inner_plan.is_sliced() and has_expr_order:
             return None, None, True, "has_annotations_or_expressions"
+        if inner_plan.is_sliced():
+            inner_plan, inner_joins = attach_default_ordering_joins(
+                inner_plan, inner_schema, inner_joins, order_explicit
+            )
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
         return inner_plan, "bool", False, None
@@ -1334,7 +1422,12 @@ def build_native_subquery_plan(
     if for_in:
         if not inner_plan.is_sliced():
             inner_plan = inner_plan.with_order_by([])
+            order_explicit = True
             has_expr_order = False
+        else:
+            inner_plan, inner_joins = attach_default_ordering_joins(
+                inner_plan, inner_schema, inner_joins, order_explicit
+            )
         if not has_values:
             if inner_plan.is_sliced() and has_expr_order:
                 return None, None, True, "has_annotations_or_expressions"
@@ -1379,6 +1472,15 @@ def build_native_subquery_plan(
     # Scalar Subquery(qs)
     if not has_values or len(inner_select_items) != 1:
         return None, None, True, "has_annotations_or_expressions"
+    if (
+        inner_schema.has_unsupported_default_ordering
+        and not order_explicit
+        and not inner_plan.has_group_by()
+    ):
+        return None, None, True, "has_annotations_or_expressions"
+    inner_plan, inner_joins = attach_default_ordering_joins(
+        inner_plan, inner_schema, inner_joins, order_explicit
+    )
     if inner_plan.is_distinct():
         selected_refs = {payload for kind, payload in inner_select_items if kind == "col"}
         if has_expr_order or any(
@@ -1410,6 +1512,7 @@ def build_native_scalar_expr(
     subquery_dbs: set[str] | None = None,
     allow_aggregates: bool = False,
     filter_annotations: dict[str, AnnotationMeta] | None = None,
+    allow_mixed_concat: bool = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     expr_type = type(expr)
 
@@ -2121,11 +2224,11 @@ def build_native_scalar_expr(
             elif arg_meta.value_kind == "null":
                 concat_exprs.append(arg_meta.native_expr)
             else:
-                if explicit_out is None:
+                if explicit_out is None and not allow_mixed_concat:
                     return None, "has_annotations_or_expressions"
                 concat_exprs.append(NativeExpr.cast(arg_meta.native_expr, "text", "text"))
             parsed_concat.append(arg_meta)
-        if not has_str and explicit_out is None:
+        if not has_str and explicit_out is None and not allow_mixed_concat:
             return None, "has_annotations_or_expressions"
         has_agg = any(m.contains_agg for m in parsed_concat)
         hw, he, hb = _merge_win_flags(*parsed_concat)
@@ -2185,6 +2288,7 @@ def build_native_scalar_expr(
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=allow_aggregates,
                 filter_annotations=filter_annotations,
+                allow_mixed_concat=(explicit_kind == "str"),
             )
             if then_reason is not None or then_meta is None:
                 return None, then_reason or "has_annotations_or_expressions"
@@ -2202,6 +2306,7 @@ def build_native_scalar_expr(
             subquery_dbs=subquery_dbs,
             allow_aggregates=allow_aggregates,
             filter_annotations=filter_annotations,
+            allow_mixed_concat=(explicit_kind == "str"),
         )
         if def_reason is not None or default_meta is None:
             return None, def_reason or "has_annotations_or_expressions"
@@ -3934,6 +4039,7 @@ def build_native_order_by(
     selected_agg_aliases: frozenset[str] = frozenset(),
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
+    allowed_grouped_expr_aliases: frozenset[str] | None = None,
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -3978,6 +4084,12 @@ def build_native_order_by(
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, desc))
             else:
+                if (
+                    allowed_grouped_expr_aliases is not None
+                    and not expr_meta.contains_agg
+                    and not (type(inner) is F and inner.name in allowed_grouped_expr_aliases)
+                ):
+                    return None, {}, "has_annotations_or_expressions", False
                 items.append(("expr", expr_meta.native_expr, desc))
                 has_non_col = True
             continue
@@ -4010,6 +4122,12 @@ def build_native_order_by(
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
             else:
+                if (
+                    allowed_grouped_expr_aliases is not None
+                    and not expr_meta.contains_agg
+                    and item.name not in allowed_grouped_expr_aliases
+                ):
+                    return None, {}, "has_annotations_or_expressions", False
                 items.append(("expr", expr_meta.native_expr, False))
                 has_non_col = True
             continue
@@ -4030,6 +4148,8 @@ def build_native_order_by(
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
             else:
+                if allowed_grouped_expr_aliases is not None and not expr_meta.contains_agg:
+                    return None, {}, "has_annotations_or_expressions", False
                 items.append(("expr", expr_meta.native_expr, False))
                 has_non_col = True
             continue
@@ -4060,6 +4180,11 @@ def build_native_order_by(
                 if ann.scalar.col_ref is not None:
                     items.append(("col", ann.scalar.col_ref, descending))
                 else:
+                    if (
+                        allowed_grouped_expr_aliases is not None
+                        and raw not in allowed_grouped_expr_aliases
+                    ):
+                        return None, {}, "has_annotations_or_expressions", False
                     items.append(("expr", ann.scalar.native_expr, descending))
                     has_non_col = True
                 continue
@@ -4073,7 +4198,7 @@ def build_native_order_by(
                     if t_schema is not None:
                         t_spec = t_schema.fields_by_lookup_name.get(parts[1])
                         if t_spec is not None and t_spec.column == fk_shortcut.target_join_col:
-                            items.append(("col", (None, fk_shortcut.fk_col), descending))
+                            items.append(("col", (fk_shortcut.parent_join_key, fk_shortcut.fk_col), descending))
                             continue
             edges, target_schema, join_key, _, reason = resolve_join_path(
                 schema, parts[:-1], allow_multi_valued=False, for_select_related=False
@@ -4102,6 +4227,18 @@ def build_native_order_by(
                 return None, {}, "has_joins_or_relations", False
             if not target_schema.default_ordering:
                 items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
+            elif (
+                len(target_schema.default_ordering) == 1
+                and target_schema.default_ordering[0][0] is None
+                and target_schema.default_ordering[0][1] == fk_spec.target_join_col
+            ):
+                items.append(
+                    (
+                        "col",
+                        (fk_spec.parent_join_key, fk_spec.fk_col),
+                        target_schema.default_ordering[0][2] ^ descending,
+                    )
+                )
             else:
                 edge = JoinEdge(
                     join_key=fk_spec.fk_name,
@@ -4114,9 +4251,29 @@ def build_native_order_by(
                     cache_name=fk_spec.fk_name,
                     reverse_cache_name=fk_spec.reverse_cache_name,
                 )
-                _record_edges(required_joins, [edge])
-                for _, t_col, t_desc in target_schema.default_ordering:
-                    items.append(("col", (fk_spec.fk_name, t_col), t_desc ^ descending))
+                chained_edges = [edge]
+                for sub_edge in target_schema.default_ordering_edges:
+                    chained_edges.append(
+                        JoinEdge(
+                            join_key=f"{fk_spec.fk_name}__{sub_edge.join_key}",
+                            parent_join_key=(
+                                fk_spec.fk_name
+                                if sub_edge.parent_join_key is None
+                                else f"{fk_spec.fk_name}__{sub_edge.parent_join_key}"
+                            ),
+                            left_col=sub_edge.left_col,
+                            target_schema=sub_edge.target_schema,
+                            right_col=sub_edge.right_col,
+                            nullable=sub_edge.nullable,
+                            is_multi_valued=False,
+                            cache_name=sub_edge.cache_name,
+                            reverse_cache_name=sub_edge.reverse_cache_name,
+                        )
+                    )
+                _record_edges(required_joins, chained_edges)
+                for t_jk, t_col, t_desc in target_schema.default_ordering:
+                    eff_jk = fk_spec.fk_name if t_jk is None else f"{fk_spec.fk_name}__{t_jk}"
+                    items.append(("col", (eff_jk, t_col), t_desc ^ descending))
             continue
 
         spec = schema.fields_by_lookup_name.get(raw)
@@ -4222,7 +4379,21 @@ def build_native_select_fields(
                     out_keys.append(item)
                     out_items.append(("col", (join_key, target_spec.column)))
                     continue
-            return None, None, {}, reason or "has_joins_or_relations"
+            edges_rel, target_schema_rel, join_key_rel, _, reason_rel = resolve_join_path(
+                schema, parts, allow_multi_valued=True, for_select_related=False
+            )
+            if (
+                reason_rel is None
+                and edges_rel is not None
+                and target_schema_rel is not None
+                and join_key_rel is not None
+            ):
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_rel, target_schema_rel)
+                _record_edges(required_joins, trimmed_edges)
+                out_keys.append(item)
+                out_items.append(("col", (eff_jk, eff_col)))
+                continue
+            return None, None, {}, reason or reason_rel or "has_joins_or_relations"
 
         spec = schema.fields_by_lookup_name.get(item)
         if spec is not None:

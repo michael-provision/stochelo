@@ -183,7 +183,30 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
     comb = getattr(qs, "_native_combinator_plan", None)
     if comb is not None:
         return comb
-    return getattr(qs, "_native_plan", None)
+    plan = getattr(qs, "_native_plan", None)
+    schema = getattr(qs, "_native_schema", None)
+    if (
+        plan is not None
+        and schema is not None
+        and schema.default_ordering_edges
+        and not getattr(qs, "_native_order_explicit", False)
+        and not plan.has_group_by()
+    ):
+        existing_joins = getattr(qs, "_native_joins", {})
+        next_plan = plan
+        for edge in schema.default_ordering_edges:
+            if edge.join_key not in existing_joins:
+                next_plan = next_plan.with_join(
+                    edge.join_key,
+                    edge.left_col,
+                    edge.target_schema.table,
+                    edge.right_col,
+                    edge.nullable,
+                    [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
+                    edge.parent_join_key,
+                )
+        return next_plan
+    return plan
 
 
 def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
