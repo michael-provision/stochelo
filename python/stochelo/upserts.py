@@ -1,11 +1,13 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import datetime
 from decimal import Decimal
 import math
 import operator
 import threading
 from typing import Any, Iterator
 
+from django.conf import settings
 from django.db import IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
@@ -15,6 +17,8 @@ from django.db.models.query import MAX_GET_RESULTS, ModelIterable, PROHIBITED_FI
 from django.db.models.signals import post_save, pre_save
 from django.db.models.utils import resolve_callables
 from django.db.transaction import TransactionManagementError
+from django.utils import timezone
+from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import (
     apply_refresh_row,
@@ -27,6 +31,7 @@ from stochelo._native import (
     extract_bulk_insert_params,
     extract_bulk_update_batches,
     extract_instance_field_params,
+    fast_create_instance_and_params,
     finalize_bulk_insert_objs,
     hydrate_models,
     hydrate_single_model,
@@ -54,6 +59,7 @@ from stochelo.schema import (
     can_native_bulk_create,
     can_native_create,
     compute_auto_now_value,
+    get_fast_create_meta,
     get_native_schema,
     has_standard_save_internals,
     hydrate_models_from_db,
@@ -68,6 +74,7 @@ from stochelo.telemetry import (
     record_native_execution,
 )
 from stochelo.wire import (
+    LazyCursor,
     try_execute_wire_model_select,
     try_execute_wire_rows,
     try_execute_wire_write,
@@ -75,9 +82,51 @@ from stochelo.wire import (
 )
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
+_OBJ_GETATTR = object.__getattribute__
+
+
+def try_fast_create_instance_and_params(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+    db_alias: str,
+    conn: Any,
+    *,
+    extract_params: bool,
+    adding: bool,
+) -> tuple[Any, tuple[Any, ...] | None, bool, list[tuple[Any, str]] | None] | None:
+    fc_meta = get_fast_create_meta(schema)
+    if fc_meta is None:
+        return None
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
+    now_dt: Any = None
+    now_date: Any = None
+    now_time: Any = None
+    if extract_params and schema.auto_now_or_add_fields:
+        for spec in schema.auto_now_or_add_fields:
+            if spec.is_datetime and now_dt is None:
+                now_dt = timezone.now()
+            elif spec.is_date and now_date is None:
+                now_date = datetime.date.today()
+            elif spec.is_time and now_time is None:
+                now_time = datetime.datetime.now().time()
+    return fast_create_instance_and_params(
+        fc_meta,
+        kwargs,
+        db_alias,
+        conn.vendor == "sqlite",
+        use_tz,
+        extract_params,
+        adding,
+        conn,
+        now_dt,
+        now_date,
+        now_time,
+    )
 
 _NOW_DEFAULT_MARKER = object()
 _SQLITE_NOW_DEFAULT_SQL = "STRFTIME('%%Y-%%m-%%d %%H:%%M:%%f', 'NOW')"
+_SQLITE_NOW_DEFAULT_WIRE_SQL = "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')"
 
 _FALLBACK_GUARD = threading.local()
 
@@ -608,8 +657,9 @@ def execute_bulk_create_now_group(
     ret_sql = f" RETURNING {', '.join(qn(s.column) for s in ret_specs)}" if ret_specs else ""
     now_expr_sql = "DEFAULT" if conn.vendor == "postgresql" else _SQLITE_NOW_DEFAULT_SQL
 
-    returned_rows: list[Any] = []
-    with conn.cursor() as cursor:
+    converted_returned_rows: list[Any] = []
+    resolved_convs: list[Any] | None = None
+    with LazyCursor(conn) as lazy_cur:
         for start in range(0, len(objs), step):
             end = min(start + step, len(objs))
             chunk_rows = row_values[start:end]
@@ -643,14 +693,34 @@ def execute_bulk_create_now_group(
             if conflict_suffix:
                 parts.append(conflict_suffix)
             sql_str = " ".join(parts) + ret_sql
-            cursor.execute(sql_str, chunk_params)
+            wire_sql_str = (
+                sql_str.replace(_SQLITE_NOW_DEFAULT_SQL, _SQLITE_NOW_DEFAULT_WIRE_SQL)
+                if (mixed_col_indices and conn.vendor == "sqlite")
+                else sql_str
+            )
             if ret_specs:
-                returned_rows.extend(cursor.fetchall())
+                wire_ok, wire_rows = try_execute_wire_write_returning(
+                    conn, schema, ret_specs, wire_sql_str, chunk_params
+                )
+                if wire_ok and wire_rows is not None:
+                    converted_returned_rows.extend(wire_rows)
+                    continue
+                cur = lazy_cur.get()
+                cur.execute(sql_str, chunk_params)
+                if resolved_convs is None:
+                    resolved_convs = [resolve_field_converter(schema, s.column, conn) for s in ret_specs]
+                for ret_row in cur.fetchall():
+                    converted_returned_rows.append(
+                        _convert_returning_row(schema, ret_specs, ret_row, conn, resolved_convs)
+                    )
+            else:
+                wire_ok, _ = try_execute_wire_write(conn, wire_sql_str, chunk_params)
+                if not wire_ok:
+                    cur = lazy_cur.get()
+                    cur.execute(sql_str, chunk_params)
 
     if ret_specs:
-        resolved_convs = [resolve_field_converter(schema, s.column, conn) for s in ret_specs]
-        for obj, ret_row in zip(objs, returned_rows):
-            converted = _convert_returning_row(schema, ret_specs, ret_row, conn, resolved_convs)
+        for obj, converted in zip(objs, converted_returned_rows):
             obj_dict = obj.__dict__
             for rspec, rval in zip(ret_specs, converted):
                 obj_dict[rspec.attname] = rval
@@ -1004,7 +1074,7 @@ def native_bulk_update(
 
     rows_updated = 0
     with transaction.atomic(using=db_alias, savepoint=False):
-        with conn.cursor() as cursor:
+        with LazyCursor(conn) as lazy_cur:
             start = 0
             total = len(objs_list)
             for batch_params in batches_params:
@@ -1025,9 +1095,15 @@ def native_bulk_update(
                 exec_params = (
                     batch_params + extra_where_params if extra_where_params else batch_params
                 )
-                cursor.execute(sql_str, exec_params)
-                if cursor.rowcount and cursor.rowcount > 0:
-                    rows_updated += int(cursor.rowcount)
+                wire_ok, wire_res = try_execute_wire_write(conn, sql_str, exec_params)
+                if wire_ok and wire_res is not None:
+                    if wire_res[0] and wire_res[0] > 0:
+                        rows_updated += int(wire_res[0])
+                else:
+                    cur = lazy_cur.get()
+                    cur.execute(sql_str, exec_params)
+                    if cur.rowcount and cur.rowcount > 0:
+                        rows_updated += int(cur.rowcount)
                 start = end
 
     record_native_execution(empty_short_circuit=False)
@@ -1324,19 +1400,19 @@ def native_bulk_create_with_conflicts(
                 if columnar_with
                 else None
             )
-            with conn.cursor() as cursor:
+            with LazyCursor(conn) as lazy_cur:
                 for start in range(0, len(objs_with_pk), step_with_pk):
                     end = min(start + step_with_pk, len(objs_with_pk))
                     chunk_len = end - start
                     if columnar_with and unnest_sql is not None:
+                        exec_sql = unnest_sql
                         chunk_params = (
                             params_with_pk
                             if (start == 0 and end == len(objs_with_pk))
                             else tuple(col_arr[start:end] for col_arr in params_with_pk)
                         )
-                        cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_upsert(
+                        exec_sql = compile_upsert(
                             schema.table,
                             cols,
                             chunk_len,
@@ -1346,7 +1422,10 @@ def native_bulk_create_with_conflicts(
                             None,
                         )
                         chunk_params = params_with_pk[start * col_count : end * col_count]
-                        cursor.execute(sql_str, chunk_params)
+                    wire_ok, _ = try_execute_wire_write(conn, exec_sql, chunk_params)
+                    if not wire_ok:
+                        cur = lazy_cur.get()
+                        cur.execute(exec_sql, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
 
         if objs_without_pk and now_plan_without is not None:
@@ -1381,19 +1460,20 @@ def native_bulk_create_with_conflicts(
                 else None
             )
             returned_rows: list[Any] = []
-            with conn.cursor() as cursor:
+            ret_pk_specs = (schema.pk_spec,)
+            with LazyCursor(conn) as lazy_cur:
                 for start in range(0, len(objs_without_pk), step_without_pk):
                     end = min(start + step_without_pk, len(objs_without_pk))
                     chunk_len = end - start
                     if columnar_without and unnest_sql is not None:
+                        exec_sql = unnest_sql
                         chunk_params = (
                             params_without_pk
                             if (start == 0 and end == len(objs_without_pk))
                             else tuple(col_arr[start:end] for col_arr in params_without_pk)
                         )
-                        cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_upsert(
+                        exec_sql = compile_upsert(
                             schema.table,
                             cols,
                             chunk_len,
@@ -1403,9 +1483,21 @@ def native_bulk_create_with_conflicts(
                             ret_col,
                         )
                         chunk_params = params_without_pk[start * col_count : end * col_count]
-                        cursor.execute(sql_str, chunk_params)
                     if want_returning_without_pk:
-                        returned_rows.extend(cursor.fetchall())
+                        wire_ok, wire_rows = try_execute_wire_write_returning(
+                            conn, schema, ret_pk_specs, exec_sql, chunk_params
+                        )
+                        if wire_ok and wire_rows is not None:
+                            returned_rows.extend(wire_rows)
+                            continue
+                        cur = lazy_cur.get()
+                        cur.execute(exec_sql, chunk_params)
+                        returned_rows.extend(cur.fetchall())
+                    else:
+                        wire_ok, _ = try_execute_wire_write(conn, exec_sql, chunk_params)
+                        if not wire_ok:
+                            cur = lazy_cur.get()
+                            cur.execute(exec_sql, chunk_params)
             if want_returning_without_pk:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
 
@@ -1631,6 +1723,48 @@ def _create_instance_for_upsert(
     if can_fast_direct_create(schema) and not (
         schema.file_fields and kwargs_has_uncommitted_file(schema, resolved)
     ):
+        fast_res = try_fast_create_instance_and_params(
+            schema, resolved, db_alias, conn, extract_params=True, adding=False
+        )
+        if fast_res is not None:
+            instance, db_params, include_pk, reverse_o2o = fast_res
+            assert db_params is not None
+            returning_pk = (not include_pk) and schema.pk_is_auto
+            sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, sql_str, db_params, returning_single=returning_pk
+            )
+            if wire_ok and wire_res is not None:
+                if returning_pk:
+                    _, ret_val = wire_res
+                    if ret_val is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    instance.__dict__[schema.pk_spec.attname] = ret_val
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_str, resolve_db_params(db_params, conn))
+                    if returning_pk:
+                        row = cursor.fetchone()
+                        if row is None:
+                            raise RuntimeError(
+                                "INSERT RETURNING did not return generated primary key"
+                            )
+                        instance.__dict__[schema.pk_spec.attname] = row[0]
+            if reverse_o2o:
+                for rel_obj, rev_name in reverse_o2o:
+                    rel_obj._state.fields_cache[rev_name] = instance
+            record_native_execution(empty_short_circuit=False)
+            if not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
+                post_save.send(
+                    sender=cls,
+                    instance=instance,
+                    created=True,
+                    update_fields=None,
+                    raw=False,
+                    using=db_alias,
+                )
+            return instance
+
         (
             ok_payload,
             db_params,
@@ -1676,7 +1810,18 @@ def _create_instance_for_upsert(
         raise ValueError(
             "The following fields do not exist in this model: %s" % ", ".join(reverse_o2o)
         )
-    obj = cls(**resolved)
+    obj = None
+    if can_hydrate_model_natively(schema):
+        fast_inst = try_fast_create_instance_and_params(
+            schema, resolved, db_alias, conn, extract_params=False, adding=True
+        )
+        if fast_inst is not None:
+            obj, _, _, rev_o2o_entries = fast_inst
+            if rev_o2o_entries:
+                for rel_obj, rev_name in rev_o2o_entries:
+                    rel_obj._state.fields_cache[rev_name] = obj
+    if obj is None:
+        obj = cls(**resolved)
     if has_custom_save:
         obj.save(force_insert=True, using=db_alias)
     else:

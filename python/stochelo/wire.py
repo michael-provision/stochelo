@@ -318,10 +318,10 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
         return None, "execute_wrappers_active"
     if conn._thread_ident != _thread.get_ident():
         conn.validate_thread_sharing()
-    if conn.needs_rollback:
-        conn.validate_no_broken_transaction()
     if conn.connection is None:
         conn.ensure_connection()
+    if conn.needs_rollback:
+        conn.validate_no_broken_transaction()
     session = conn._stochelo_rust_session
     if session is None:
         return None, "missing_unified_session"
@@ -404,26 +404,29 @@ def _wire_datetime_coercion(conn: Any) -> int | None:
     return COERCE_DATETIME_UTC
 
 
-def _resolve_wire_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...] | None:
+def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tuple[Any, ...] | None:
     if not params:
-        return params
+        return ()
+    params_t = params if type(params) is tuple else tuple(params)
     vendor = conn.vendor
     if vendor == "sqlite":
         fast_types = _SQLITE_FAST_WIRE_PARAM_TYPES
-        for p in params:
+        for p in params_t:
             if type(p) not in fast_types:
                 break
         else:
-            return params
+            return params_t
     elif vendor == "postgresql":
         fast_types = _PG_FAST_WIRE_PARAM_TYPES
-        for p in params:
+        for p in params_t:
             pt = type(p)
             if pt not in fast_types and not (pt is datetime.datetime and p.tzinfo is not None):
                 break
         else:
-            return params
-    resolved = resolve_db_params(params, conn)
+            return params_t
+    resolved = resolve_db_params(params_t, conn)
+    if type(resolved) is not tuple:
+        resolved = tuple(resolved)
     if vendor == "sqlite" and resolved:
         for p in resolved:
             if type(p) in (list, tuple):
@@ -2183,3 +2186,87 @@ def try_execute_wire_rows(
         rows = apply_row_converters(rows, list(custom_converters), conn)
     _WIRE_EXEC_INC()
     return True, rows
+
+
+class LazyCursor:
+    __slots__ = ("_conn", "_cursor")
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self._cursor: Any = None
+
+    def get(self) -> Any:
+        if self._cursor is None:
+            self._cursor = self._conn.cursor()
+        return self._cursor
+
+    def close(self) -> None:
+        if self._cursor is not None:
+            self._cursor.close()
+            self._cursor = None
+
+    def __enter__(self) -> "LazyCursor":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def try_execute_wire_values_list(
+    conn: Any,
+    schema: ModelNativeSchema,
+    target_spec: FieldSpec,
+    sql_str: str,
+    params: tuple[Any, ...] | list[Any],
+    *,
+    flat: bool = True,
+) -> tuple[bool, list[Any] | None]:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+        return False, None
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
+    if _is_unified_conn(conn):
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
+            return False, None
+        vendor = conn.vendor
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            return False, None
+
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        return False, None
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        return False, None
+
+    exec_items = (("col", (None, target_spec.column)),)
+    cached_vals = _get_base_cols_wire_coercions_hybrid(schema, exec_items, conn)
+    if cached_vals is None or not cached_vals[0]:
+        return False, None
+    _, coercions_b, custom_converters = cached_vals
+
+    if custom_converters:
+        if unified_session is not None:
+            rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+        else:
+            rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+        if rows is None:
+            return False, None
+        rows = apply_row_converters(rows, list(custom_converters), conn)
+        _WIRE_EXEC_INC()
+        if flat:
+            return True, [r[0] for r in rows]
+        return True, rows
+
+    if unified_session is not None:
+        out = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, flat)
+    else:
+        out = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, flat)
+    if out is None:
+        return False, None
+    _WIRE_EXEC_INC()
+    return True, out

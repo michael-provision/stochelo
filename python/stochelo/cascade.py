@@ -38,7 +38,13 @@ from stochelo.schema import (
     resolve_field_converter,
 )
 from stochelo.telemetry import record_native_execution
-from stochelo.wire import try_execute_wire_write
+from stochelo.wire import (
+    LazyCursor,
+    try_execute_wire_model_select,
+    try_execute_wire_rows,
+    try_execute_wire_values_list,
+    try_execute_wire_write,
+)
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 _SUPPORTED_ON_DELETE = (CASCADE, SET_NULL, SET_DEFAULT, PROTECT, RESTRICT)
@@ -680,8 +686,38 @@ def build_cascade_graph(
     return graph, None
 
 
+def _exec_write_rowcount(
+    conn: Any,
+    lazy_cur: LazyCursor,
+    sql_str: str,
+    params: list[Any] | tuple[Any, ...],
+) -> int:
+    wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+    if wire_ok and wire_res is not None:
+        rc = wire_res[0]
+        return int(rc) if rc and rc > 0 else 0
+    cur = lazy_cur.get()
+    cur.execute(sql_str, params)
+    return int(cur.rowcount) if cur.rowcount and cur.rowcount > 0 else 0
+
+
+def _convert_rows_by_specs(
+    schema: ModelNativeSchema,
+    ref_specs: tuple[FieldSpec, ...],
+    raw_rows: list[tuple[Any, ...]],
+    conn: Any,
+) -> list[tuple[Any, ...]]:
+    if not raw_rows:
+        return []
+    converted_cols: list[list[Any]] = [
+        _convert_field_values(schema, spec, [r[i] for r in raw_rows], conn)
+        for i, spec in enumerate(ref_specs)
+    ]
+    return list(zip(*converted_cols))
+
+
 def _fetch_parent_target_values(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     parent_schema: ModelNativeSchema,
     target_spec: FieldSpec,
@@ -692,24 +728,34 @@ def _fetch_parent_target_values(
     table_q = qn(parent_schema.table)
     pk_q = qn(parent_schema.pk_column)
     target_q = qn(target_spec.column)
-    raw_found: list[Any] = []
+    converted_found: list[Any] = []
     for start in range(0, len(parent_pks), batch_size):
         batch = parent_pks[start : start + batch_size]
         params = _prep_pk_params(parent_schema.pk_spec, batch, conn)
         placeholders = ", ".join(["%s"] * len(params))
         sql_str = f"SELECT {target_q} FROM {table_q} WHERE {pk_q} IN ({placeholders})"
-        cursor.execute(sql_str, params)
-        for row in cursor.fetchall():
-            if row[0] is not None:
-                raw_found.append(row[0])
-    if not raw_found:
+        wire_ok, wire_vals = try_execute_wire_values_list(
+            conn, parent_schema, target_spec, sql_str, params, flat=True
+        )
+        if wire_ok and wire_vals is not None:
+            for val in wire_vals:
+                if val is not None:
+                    converted_found.append(val)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = [row[0] for row in cur.fetchall() if row[0] is not None]
+        if raw_batch:
+            converted_found.extend(
+                _convert_field_values(parent_schema, target_spec, raw_batch, conn)
+            )
+    if not converted_found:
         return []
-    converted = _convert_field_values(parent_schema, target_spec, raw_found, conn)
-    return list(dict.fromkeys(v for v in converted if v is not None))
+    return list(dict.fromkeys(v for v in converted_found if v is not None))
 
 
 def _fetch_pks_by_fk(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     child_schema: ModelNativeSchema,
     fk_col: str,
@@ -721,20 +767,28 @@ def _fetch_pks_by_fk(
     table_q = qn(child_schema.table)
     pk_q = f"{table_q}.{qn(child_schema.pk_column)}"
     fk_q = f"{table_q}.{qn(fk_col)}"
-    raw_found: list[Any] = []
+    found: list[Any] = []
     for start in range(0, len(parent_pks), batch_size):
         batch = parent_pks[start : start + batch_size]
         params = _prep_pk_params(parent_pk_spec, batch, conn)
         placeholders = ", ".join(["%s"] * len(params))
         sql_str = f"SELECT {pk_q} FROM {table_q} WHERE {fk_q} IN ({placeholders})"
-        cursor.execute(sql_str, params)
-        for row in cursor.fetchall():
-            raw_found.append(row[0])
-    return _convert_pk_values(child_schema, raw_found, conn)
+        wire_ok, wire_vals = try_execute_wire_values_list(
+            conn, child_schema, child_schema.pk_spec, sql_str, params, flat=True
+        )
+        if wire_ok and wire_vals is not None:
+            found.extend(wire_vals)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = [row[0] for row in cur.fetchall()]
+        if raw_batch:
+            found.extend(_convert_pk_values(child_schema, raw_batch, conn))
+    return found
 
 
 def _fetch_referenced_cols_by_fk(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     child_schema: ModelNativeSchema,
     ref_specs: tuple[FieldSpec, ...],
@@ -747,36 +801,40 @@ def _fetch_referenced_cols_by_fk(
     table_q = qn(child_schema.table)
     cols_q = ", ".join(f"{table_q}.{qn(s.column)}" for s in ref_specs)
     fk_q = f"{table_q}.{qn(fk_col)}"
-    raw_rows: list[tuple[Any, ...]] = []
+    rows: list[tuple[Any, ...]] = []
     for start in range(0, len(parent_vals), batch_size):
         batch = parent_vals[start : start + batch_size]
         params = _prep_pk_params(parent_target_spec, batch, conn)
         placeholders = ", ".join(["%s"] * len(params))
         sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {fk_q} IN ({placeholders})"
-        cursor.execute(sql_str, params)
-        raw_rows.extend(cursor.fetchall())
-    if not raw_rows:
+        wire_ok, wire_rows = try_execute_wire_rows(conn, child_schema, ref_specs, sql_str, params)
+        if wire_ok and wire_rows is not None:
+            rows.extend(wire_rows)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = cur.fetchall()
+        if raw_batch:
+            rows.extend(_convert_rows_by_specs(child_schema, ref_specs, raw_batch, conn))
+    if not rows:
         return [], {}
     pk_idx = next(i for i, s in enumerate(ref_specs) if s.column == child_schema.pk_column)
-    converted_cols: list[list[Any]] = [
-        _convert_field_values(child_schema, spec, [r[i] for r in raw_rows], conn)
-        for i, spec in enumerate(ref_specs)
-    ]
-    child_pks = converted_cols[pk_idx]
+    child_pks = [r[pk_idx] for r in rows]
     extra_by_col: dict[str, dict[Any, Any]] = {}
     for i, spec in enumerate(ref_specs):
         if i == pk_idx:
             continue
         col_map: dict[Any, Any] = {}
-        for pk_v, col_v in zip(child_pks, converted_cols[i]):
+        for r in rows:
+            col_v = r[i]
             if col_v is not None:
-                col_map[pk_v] = col_v
+                col_map[r[pk_idx]] = col_v
         extra_by_col[spec.column] = col_map
     return child_pks, extra_by_col
 
 
 def _fetch_instances_by_fk(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     db_alias: str,
     child_model: type[models.Model],
@@ -790,19 +848,28 @@ def _fetch_instances_by_fk(
     table_q = qn(child_schema.table)
     cols_q = ", ".join(f"{table_q}.{qn(c)}" for c in child_schema.columns)
     fk_q = f"{table_q}.{qn(fk_col)}"
-    raw_rows: list[tuple[Any, ...]] = []
+    instances: list[models.Model] = []
     for start in range(0, len(parent_pks), batch_size):
         batch = parent_pks[start : start + batch_size]
         params = _prep_pk_params(parent_pk_spec, batch, conn)
         placeholders = ", ".join(["%s"] * len(params))
         sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {fk_q} IN ({placeholders})"
-        cursor.execute(sql_str, params)
-        raw_rows.extend(cursor.fetchall())
-    return _hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_rows)
+        wire_ok, wire_objs = try_execute_wire_model_select(
+            conn, child_schema, db_alias, sql_str, params
+        )
+        if wire_ok and wire_objs is not None:
+            instances.extend(wire_objs)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = cur.fetchall()
+        if raw_batch:
+            instances.extend(_hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_batch))
+    return instances
 
 
 def _fetch_referenced_cols_by_generic(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     child_schema: ModelNativeSchema,
     ref_specs: tuple[FieldSpec, ...],
@@ -818,36 +885,41 @@ def _fetch_referenced_cols_by_generic(
     cols_q = ", ".join(f"{table_q}.{qn(s.column)}" for s in ref_specs)
     ct_q = f"{table_q}.{qn(ct_col)}"
     oid_q = f"{table_q}.{qn(oid_col)}"
-    raw_rows: list[tuple[Any, ...]] = []
+    rows: list[tuple[Any, ...]] = []
     for start in range(0, len(parent_pks), batch_size):
         batch = parent_pks[start : start + batch_size]
         oid_params = [oid_field.get_db_prep_value(pk, connection=conn, prepared=False) for pk in batch]
         placeholders = ", ".join(["%s"] * len(oid_params))
         sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {ct_q} = %s AND {oid_q} IN ({placeholders})"
-        cursor.execute(sql_str, [ct_param, *oid_params])
-        raw_rows.extend(cursor.fetchall())
-    if not raw_rows:
+        params = [ct_param, *oid_params]
+        wire_ok, wire_rows = try_execute_wire_rows(conn, child_schema, ref_specs, sql_str, params)
+        if wire_ok and wire_rows is not None:
+            rows.extend(wire_rows)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = cur.fetchall()
+        if raw_batch:
+            rows.extend(_convert_rows_by_specs(child_schema, ref_specs, raw_batch, conn))
+    if not rows:
         return [], {}
     pk_idx = next(i for i, s in enumerate(ref_specs) if s.column == child_schema.pk_column)
-    converted_cols: list[list[Any]] = [
-        _convert_field_values(child_schema, spec, [r[i] for r in raw_rows], conn)
-        for i, spec in enumerate(ref_specs)
-    ]
-    child_pks = converted_cols[pk_idx]
+    child_pks = [r[pk_idx] for r in rows]
     extra_by_col: dict[str, dict[Any, Any]] = {}
     for i, spec in enumerate(ref_specs):
         if i == pk_idx:
             continue
         col_map: dict[Any, Any] = {}
-        for pk_v, col_v in zip(child_pks, converted_cols[i]):
+        for r in rows:
+            col_v = r[i]
             if col_v is not None:
-                col_map[pk_v] = col_v
+                col_map[r[pk_idx]] = col_v
         extra_by_col[spec.column] = col_map
     return child_pks, extra_by_col
 
 
 def _fetch_instances_by_generic(
-    cursor: Any,
+    lazy_cur: LazyCursor,
     conn: Any,
     db_alias: str,
     child_model: type[models.Model],
@@ -864,15 +936,25 @@ def _fetch_instances_by_generic(
     cols_q = ", ".join(f"{table_q}.{qn(c)}" for c in child_schema.columns)
     ct_q = f"{table_q}.{qn(ct_col)}"
     oid_q = f"{table_q}.{qn(oid_col)}"
-    raw_rows: list[tuple[Any, ...]] = []
+    instances: list[models.Model] = []
     for start in range(0, len(parent_pks), batch_size):
         batch = parent_pks[start : start + batch_size]
         oid_params = [oid_field.get_db_prep_value(pk, connection=conn, prepared=False) for pk in batch]
         placeholders = ", ".join(["%s"] * len(oid_params))
         sql_str = f"SELECT {cols_q} FROM {table_q} WHERE {ct_q} = %s AND {oid_q} IN ({placeholders})"
-        cursor.execute(sql_str, [ct_param, *oid_params])
-        raw_rows.extend(cursor.fetchall())
-    return _hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_rows)
+        params = [ct_param, *oid_params]
+        wire_ok, wire_objs = try_execute_wire_model_select(
+            conn, child_schema, db_alias, sql_str, params
+        )
+        if wire_ok and wire_objs is not None:
+            instances.extend(wire_objs)
+            continue
+        cur = lazy_cur.get()
+        cur.execute(sql_str, params)
+        raw_batch = cur.fetchall()
+        if raw_batch:
+            instances.extend(_hydrate_model_rows(child_model, child_schema, db_alias, conn, raw_batch))
+    return instances
 
 
 def _topological_delete_order(
@@ -1293,7 +1375,7 @@ def _execute_cascade_delete_core(
     # before entering transaction.atomic(savepoint=False) so raising ProtectedError
     # or RestrictedError does not poison an enclosing transaction.atomic() block.
     if graph.edges_by_parent.get(root_schema.model):
-        with conn.cursor() as disc_cursor:
+        with LazyCursor(conn) as disc_cursor:
             _run_discovery(disc_cursor)
     else:
         _run_discovery(None)
@@ -1322,7 +1404,7 @@ def _execute_cascade_delete_core(
                         )
 
         if fast_deletes or field_updates:
-            with conn.cursor() as del_cursor:
+            with LazyCursor(conn) as del_cursor:
                 # 1. Execute leaf CASCADE fast-deletes (includes auto-created M2M through tables and GenericRelation leaves).
                 max_query_params = conn.features.max_query_params
                 for fd_entry in fast_deletes:
@@ -1352,11 +1434,8 @@ def _execute_cascade_delete_core(
                                 f"DELETE FROM {table_q} WHERE {ct_q} = %s "
                                 f"AND {oid_q} IN ({placeholders})"
                             )
-                            del_cursor.execute(sql_str, [ct_param, *oid_params])
-                            rc = (
-                                int(del_cursor.rowcount)
-                                if del_cursor.rowcount and del_cursor.rowcount > 0
-                                else 0
+                            rc = _exec_write_rowcount(
+                                conn, del_cursor, sql_str, [ct_param, *oid_params]
                             )
                             if rc:
                                 label = child_model._meta.label
@@ -1375,8 +1454,7 @@ def _execute_cascade_delete_core(
                             cond_parts.append(f"{qn(fk_col)} IN ({placeholders})")
                             combined_params.extend(prepped)
                         sql_str = f"DELETE FROM {table_q} WHERE {' OR '.join(cond_parts)}"
-                        del_cursor.execute(sql_str, combined_params)
-                        rc = int(del_cursor.rowcount) if del_cursor.rowcount and del_cursor.rowcount > 0 else 0
+                        rc = _exec_write_rowcount(conn, del_cursor, sql_str, combined_params)
                         if rc:
                             label = child_model._meta.label
                             deleted_counter[label] = deleted_counter.get(label, 0) + rc
@@ -1389,8 +1467,7 @@ def _execute_cascade_delete_core(
                                 )
                                 placeholders = ", ".join(["%s"] * len(batch))
                                 sql_str = f"DELETE FROM {table_q} WHERE {qn(fk_col)} IN ({placeholders})"
-                                del_cursor.execute(sql_str, batch)
-                                rc = int(del_cursor.rowcount) if del_cursor.rowcount and del_cursor.rowcount > 0 else 0
+                                rc = _exec_write_rowcount(conn, del_cursor, sql_str, batch)
                                 if rc:
                                     label = child_model._meta.label
                                     deleted_counter[label] = deleted_counter.get(label, 0) + rc
@@ -1415,7 +1492,7 @@ def _execute_cascade_delete_core(
                         else:
                             sql_str = f"UPDATE {table_q} SET {fk_q} = %s WHERE {fk_q} IN ({placeholders})"
                             params = [prepped_set_val, *batch]
-                        del_cursor.execute(sql_str, params)
+                        _exec_write_rowcount(conn, del_cursor, sql_str, params)
 
         # 3. Delete collected models in dependency order (children before parents),
         # firing post_delete for each model immediately after deleting its rows
@@ -1427,15 +1504,14 @@ def _execute_cascade_delete_core(
             m_schema = graph.schemas_by_model[model]
             table_q = qn(m_schema.table)
             pk_q = qn(m_schema.pk_column)
-            with conn.cursor() as del_cursor:
+            with LazyCursor(conn) as del_cursor:
                 for start in range(0, len(m_pks), GET_ITERATOR_CHUNK_SIZE):
                     batch = _prep_pk_params(
                         m_schema.pk_spec, m_pks[start : start + GET_ITERATOR_CHUNK_SIZE], conn
                     )
                     placeholders = ", ".join(["%s"] * len(batch))
                     sql_str = f"DELETE FROM {table_q} WHERE {pk_q} IN ({placeholders})"
-                    del_cursor.execute(sql_str, batch)
-                    rc = int(del_cursor.rowcount) if del_cursor.rowcount and del_cursor.rowcount > 0 else 0
+                    rc = _exec_write_rowcount(conn, del_cursor, sql_str, batch)
                     if rc:
                         label = model._meta.label
                         deleted_counter[label] = deleted_counter.get(label, 0) + rc
@@ -1487,18 +1563,27 @@ def try_native_cascade_delete(
         record_native_execution(empty_short_circuit=True)
         return True, (0, {}), None
 
-    with conn.cursor() as cursor:
-        cursor.execute(root_sql, resolve_db_params(root_params, conn))
-        root_rows = cursor.fetchall()
-
-    if not root_rows:
-        qs._result_cache = None
-        record_native_execution(empty_short_circuit=False)
-        return True, (0, {}), None
-
+    resolved_root_params = resolve_db_params(root_params, conn)
     root_instances_by_pk: dict[Any, models.Model] | None = None
     if root_needs_instances:
-        hydrated_roots = _hydrate_model_rows(schema.model, schema, db_alias, conn, root_rows)
+        wire_ok, wire_objs = try_execute_wire_model_select(
+            conn, schema, db_alias, root_sql, resolved_root_params
+        )
+        if wire_ok and wire_objs is not None:
+            hydrated_roots = wire_objs
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(root_sql, resolved_root_params)
+                root_rows = cursor.fetchall()
+            if not root_rows:
+                qs._result_cache = None
+                record_native_execution(empty_short_circuit=False)
+                return True, (0, {}), None
+            hydrated_roots = _hydrate_model_rows(schema.model, schema, db_alias, conn, root_rows)
+        if not hydrated_roots:
+            qs._result_cache = None
+            record_native_execution(empty_short_circuit=False)
+            return True, (0, {}), None
         root_instances_by_pk = {}
         root_pks: list[Any] = []
         pk_att = schema.pk_spec.attname
@@ -1508,8 +1593,25 @@ def try_native_cascade_delete(
                 root_instances_by_pk[pk_val] = obj
                 root_pks.append(pk_val)
     else:
-        raw_pks = list(dict.fromkeys(r[0] for r in root_rows))
-        root_pks = list(dict.fromkeys(_convert_pk_values(schema, raw_pks, conn)))
+        wire_ok, wire_pks = try_execute_wire_values_list(
+            conn, schema, schema.pk_spec, root_sql, resolved_root_params, flat=True
+        )
+        if wire_ok and wire_pks is not None:
+            if not wire_pks:
+                qs._result_cache = None
+                record_native_execution(empty_short_circuit=False)
+                return True, (0, {}), None
+            root_pks = list(dict.fromkeys(wire_pks))
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(root_sql, resolved_root_params)
+                root_rows = cursor.fetchall()
+            if not root_rows:
+                qs._result_cache = None
+                record_native_execution(empty_short_circuit=False)
+                return True, (0, {}), None
+            raw_pks = list(dict.fromkeys(r[0] for r in root_rows))
+            root_pks = list(dict.fromkeys(_convert_pk_values(schema, raw_pks, conn)))
 
     total, deleted_counter = _execute_cascade_delete_core(
         graph=graph,

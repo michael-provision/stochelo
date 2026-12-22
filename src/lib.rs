@@ -1,6 +1,7 @@
 pub mod combinators;
 pub mod compiler;
 pub mod coverage_ext;
+pub mod fast_create;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
@@ -3272,6 +3273,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
         crate::writes_ext::register_writes_ext(m)?;
+        crate::fast_create::py_fast_create::register_fast_create(m)?;
         m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;
         m.add_function(wrap_pyfunction!(wire_close_connections, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_models, m)?)?;

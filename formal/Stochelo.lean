@@ -90,3 +90,5 @@ import Stochelo.Wave10RecoveryPrefetch
 import Stochelo.Wave10RecoveryPrefetchProofs
 import Stochelo.Wave10WirePerf
 import Stochelo.Wave10WirePerfProofs
+import Stochelo.Wave11WireWritesPipeline
+import Stochelo.Wave11WireWritesPipelineProofs
