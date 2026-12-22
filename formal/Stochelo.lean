@@ -92,3 +92,5 @@ import Stochelo.Wave10WirePerf
 import Stochelo.Wave10WirePerfProofs
 import Stochelo.Wave11DirectPlanExec
 import Stochelo.Wave11DirectPlanExecProofs
+import Stochelo.Wave11RustFilterBuilder
+import Stochelo.Wave11RustFilterBuilderProofs

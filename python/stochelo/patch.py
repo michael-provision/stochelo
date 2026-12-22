@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 import copy
+import datetime
+from decimal import Decimal
 from itertools import chain
 import keyword
 import math
@@ -123,6 +125,7 @@ from stochelo.schema import (
     can_native_delete,
     compute_auto_now_value,
     get_native_schema,
+    get_rust_schema_meta,
     hydrate_models_from_db,
     resolve_colref_converters,
     resolve_const_db_default,
@@ -200,6 +203,11 @@ _STANDARD_IN_LOOKUPS = frozenset(
 
 _OBJ_NEW = object.__new__
 _ORIG_QS_DB_PROP = QuerySet.db
+_MODEL_CLS = models.Model
+_UUID_CLS = uuid.UUID
+_DATETIME_CLS = datetime.datetime
+_DATE_CLS = datetime.date
+_DECIMAL_CLS = Decimal
 _MASK_JOINS = 1
 _MASK_FILTERED_RELS = 2
 _MASK_ANNOTATIONS = 4
@@ -1358,8 +1366,7 @@ def _patched_filter_or_exclude(
         if (args or kwargs) and plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
         if (
-            not args
-            and kwargs
+            (args or kwargs)
             and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY)
             and not self._defer_next_filter
             and not self._sticky_filter
@@ -1372,22 +1379,42 @@ def _patched_filter_or_exclude(
             ):
                 schema = self._native_schema
                 if schema is not None:
-                    next_plan, added_joins, snap_kw = _try_fast_filter_kwargs(
-                        plan, schema, self._native_joins, kwargs, negate
+                    rust_meta = schema.__dict__.get("_rust_schema_meta")
+                    if rust_meta is None:
+                        rust_meta = get_rust_schema_meta(schema)
+                    fast_res = plan.apply_filter_fast(
+                        rust_meta,
+                        args,
+                        kwargs,
+                        negate,
+                        DeferredDbPrep,
+                        Q,
+                        _MODEL_CLS,
+                        _UUID_CLS,
+                        _DATETIME_CLS,
+                        _DATE_CLS,
+                        _DECIMAL_CLS,
                     )
-                    if next_plan is not None:
+                    if fast_res is not None:
+                        next_plan, added_joins, snap_args, snap_kwargs = fast_res
+                        if next_plan is None:
+                            return _clone_native_queryset(self, plan, self._native_ops)
+                        op_args = args if snap_args is None else snap_args
+                        op_kwargs = kwargs if snap_kwargs is None else snap_kwargs
                         clone = _clone_native_queryset(
                             self,
                             next_plan,
-                            _push_op(self._native_ops, "filter", (negate, args, snap_kw)),
+                            _push_op(self._native_ops, "filter", (negate, op_args, op_kwargs)),
                         )
-                        if added_joins:
+                        if added_joins is not None:
                             if clone._native_state_mask & _MASK_JOINS:
                                 clone._native_joins.update(added_joins)
                             else:
                                 clone._native_joins = added_joins
                                 clone._native_state_mask |= _MASK_JOINS
                         return clone
+                    if rust_meta.is_stale():
+                        schema.__dict__.pop("_rust_schema_meta", None)
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         clone = self._chain()
         if self._defer_next_filter:

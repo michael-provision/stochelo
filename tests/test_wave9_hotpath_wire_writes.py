@@ -386,11 +386,10 @@ def test_filter_fastpath_multi_kwarg_lookups_and_edge_cases():
         assert snap.fallback_executions == 0, f"Unexpected fallbacks: {snap}"
         assert snap.native_executions == len(cases)
 
-        # Verify key cache was populated on schema
+        # Verify Rust schema metadata cache was populated on schema
         schema = get_native_schema(W9Article)
-        assert "_fast_filter_key_cache" in schema.__dict__
-        assert "deleted_at__isnull" in schema.__dict__["_fast_filter_key_cache"]
-        assert "owner" in schema.__dict__["_fast_filter_key_cache"]
+        assert "_rust_schema_meta" in schema.__dict__
+        assert not schema.__dict__["_rust_schema_meta"].is_stale()
 
         # Verify list mutation after filter(id__in=mutable_list) does not affect replay/execution
         ids_list = [r1.pk, r2.pk]
