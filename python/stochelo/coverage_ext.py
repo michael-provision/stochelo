@@ -385,6 +385,12 @@ def _is_datetime_tz_safe() -> bool:
 def _is_generic_standard_func(expr: Any) -> bool:
     if not isinstance(expr, Func) or isinstance(expr, (Aggregate, Window)):
         return False
+    if (
+        getattr(expr, "set_returning", False)
+        or getattr(expr, "contains_aggregate", False)
+        or getattr(expr, "contains_over_clause", False)
+    ):
+        return False
     cls = type(expr)
     if (
         cls.as_sql is not Func.as_sql
