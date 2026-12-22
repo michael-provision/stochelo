@@ -828,7 +828,7 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
         if isinstance(val, str):
             return uuid.UUID(val)
         return val
-    if coerce_kind == "json_key":
+    if coerce_kind in ("json", "json_key"):
         if not isinstance(val, str):
             return val
         try:
@@ -3373,9 +3373,13 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         res_nullable = all(p.nullable for p in parsed)
         out_coerce = explicit_kind or (
-            res_kind
-            if res_kind in RICH_VALUE_KINDS
-            else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+            "json_key"
+            if res_kind == "json"
+            else (
+                res_kind
+                if res_kind in RICH_VALUE_KINDS
+                else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+            )
         )
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
@@ -3493,9 +3497,17 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         explicit_out = _get_explicit_output_field(expr)
         coerce_kind: str | None = (
-            a_meta.value_kind
-            if a_meta.value_kind in RICH_VALUE_KINDS
-            else (a_meta.value_kind if (has_agg and a_meta.value_kind in NUMERIC_KINDS) else None)
+            "json_key"
+            if a_meta.value_kind == "json"
+            else (
+                a_meta.value_kind
+                if a_meta.value_kind in RICH_VALUE_KINDS
+                else (
+                    a_meta.value_kind
+                    if (has_agg and a_meta.value_kind in NUMERIC_KINDS)
+                    else None
+                )
+            )
         )
         if explicit_out is not None:
             ek = _output_field_value_kind(explicit_out)
@@ -3680,9 +3692,13 @@ def build_native_scalar_expr(
             return None, "has_annotations_or_expressions"
         res_nullable = default_meta.nullable or any(m.nullable for _, m in parsed_branches)
         out_coerce = explicit_kind or (
-            res_kind
-            if res_kind in RICH_VALUE_KINDS
-            else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+            "json_key"
+            if res_kind == "json"
+            else (
+                res_kind
+                if res_kind in RICH_VALUE_KINDS
+                else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+            )
         )
         case_expr = NativeExpr.case_when(
             [(wf, m.native_expr) for wf, m in parsed_branches],
@@ -3783,9 +3799,13 @@ def build_native_scalar_expr(
             _output_field_value_kind(explicit_out)
             if explicit_out is not None
             else (
-                sub_kind
-                if (sub_kind in ("int", "float", "bool") or sub_kind in RICH_VALUE_KINDS)
-                else None
+                "json_key"
+                if sub_kind == "json"
+                else (
+                    sub_kind
+                    if (sub_kind in ("int", "float", "bool") or sub_kind in RICH_VALUE_KINDS)
+                    else None
+                )
             )
         )
         return (
@@ -4281,6 +4301,8 @@ def build_native_agg(
         func_name = "min" if agg_type is Min else "max"
         if out_kind == "bool":
             coerce_kind = "bool_sqlite"
+        elif out_kind == "json":
+            coerce_kind = "json_key"
         elif out_kind in RICH_VALUE_KINDS:
             coerce_kind = out_kind
         elif explicit_kind is not None and out_kind != src_meta.value_kind:
