@@ -16,7 +16,7 @@ from django.db.models.expressions import BaseExpression, Combinable, Value
 from django.db.models.fields import related_lookups
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
-from django.db.models.functions import Now
+from django.db.models.functions import JSONObject, Now
 from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
 from django.db.models.signals import (
     post_delete,
@@ -29,6 +29,11 @@ from django.db.models.signals import (
 from django.utils import timezone
 
 from stochelo._native import NativeSchema, compile_insert
+
+try:
+    from django.contrib.postgres.fields import ArrayField as _PgArrayField
+except Exception:
+    _PgArrayField = None
 
 STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "exact": django_lookups.Exact,
@@ -70,6 +75,15 @@ FAST_INT_FIELD_TYPES = (
     models.PositiveBigIntegerField,
 )
 
+PG_ARRAY_INT_FIELD_TYPES = (
+    models.IntegerField,
+    models.BigIntegerField,
+    models.SmallIntegerField,
+    models.PositiveIntegerField,
+    models.PositiveSmallIntegerField,
+    models.PositiveBigIntegerField,
+)
+
 FAST_STR_FIELD_TYPES = (
     models.CharField,
     models.TextField,
@@ -103,6 +117,8 @@ class FieldSpec:
     is_ip: bool = False
     is_duration: bool = False
     is_file: bool = False
+    is_pg_array: bool = False
+    array_base_spec: "FieldSpec | None" = None
     is_rich: bool = False
     is_custom_presave_ok: bool = False
     int_min: int | None = None
@@ -528,10 +544,46 @@ def _is_standard_field_class(field: models.Field) -> bool:
     return type(field).__module__.startswith("django.db.models.fields")
 
 
+def _is_supported_pg_array_base_field(base_field: models.Field) -> bool:
+    if not _is_standard_field_class(base_field):
+        return False
+    if isinstance(base_field, (models.ForeignKey, models.AutoField)):
+        return False
+    if type(base_field).pre_save is not models.Field.pre_save:
+        return False
+    if hasattr(base_field, "from_db_value"):
+        return False
+    if _has_custom_placeholder(base_field):
+        return False
+    return isinstance(
+        base_field,
+        (
+            *FAST_STR_FIELD_TYPES,
+            *PG_ARRAY_INT_FIELD_TYPES,
+            models.BooleanField,
+            models.FloatField,
+            models.UUIDField,
+        ),
+    )
+
+
+def _is_standard_pg_array_field(field: models.Field) -> bool:
+    if _PgArrayField is None or type(field) is not _PgArrayField:
+        return False
+    if hasattr(field, "from_db_value"):
+        return False
+    if type(field).pre_save is not models.Field.pre_save:
+        return False
+    base = getattr(field, "base_field", None)
+    return isinstance(base, models.Field) and _is_supported_pg_array_base_field(base)
+
+
 def _has_custom_placeholder(field: models.Field) -> bool:
     gp = getattr(type(field), "get_placeholder", None)
     if gp is None:
         return False
+    if _PgArrayField is not None and gp is _PgArrayField.get_placeholder:
+        return not _is_standard_pg_array_field(field)
     return gp is not models.BinaryField.get_placeholder
 
 
@@ -580,11 +632,82 @@ def _is_valid_const_json(value: Any, _seen: set[int] | None = None) -> bool:
     return False
 
 
+def _normalize_const_json(value: Any) -> Any:
+    if type(value) is tuple:
+        return [_normalize_const_json(item) for item in value]
+    if type(value) is list:
+        return [_normalize_const_json(item) for item in value]
+    if type(value) is dict:
+        return {k: _normalize_const_json(v) for k, v in value.items()}
+    return value
+
+
+def _normalize_const_pg_array(base_field: models.Field, value: Any) -> tuple[bool, list[Any] | None]:
+    if not isinstance(value, (list, tuple)):
+        return False, None
+    out: list[Any] = []
+    if isinstance(base_field, models.BooleanField):
+        for el in value:
+            if el is None:
+                out.append(None)
+            elif type(el) is bool:
+                out.append(el)
+            else:
+                return False, None
+        return True, out
+    if isinstance(base_field, PG_ARRAY_INT_FIELD_TYPES):
+        lo, hi = _int_field_safe_bounds(base_field)
+        for el in value:
+            if el is None:
+                out.append(None)
+            elif type(el) is int:
+                if (lo is not None and el < lo) or (hi is not None and el > hi):
+                    return False, None
+                out.append(el)
+            else:
+                return False, None
+        return True, out
+    if isinstance(base_field, FAST_STR_FIELD_TYPES):
+        for el in value:
+            if el is None:
+                out.append(None)
+            elif isinstance(el, str):
+                out.append(str(el))
+            else:
+                return False, None
+        return True, out
+    if isinstance(base_field, models.FloatField):
+        for el in value:
+            if el is None:
+                out.append(None)
+            elif type(el) in (float, int) and math.isfinite(float(el)):
+                out.append(float(el))
+            else:
+                return False, None
+        return True, out
+    if isinstance(base_field, models.UUIDField):
+        for el in value:
+            if el is None:
+                out.append(None)
+            elif isinstance(el, uuid.UUID):
+                out.append(el)
+            elif isinstance(el, str):
+                try:
+                    out.append(uuid.UUID(el))
+                except (ValueError, AttributeError):
+                    return False, None
+            else:
+                return False, None
+        return True, out
+    return False, None
+
+
 def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     db_def = getattr(field, "db_default", models.NOT_PROVIDED)
     if db_def is models.NOT_PROVIDED:
         return False, None, False
-    if field.primary_key or not _is_standard_field_class(field):
+    is_pg_arr = _is_standard_pg_array_field(field)
+    if field.primary_key or (not _is_standard_field_class(field) and not is_pg_arr):
         return False, None, False
     if type(db_def) is Value and db_def.value is None:
         db_def = None
@@ -595,19 +718,41 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     if isinstance(field, models.ForeignKey):
         return False, None, False
     if isinstance(db_def, (BaseExpression, Combinable)):
-        if type(db_def) is Value:
+        if (
+            type(db_def) is JSONObject
+            and isinstance(field, models.JSONField)
+            and not getattr(db_def, "source_expressions", ())
+        ):
+            db_def = {}
+        elif type(db_def) is Value:
             ctor = getattr(db_def, "_constructor_args", None)
-            has_explicit_of = (
-                isinstance(ctor, tuple)
-                and len(ctor) == 2
-                and isinstance(ctor[1], dict)
-                and ctor[1].get("output_field") is not None
+            explicit_of = (
+                ctor[1].get("output_field")
+                if isinstance(ctor, tuple) and len(ctor) == 2 and isinstance(ctor[1], dict)
+                else None
             )
-            if has_explicit_of:
-                return False, None, False
+            if explicit_of is not None:
+                compatible_json_of = (
+                    isinstance(field, models.JSONField)
+                    and type(explicit_of) is models.JSONField
+                    and getattr(explicit_of, "encoder", None) is None
+                    and getattr(explicit_of, "decoder", None) is None
+                )
+                compatible_arr_of = (
+                    is_pg_arr
+                    and _is_standard_pg_array_field(explicit_of)
+                    and type(explicit_of.base_field) is type(field.base_field)
+                )
+                if not compatible_json_of and not compatible_arr_of:
+                    return False, None, False
             db_def = db_def.value
         else:
             return False, None, False
+    if is_pg_arr:
+        ok_arr, norm_arr = _normalize_const_pg_array(field.base_field, db_def)
+        if ok_arr and norm_arr is not None:
+            return (True, norm_arr, True)
+        return (False, None, False)
     if isinstance(field, models.BooleanField):
         return (type(db_def) is bool, db_def, False)
     if isinstance(field, FAST_INT_FIELD_TYPES):
@@ -650,8 +795,11 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
                 return (False, None, False)
         return (False, None, False)
     if isinstance(field, models.JSONField):
+        if getattr(field, "decoder", None) is not None:
+            return (False, None, False)
         if _is_valid_const_json(db_def):
-            return (True, db_def, isinstance(db_def, (dict, list, tuple)))
+            norm = _normalize_const_json(db_def)
+            return (True, norm, isinstance(norm, (dict, list)))
         return (False, None, False)
     if isinstance(field, models.BinaryField):
         if isinstance(db_def, (bytes, bytearray, memoryview)):
@@ -719,6 +867,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_file = type(target) in (models.FileField, models.ImageField) and (
         not is_fk or _is_standard_field_class(field)
     )
+    is_pg_array = (not is_fk) and _is_standard_pg_array_field(target)
+    array_base_spec = _build_field_spec(target.base_field) if is_pg_array else None
     is_rich = (
         is_decimal
         or is_date
@@ -730,10 +880,12 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         or is_ip
         or is_duration
         or is_file
+        or is_pg_array
     )
     is_custom_presave_ok = (
         not std
         and not is_file
+        and not is_pg_array
         and not isinstance(field, models.FileField)
         and not isinstance(target, models.FileField)
         and not isinstance(field, models.AutoField)
@@ -787,6 +939,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_ip=is_ip,
         is_duration=is_duration,
         is_file=is_file,
+        is_pg_array=is_pg_array,
+        array_base_spec=array_base_spec,
         is_rich=is_rich,
         is_custom_presave_ok=is_custom_presave_ok,
         int_min=int_min,
@@ -1184,7 +1338,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     )
     has_tz_sensitive_field = any(
         spec.is_datetime
-        or not _is_standard_field_class(spec.field)
+        or (not _is_standard_field_class(spec.field) and not spec.is_pg_array)
         or (spec.is_foreign_key and not _is_standard_field_class(spec.field.target_field))
         for spec in specs
     )

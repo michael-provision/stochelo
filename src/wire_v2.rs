@@ -32,12 +32,13 @@ use tokio_postgres::{
 };
 
 #[cfg(any(feature = "python", test))]
-use crate::wire_exec::encode_pg_numeric_str;
+pub(crate) use crate::wire_exec::{decode_pg_binary_array_1d, encode_pg_numeric_str};
 #[cfg(feature = "python")]
 use crate::wire_exec::{
-    days_from_civil, encode_pg_inet, format_pg_inet, is_valid_ymd, parse_iso_date,
-    parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu,
-    pg_micros_to_ymdhmsu, ymdhmsu_to_pg_micros, PgRawBytes, MICROS_PER_DAY,
+    days_from_civil, encode_pg_binary_array_1d, encode_pg_inet, format_pg_inet, is_valid_ymd,
+    parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd,
+    pg_interval_to_dsu, pg_micros_to_ymdhmsu, push_pg_array_text_str, ymdhmsu_to_pg_micros,
+    PgRawBytes, MICROS_PER_DAY,
 };
 use crate::wire_exec::{
     bind_pg_params, build_pg_prepare_types, infer_wire_param_oids, rewrite_django_sql, WireDialect,
@@ -497,6 +498,7 @@ pub(crate) fn scalar_oid_to_array_oid(oid: u32) -> u32 {
         21 => 1005,
         23 => 1007,
         20 => 1016,
+        700 => 1021,
         701 => 1022,
         1082 => 1182,
         1083 => 1183,
@@ -560,55 +562,6 @@ pub(crate) fn widen_pg_param_oid(a: u32, b: u32) -> u32 {
         };
     }
     0
-}
-
-#[cfg(any(feature = "python", test))]
-pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&[u8]>>)> {
-    if raw.len() < 12 {
-        return None;
-    }
-    let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let elem_oid = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    if ndim == 0 {
-        return if raw.len() == 12 {
-            Some((elem_oid, Vec::new()))
-        } else {
-            None
-        };
-    }
-    if ndim != 1 || raw.len() < 20 {
-        return None;
-    }
-    let dim_len = i32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
-    if dim_len < 0 {
-        return None;
-    }
-    let count = dim_len as usize;
-    let mut elems = Vec::with_capacity(count);
-    let mut pos = 20usize;
-    for _ in 0..count {
-        if pos + 4 > raw.len() {
-            return None;
-        }
-        let el_len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-        pos += 4;
-        if el_len == -1 {
-            elems.push(None);
-        } else if el_len >= 0 {
-            let n = el_len as usize;
-            if pos + n > raw.len() {
-                return None;
-            }
-            elems.push(Some(&raw[pos..pos + n]));
-            pos += n;
-        } else {
-            return None;
-        }
-    }
-    if pos != raw.len() {
-        return None;
-    }
-    Some((elem_oid, elems))
 }
 
 #[cfg(feature = "python")]
@@ -1233,27 +1186,7 @@ impl ToSql for PgDbapiBoundParam {
                 Ok(IsNull::No)
             }
             Self::GenericArr { elem_oid, elems } => {
-                let has_null: i32 = if elems.iter().any(Option::is_none) { 1 } else { 0 };
-                if elems.is_empty() {
-                    out.extend_from_slice(&0i32.to_be_bytes());
-                    out.extend_from_slice(&0i32.to_be_bytes());
-                    out.extend_from_slice(&elem_oid.to_be_bytes());
-                } else {
-                    out.extend_from_slice(&1i32.to_be_bytes());
-                    out.extend_from_slice(&has_null.to_be_bytes());
-                    out.extend_from_slice(&elem_oid.to_be_bytes());
-                    out.extend_from_slice(&(elems.len() as i32).to_be_bytes());
-                    out.extend_from_slice(&1i32.to_be_bytes());
-                    for el in elems {
-                        match el {
-                            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                            Some(raw) => {
-                                out.extend_from_slice(&(raw.len() as i32).to_be_bytes());
-                                out.extend_from_slice(raw);
-                            }
-                        }
-                    }
-                }
+                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
                 Ok(IsNull::No)
             }
         }
@@ -1346,6 +1279,7 @@ mod py_wire_v2 {
         format_pg_inet, has_multiple_sql_statements, invalidates_sqlite_stmt_cache,
         is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_rollback_to_savepoint, is_valid_ymd,
         parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd,
+        push_pg_array_text_str,
         pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu, pipeline_ordered,
         run_async_pg_query, scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid,
         ymdhmsu_to_pg_micros, Limit, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
@@ -2973,6 +2907,63 @@ mod py_wire_v2 {
         }
     }
 
+    fn format_pg_array_text_literal_py(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        out: &mut String,
+    ) -> PyResult<()> {
+        let seq = obj.cast::<PySequence>()?;
+        let len = seq.len()?;
+        out.push('{');
+        for i in 0..len {
+            if i > 0 {
+                out.push(',');
+            }
+            let el = seq.get_item(i)?;
+            if el.is_none() {
+                out.push_str("NULL");
+            } else if el.is_instance_of::<PyList>() || el.is_instance_of::<PyTuple>() {
+                format_pg_array_text_literal_py(py, &el, out)?;
+            } else if el.is_instance_of::<PyBool>() {
+                let b: bool = el.extract()?;
+                out.push_str(if b { "t" } else { "f" });
+            } else if el.is_instance_of::<PyInt>() {
+                let s: String = el.str()?.extract()?;
+                out.push_str(&s);
+            } else if el.is_instance_of::<PyFloat>() {
+                let f: f64 = el.extract()?;
+                if f.is_nan() {
+                    out.push_str("\"NaN\"");
+                } else if f.is_infinite() {
+                    out.push_str(if f.is_sign_positive() {
+                        "\"Infinity\""
+                    } else {
+                        "\"-Infinity\""
+                    });
+                } else {
+                    let s: String = el.str()?.extract()?;
+                    out.push_str(&s);
+                }
+            } else if let Ok(py_str) = el.cast::<PyString>() {
+                push_pg_array_text_str(out, py_str.to_str()?);
+            } else if el.is_instance_of::<PyBytes>() || el.is_instance_of::<PyByteArray>() {
+                let bytes: Vec<u8> = el.extract()?;
+                let mut hex = String::with_capacity(2 + bytes.len() * 2);
+                hex.push_str("\\x");
+                for b in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                push_pg_array_text_str(out, &hex);
+            } else {
+                let s: String = el.str()?.extract()?;
+                push_pg_array_text_str(out, &s);
+            }
+        }
+        out.push('}');
+        Ok(())
+    }
+
     fn bind_pg_dbapi_param(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
@@ -3280,6 +3271,14 @@ mod py_wire_v2 {
                     elem_oid: elem_ty.oid(),
                     elems,
                 });
+            }
+            if matches!(
+                *ty,
+                PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::UNKNOWN
+            ) {
+                let mut literal = String::new();
+                format_pg_array_text_literal_py(py, obj, &mut literal)?;
+                return Ok(PgDbapiBoundParam::Text(literal));
             }
         }
 
@@ -3731,6 +3730,13 @@ mod py_wire_v2 {
             PgType::BOOL_ARRAY => match row.try_get::<_, Option<Vec<Option<bool>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                 None => Ok(py.None().into_bound(py)),
                 Some(v) => Ok(v.into_pyobject(py)?.into_any()),
+            },
+            PgType::FLOAT4_ARRAY => match row.try_get::<_, Option<Vec<Option<f32>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                None => Ok(py.None().into_bound(py)),
+                Some(v) => {
+                    let widened: Vec<Option<f64>> = v.into_iter().map(|opt| opt.map(f64::from)).collect();
+                    Ok(widened.into_pyobject(py)?.into_any())
+                }
             },
             PgType::FLOAT8_ARRAY => match row.try_get::<_, Option<Vec<Option<f64>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                 None => Ok(py.None().into_bound(py)),

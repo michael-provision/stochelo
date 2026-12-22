@@ -9,7 +9,7 @@ from typing import Any, Iterator
 from weakref import WeakSet
 
 from django.db import NotSupportedError, connections, models, transaction
-from django.db.models import F, Q, lookups as django_lookups, sql
+from django.db.models import F, Q, lookups as django_lookups, query as django_query, sql
 from django.db.models.base import ModelState
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Exists, Subquery
 from django.db.models.fields import related_lookups
@@ -99,7 +99,7 @@ from stochelo.combinators import (
     execute_combinator_last,
     materialize_combinator_query,
 )
-from stochelo.prefetch import run_native_prefetch_related
+from stochelo.prefetch import native_prefetch_related_objects, run_native_prefetch_related
 from stochelo import shadow as _shadow
 from stochelo.schema import (
     JoinEdge,
@@ -164,6 +164,7 @@ _STANDARD_EXACT_LOOKUPS = frozenset(
 _ORIG_METHODS: dict[str, Any] = {}
 _ORIG_MODEL_METHODS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
+_ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 _EMPTY_DICT: dict[str, Any] = {}
@@ -2608,17 +2609,25 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-                schema,
-                deferred,
-                select_related_keys,
-                joins_by_key,
-                select_related_restricted=self._native_select_related_restricted,
-                filtered_relations=self._native_filtered_relations,
-            )
-            if not ok_def:
+            if (
+                bool(deferred[0])
+                and plan_check.has_group_by()
+                and any(k != "col" for k, _ in self._native_group_by)
+            ):
                 ok = False
                 reason = "has_unsupported_lookup"
+            else:
+                ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                    schema,
+                    deferred,
+                    select_related_keys,
+                    joins_by_key,
+                    select_related_restricted=self._native_select_related_restricted,
+                    filtered_relations=self._native_filtered_relations,
+                )
+                if not ok_def:
+                    ok = False
+                    reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -3565,7 +3574,6 @@ def _patched_bulk_create(
     objs_without_pk: list[Any] = []
 
     auto_fields = schema.auto_now_or_add_fields
-    db_def_fields = schema.const_db_default_fields
 
     for obj in objs_list:
         if type(obj) is not model_cls:
@@ -3582,11 +3590,6 @@ def _patched_bulk_create(
         if auto_fields:
             for spec in auto_fields:
                 setattr(obj, spec.attname, compute_auto_now_value(spec))
-        if db_def_fields:
-            obj_dict = obj.__dict__
-            for spec in db_def_fields:
-                if isinstance(obj_dict.get(spec.attname), DatabaseDefault):
-                    obj_dict[spec.attname] = resolve_const_db_default(spec)
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -3599,7 +3602,8 @@ def _patched_bulk_create(
         )
 
     has_non_unnest_field = any(
-        s.is_json or s.is_binary or s.is_custom_presave_ok for s in schema.concrete_fields
+        s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
+        for s in schema.concrete_fields
     )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
@@ -3609,6 +3613,9 @@ def _patched_bulk_create(
             target = s.field.target_field if s.is_foreign_key else s.field
             types.append(target.cast_db_type(conn))
         return types
+
+    pending_const_defaults_with: list[tuple[Any, str, Any]] = []
+    pending_const_defaults_without: list[tuple[Any, str, Any]] = []
 
     now_plan_with = None
     params_with_pk = None
@@ -3622,6 +3629,7 @@ def _patched_bulk_create(
                 want_pk_returning=False,
                 on_conflict=None,
                 can_return=True,
+                pending_defaults=pending_const_defaults_with,
             )
             if now_plan_with is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -3639,12 +3647,14 @@ def _patched_bulk_create(
                     False,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
+                pending_const_defaults_with.clear()
                 params_with_pk = prepare_bulk_create_rich_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
+                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -3664,6 +3674,7 @@ def _patched_bulk_create(
                 want_pk_returning=True,
                 on_conflict=None,
                 can_return=True,
+                pending_defaults=pending_const_defaults_without,
             )
             if now_plan_without is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -3681,12 +3692,14 @@ def _patched_bulk_create(
                     False,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
+                pending_const_defaults_without.clear()
                 params_without_pk = prepare_bulk_create_rich_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
+                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -3827,6 +3840,12 @@ def _patched_bulk_create(
                         returned_rows.extend(cursor.fetchall())
             if not ignore_conflicts:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+
+        if not ignore_conflicts:
+            for obj, att, val in pending_const_defaults_with:
+                obj.__dict__[att] = val
+            for obj, att, val in pending_const_defaults_without:
+                obj.__dict__[att] = val
 
     record_native_execution(empty_short_circuit=False)
     return objs_list
@@ -4503,6 +4522,11 @@ def install() -> None:
     Subquery.query = property(_patched_subquery_query_get, _patched_subquery_query_set)
     Exists.__init__ = _patched_exists_init
 
+    _ORIG_PREFETCH_FUNCS["models"] = models.prefetch_related_objects
+    _ORIG_PREFETCH_FUNCS["query"] = django_query.prefetch_related_objects
+    models.prefetch_related_objects = native_prefetch_related_objects
+    django_query.prefetch_related_objects = native_prefetch_related_objects
+
     _INSTALLED = True
 
 
@@ -4527,6 +4551,10 @@ def uninstall() -> None:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
     _ORIG_SUBQUERY_METHODS.clear()
+
+    models.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["models"]
+    django_query.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["query"]
+    _ORIG_PREFETCH_FUNCS.clear()
 
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)

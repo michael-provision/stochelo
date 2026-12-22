@@ -74,3 +74,5 @@ import Stochelo.ExprAggJsonKeyQAnn
 import Stochelo.ExprAggJsonKeyQAnnProofs
 import Stochelo.Wave8QueryExt
 import Stochelo.Wave8QueryExtProofs
+import Stochelo.Wave8ArrayPrefetch
+import Stochelo.Wave8ArrayPrefetchProofs

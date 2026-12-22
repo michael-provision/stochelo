@@ -58,6 +58,7 @@ COERCE_JSON = 12
 COERCE_BYTES = 13
 COERCE_DURATION = 14
 COERCE_JSON_KEY = 15
+COERCE_ARRAY = 16
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -359,27 +360,40 @@ def _resolve_wire_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...] 
     if not params:
         return params
     resolved = resolve_db_params(params, conn)
-    if conn.vendor == "postgresql" and resolved:
+    if conn.vendor == "sqlite" and resolved:
+        for p in resolved:
+            if type(p) in (list, tuple):
+                return None
+    elif conn.vendor == "postgresql" and resolved:
         use_tz = bool(settings.USE_TZ)
-        if not use_tz and conn.timezone_name != "UTC":
+        check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz
+        if check_naive:
             for p in resolved:
-                if type(p) is datetime.datetime and p.tzinfo is None:
+                pt = type(p)
+                if pt is datetime.datetime and p.tzinfo is None:
                     return None
-        elif use_tz:
-            for p in resolved:
-                if type(p) is datetime.datetime and p.tzinfo is None:
-                    return None
+                if pt is list or pt is tuple:
+                    for el in p:
+                        if type(el) is datetime.datetime and el.tzinfo is None:
+                            return None
     return resolved
 
 
 def _field_wire_coercion(spec: FieldSpec, table: str, conn: Any) -> int | None:
     field = spec.field
+    is_sqlite = conn.vendor == "sqlite"
+    if spec.is_pg_array:
+        if is_sqlite:
+            return None
+        col_expr = field.get_col(table)
+        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+            return None
+        return COERCE_ARRAY
     if not _is_standard_field(field):
         return None
     target = field.target_field if spec.is_foreign_key else field
     if not _is_standard_field(target):
         return None
-    is_sqlite = conn.vendor == "sqlite"
 
     if spec.is_boolean:
         if field.get_db_converters(conn):

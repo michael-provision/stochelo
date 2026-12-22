@@ -128,6 +128,7 @@ jobs:
             tests/test_pr20_deferred_upserts_joined_iterator.py \
             tests/test_pr21_expr_agg_json_key_q_ann.py \
             tests/test_pr25_related_defer_aggref_distinct_count.py \
+            tests/test_pr26_pg_array_prefetch.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -238,6 +239,7 @@ jobs:
             tests/test_pr21_expr_agg_json_key_q_ann.py \
             tests/test_pr23_pg_error_diagnostics.py \
             tests/test_pr25_related_defer_aggref_distinct_count.py \
+            tests/test_pr26_pg_array_prefetch.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

@@ -6535,6 +6535,73 @@ def _prep_write_scalar(
                 return False, None, None
             return True, value.name or "", value
         return False, None, None
+    if spec.is_pg_array:
+        if not isinstance(value, (list, tuple)):
+            return False, None, None
+        base_spec = spec.array_base_spec
+        if base_spec is None:
+            return False, None, None
+        db_elems: list[Any] = []
+        for el in value:
+            if el is None:
+                db_elems.append(None)
+                continue
+            if isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+                return False, None, None
+            if base_spec.is_fast_int:
+                if type(el) is int or (isinstance(el, int) and not isinstance(el, bool)):
+                    iv = el if type(el) is int else int(el)
+                    if I64_MIN <= iv <= I64_MAX:
+                        db_elems.append(iv)
+                        continue
+                elif isinstance(el, str):
+                    try:
+                        iv = int(el)
+                    except ValueError:
+                        return False, None, None
+                    if I64_MIN <= iv <= I64_MAX:
+                        db_elems.append(iv)
+                        continue
+                return False, None, None
+            if base_spec.is_fast_str:
+                if type(el) is str:
+                    db_elems.append(el)
+                    continue
+                if isinstance(el, str):
+                    db_elems.append(str(el))
+                    continue
+                if isinstance(el, uuid.UUID) or type(el) is int:
+                    db_elems.append(str(el))
+                    continue
+                return False, None, None
+            if base_spec.is_boolean:
+                if type(el) is bool:
+                    db_elems.append(el)
+                    continue
+                return False, None, None
+            if base_spec.is_fast_float:
+                if type(el) is float and math.isfinite(el):
+                    db_elems.append(el)
+                    continue
+                if (
+                    type(el) is int or (isinstance(el, int) and not isinstance(el, bool))
+                ) and math.isfinite(float(el)):
+                    db_elems.append(float(el))
+                    continue
+                return False, None, None
+            if base_spec.is_uuid:
+                if isinstance(el, uuid.UUID):
+                    db_elems.append(el)
+                    continue
+                if isinstance(el, str):
+                    try:
+                        db_elems.append(uuid.UUID(el))
+                    except (ValueError, AttributeError):
+                        return False, None, None
+                    continue
+                return False, None, None
+            return False, None, None
+        return True, db_elems, value
     if spec.is_custom_presave_ok:
         if (
             hasattr(value, "resolve_expression")
@@ -6645,6 +6712,7 @@ def prepare_bulk_create_rich_params(
     *,
     columnar: bool,
     check_empty_fields_cache: bool,
+    pending_defaults: list[tuple[Any, str, Any]] | None = None,
 ) -> tuple[Any, ...] | None:
     """Extracts and DB-preps bulk_create parameters when a model contains rich fields."""
     row_count = len(objs)
@@ -6665,10 +6733,17 @@ def prepare_bulk_create_rich_params(
                 return None
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
-                if not spec.has_const_db_default:
+                if (
+                    not spec.has_const_db_default
+                    or not spec.field.has_db_default()
+                    or getattr(raw_val, "expression", None) != spec.field._db_default_expression
+                ):
                     return None
                 raw_val = resolve_const_db_default(spec)
-                obj_dict[spec.attname] = raw_val
+                if pending_defaults is not None:
+                    pending_defaults.append((obj, spec.attname, raw_val))
+                else:
+                    obj_dict[spec.attname] = raw_val
             ok, db_param, _ = _prep_write_scalar(spec, raw_val)
             if not ok:
                 return None
@@ -6717,7 +6792,11 @@ def prepare_create_payload(
             if spec.has_now_db_default:
                 explicit_now_default_attnames.add(spec.attname)
                 continue
-            if spec.has_const_db_default:
+            if (
+                spec.has_const_db_default
+                and spec.field.has_db_default()
+                and getattr(val, "expression", None) == spec.field._db_default_expression
+            ):
                 val = resolve_const_db_default(spec)
             else:
                 return False, None, None, None, False, (), "custom_field_presave_or_default"
@@ -6841,6 +6920,21 @@ def prepare_update_assignments(
             return None, "unsupported_filter_or_value"
         seen_columns.add(spec.column)
 
+        if isinstance(val, DatabaseDefault):
+            if (
+                spec.has_const_db_default
+                and not spec.is_pg_array
+                and spec.field.has_db_default()
+                and getattr(val, "expression", None) == spec.field._db_default_expression
+            ):
+                ok, prepped, _ = _prep_write_scalar(
+                    spec, resolve_const_db_default(spec), for_queryset_update=True
+                )
+                if ok:
+                    assignments.append((spec.column, prepped))
+                    continue
+            return None, "has_annotations_or_expressions"
+
         if isinstance(val, (BaseExpression, Combinable)):
             lhs_kind = _field_value_kind(spec)
             if lhs_kind == "other":
@@ -6917,6 +7011,21 @@ def prepare_internal_update_assignments(
         seen_columns.add(col)
 
         if isinstance(val, QuerySet):
+            return None, "has_annotations_or_expressions"
+
+        if isinstance(val, DatabaseDefault):
+            if (
+                spec.has_const_db_default
+                and not spec.is_pg_array
+                and spec.field.has_db_default()
+                and getattr(val, "expression", None) == spec.field._db_default_expression
+            ):
+                ok, prepped, _ = _prep_write_scalar(
+                    spec, resolve_const_db_default(spec), for_queryset_update=True
+                )
+                if ok:
+                    assignments.append((spec.column, prepped))
+                    continue
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
