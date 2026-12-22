@@ -2564,10 +2564,26 @@ def _execute_native_fetch(
                         extra_group_cols.append((join_key, t_spec.column))
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
-            if extra_group_cols:
-                full_group = [
-                    p for k, p in self._native_group_by if k == "col"
-                ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+            if plan.has_group_by() and (extra_group_cols or is_deferred_active):
+                if is_deferred_active:
+                    selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                    mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                    rel_key_set = (
+                        frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                    )
+                    full_group = list(selected_base)
+                    for k, p in self._native_group_by:
+                        if (
+                            k == "col"
+                            and p[0] not in mti_keys
+                            and p[0] not in rel_key_set
+                            and p not in full_group
+                        ):
+                            full_group.append(p)
+                else:
+                    full_group = [
+                        p for k, p in self._native_group_by if k == "col"
+                    ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
                 for g_col in extra_group_cols:
                     if g_col not in full_group:
                         full_group.append(g_col)

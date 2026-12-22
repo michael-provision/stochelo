@@ -1157,3 +1157,31 @@ def test_debug_cursor_joined_aliases_and_hotpath_postgres():
             pass
         _unregister_alias(uni_alias)
         _unregister_alias(stock_alias)
+
+
+def test_annotated_only_and_select_related_omits_deferred_columns_from_group_by():
+    _seed_library("default")
+
+    def _run():
+        qs = (
+            Pr27Book.objects.annotate(tag_cnt=models.Count("tags"))
+            .only("id", "title", "author_id", "author__id", "author__name")
+            .select_related("author")
+            .order_by("id")
+        )
+        return [(b.pk, b.title, b.tag_cnt, b.author.name, b.get_deferred_fields()) for b in qs]
+
+    stock = _run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            native = _run()
+        snap = stochelo.get_telemetry()
+        assert native == stock
+        assert snap.fallback_executions == 0
+        sql = "\n".join(q["sql"] for q in ctx)
+        assert '"pages"' not in sql
+        assert '"rating"' not in sql
+        assert '"code"' not in sql
+        assert '"rank"' not in sql
+        assert '"active"' not in sql
