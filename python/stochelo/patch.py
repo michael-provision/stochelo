@@ -656,13 +656,14 @@ def _can_execute_plan(
             if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
                 return False, "has_annotations_or_expressions", None
 
+    ann_map = qs._native_annotations
     if (
         plan.has_json_object()
         or (
-            annotations
+            ann_map
             and any(
                 ann.scalar is not None and ann.scalar.native_expr.has_json_object()
-                for ann in annotations.values()
+                for ann in ann_map.values()
             )
         )
     ) and not conn.features.has_json_object_function:
