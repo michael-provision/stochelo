@@ -2905,6 +2905,83 @@ mod py_wire_v2 {
                 Ok(Some((affected as i64, py.None())))
             }
         }
+
+        fn exec_write_returning<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            params: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let mut cache = WirePyCache::new(py)?;
+            let field_count = col_coercions.len();
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            if guard.isolation_level.is_some() {
+                guard
+                    .maybe_begin_implicit_tx(sql)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
+            }
+            let SqliteSessionCore {
+                conn, sql_cache, ..
+            } = &mut *guard;
+            let Some(conn) = conn.as_mut() else {
+                return Ok(None);
+            };
+            let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(sql) {
+                hit
+            } else {
+                SqliteSessionCore::rewrite_cached(sql_cache, sql)
+            };
+            if *expected_params != params.len() {
+                return Ok(None);
+            }
+            let mut stmt = conn
+                .prepare_cached(sqlite_sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            if params.is_empty() {
+                stmt.clear_bindings();
+            } else if bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
+                stmt.clear_bindings();
+                return Ok(None);
+            }
+            let result = PyList::empty(py);
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+                unsafe {
+                    let out_tuple = OwnedPyPtr::from_new(py, ffi::PyTuple_New(field_count as isize))
+                        .map_err(|_| PyRuntimeError::new_err("failed to allocate RETURNING tuple"))?;
+                    for col_idx in 0..field_count {
+                        let coercion = col_coercions[col_idx];
+                        let val = <SqliteRow<'_> as WireRow>::decode_cell(
+                            row,
+                            py,
+                            col_idx,
+                            coercion,
+                            &mut cache,
+                        )
+                        .map_err(|_| {
+                            if PyErr::occurred(py) {
+                                PyErr::fetch(py)
+                            } else {
+                                PyRuntimeError::new_err("failed to decode RETURNING column")
+                            }
+                        })?;
+                        ffi::PyTuple_SET_ITEM(
+                            out_tuple.as_ptr(),
+                            col_idx as isize,
+                            val.into_raw(),
+                        );
+                    }
+                    if ffi::PyList_Append(result.as_ptr(), out_tuple.as_ptr()) != 0 {
+                        return Err(PyErr::fetch(py));
+                    }
+                }
+            }
+            Ok(Some(result))
+        }
     }
 
     fn format_pg_array_text_literal_py(
@@ -5063,6 +5140,150 @@ mod py_wire_v2 {
                         None => py.None(),
                     };
                     Ok(Some((rows.len() as i64, ret_val)))
+                }
+            }
+        }
+
+        fn exec_write_returning<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            params: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let Ok(wire_params) = extract_wire_params(params) else {
+                return Ok(None);
+            };
+            enum WriteRetOutcome {
+                Fallback,
+                Rows(Vec<PgRow>),
+            }
+            let param_oids = infer_wire_param_oids(&wire_params);
+            let outcome = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let autocommit = guard.autocommit;
+                    let needs_begin = !autocommit && !guard.in_tx;
+                    let cached_hit = guard.stmts.get(sql, false, &param_oids).is_some();
+                    let pipeline_begin = cached_hit && needs_begin;
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        begin_sql,
+                        in_tx,
+                        ..
+                    } = &mut *guard;
+                    let Some(client) = client.as_ref() else {
+                        return Ok(WriteRetOutcome::Fallback);
+                    };
+                    let entry = if cached_hit {
+                        stmts.get(sql, false, &param_oids).expect("present")
+                    } else {
+                        let begin_opt = if needs_begin {
+                            Some(begin_sql.as_str())
+                        } else {
+                            None
+                        };
+                        match PgSessionCore::prepare_and_cache(
+                            runtime,
+                            client,
+                            stmts,
+                            sql,
+                            false,
+                            &param_oids,
+                            begin_opt,
+                            in_tx,
+                        ) {
+                            Ok(e) => e,
+                            Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
+                            Err(Err(_)) if !*in_tx => {
+                                stmts.clear();
+                                let retry_begin = if !autocommit && !*in_tx {
+                                    Some(begin_sql.as_str())
+                                } else {
+                                    None
+                                };
+                                match PgSessionCore::prepare_and_cache(
+                                    runtime,
+                                    client,
+                                    stmts,
+                                    sql,
+                                    false,
+                                    &param_oids,
+                                    retry_begin,
+                                    in_tx,
+                                ) {
+                                    Ok(e) => e,
+                                    Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
+                                    Err(Err(e)) => return Err(PgExecErr::Pg(e)),
+                                }
+                            }
+                            Err(Err(e)) => return Err(PgExecErr::Pg(e)),
+                        }
+                    };
+                    if entry.expected_params != wire_params.len() {
+                        return Ok(WriteRetOutcome::Fallback);
+                    }
+                    let stmt_ref = &entry.stmt;
+                    if wire_params.is_empty() {
+                        let rows = if pipeline_begin {
+                            let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.query(stmt_ref, &[]),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            q_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.query(stmt_ref, &[]))
+                                .map_err(PgExecErr::Pg)?
+                        };
+                        return Ok(WriteRetOutcome::Rows(rows));
+                    }
+                    let Ok(bound) = bind_pg_params(&wire_params, stmt_ref.params()) else {
+                        return Ok(WriteRetOutcome::Fallback);
+                    };
+                    let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
+                    let heap_refs: Vec<&(dyn ToSql + Sync)>;
+                    let param_slice: &[&(dyn ToSql + Sync)] =
+                        if bound.len() <= super::PG_STACK_PARAM_CAP {
+                            stack_refs = [&bound[0]; super::PG_STACK_PARAM_CAP];
+                            for (dst, src) in stack_refs.iter_mut().zip(bound.iter()) {
+                                *dst = src;
+                            }
+                            &stack_refs[..bound.len()]
+                        } else {
+                            heap_refs = bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                            &heap_refs
+                        };
+                    let rows = if pipeline_begin {
+                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(begin_sql),
+                            client.query(stmt_ref, param_slice),
+                        ));
+                        b_res.map_err(PgExecErr::Pg)?;
+                        *in_tx = true;
+                        q_res.map_err(PgExecErr::Pg)?
+                    } else {
+                        runtime
+                            .block_on(client.query(stmt_ref, param_slice))
+                            .map_err(PgExecErr::Pg)?
+                    };
+                    Ok(WriteRetOutcome::Rows(rows))
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+
+            match outcome {
+                WriteRetOutcome::Fallback => Ok(None),
+                WriteRetOutcome::Rows(rows) => {
+                    match hydrate_pg_rows_to_values_list(py, &rows, col_coercions, false)? {
+                        Some(list) => Ok(Some(list)),
+                        None => Err(PyRuntimeError::new_err(
+                            "failed to decode PostgreSQL RETURNING row",
+                        )),
+                    }
                 }
             }
         }

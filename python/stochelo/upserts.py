@@ -39,6 +39,8 @@ from stochelo.bridge import (
     _prep_write_scalar,
     apply_row_converters,
     build_native_filter,
+    commit_uncommitted_file_fields,
+    kwargs_has_uncommitted_file,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_related_fields_for_bulk,
@@ -64,6 +66,12 @@ from stochelo.schema import (
 from stochelo.telemetry import (
     record_fallback_execution,
     record_native_execution,
+)
+from stochelo.wire import (
+    try_execute_wire_model_select,
+    try_execute_wire_rows,
+    try_execute_wire_write,
+    try_execute_wire_write_returning,
 )
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
@@ -454,6 +462,19 @@ def execute_single_insert_with_now_defaults(
     if ret_specs:
         ret_sql = ", ".join(qn(s.column) for s in ret_specs)
         sql_str = f"{sql_str} RETURNING {ret_sql}"
+        wire_ok, wire_rows = try_execute_wire_write_returning(
+            conn, schema, ret_specs, sql_str, exec_params
+        )
+        if wire_ok and wire_rows is not None:
+            if not wire_rows:
+                raise RuntimeError("INSERT RETURNING did not return expected columns")
+            return list(zip(ret_specs, wire_rows[0]))
+    else:
+        wire_ok, _ = try_execute_wire_write(
+            conn, sql_str, exec_params, returning_single=False
+        )
+        if wire_ok:
+            return []
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, exec_params)
@@ -1117,6 +1138,10 @@ def native_bulk_create_with_conflicts(
     if objs_without_pk and not schema.insert_columns_without_pk:
         return _fallback("unsupported_write_option")
 
+    if schema.file_fields:
+        for obj in objs_list:
+            commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
+
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
         for s in schema.concrete_fields
@@ -1539,17 +1564,31 @@ def _execute_native_insert(
         final_values = tuple(values_list)
     else:
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
-        with conn.cursor() as cursor:
-            cursor.execute(sql_str, resolve_db_params(db_params, conn))
+        wire_ok, wire_res = try_execute_wire_write(
+            conn, sql_str, db_params, returning_single=returning_pk
+        )
+        if wire_ok and wire_res is not None:
             if returning_pk:
-                row = cursor.fetchone()
-                if row is None:
+                _, ret_val = wire_res
+                if ret_val is None:
                     raise RuntimeError("INSERT RETURNING did not return generated primary key")
                 values_list = list(all_values)
-                values_list[schema.pk_index] = row[0]
+                values_list[schema.pk_index] = ret_val
                 final_values = tuple(values_list)
             else:
                 final_values = all_values
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(db_params, conn))
+                if returning_pk:
+                    row = cursor.fetchone()
+                    if row is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    values_list = list(all_values)
+                    values_list[schema.pk_index] = row[0]
+                    final_values = tuple(values_list)
+                else:
+                    final_values = all_values
 
     instance = hydrate_single_model(
         schema.model,
@@ -1589,7 +1628,9 @@ def _create_instance_for_upsert(
 ) -> Any:
     cls = qs.model
     concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
-    if can_fast_direct_create(schema):
+    if can_fast_direct_create(schema) and not (
+        schema.file_fields and kwargs_has_uncommitted_file(schema, resolved)
+    ):
         (
             ok_payload,
             db_params,
@@ -1774,22 +1815,43 @@ def native_get_or_create(
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
     write_meta = _get_write_meta(schema)
+    hydrated: list[Any] | None = None
     if lookup_is_empty:
         rows: list[tuple[Any, ...]] = []
     else:
-        with conn.cursor() as cursor:
-            cursor.execute(sql_sel, resolved_filter_params)
-            rows = cursor.fetchall()
-
-    if len(rows) == 1:
-        hydrated = _hydrate_fetched_rows(
-            schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+        wire_ok, wire_objs = try_execute_wire_model_select(
+            conn,
+            schema,
+            db_alias,
+            sql_sel,
+            resolved_filter_params,
+            selected_specs=hydrate_specs,
         )
-        _apply_known_related_objects(qs, hydrated)
-        record_native_execution(empty_short_circuit=False)
-        return hydrated[0], False
-    if len(rows) > 1:
-        _raise_multiple_objects(qs.model, len(rows))
+        if wire_ok and wire_objs is not None:
+            hydrated = wire_objs
+            rows = []
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_sel, resolved_filter_params)
+                rows = cursor.fetchall()
+
+    if hydrated is not None:
+        if len(hydrated) == 1:
+            _apply_known_related_objects(qs, hydrated)
+            record_native_execution(empty_short_circuit=False)
+            return hydrated[0], False
+        if len(hydrated) > 1:
+            _raise_multiple_objects(qs.model, len(hydrated))
+    else:
+        if len(rows) == 1:
+            hydrated = _hydrate_fetched_rows(
+                schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+            )
+            _apply_known_related_objects(qs, hydrated)
+            record_native_execution(empty_short_circuit=False)
+            return hydrated[0], False
+        if len(rows) > 1:
+            _raise_multiple_objects(qs.model, len(rows))
 
     params = qs._extract_model_params(defaults, **kwargs)
     try:
@@ -1808,6 +1870,22 @@ def native_get_or_create(
             return instance, True
     except IntegrityError:
         if lookup_is_empty:
+            raise
+        wire_ok, wire_retry_objs = try_execute_wire_model_select(
+            conn,
+            schema,
+            db_alias,
+            sql_sel,
+            resolved_filter_params,
+            selected_specs=hydrate_specs,
+        )
+        if wire_ok and wire_retry_objs is not None:
+            if len(wire_retry_objs) == 1:
+                _apply_known_related_objects(qs, wire_retry_objs)
+                record_native_execution(empty_short_circuit=False)
+                return wire_retry_objs[0], False
+            if len(wire_retry_objs) > 1:
+                _raise_multiple_objects(qs.model, len(wire_retry_objs))
             raise
         with conn.cursor() as cursor:
             cursor.execute(sql_sel, resolved_filter_params)
@@ -1971,15 +2049,34 @@ def native_update_or_create(
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
     with transaction.atomic(using=db_alias):
+        hydrated_uoc: list[Any] | None = None
         if lookup_is_empty:
             rows: list[tuple[Any, ...]] = []
         else:
-            with conn.cursor() as cursor:
-                cursor.execute(sql_sel, resolved_filter_params)
-                rows = cursor.fetchall()
+            wire_ok, wire_objs = try_execute_wire_model_select(
+                conn,
+                schema,
+                db_alias,
+                sql_sel,
+                resolved_filter_params,
+                selected_specs=hydrate_specs,
+            )
+            if wire_ok and wire_objs is not None:
+                hydrated_uoc = wire_objs
+                rows = []
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_sel, resolved_filter_params)
+                    rows = cursor.fetchall()
 
         obj = None
-        if len(rows) == 1:
+        if hydrated_uoc is not None:
+            if len(hydrated_uoc) == 1:
+                _apply_known_related_objects(qs, hydrated_uoc)
+                obj = hydrated_uoc[0]
+            elif len(hydrated_uoc) > 1:
+                _raise_multiple_objects(qs.model, len(hydrated_uoc))
+        elif len(rows) == 1:
             hydrated = _hydrate_fetched_rows(
                 schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
             )
@@ -1987,7 +2084,8 @@ def native_update_or_create(
             obj = hydrated[0]
         elif len(rows) > 1:
             _raise_multiple_objects(qs.model, len(rows))
-        else:
+
+        if obj is None:
             params = qs._extract_model_params(effective_create_defaults, **kwargs)
             try:
                 with transaction.atomic(using=db_alias):
@@ -2006,19 +2104,36 @@ def native_update_or_create(
             except IntegrityError:
                 if lookup_is_empty:
                     raise
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_sel, resolved_filter_params)
-                    retry_rows = cursor.fetchall()
-                if len(retry_rows) == 1:
-                    hydrated = _hydrate_fetched_rows(
-                        schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
-                    )
-                    _apply_known_related_objects(qs, hydrated)
-                    obj = hydrated[0]
-                elif len(retry_rows) > 1:
-                    _raise_multiple_objects(qs.model, len(retry_rows))
+                wire_ok, wire_retry_objs = try_execute_wire_model_select(
+                    conn,
+                    schema,
+                    db_alias,
+                    sql_sel,
+                    resolved_filter_params,
+                    selected_specs=hydrate_specs,
+                )
+                if wire_ok and wire_retry_objs is not None:
+                    if len(wire_retry_objs) == 1:
+                        _apply_known_related_objects(qs, wire_retry_objs)
+                        obj = wire_retry_objs[0]
+                    elif len(wire_retry_objs) > 1:
+                        _raise_multiple_objects(qs.model, len(wire_retry_objs))
+                    else:
+                        raise
                 else:
-                    raise
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_sel, resolved_filter_params)
+                        retry_rows = cursor.fetchall()
+                    if len(retry_rows) == 1:
+                        hydrated = _hydrate_fetched_rows(
+                            schema, write_meta, db_alias, conn, retry_rows, selected_specs=hydrate_specs
+                        )
+                        _apply_known_related_objects(qs, hydrated)
+                        obj = hydrated[0]
+                    elif len(retry_rows) > 1:
+                        _raise_multiple_objects(qs.model, len(retry_rows))
+                    else:
+                        raise
 
         send_signals = not concrete_cls._meta.auto_created
         need_save_delegation = has_custom_save or (
@@ -2069,6 +2184,9 @@ def native_update_or_create(
         if (schema.has_foreign_keys or write_meta.has_private_relations) and obj._state.fields_cache:
             obj._prepare_related_fields_for_save(operation_name="save")
 
+        if schema.file_fields:
+            commit_uncommitted_file_fields(obj, update_specs, add=False)
+
         upd_specs_all = tuple(update_specs) + (schema.pk_spec,)
         upd_attnames = tuple(s.attname for s in upd_specs_all)
         upd_tags = [s.fast_type_tag for s in upd_specs_all]
@@ -2091,10 +2209,17 @@ def native_update_or_create(
 
         upd_cols = tuple(s.column for s in update_specs)
         sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
-        with conn.cursor() as cursor:
-            cursor.execute(sql_upd, upd_params)
-            if not (cursor.rowcount and cursor.rowcount > 0):
+        wire_ok, wire_res = try_execute_wire_write(
+            conn, sql_upd, upd_params, returning_single=False
+        )
+        if wire_ok and wire_res is not None:
+            if not (wire_res[0] and wire_res[0] > 0):
                 raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_upd, upd_params)
+                if not (cursor.rowcount and cursor.rowcount > 0):
+                    raise obj.NotUpdated("Save with update_fields did not affect any rows.")
 
         for att, val in pending_uoc_defaults:
             obj.__dict__[att] = val
@@ -2309,6 +2434,9 @@ def native_model_save(
             upd_all_fast = write_meta.all_fields_fast
             sql_upd = write_meta.full_update_sql
 
+        if schema.file_fields:
+            commit_uncommitted_file_fields(instance, upd_specs[:-1], add=False)
+
         pending_upd_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
             instance,
@@ -2324,9 +2452,15 @@ def native_model_save(
             return _fallback_after_pre_save("unsupported_filter_or_value")
 
         with transaction.mark_for_rollback_on_error(using=db_alias):
-            with conn.cursor() as cursor:
-                cursor.execute(sql_upd, upd_params)
-                updated = bool(cursor.rowcount and cursor.rowcount > 0)
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, sql_upd, upd_params, returning_single=False
+            )
+            if wire_ok and wire_res is not None:
+                updated = bool(wire_res[0] and wire_res[0] > 0)
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_upd, upd_params)
+                    updated = bool(cursor.rowcount and cursor.rowcount > 0)
 
         if updated:
             for att, val in pending_upd_defaults:
@@ -2357,6 +2491,9 @@ def native_model_save(
         include_pk = pk_set or (not schema.pk_is_auto)
         insert_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
         returning_pk = (not include_pk) and schema.pk_is_auto
+
+        if schema.file_fields:
+            commit_uncommitted_file_fields(instance, insert_specs, add=True)
 
         omitted_now_specs: tuple[FieldSpec, ...] = ()
         if schema.now_db_default_fields:
@@ -2432,17 +2569,35 @@ def native_model_save(
             sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
 
             with transaction.mark_for_rollback_on_error(using=db_alias):
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_ins, ins_params)
+                wire_ok, wire_res = try_execute_wire_write(
+                    conn, sql_ins, ins_params, returning_single=returning_pk
+                )
+                if wire_ok and wire_res is not None:
                     if returning_pk:
-                        row = cursor.fetchone()
-                        if row is None:
-                            raise RuntimeError("INSERT RETURNING did not return generated primary key")
-                        instance.__dict__[pk_attname] = row[0]
+                        _, ret_val = wire_res
+                        if ret_val is None:
+                            raise RuntimeError(
+                                "INSERT RETURNING did not return generated primary key"
+                            )
+                        instance.__dict__[pk_attname] = ret_val
                     elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
                         instance.__dict__[pk_attname] = ins_params[schema.pk_index]
                     for att, val in pending_ins_defaults:
                         instance.__dict__[att] = val
+                else:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_ins, ins_params)
+                        if returning_pk:
+                            row = cursor.fetchone()
+                            if row is None:
+                                raise RuntimeError(
+                                    "INSERT RETURNING did not return generated primary key"
+                                )
+                            instance.__dict__[pk_attname] = row[0]
+                        elif schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
+                            instance.__dict__[pk_attname] = ins_params[schema.pk_index]
+                        for att, val in pending_ins_defaults:
+                            instance.__dict__[att] = val
 
         instance._state.db = db_alias
         instance._state.adding = False
@@ -2558,37 +2713,50 @@ def native_model_refresh_from_db(
     if is_full_refresh:
         sql_str = write_meta.full_refresh_sql
         target_attnames = schema.attnames
-        if write_meta.all_fields_fast:
-            bool_mask = (
-                list(write_meta.sqlite_bool_mask)
-                if conn.vendor == "sqlite"
-                else list(write_meta.pg_bool_mask)
-            )
-            converters: list[tuple[int, Any, list[Any]]] = []
-        else:
-            bool_mask_t, converters = resolve_colref_converters(schema, schema.select_refs, {}, conn)
-            bool_mask = list(bool_mask_t)
     else:
         target_cols = tuple(s.column for s in target_specs)
         target_attnames = tuple(s.attname for s in target_specs)
         sql_str = _get_exact_lookup_sql(
             schema.table, target_cols, ((schema.pk_column, False),), 2, False
         )
-        if all(s.fast_type_tag != 0 for s in target_specs):
-            bool_mask = (
-                [s.is_boolean for s in target_specs]
-                if conn.vendor == "sqlite"
-                else [False] * len(target_specs)
-            )
-            converters = []
-        else:
-            refs = tuple((None, col) for col in target_cols)
-            bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
-            bool_mask = list(bool_mask_t)
 
-    with conn.cursor() as cursor:
-        cursor.execute(sql_str, resolve_db_params((prepped_pk,), conn))
-        rows = cursor.fetchall()
+    exec_pk_params = resolve_db_params((prepped_pk,), conn)
+    wire_ok, wire_rows = try_execute_wire_rows(
+        conn, schema, target_specs, sql_str, exec_pk_params, is_full=is_full_refresh
+    )
+    if wire_ok and wire_rows is not None:
+        rows = wire_rows
+        bool_mask = [False] * len(target_attnames)
+        converters: list[tuple[int, Any, list[Any]]] = []
+    else:
+        if is_full_refresh:
+            if write_meta.all_fields_fast:
+                bool_mask = (
+                    list(write_meta.sqlite_bool_mask)
+                    if conn.vendor == "sqlite"
+                    else list(write_meta.pg_bool_mask)
+                )
+                converters = []
+            else:
+                bool_mask_t, converters = resolve_colref_converters(
+                    schema, schema.select_refs, {}, conn
+                )
+                bool_mask = list(bool_mask_t)
+        else:
+            if all(s.fast_type_tag != 0 for s in target_specs):
+                bool_mask = (
+                    [s.is_boolean for s in target_specs]
+                    if conn.vendor == "sqlite"
+                    else [False] * len(target_specs)
+                )
+                converters = []
+            else:
+                refs = tuple((None, col) for col in target_cols)
+                bool_mask_t, converters = resolve_colref_converters(schema, refs, {}, conn)
+                bool_mask = list(bool_mask_t)
+        with conn.cursor() as cursor:
+            cursor.execute(sql_str, exec_pk_params)
+            rows = cursor.fetchall()
 
     if not rows:
         raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")

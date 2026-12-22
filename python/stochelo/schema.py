@@ -267,6 +267,7 @@ class ModelNativeSchema:
     const_db_default_field_objs: frozenset[Any] = frozenset()
     now_db_default_fields: tuple[FieldSpec, ...] = ()
     now_db_default_field_objs: frozenset[Any] = frozenset()
+    file_fields: tuple[FieldSpec, ...] = ()
     allowed_db_returning_field_objs: frozenset[Any] = frozenset()
     has_custom_descriptor: bool = False
     all_fields_with_pk_fast: bool = False
@@ -1321,6 +1322,13 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     const_db_default_field_objs = frozenset(spec.field for spec in const_db_default_fields)
     now_db_default_fields = tuple(spec for spec in specs if spec.has_now_db_default)
     now_db_default_field_objs = frozenset(spec.field for spec in now_db_default_fields)
+    file_fields = tuple(
+        spec
+        for spec in specs
+        if spec.is_file
+        and not spec.is_foreign_key
+        and type(spec.field).pre_save is models.FileField.pre_save
+    )
     allowed_db_returning_field_objs = (
         const_db_default_field_objs
         | now_db_default_field_objs
@@ -1400,6 +1408,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         const_db_default_field_objs=const_db_default_field_objs,
         now_db_default_fields=now_db_default_fields,
         now_db_default_field_objs=now_db_default_field_objs,
+        file_fields=file_fields,
         allowed_db_returning_field_objs=allowed_db_returning_field_objs,
         has_custom_descriptor=has_custom_descriptor,
         all_fields_with_pk_fast=all_fields_with_pk_fast,
