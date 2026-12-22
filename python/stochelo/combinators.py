@@ -105,14 +105,16 @@ def build_antijoin_exists_filter(
 ) -> tuple[NativeFilter | None, str | None]:
     """Compile a negated multi-valued relation predicate into a correlated `EXISTS(...)`
     subquery (matching Django's `split_exclude` for both positive and NULL/IS NULL lookups)."""
-    if outer_schema.is_mti or not edges or not edges[0].is_multi_valued:
+    if outer_schema.is_mti or not edges or not any(e.is_multi_valued for e in edges):
         return None, "has_joins_or_relations"
 
     matches_null = (lookup_name == "isnull" and value is True) or (
         lookup_name == "exact" and value is None
     )
+    has_extra_on = any(getattr(e, "extra_on", None) is not None for e in edges)
+    use_outer_subq = matches_null or has_extra_on or not edges[0].is_multi_valued
 
-    if not matches_null:
+    if not use_outer_subq:
         first_edge = edges[0]
         sub_plan = NativeQueryPlan(first_edge.target_schema.native_schema)
         corr = NativeFilter.expr_cmp(
@@ -135,6 +137,7 @@ def build_antijoin_exists_filter(
                     edge.nullable,
                     [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
                     p_key,
+                    getattr(edge, "extra_on", None),
                 )
             leaf_filter, reason = leaf_filter_builder(edges[-1].join_key)
             if reason is not None or leaf_filter is None:
@@ -151,6 +154,7 @@ def build_antijoin_exists_filter(
                 edge.nullable,
                 [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
                 edge.parent_join_key,
+                getattr(edge, "extra_on", None),
             )
         corr = NativeFilter.expr_cmp(
             NativeExpr.col(outer_schema.pk_column, None),
@@ -204,6 +208,7 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
                     edge.nullable,
                     [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                     edge.parent_join_key,
+                    getattr(edge, "extra_on", None),
                 )
         return next_plan
     return plan
@@ -246,8 +251,16 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
         return False
     if getattr(qs, "_native_distinct_fields", ()):
         return False
-    if qs._iterable_class is ModelIterable and getattr(qs, "_native_annotations", None):
+    anns = getattr(qs, "_native_annotations", None)
+    if qs._iterable_class is ModelIterable and anns and any(a.selected for a in anns.values()):
         return False
+    if plan.is_distinct():
+        if qs._iterable_class is ModelIterable:
+            selected_set = set(schema.select_refs)
+        else:
+            selected_set = set(getattr(qs, "_native_select_refs", ()) or ())
+        if any(ref not in selected_set for ref in plan.effective_order_refs()):
+            return False
     if (
         schema.has_unsupported_default_ordering
         and not getattr(qs, "_native_order_explicit", False)
@@ -257,11 +270,87 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     return True
 
 
+def _standard_combinator_col_kind(sp: Any) -> str | None:
+    if sp.fast_type_tag != 0:
+        return "fast"
+    if not sp.is_rich:
+        return None
+    from django.db import models as django_models
+
+    field = sp.field
+    if hasattr(field, "from_db_value") and type(field) not in (
+        django_models.UUIDField,
+        django_models.DecimalField,
+        django_models.DateField,
+        django_models.DateTimeField,
+        django_models.TimeField,
+        django_models.JSONField,
+        django_models.BinaryField,
+        django_models.GenericIPAddressField,
+        django_models.DurationField,
+        django_models.ForeignKey,
+        django_models.OneToOneField,
+    ):
+        return None
+    if sp.is_uuid:
+        return "uuid"
+    if sp.is_decimal:
+        return "decimal"
+    if sp.is_datetime:
+        return "datetime"
+    if sp.is_date:
+        return "date"
+    if sp.is_time:
+        return "time"
+    if sp.is_json:
+        return "json"
+    if sp.is_binary:
+        return "binary"
+    if sp.is_ip:
+        return "ip"
+    if sp.is_duration:
+        return "duration"
+    return None
+
+
+def _combinator_item_kind(
+    item: tuple[str, Any],
+    schema: ModelNativeSchema,
+    joins: dict[str, JoinEdge],
+) -> tuple[bool, str | None]:
+    kind, payload = item
+    if kind == "col":
+        jk, col = payload
+        if jk is not None and jk not in joins:
+            return False, None
+        target_schema = schema if jk is None else joins[jk].target_schema
+        sp = target_schema.fields_by_column.get(col)
+        if sp is None:
+            return False, None
+        ck = _standard_combinator_col_kind(sp)
+        return (ck is not None), ck
+    if kind == "expr":
+        _, scalar_meta = payload
+        vk = scalar_meta.value_kind
+        if vk in ("int", "float", "str", "bool"):
+            return True, "fast"
+        if vk in ("uuid", "decimal", "datetime", "date", "time", "null"):
+            return True, vk
+        return False, None
+    if kind == "agg":
+        vk = payload.value_kind
+        if vk in ("int", "float", "str", "bool"):
+            return True, "fast"
+        if vk in ("uuid", "decimal", "datetime", "date", "time"):
+            return True, vk
+        return False, None
+    return False, None
+
+
 def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) -> bool:
     p_iter = primary._iterable_class
     if p_iter not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
         return False
-    p_fields = primary._fields
     p_items = getattr(primary, "_native_select_items", ())
     p_concrete = primary.model._meta.concrete_model
     p_db = primary._db
@@ -281,7 +370,6 @@ def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) ->
             if len(o_items) != len(p_items):
                 return False
             if other.model._meta.concrete_model is not p_concrete:
-                # Cross-model values/values_list: require standard fast column/expr types without custom converters
                 p_schema = primary._native_schema
                 o_schema = other._native_schema
                 if p_schema is None or o_schema is None:
@@ -289,16 +377,12 @@ def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) ->
                 p_joins = getattr(primary, "_native_joins", {})
                 o_joins = getattr(other, "_native_joins", {})
                 for p_it, o_it in zip(p_items, o_items):
-                    if p_it[0] == "col":
-                        jk, col = p_it[1]
-                        sp = (p_schema if jk is None else p_joins[jk].target_schema).fields_by_column[col]
-                        if sp.fast_type_tag == 0:
-                            return False
-                    if o_it[0] == "col":
-                        jk, col = o_it[1]
-                        sp = (o_schema if jk is None else o_joins[jk].target_schema).fields_by_column[col]
-                        if sp.fast_type_tag == 0:
-                            return False
+                    p_ok, p_kind = _combinator_item_kind(p_it, p_schema, p_joins)
+                    o_ok, o_kind = _combinator_item_kind(o_it, o_schema, o_joins)
+                    if not p_ok or not o_ok:
+                        return False
+                    if p_kind != o_kind and p_kind != "null" and o_kind != "null":
+                        return False
     return True
 
 
@@ -332,6 +416,7 @@ def _init_combinator_queryset(
     qs._native_select_refs = primary._native_select_refs
     qs._native_select_items = primary._native_select_items
     qs._native_joins = dict(getattr(primary, "_native_joins", {}))
+    qs._native_filtered_relations = dict(getattr(primary, "_native_filtered_relations", {}))
     qs._native_multi_valued_joins = frozenset()
     qs._native_select_related = ()
     qs._native_annotations = {}
@@ -470,13 +555,14 @@ def combine_querysets(
             return primary
 
     if not all_native_combinator(primary, other_qs):
-        if getattr(primary, "_native_plan", None) is not None or getattr(
-            primary, "_native_combinator_plan", None
+        mat_primary = primary._chain()
+        if getattr(mat_primary, "_native_plan", None) is not None or getattr(
+            mat_primary, "_native_combinator_plan", None
         ) is not None:
-            materialize_fn(primary, "has_joins_or_relations")
+            materialize_fn(mat_primary, "has_joins_or_relations")
         if combinator == "union":
-            return orig_fn(primary, *other_qs, all=all)
-        return orig_fn(primary, *other_qs)
+            return orig_fn(mat_primary, *other_qs, all=all)
+        return orig_fn(mat_primary, *other_qs)
 
     cloned_branches = tuple(q._chain() for q in (primary, *other_qs))
     branch_plans = [_get_branch_plan(b) for b in cloned_branches]
@@ -662,7 +748,7 @@ def apply_combinator_values(
     next_plan = NativeCombinatorPlan.make(
         qs._native_combinator_op,
         qs._native_combinator_all,
-        [b._native_plan for b in projected],
+        [_get_branch_plan(b) for b in projected],
     )
     if comb_plan.is_force_empty():
         next_plan = next_plan.with_empty()
@@ -715,7 +801,7 @@ def apply_combinator_values_list(
     next_plan = NativeCombinatorPlan.make(
         qs._native_combinator_op,
         qs._native_combinator_all,
-        [b._native_plan for b in projected],
+        [_get_branch_plan(b) for b in projected],
     )
     if comb_plan.is_force_empty():
         next_plan = next_plan.with_empty()
@@ -851,13 +937,33 @@ def execute_combinator_fetch(
         return
 
     from stochelo.bridge import resolve_db_params
+    from stochelo.wire import try_execute_wire_select
+
+    joins_by_key = getattr(qs, "_native_joins", {})
+    wire_items = () if iterable_cls is ModelIterable else qs._native_select_items
+    wire_ok, wire_rows = try_execute_wire_select(
+        qs,
+        conn,
+        schema,
+        iterable_cls,
+        sql_str,
+        params,
+        wire_items,
+        joins_by_key,
+        (),
+        [],
+        is_deferred_active=False,
+    )
+    if wire_ok and wire_rows is not None:
+        qs._result_cache = wire_rows
+        record_native_execution(empty_short_circuit=False)
+        return
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
         rows = cursor.fetchall()
 
     is_sqlite = conn.vendor == "sqlite"
-    joins_by_key = getattr(qs, "_native_joins", {})
     if iterable_cls is ModelIterable:
         bool_mask_t, converters = resolve_colref_converters(
             schema, qs._native_select_refs, joins_by_key, conn
@@ -923,6 +1029,12 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         return 0
 
     from stochelo.bridge import resolve_db_params
+    from stochelo.wire import try_execute_wire_count
+
+    wire_ok, wire_count = try_execute_wire_count(conn, sql_str, params)
+    if wire_ok:
+        record_native_execution(empty_short_circuit=False)
+        return wire_count
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -953,6 +1065,12 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         return False
 
     from stochelo.bridge import resolve_db_params
+    from stochelo.wire import try_execute_wire_exists
+
+    wire_ok, wire_exists = try_execute_wire_exists(conn, sql_str, params)
+    if wire_ok:
+        record_native_execution(empty_short_circuit=False)
+        return wire_exists
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

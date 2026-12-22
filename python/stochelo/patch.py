@@ -25,6 +25,7 @@ from django.db.models.query import (
     ValuesListIterable,
     create_namedtuple_class,
 )
+from django.db.models.query_utils import FilteredRelation
 from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
 
@@ -59,6 +60,7 @@ from stochelo.bridge import (
     build_native_agg,
     build_native_distinct_fields,
     build_native_filter,
+    build_native_filtered_relation,
     build_native_order_by,
     build_native_scalar_expr,
     build_native_select_fields,
@@ -170,6 +172,7 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_select_refs": None,
     "_native_select_items": (),
     "_native_joins": _EMPTY_DICT,
+    "_native_filtered_relations": _EMPTY_DICT,
     "_native_multi_valued_joins": _EMPTY_FROZENSET,
     "_native_filter_is_sticky": False,
     "_native_sticky_used_mv": _EMPTY_FROZENSET,
@@ -321,6 +324,9 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
             annotations.update(ann_kwargs)
             has_agg = False
             for alias, annotation in annotations.items():
+                if isinstance(annotation, FilteredRelation):
+                    django_query.add_filtered_relation(annotation, alias)
+                    continue
                 django_query.add_annotation(annotation, alias, select=is_selected)
                 if getattr(annotation, "contains_aggregate", False):
                     has_agg = True
@@ -381,6 +387,7 @@ def _attach_joins_to_plan(
                 edge.nullable,
                 [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                 edge.parent_join_key,
+                getattr(edge, "extra_on", None),
             )
     return next_plan, merged, frozenset(mv_set)
 
@@ -414,6 +421,8 @@ def _clone_native_queryset(
     clone._native_select_items = qs._native_select_items
     if qs._native_joins:
         clone._native_joins = dict(qs._native_joins)
+    if qs._native_filtered_relations:
+        clone._native_filtered_relations = dict(qs._native_filtered_relations)
     if qs._native_multi_valued_joins:
         clone._native_multi_valued_joins = qs._native_multi_valued_joins
     if qs._native_filter_is_sticky and qs._native_sticky_used_mv:
@@ -654,6 +663,7 @@ def _patched_filter_or_exclude(
             and not args
             and len(kwargs) == 1
             and not self._native_annotations
+            and not self._native_filtered_relations
             and not self._sticky_filter
             and not self._native_filter_is_sticky
             and not self._native_sticky_used_mv
@@ -731,6 +741,7 @@ def _patched_filter_or_exclude_inplace(
             existing_multi_valued_joins=existing_mv,
             allow_antijoin=not sticky_used_mv,
             subquery_dbs=subquery_dbs,
+            filtered_relations=self._native_filtered_relations,
         )
         if reason is None and sticky_used_mv and any(
             edge.is_multi_valued for edge in required_joins.values()
@@ -815,7 +826,7 @@ def _apply_native_annotate(
         return _fallback("has_annotations_or_expressions")
 
     for val in (*args, *kwargs.values()):
-        if not isinstance(val, (BaseExpression, Combinable)):
+        if not isinstance(val, (BaseExpression, Combinable, FilteredRelation)):
             return _fallback("has_annotations_or_expressions")
 
     incoming: dict[str, Any] = {}
@@ -844,11 +855,33 @@ def _apply_native_annotate(
             return _fallback("has_annotations_or_expressions")
 
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
+    merged_filtered_relations = dict(self._native_filtered_relations)
     required_joins: dict[str, JoinEdge] = {}
     subquery_dbs: set[str] = set()
     added_has_agg = False
+    added_fr_aliases: set[str] = set()
 
     for alias, expr in incoming.items():
+        if isinstance(expr, FilteredRelation):
+            fr_meta, fr_reason = build_native_filtered_relation(
+                schema,
+                alias,
+                expr,
+                merged_filtered_relations,
+                merged_annotations,
+                subquery_dbs=subquery_dbs,
+            )
+            if fr_reason is not None or fr_meta is None:
+                if fr_reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
+                    next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
+                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
+                    clone._native_has_outer_ref = True
+                    return clone
+                return _fallback(fr_reason or "has_annotations_or_expressions")
+            merged_filtered_relations[alias] = fr_meta
+            added_fr_aliases.add(alias)
+            continue
+
         if (
             select
             and type(expr) is F
@@ -879,6 +912,7 @@ def _apply_native_annotate(
                 required_joins,
                 allow_multi_valued=True,
                 subquery_dbs=subquery_dbs,
+                filtered_relations=merged_filtered_relations,
             )
             if reason is not None or agg_meta is None:
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -903,6 +937,7 @@ def _apply_native_annotate(
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=True,
                 filter_annotations=merged_annotations,
+                filtered_relations=merged_filtered_relations,
             )
             if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -945,6 +980,8 @@ def _apply_native_annotate(
         items_list = list(self._native_select_items)
         if select:
             for alias in incoming:
+                if alias in added_fr_aliases:
+                    continue
                 ann = merged_annotations[alias]
                 new_item = (
                     ("agg", ann.agg)
@@ -1031,6 +1068,7 @@ def _apply_native_annotate(
     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
     clone = _clone_native_queryset(self, next_plan, next_ops)
     clone._native_joins = merged_joins
+    clone._native_filtered_relations = merged_filtered_relations
     clone._native_multi_valued_joins = merged_mv
     clone._native_annotations = merged_annotations
     clone._native_has_agg_annotations = next_has_agg
@@ -1158,6 +1196,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 allow_multi_valued=True,
                 filter_annotations=all_annotations,
                 subquery_dbs=agg_subquery_dbs,
+                filtered_relations=self._native_filtered_relations,
             )
             if agg_reason is not None or agg_meta is None:
                 record_fallback_execution(agg_reason or "has_annotations_or_expressions")
@@ -1185,6 +1224,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 subquery_dbs=agg_subquery_dbs,
                 allow_aggregates=True,
                 filter_annotations=all_annotations,
+                filtered_relations=self._native_filtered_relations,
             )
             if (
                 agg_reason is not None
@@ -1302,6 +1342,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
     if (
         n_fields == 1
         and not annotations
+        and not self._native_filtered_relations
         and not self._native_has_outer_ref
         and not plan.has_group_by()
     ):
@@ -1352,6 +1393,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         selected_agg_aliases,
         subquery_dbs=order_subquery_dbs,
         allowed_grouped_expr_aliases=allowed_grp_exprs,
+        filtered_relations=self._native_filtered_relations,
     )
     if reason is not None or order_items is None:
         if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -1457,7 +1499,11 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             return _ORIG_METHODS["select_related"](clone, *fields)
         parts = f.split("__")
         edges, _, _, _, reason = resolve_join_path(
-            schema, parts, allow_multi_valued=False, for_select_related=True
+            schema,
+            parts,
+            allow_multi_valued=False,
+            for_select_related=True,
+            filtered_relations=self._native_filtered_relations,
         )
         if reason is not None or not edges:
             clone = self._chain()
@@ -1563,6 +1609,11 @@ def _patched_only(self: QuerySet, *fields) -> QuerySet:
         _materialize_django_query(clone, "has_unsupported_lookup")
         return _ORIG_METHODS["only"](clone, *fields)
 
+    if self._native_filtered_relations:
+        for f in fields:
+            if f.split("__", 1)[0] in self._native_filtered_relations:
+                raise ValueError("only() is not supported with FilteredRelation.")
+
     existing, is_defer = self._native_deferred
     field_set = set(fields)
     if "pk" in field_set:
@@ -1615,7 +1666,9 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
         raise TypeError("Cannot create distinct fields once a slice has been taken.")
 
     if field_names:
-        cols, required_joins, reason = build_native_distinct_fields(schema, field_names)
+        cols, required_joins, reason = build_native_distinct_fields(
+            schema, field_names, filtered_relations=self._native_filtered_relations
+        )
         if reason is not None or cols is None:
             clone = self._chain()
             _materialize_django_query(clone, "distinct_on_fields")
@@ -1684,7 +1737,10 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     plan = target_qs._native_plan
     annotations: dict[str, AnnotationMeta] = target_qs._native_annotations
     keys, select_items, required_joins, reason = build_native_select_fields(
-        target_qs._native_schema, eff_fields, annotations
+        target_qs._native_schema,
+        eff_fields,
+        annotations,
+        filtered_relations=target_qs._native_filtered_relations,
     )
     if reason is not None or keys is None or select_items is None:
         if _has_deferred_outer_annotations(target_qs) and eff_fields and all(
@@ -1816,7 +1872,10 @@ def _patched_values_list(
         reason = None
     else:
         keys, select_items, required_joins, reason = build_native_select_fields(
-            target_qs._native_schema, eff_fields, annotations
+            target_qs._native_schema,
+            eff_fields,
+            annotations,
+            filtered_relations=target_qs._native_filtered_relations,
         )
 
     if named and (reason is None and keys is not None):
@@ -2016,6 +2075,8 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
                 mat = self._chain()
                 _materialize_django_query(mat, "has_joins_or_relations")
                 return _ORIG_METHODS["prefetch_related"](mat, *lookups)
+            if self._native_filtered_relations and lkp_str.split("__", 1)[0] in self._native_filtered_relations:
+                raise ValueError("prefetch_related() is not supported with FilteredRelation.")
         clone._prefetch_related_lookups = clone._prefetch_related_lookups + lookups
     return clone
 
@@ -3804,7 +3865,8 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     if (
         schema.is_mti
-        or plan.has_joins()
+        or plan.is_distinct()
+        or plan.has_distinct_on()
         or plan.has_group_by()
         or self._native_annotations
         or self._native_has_outer_ref
@@ -3813,7 +3875,11 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution(
                 "model_inheritance_or_proxy"
                 if schema.is_mti
-                else ("has_joins_or_relations" if plan.has_joins() else "has_annotations_or_expressions")
+                else (
+                    "distinct_on_fields"
+                    if (plan.is_distinct() or plan.has_distinct_on())
+                    else "has_annotations_or_expressions"
+                )
             )
         return _ORIG_METHODS["update"](self, **kwargs)
 
@@ -3874,7 +3940,8 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
         or self._query is not None
         or returning_fields
         or schema.is_mti
-        or plan.has_joins()
+        or plan.is_distinct()
+        or plan.has_distinct_on()
         or plan.has_group_by()
         or self._native_annotations
         or self._native_has_outer_ref
@@ -4103,6 +4170,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_select_refs",
         "_native_select_items",
         "_native_joins",
+        "_native_filtered_relations",
         "_native_multi_valued_joins",
         "_native_filter_is_sticky",
         "_native_sticky_used_mv",
