@@ -172,10 +172,10 @@ impl SqliteSessionCore {
         sql_cache: &'a mut HashMap<String, (String, usize)>,
         django_sql: &str,
     ) -> &'a (String, usize) {
-        if sql_cache.len() >= MAX_CACHED_STMTS && !sql_cache.contains_key(django_sql) {
-            sql_cache.clear();
-        }
         if !sql_cache.contains_key(django_sql) {
+            if sql_cache.len() >= MAX_CACHED_STMTS {
+                sql_cache.clear();
+            }
             let rewritten = rewrite_django_sql(django_sql, WireDialect::Sqlite);
             sql_cache.insert(django_sql.to_owned(), rewritten);
         }
@@ -197,7 +197,11 @@ impl SqliteSessionCore {
         let conn = conn
             .as_mut()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let (sqlite_sql, expected_params) = Self::rewrite_cached(sql_cache, django_sql);
+        let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(django_sql) {
+            hit
+        } else {
+            Self::rewrite_cached(sql_cache, django_sql)
+        };
         if *expected_params != params.len() {
             return Err(WireError::ParamCountMismatch);
         }
@@ -212,6 +216,9 @@ impl SqliteSessionCore {
 }
 
 #[cfg(feature = "python")]
+const PG_STACK_PARAM_CAP: usize = 8;
+
+#[cfg(feature = "python")]
 struct PgSessionCore {
     client: Option<SyncPgClient>,
     stmts: HashMap<String, (PgStatement, usize)>,
@@ -219,7 +226,7 @@ struct PgSessionCore {
     in_tx: bool,
     server_version: i32,
     timezone_name: String,
-    isolation_level_sql: Option<String>,
+    begin_sql: String,
 }
 
 #[cfg(feature = "python")]
@@ -227,11 +234,17 @@ impl PgSessionCore {
     fn connect(dsn: &str, isolation_level_sql: Option<String>) -> Result<Self, postgres::Error> {
         let cfg = SyncPgConfig::from_str(dsn)?;
         let mut client = cfg.connect(SyncPgNoTls)?;
-        let ver_row = client.query_one("SHOW server_version_num", &[])?;
-        let ver_str: &str = ver_row.get(0);
+        let meta_row = client.query_one(
+            "SELECT current_setting('server_version_num'), current_setting('TimeZone')",
+            &[],
+        )?;
+        let ver_str: &str = meta_row.get(0);
         let server_version = ver_str.trim().parse::<i32>().unwrap_or(160000);
-        let tz_row = client.query_one("SHOW TimeZone", &[])?;
-        let timezone_name: String = tz_row.get(0);
+        let timezone_name: String = meta_row.get(1);
+        let begin_sql = match isolation_level_sql {
+            Some(iso) => format!("BEGIN TRANSACTION ISOLATION LEVEL {iso}"),
+            None => "BEGIN".to_string(),
+        };
         Ok(Self {
             client: Some(client),
             stmts: HashMap::new(),
@@ -239,18 +252,14 @@ impl PgSessionCore {
             in_tx: false,
             server_version,
             timezone_name,
-            isolation_level_sql,
+            begin_sql,
         })
     }
 
     fn ensure_tx_started(&mut self) -> Result<(), postgres::Error> {
         if !self.autocommit && !self.in_tx {
             if let Some(client) = self.client.as_mut() {
-                if let Some(ref iso) = self.isolation_level_sql {
-                    client.batch_execute(&format!("BEGIN TRANSACTION ISOLATION LEVEL {iso}"))?;
-                } else {
-                    client.batch_execute("BEGIN")?;
-                }
+                client.batch_execute(&self.begin_sql)?;
                 self.in_tx = true;
             }
         }
@@ -273,6 +282,28 @@ impl PgSessionCore {
         Ok(stmts.get(django_sql).expect("inserted"))
     }
 
+    fn query_stmt_wire(
+        client: &mut SyncPgClient,
+        stmt: &PgStatement,
+        params: &[WireParam],
+    ) -> Result<Result<Vec<PgRow>, postgres::Error>, WireError> {
+        if params.is_empty() {
+            return Ok(client.query(stmt, &[]));
+        }
+        let bound = bind_pg_params(params, stmt.params())?;
+        if bound.len() <= PG_STACK_PARAM_CAP {
+            let mut refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP] =
+                [&bound[0]; PG_STACK_PARAM_CAP];
+            for (dst, src) in refs.iter_mut().zip(bound.iter()) {
+                *dst = src;
+            }
+            return Ok(client.query(stmt, &refs[..bound.len()]));
+        }
+        let param_refs: Vec<&(dyn ToSql + Sync)> =
+            bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        Ok(client.query(stmt, &param_refs))
+    }
+
     fn query_wire_rows(
         &mut self,
         django_sql: &str,
@@ -285,6 +316,18 @@ impl PgSessionCore {
         let client = client
             .as_mut()
             .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
+        if let Some((stmt, expected_params)) = stmts.get(django_sql) {
+            if *expected_params != params.len() {
+                return Err(WireError::ParamCountMismatch);
+            }
+            match Self::query_stmt_wire(client, stmt, params)? {
+                Ok(rows) => return Ok(rows),
+                Err(_) if !in_tx => {
+                    stmts.clear();
+                }
+                Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+            }
+        }
         let max_attempts = if in_tx { 1 } else { 2 };
         for attempt in 0..max_attempts {
             let (stmt, expected_params) = match Self::get_or_prepare(client, stmts, django_sql) {
@@ -298,10 +341,7 @@ impl PgSessionCore {
             if *expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
-            let bound = bind_pg_params(params, stmt.params())?;
-            let param_refs: Vec<&(dyn ToSql + Sync)> =
-                bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            match client.query(stmt, &param_refs) {
+            match Self::query_stmt_wire(client, stmt, params)? {
                 Ok(rows) => return Ok(rows),
                 Err(_) if attempt == 0 && !in_tx => {
                     stmts.clear();
@@ -417,16 +457,29 @@ impl AsyncPgDsnPool {
                 self.checkin(entry).await;
                 return Err(WireError::ParamCountMismatch);
             }
-            let bound = match bind_pg_params(params, stmt.params()) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.checkin(entry).await;
-                    return Err(e);
+            let query_res = if params.is_empty() {
+                entry.client.query(&stmt, &[]).await
+            } else {
+                let bound = match bind_pg_params(params, stmt.params()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.checkin(entry).await;
+                        return Err(e);
+                    }
+                };
+                if bound.len() <= 8 {
+                    let mut refs: [&(dyn ToSql + Sync); 8] = [&bound[0]; 8];
+                    for (dst, src) in refs.iter_mut().zip(bound.iter()) {
+                        *dst = src;
+                    }
+                    entry.client.query(&stmt, &refs[..bound.len()]).await
+                } else {
+                    let param_refs: Vec<&(dyn ToSql + Sync)> =
+                        bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                    entry.client.query(&stmt, &param_refs).await
                 }
             };
-            let param_refs: Vec<&(dyn ToSql + Sync)> =
-                bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            match entry.client.query(&stmt, &param_refs).await {
+            match query_res {
                 Ok(rows) => {
                     self.checkin(entry).await;
                     return Ok(rows);
@@ -2390,6 +2443,54 @@ mod py_wire_v2 {
         }
     }
 
+    enum PgExecErr {
+        LockPoisoned,
+        Closed,
+        Pg(postgres::Error),
+    }
+
+    fn pg_exec_err_to_py(py: Python<'_>, err: PgExecErr) -> PyErr {
+        match err {
+            PgExecErr::LockPoisoned => PyRuntimeError::new_err("pg session lock poisoned"),
+            PgExecErr::Closed => PyRuntimeError::new_err("PostgreSQL session is closed"),
+            PgExecErr::Pg(e) => pg_err_to_py(py, e),
+        }
+    }
+
+    fn decode_pg_dbapi_rows<'py>(
+        py: Python<'py>,
+        pg_rows: &[PgRow],
+        col_meta: Vec<(String, u32)>,
+        use_tz: bool,
+        tz: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyList>, Option<Vec<(String, u32)>>, i64)> {
+        let col_count = col_meta.len();
+        let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
+        if list_ptr.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let out_rows = unsafe { OwnedPyPtr::from_new(py, list_ptr)? };
+        for (row_idx, row) in pg_rows.iter().enumerate() {
+            let tup_ptr = unsafe { ffi::PyTuple_New(col_count as isize) };
+            if tup_ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+            for idx in 0..col_count {
+                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz)?;
+                unsafe {
+                    ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
+                }
+            }
+            unsafe {
+                ffi::PyList_SET_ITEM(out_rows.as_ptr(), row_idx as isize, tup.into_raw());
+            }
+        }
+        let bound = unsafe { Bound::from_owned_ptr(py, out_rows.into_raw()) };
+        let rowcount = pg_rows.len() as i64;
+        Ok((bound.cast_into::<PyList>()?, Some(col_meta), rowcount))
+    }
+
     #[pyclass]
     pub struct RustPgSession {
         inner: Mutex<PgSessionCore>,
@@ -2404,8 +2505,9 @@ mod py_wire_v2 {
             dsn: &str,
             isolation_level: Option<String>,
         ) -> PyResult<Self> {
-            let core =
-                PgSessionCore::connect(dsn, isolation_level).map_err(|e| pg_err_to_py(py, e))?;
+            let core = py
+                .detach(|| PgSessionCore::connect(dsn, isolation_level))
+                .map_err(|e| pg_err_to_py(py, e))?;
             Ok(Self {
                 inner: Mutex::new(core),
             })
@@ -2473,61 +2575,57 @@ mod py_wire_v2 {
             })
         }
 
-        fn close(&self) -> PyResult<()> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            guard.stmts.clear();
-            guard.client = None;
-            guard.in_tx = false;
-            Ok(())
+        fn close(&self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                guard.stmts.clear();
+                guard.client = None;
+                guard.in_tx = false;
+                Ok(())
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
         fn commit(&self, py: Python<'_>) -> PyResult<()> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            if guard.in_tx {
-                if let Some(client) = guard.client.as_mut() {
-                    client
-                        .batch_execute("COMMIT")
-                        .map_err(|e| pg_err_to_py(py, e))?;
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if guard.in_tx {
+                    if let Some(client) = guard.client.as_mut() {
+                        client.batch_execute("COMMIT").map_err(PgExecErr::Pg)?;
+                    }
+                    guard.in_tx = false;
                 }
-                guard.in_tx = false;
-            }
-            Ok(())
+                Ok(())
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            if guard.in_tx {
-                if let Some(client) = guard.client.as_mut() {
-                    client
-                        .batch_execute("ROLLBACK")
-                        .map_err(|e| pg_err_to_py(py, e))?;
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if guard.in_tx {
+                    if let Some(client) = guard.client.as_mut() {
+                        client.batch_execute("ROLLBACK").map_err(PgExecErr::Pg)?;
+                    }
+                    guard.in_tx = false;
                 }
-                guard.in_tx = false;
-            }
-            Ok(())
+                Ok(())
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        fn ping(&self) -> PyResult<bool> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            let Some(client) = guard.client.as_mut() else {
-                return Ok(false);
-            };
-            if client.is_closed() {
-                return Ok(false);
-            }
-            Ok(client.simple_query("SELECT 1").is_ok())
+        fn ping(&self, py: Python<'_>) -> PyResult<bool> {
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let Some(client) = guard.client.as_mut() else {
+                    return Ok(false);
+                };
+                if client.is_closed() {
+                    return Ok(false);
+                }
+                Ok(client.simple_query("SELECT 1").is_ok())
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
         #[pyo3(signature = (sql, params=None, use_tz=false, tz=None))]
@@ -2539,37 +2637,25 @@ mod py_wire_v2 {
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<(String, u32)>>, i64)> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-
             let kw = first_sql_keyword(sql);
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
 
-            if kw.eq_ignore_ascii_case("COMMIT") && no_params {
-                if let Some(client) = guard.client.as_mut() {
-                    client.batch_execute(sql).map_err(|e| pg_err_to_py(py, e))?;
-                }
-                guard.in_tx = false;
+            let is_commit = kw.eq_ignore_ascii_case("COMMIT") && no_params;
+            let is_rollback =
+                kw.eq_ignore_ascii_case("ROLLBACK") && !is_rollback_to_savepoint(sql) && no_params;
+            let is_begin = kw.eq_ignore_ascii_case("BEGIN") && no_params;
+            if is_commit || is_rollback || is_begin {
+                py.detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    if let Some(client) = guard.client.as_mut() {
+                        client.batch_execute(sql).map_err(PgExecErr::Pg)?;
+                    }
+                    guard.in_tx = is_begin;
+                    Ok(())
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
                 return Ok((PyList::empty(py), None, -1));
             }
-            if kw.eq_ignore_ascii_case("ROLLBACK") && !is_rollback_to_savepoint(sql) && no_params {
-                if let Some(client) = guard.client.as_mut() {
-                    client.batch_execute(sql).map_err(|e| pg_err_to_py(py, e))?;
-                }
-                guard.in_tx = false;
-                return Ok((PyList::empty(py), None, -1));
-            }
-            if kw.eq_ignore_ascii_case("BEGIN") && no_params {
-                if let Some(client) = guard.client.as_mut() {
-                    client.batch_execute(sql).map_err(|e| pg_err_to_py(py, e))?;
-                }
-                guard.in_tx = true;
-                return Ok((PyList::empty(py), None, -1));
-            }
-
-            guard.ensure_tx_started().map_err(|e| pg_err_to_py(py, e))?;
 
             let is_set_tz = kw.eq_ignore_ascii_case("SET")
                 && sql.to_ascii_uppercase().contains("TIME ZONE");
@@ -2587,11 +2673,28 @@ mod py_wire_v2 {
                     || kw.eq_ignore_ascii_case("ANALYZE")
                     || kw.eq_ignore_ascii_case("TRUNCATE"))
             {
-                let client = guard
-                    .client
-                    .as_mut()
-                    .ok_or_else(|| PyRuntimeError::new_err("PostgreSQL session is closed"))?;
-                let msgs = client.simple_query(sql).map_err(|e| pg_err_to_py(py, e))?;
+                let clear_stmts =
+                    kw.eq_ignore_ascii_case("DROP") || kw.eq_ignore_ascii_case("ALTER");
+                let msgs = py
+                    .detach(|| {
+                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                        let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                        let msgs = client.simple_query(sql).map_err(PgExecErr::Pg)?;
+                        if clear_stmts {
+                            guard.stmts.clear();
+                        }
+                        if is_set_tz {
+                            if let Some(client) = guard.client.as_mut() {
+                                if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
+                                    let tz_s: String = tz_row.get(0);
+                                    guard.timezone_name = tz_s;
+                                }
+                            }
+                        }
+                        Ok(msgs)
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?;
                 let mut rowcount: i64 = -1;
                 let out_rows = PyList::empty(py);
                 let mut col_meta: Option<Vec<(String, u32)>> = None;
@@ -2634,41 +2737,68 @@ mod py_wire_v2 {
                         _ => {}
                     }
                 }
-                if kw.eq_ignore_ascii_case("DROP") || kw.eq_ignore_ascii_case("ALTER") {
-                    guard.stmts.clear();
-                }
-                if is_set_tz {
-                    if let Some(client) = guard.client.as_mut() {
-                        if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
-                            let tz_s: String = tz_row.get(0);
-                            guard.timezone_name = tz_s;
-                        }
-                    }
-                }
                 return Ok((out_rows, col_meta, rowcount));
             }
 
-            let in_tx = guard.in_tx;
-            let PgSessionCore { client, stmts, .. } = &mut *guard;
-            let client = client
-                .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("PostgreSQL session is closed"))?;
+            enum DbapiOutcome {
+                NonQuery(u64),
+                Rows(Vec<(String, u32)>, Vec<PgRow>),
+            }
 
-            let (stmt, expected_params) = if no_params {
-                let st = client.prepare(sql).map_err(|e| pg_err_to_py(py, e))?;
-                (st, 0usize)
-            } else {
-                let (st_ref, cnt) = match PgSessionCore::get_or_prepare(client, stmts, sql) {
-                    Ok(pair) => pair,
-                    Err(_) if !in_tx => {
-                        stmts.clear();
-                        PgSessionCore::get_or_prepare(client, stmts, sql)
-                            .map_err(|e| pg_err_to_py(py, e))?
+            if no_params {
+                let outcome = py
+                    .detach(|| {
+                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                        let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                        let stmt = client.prepare(sql).map_err(PgExecErr::Pg)?;
+                        if stmt.columns().is_empty() {
+                            let affected = client.execute(&stmt, &[]).map_err(PgExecErr::Pg)?;
+                            if is_set_tz {
+                                if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
+                                    let tz_s: String = tz_row.get(0);
+                                    guard.timezone_name = tz_s;
+                                }
+                            }
+                            Ok(DbapiOutcome::NonQuery(affected))
+                        } else {
+                            let col_meta: Vec<(String, u32)> = stmt
+                                .columns()
+                                .iter()
+                                .map(|c| (c.name().to_owned(), c.type_().oid()))
+                                .collect();
+                            let pg_rows = client.query(&stmt, &[]).map_err(PgExecErr::Pg)?;
+                            Ok(DbapiOutcome::Rows(col_meta, pg_rows))
+                        }
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?;
+                return match outcome {
+                    DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
+                    DbapiOutcome::Rows(col_meta, pg_rows) => {
+                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
                     }
-                    Err(e) => return Err(pg_err_to_py(py, e)),
                 };
-                (st_ref.clone(), *cnt)
-            };
+            }
+
+            let (stmt, expected_params) = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                    let in_tx = guard.in_tx;
+                    let PgSessionCore { client, stmts, .. } = &mut *guard;
+                    let client = client.as_mut().ok_or(PgExecErr::Closed)?;
+                    let (st_ref, cnt) = match PgSessionCore::get_or_prepare(client, stmts, sql) {
+                        Ok(pair) => pair,
+                        Err(_) if !in_tx => {
+                            stmts.clear();
+                            PgSessionCore::get_or_prepare(client, stmts, sql)
+                                .map_err(PgExecErr::Pg)?
+                        }
+                        Err(e) => return Err(PgExecErr::Pg(e)),
+                    };
+                    Ok((st_ref.clone(), *cnt))
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
 
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             if let Some(p) = params {
@@ -2686,52 +2816,58 @@ mod py_wire_v2 {
                     }
                 }
             }
-            let param_refs: Vec<&(dyn ToSql + Sync)> =
-                bound_params.iter().map(|b| b as &(dyn ToSql + Sync)).collect();
 
-            if stmt.columns().is_empty() {
-                let affected = client
-                    .execute(&stmt, &param_refs)
-                    .map_err(|e| pg_err_to_py(py, e))?;
-                if is_set_tz {
-                    if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
-                        let tz_s: String = tz_row.get(0);
-                        guard.timezone_name = tz_s;
-                    }
-                }
-                return Ok((PyList::empty(py), None, affected as i64));
-            }
+            let outcome = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                    let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
+                    let heap_refs: Vec<&(dyn ToSql + Sync)>;
+                    let param_slice: &[&(dyn ToSql + Sync)] = if bound_params.is_empty() {
+                        &[]
+                    } else if bound_params.len() <= super::PG_STACK_PARAM_CAP {
+                        stack_refs = [&bound_params[0]; super::PG_STACK_PARAM_CAP];
+                        for (dst, src) in stack_refs.iter_mut().zip(bound_params.iter()) {
+                            *dst = src;
+                        }
+                        &stack_refs[..bound_params.len()]
+                    } else {
+                        heap_refs = bound_params
+                            .iter()
+                            .map(|b| b as &(dyn ToSql + Sync))
+                            .collect();
+                        &heap_refs
+                    };
 
-            let pg_rows = client
-                .query(&stmt, &param_refs)
-                .map_err(|e| pg_err_to_py(py, e))?;
-            let col_meta: Vec<(String, u32)> = stmt
-                .columns()
-                .iter()
-                .map(|c| (c.name().to_owned(), c.type_().oid()))
-                .collect();
-            let col_count = col_meta.len();
-            let out_rows = PyList::empty(py);
-            for row in &pg_rows {
-                let tup_ptr = unsafe { ffi::PyTuple_New(col_count as isize) };
-                if tup_ptr.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                for idx in 0..col_count {
-                    let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz)?;
-                    unsafe {
-                        ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
+                    if stmt.columns().is_empty() {
+                        let affected = client
+                            .execute(&stmt, param_slice)
+                            .map_err(PgExecErr::Pg)?;
+                        if is_set_tz {
+                            if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
+                                let tz_s: String = tz_row.get(0);
+                                guard.timezone_name = tz_s;
+                            }
+                        }
+                        Ok(DbapiOutcome::NonQuery(affected))
+                    } else {
+                        let col_meta: Vec<(String, u32)> = stmt
+                            .columns()
+                            .iter()
+                            .map(|c| (c.name().to_owned(), c.type_().oid()))
+                            .collect();
+                        let pg_rows = client.query(&stmt, param_slice).map_err(PgExecErr::Pg)?;
+                        Ok(DbapiOutcome::Rows(col_meta, pg_rows))
                     }
-                }
-                unsafe {
-                    if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                        return Err(PyErr::fetch(py));
-                    }
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+
+            match outcome {
+                DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
+                DbapiOutcome::Rows(col_meta, pg_rows) => {
+                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
                 }
             }
-            let rowcount = pg_rows.len() as i64;
-            Ok((out_rows, Some(col_meta), rowcount))
         }
 
         fn dbapi_executemany(
@@ -2740,20 +2876,20 @@ mod py_wire_v2 {
             sql: &str,
             param_list: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            guard.ensure_tx_started().map_err(|e| pg_err_to_py(py, e))?;
-            let PgSessionCore { client, stmts, .. } = &mut *guard;
-            let client = client
-                .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("PostgreSQL session is closed"))?;
-            let (st_ref, expected_params_ref) = PgSessionCore::get_or_prepare(client, stmts, sql)
-                .map_err(|e| pg_err_to_py(py, e))?;
-            let stmt = st_ref.clone();
-            let expected_params = *expected_params_ref;
-            let mut total: i64 = 0;
+            let (stmt, expected_params) = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                    let PgSessionCore { client, stmts, .. } = &mut *guard;
+                    let client = client.as_mut().ok_or(PgExecErr::Closed)?;
+                    let (st_ref, expected_params_ref) =
+                        PgSessionCore::get_or_prepare(client, stmts, sql)
+                            .map_err(PgExecErr::Pg)?;
+                    Ok((st_ref.clone(), *expected_params_ref))
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+
+            let mut all_rows_bound: Vec<Vec<PgDbapiBoundParam>> = Vec::new();
             for item in param_list.try_iter()? {
                 let row_p = item?;
                 let seq = row_p.cast::<PySequence>()?;
@@ -2765,14 +2901,39 @@ mod py_wire_v2 {
                     let v = seq.get_item(i)?;
                     bound_params.push(bind_pg_dbapi_param(py, &v, ptype)?);
                 }
-                let param_refs: Vec<&(dyn ToSql + Sync)> =
-                    bound_params.iter().map(|b| b as &(dyn ToSql + Sync)).collect();
-                let affected = client
-                    .execute(&stmt, &param_refs)
-                    .map_err(|e| pg_err_to_py(py, e))?;
-                total += affected as i64;
+                all_rows_bound.push(bound_params);
             }
-            Ok(total)
+
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                let mut total: i64 = 0;
+                for bound_params in &all_rows_bound {
+                    let affected = if bound_params.is_empty() {
+                        client.execute(&stmt, &[]).map_err(PgExecErr::Pg)?
+                    } else if bound_params.len() <= super::PG_STACK_PARAM_CAP {
+                        let mut refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP] =
+                            [&bound_params[0]; super::PG_STACK_PARAM_CAP];
+                        for (dst, src) in refs.iter_mut().zip(bound_params.iter()) {
+                            *dst = src;
+                        }
+                        client
+                            .execute(&stmt, &refs[..bound_params.len()])
+                            .map_err(PgExecErr::Pg)?
+                    } else {
+                        let param_refs: Vec<&(dyn ToSql + Sync)> = bound_params
+                            .iter()
+                            .map(|b| b as &(dyn ToSql + Sync))
+                            .collect();
+                        client
+                            .execute(&stmt, &param_refs)
+                            .map_err(PgExecErr::Pg)?
+                    };
+                    total += affected as i64;
+                }
+                Ok(total)
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2791,10 +2952,12 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
                 Ok(r) => r,
                 Err(_) => return Ok(None),
             };
@@ -2827,10 +2990,12 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
                 Ok(r) => r,
                 Err(_) => return Ok(None),
             };
@@ -2858,10 +3023,12 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
                 Ok(r) => r,
                 Err(_) => return Ok(None),
             };
@@ -2879,42 +3046,58 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
                 Ok(r) => r,
                 Err(_) => return Ok(None),
             };
             hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
         }
 
-        fn exec_count(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<i64>> {
+        fn exec_count(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<Option<i64>> {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            };
-            Ok(decode_pg_count(&pg_rows))
+            let res = py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return None;
+                };
+                let Ok(pg_rows) = guard.query_wire_rows(sql, &wire_params) else {
+                    return None;
+                };
+                decode_pg_count(&pg_rows)
+            });
+            Ok(res)
         }
 
-        fn exec_exists(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<bool>> {
+        fn exec_exists(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<Option<bool>> {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            };
-            Ok(Some(!pg_rows.is_empty()))
+            let res = py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return None;
+                };
+                let Ok(pg_rows) = guard.query_wire_rows(sql, &wire_params) else {
+                    return None;
+                };
+                Some(!pg_rows.is_empty())
+            });
+            Ok(res)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2930,10 +3113,12 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
-            let pg_rows = match guard.query_wire_rows(sql, &wire_params) {
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
                 Ok(r) => r,
                 Err(_) => return Ok(None),
             };
@@ -2990,50 +3175,81 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            guard.ensure_tx_started().map_err(|e| pg_err_to_py(py, e))?;
-            let in_tx = guard.in_tx;
-            let PgSessionCore { client, stmts, .. } = &mut *guard;
-            let Some(client) = client.as_mut() else {
-                return Ok(None);
-            };
-            let (stmt_ref, expected_params) = match PgSessionCore::get_or_prepare(client, stmts, sql)
-            {
-                Ok(pair) => pair,
-                Err(_) if !in_tx => {
-                    stmts.clear();
-                    PgSessionCore::get_or_prepare(client, stmts, sql)
-                        .map_err(|e| pg_err_to_py(py, e))?
-                }
-                Err(e) => return Err(pg_err_to_py(py, e)),
-            };
-            if *expected_params != wire_params.len() {
-                return Ok(None);
+            enum WriteOutcome {
+                Fallback,
+                Affected(u64),
+                Returning(Vec<PgRow>),
             }
-            let stmt = stmt_ref.clone();
-            let Ok(bound) = bind_pg_params(&wire_params, stmt.params()) else {
-                return Ok(None);
-            };
-            let param_refs: Vec<&(dyn ToSql + Sync)> =
-                bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+            let outcome = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                    let in_tx = guard.in_tx;
+                    let PgSessionCore { client, stmts, .. } = &mut *guard;
+                    let Some(client) = client.as_mut() else {
+                        return Ok(WriteOutcome::Fallback);
+                    };
+                    let (stmt_ref, expected_params) =
+                        match PgSessionCore::get_or_prepare(client, stmts, sql) {
+                            Ok(pair) => pair,
+                            Err(_) if !in_tx => {
+                                stmts.clear();
+                                PgSessionCore::get_or_prepare(client, stmts, sql)
+                                    .map_err(PgExecErr::Pg)?
+                            }
+                            Err(e) => return Err(PgExecErr::Pg(e)),
+                        };
+                    if *expected_params != wire_params.len() {
+                        return Ok(WriteOutcome::Fallback);
+                    }
+                    if wire_params.is_empty() {
+                        if returning_single {
+                            let rows = client.query(stmt_ref, &[]).map_err(PgExecErr::Pg)?;
+                            return Ok(WriteOutcome::Returning(rows));
+                        }
+                        let affected = client.execute(stmt_ref, &[]).map_err(PgExecErr::Pg)?;
+                        return Ok(WriteOutcome::Affected(affected));
+                    }
+                    let Ok(bound) = bind_pg_params(&wire_params, stmt_ref.params()) else {
+                        return Ok(WriteOutcome::Fallback);
+                    };
+                    let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
+                    let heap_refs: Vec<&(dyn ToSql + Sync)>;
+                    let param_slice: &[&(dyn ToSql + Sync)] =
+                        if bound.len() <= super::PG_STACK_PARAM_CAP {
+                            stack_refs = [&bound[0]; super::PG_STACK_PARAM_CAP];
+                            for (dst, src) in stack_refs.iter_mut().zip(bound.iter()) {
+                                *dst = src;
+                            }
+                            &stack_refs[..bound.len()]
+                        } else {
+                            heap_refs = bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                            &heap_refs
+                        };
+                    if returning_single {
+                        let rows = client
+                            .query(stmt_ref, param_slice)
+                            .map_err(PgExecErr::Pg)?;
+                        Ok(WriteOutcome::Returning(rows))
+                    } else {
+                        let affected = client
+                            .execute(stmt_ref, param_slice)
+                            .map_err(PgExecErr::Pg)?;
+                        Ok(WriteOutcome::Affected(affected))
+                    }
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
 
-            if returning_single {
-                let rows = client
-                    .query(&stmt, &param_refs)
-                    .map_err(|e| pg_err_to_py(py, e))?;
-                let ret_val = match rows.first() {
-                    Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
-                    None => py.None(),
-                };
-                Ok(Some((rows.len() as i64, ret_val)))
-            } else {
-                let affected = client
-                    .execute(&stmt, &param_refs)
-                    .map_err(|e| pg_err_to_py(py, e))?;
-                Ok(Some((affected as i64, py.None())))
+            match outcome {
+                WriteOutcome::Fallback => Ok(None),
+                WriteOutcome::Affected(affected) => Ok(Some((affected as i64, py.None()))),
+                WriteOutcome::Returning(rows) => {
+                    let ret_val = match rows.first() {
+                        Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
+                        None => py.None(),
+                    };
+                    Ok(Some((rows.len() as i64, ret_val)))
+                }
             }
         }
     }
