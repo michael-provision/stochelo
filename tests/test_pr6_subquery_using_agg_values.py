@@ -1095,7 +1095,6 @@ class TestConcatCaseCountFilterAndMultiValuedExpr:
                 .exclude(lbl__regex=r"^[0-9]+$")
                 .values("id", "lbl")
             ),
-            expect_fallbacks=1,
         )
 
     def test_count_filter_with_annotated_exists_and_negated_in(self, seeded):

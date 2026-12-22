@@ -54,3 +54,5 @@ import Stochelo.JoinedOrderExprGroupBy
 import Stochelo.JoinedOrderExprGroupByProofs
 import Stochelo.HotPathEquiv
 import Stochelo.HotPathEquivProofs
+import Stochelo.JsonKeysTransformsExprs
+import Stochelo.JsonKeysTransformsExprsProofs

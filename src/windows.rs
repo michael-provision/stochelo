@@ -250,7 +250,23 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
         ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => subquery_window_flags(subq),
         ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
             crate::coverage_ext::CoverageExtExpr::DateExtract { expr, .. }
-            | crate::coverage_ext::CoverageExtExpr::TruncDate { expr } => scalar_window_flags(expr),
+            | crate::coverage_ext::CoverageExtExpr::TruncDate { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::TruncTime { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::DateTrunc { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::Reverse(expr)
+            | crate::coverage_ext::CoverageExtExpr::Chr(expr)
+            | crate::coverage_ext::CoverageExtExpr::PgTypeCast { expr, .. } => scalar_window_flags(expr),
+            crate::coverage_ext::CoverageExtExpr::Now => (false, false, false),
+            crate::coverage_ext::CoverageExtExpr::Repeat { expr, number } => {
+                merge_flags(scalar_window_flags(expr), scalar_window_flags(number))
+            }
+            crate::coverage_ext::CoverageExtExpr::StrIndex { expr, substr } => {
+                merge_flags(scalar_window_flags(expr), scalar_window_flags(substr))
+            }
+            crate::coverage_ext::CoverageExtExpr::Mod { left, right, .. }
+            | crate::coverage_ext::CoverageExtExpr::Power { left, right } => {
+                merge_flags(scalar_window_flags(left), scalar_window_flags(right))
+            }
             crate::coverage_ext::CoverageExtExpr::BoolFilter(node) => filter_window_flags(node),
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
@@ -296,7 +312,8 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
         FilterNode::Not(inner) => filter_window_flags(inner),
         FilterNode::CoverageExt(ext) => match ext.as_ref() {
             crate::coverage_ext::CoverageExtFilter::ExprInList { lhs, .. }
-            | crate::coverage_ext::CoverageExtFilter::ExprRange { lhs, .. } => {
+            | crate::coverage_ext::CoverageExtFilter::ExprRange { lhs, .. }
+            | crate::coverage_ext::CoverageExtFilter::ExprTextLookup { lhs, .. } => {
                 scalar_window_flags(lhs)
             }
             crate::coverage_ext::CoverageExtFilter::JsonLookup { .. } => (false, false, false),
