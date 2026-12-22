@@ -102,3 +102,5 @@ import Stochelo.Wave12WireAggFastPath
 import Stochelo.Wave12WireAggFastPathProofs
 import Stochelo.Wave12SchemaCloneJson
 import Stochelo.Wave12SchemaCloneJsonProofs
+import Stochelo.Wave13JsonFuncMti
+import Stochelo.Wave13JsonFuncMtiProofs

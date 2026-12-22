@@ -148,8 +148,9 @@ def resolve_deferred_projection(
                 else {}
             ),
         )
-    if schema.is_mti or any(
-        joins_by_key[jk].target_schema.is_mti for jk in select_related_keys
+    if select_related_keys and (
+        schema.is_mti
+        or any(joins_by_key[jk].target_schema.is_mti for jk in select_related_keys)
     ):
         return False, None, None
 

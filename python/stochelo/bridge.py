@@ -74,6 +74,7 @@ from stochelo.coverage_ext import (
     apply_transform_chain_to_expr,
     build_expr_wrapper_q,
     build_json_path_filter,
+    build_pg_array_filter,
     build_slice12_scalar_expr,
     build_transform_chain_filter,
     has_supported_transform,
@@ -695,6 +696,8 @@ def _field_value_kind(spec: FieldSpec) -> str:
         return "time"
     if spec.is_uuid:
         return "uuid"
+    if spec.is_pg_array:
+        return "pg_array"
     return "other"
 
 
@@ -904,7 +907,7 @@ def _prep_scalar_value(
             value = value[0]
         fk = spec.field
         if isinstance(value, models.Model):
-            if not isinstance(value, fk.related_model):
+            if not isinstance(value, fk.related_model._meta.concrete_model):
                 return False, None
             if value.pk is None:
                 return False, None
@@ -951,7 +954,9 @@ def _prep_scalar_value(
             return True, float(value)
         return False, None
 
-    target = spec.field.target_field if spec.is_foreign_key else spec.field
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
 
     if spec.is_decimal:
         if isinstance(value, Decimal) and value.is_finite():
@@ -2310,7 +2315,9 @@ _SQLITE_JSON_DATATYPE_STRINGS = frozenset({"null", "false", "true"})
 def _is_standard_json_field(spec: FieldSpec) -> bool:
     if not spec.is_json:
         return False
-    target = spec.field.target_field if spec.is_foreign_key else spec.field
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
     if getattr(target, "decoder", None) is not None:
         return False
     return spec.field.get_lookup("exact") is JSONExact
@@ -2501,7 +2508,9 @@ def _build_json_key_annotation_filter(
     value: Any,
 ) -> tuple[NativeFilter | None, str | None]:
     j_jk, j_col = col_ref
-    target = spec.field.target_field if spec.is_foreign_key else spec.field
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
     path_list = list(base_path)
 
     if lookup_name == "isnull":
@@ -4672,7 +4681,9 @@ def _build_lookup_atom(
                 return None, "has_unsupported_lookup"
             if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
                 return None, "has_annotations_or_expressions"
-            target = spec.field.target_field if spec.is_foreign_key else spec.field
+            target = spec.field
+            while isinstance(target, models.ForeignKey):
+                target = target.target_field
             if target.encoder is None and not _is_valid_json_value(value):
                 return None, "has_unsupported_lookup"
             return (
@@ -5411,6 +5422,20 @@ def _build_atom_filter(
         if isinstance(value, QuerySet):
             return None, "has_annotations_or_expressions"
         if is_expr_rhs:
+            if target_spec.is_json and lookup_name in ("contains", "contained_by"):
+                return build_json_path_filter(
+                    sys.modules[__name__],
+                    target_spec,
+                    [lookup_name],
+                    value,
+                    jk,
+                    schema=schema,
+                    annotations=annotations,
+                    required_joins=required_joins,
+                    under_negation=under_negation,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
             if not target_spec.is_foreign_key and has_supported_transform(
                 target_spec.field, lookup_name
             ):
@@ -5448,6 +5473,8 @@ def _build_atom_filter(
             return build_json_path_filter(
                 sys.modules[__name__], target_spec, [lookup_name], value, jk
             )
+        if target_spec.is_pg_array and lookup_name in ("contains", "contained_by", "overlap"):
+            return build_pg_array_filter(target_spec, lookup_name, value, jk)
         if not target_spec.is_foreign_key and has_supported_transform(
             target_spec.field, lookup_name
         ):
@@ -5585,6 +5612,12 @@ def _build_atom_filter(
                     parts[1:],
                     _coerce_ext_in_value(parts[-1], value),
                     base_spec.parent_join_key,
+                    schema=schema,
+                    annotations=annotations,
+                    required_joins=required_joins,
+                    under_negation=under_negation,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
                 )
                 return wf, None, None, reason
             if has_supported_transform(base_spec.field, parts[1]):
@@ -5735,7 +5768,17 @@ def _build_atom_filter(
                     has_mv_j,
                     tail_j[-1],
                     lambda jk, sp=t_spec_j, tl=tail_j: build_json_path_filter(
-                        sys.modules[__name__], sp, tl, _coerce_ext_in_value(tl[-1], value), jk
+                        sys.modules[__name__],
+                        sp,
+                        tl,
+                        _coerce_ext_in_value(tl[-1], value),
+                        jk,
+                        schema=schema,
+                        annotations=annotations,
+                        required_joins=required_joins,
+                        under_negation=under_negation,
+                        outer_ctx=outer_ctx,
+                        subquery_dbs=subquery_dbs,
                     ),
                 )
             if has_supported_transform(t_spec_j.field, tail_j[0]):
@@ -6848,7 +6891,9 @@ def _prep_write_scalar(
         if type(value) is int and math.isfinite(float(value)):
             return True, float(value), value
         return False, None, None
-    target = spec.field.target_field if spec.is_foreign_key else spec.field
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
     if spec.is_decimal:
         if isinstance(value, Decimal) and value.is_finite():
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
@@ -7388,7 +7433,7 @@ def prepare_create_payload(
                 fields_cache[spec.name] = None
                 continue
             fk = spec.field
-            if not isinstance(val, fk.related_model):
+            if not isinstance(val, fk.related_model._meta.concrete_model):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             if val.pk is None:
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
@@ -7539,7 +7584,7 @@ def prepare_update_assignments(
                 assignments.append((spec.column, None))
                 continue
             fk = spec.field
-            if not isinstance(val, fk.related_model):
+            if not isinstance(val, fk.related_model._meta.concrete_model):
                 return None, "unsupported_filter_or_value"
             if val.pk is None:
                 return None, "unsupported_filter_or_value"

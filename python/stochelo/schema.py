@@ -893,8 +893,13 @@ def resolve_const_db_default(spec: FieldSpec) -> Any:
 
 def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
-    target = field.target_field if is_fk else field
-    std = _is_standard_field_class(target) and (not is_fk or _is_standard_field_class(field))
+    target = field
+    fk_chain_std = True
+    while isinstance(target, models.ForeignKey):
+        if not _is_standard_field_class(target):
+            fk_chain_std = False
+        target = target.target_field
+    std = _is_standard_field_class(target) and fk_chain_std
     is_bool = isinstance(target, models.BooleanField)
     is_fast_int = not is_bool and isinstance(target, FAST_INT_FIELD_TYPES) and std
     is_fast_str = isinstance(target, FAST_STR_FIELD_TYPES) and std
@@ -1258,9 +1263,19 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     parent_join_key_by_model: dict[type[models.Model], str | None] = {model: None}
     if meta.proxy:
         concrete = meta.concrete_model
-        if concrete is None or concrete._meta.abstract or concrete._meta.parents:
+        if concrete is None or concrete._meta.abstract:
             return None
-        parent_join_key_by_model[concrete] = None
+        if concrete._meta.parents:
+            from stochelo.coverage_ext import build_mti_parent_chain
+
+            mti_info = build_mti_parent_chain(concrete, get_native_schema, JoinEdge)
+            if mti_info is None:
+                return None
+            parent_joins, concrete_jk_map = mti_info
+            parent_join_key_by_model = {model: None, **concrete_jk_map}
+            is_mti = True
+        else:
+            parent_join_key_by_model[concrete] = None
     elif meta.parents:
         from stochelo.coverage_ext import build_mti_parent_chain
 
@@ -2091,16 +2106,18 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             )
             if spec.is_foreign_key:
                 fk = spec.field
-                fk_rel_model = fk.related_model
-                rel_pk = fk_rel_model._meta.pk
+                fk_rel_model = fk.related_model._meta.concrete_model
+                rel_pk = fk.related_model._meta.pk
                 fk_target_att = (
                     None
                     if rel_pk is not None and fk.target_field == rel_pk
                     else fk.target_field.attname
                 )
                 fk_target_col = fk.target_field.column
-                target_field = fk.target_field
-                fk_rel_names = _collect_related_field_names(fk_rel_model)
+                target_field = fk
+                while isinstance(target_field, models.ForeignKey):
+                    target_field = target_field.target_field
+                fk_rel_names = _collect_related_field_names(fk.related_model)
             else:
                 fk_rel_model = None
                 fk_target_att = None

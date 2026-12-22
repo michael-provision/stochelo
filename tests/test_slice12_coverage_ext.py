@@ -388,13 +388,18 @@ def test_concrete_mti_reads_and_safe_write_fallback_sqlite():
         expect_fallback=True,
     )
 
-    # Writes on MTI models fall back cleanly to Django (multi-table insert/update/delete safety).
+    # Linear MTI create runs natively; multi-parent create and MTI update/delete fall back cleanly.
     with stochelo.patch_django():
         stochelo.reset_telemetry()
         created = S12Restaurant.objects.create(name="NewSpot", city="Delft", serves_hot_dogs=True, rating=3)
         snap = stochelo.get_telemetry()
-        assert snap.fallback_executions >= 1
+        assert snap.native_executions >= 1
+        assert snap.fallback_executions == 0
         assert S12Place.objects.filter(pk=created.pk, name="NewSpot").exists()
+        stochelo.reset_telemetry()
+        sup_created = S12Supplier.objects.create(name="SupB", company_name="CoB", sku_count=4)
+        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert sup_created.pk is not None
         stochelo.reset_telemetry()
         updated = S12Restaurant.objects.filter(pk=created.pk).update(rating=5)
         assert updated == 1
