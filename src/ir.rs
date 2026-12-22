@@ -193,6 +193,11 @@ pub enum ScalarExpr {
     CoverageExt(Box<crate::coverage_ext::CoverageExtExpr>),
     Agg(Box<AggSpec>),
     Neg(Box<ScalarExpr>),
+    JsonExtract {
+        col_ref: ColRef,
+        path: Vec<String>,
+        as_text: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,9 +215,11 @@ pub enum AggFunc {
     CountStar,
     Count { expr: ScalarExpr, distinct: bool },
     Sum(ScalarExpr),
+    SumDistinct(ScalarExpr),
     Min(ScalarExpr),
     Max(ScalarExpr),
     Avg(ScalarExpr),
+    AvgDistinct(ScalarExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -333,7 +340,7 @@ impl ScalarExpr {
             Self::CoverageExt(c) => c.subquery_depth(),
             Self::Agg(agg) => agg.subquery_depth(),
             Self::Neg(inner) => inner.subquery_depth(),
-            Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) => 0,
+            Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) | Self::JsonExtract { .. } => 0,
         }
     }
 
@@ -360,7 +367,8 @@ impl ScalarExpr {
             | Self::Window(_)
             | Self::Col(_)
             | Self::OuterCol { .. }
-            | Self::Lit(_) => false,
+            | Self::Lit(_)
+            | Self::JsonExtract { .. } => false,
         }
     }
 }
@@ -371,9 +379,11 @@ impl AggSpec {
             AggFunc::CountStar => 0,
             AggFunc::Count { expr, .. }
             | AggFunc::Sum(expr)
+            | AggFunc::SumDistinct(expr)
             | AggFunc::Min(expr)
             | AggFunc::Max(expr)
-            | AggFunc::Avg(expr) => expr.subquery_depth(),
+            | AggFunc::Avg(expr)
+            | AggFunc::AvgDistinct(expr) => expr.subquery_depth(),
         };
         expr_depth.max(self.filter.as_ref().map_or(0, |f| f.subquery_depth()))
     }

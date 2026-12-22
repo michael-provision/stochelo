@@ -271,7 +271,10 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
         ScalarExpr::Neg(inner) => scalar_window_flags(inner),
-        ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } | ScalarExpr::Lit(_) => (false, false, false),
+        ScalarExpr::Col(_)
+        | ScalarExpr::OuterCol { .. }
+        | ScalarExpr::Lit(_)
+        | ScalarExpr::JsonExtract { .. } => (false, false, false),
     }
 }
 
@@ -280,9 +283,11 @@ pub fn agg_window_flags(agg: &AggSpec) -> (bool, bool, bool) {
         AggFunc::CountStar => (false, false, false),
         AggFunc::Count { expr, .. }
         | AggFunc::Sum(expr)
+        | AggFunc::SumDistinct(expr)
         | AggFunc::Min(expr)
         | AggFunc::Max(expr)
-        | AggFunc::Avg(expr) => scalar_window_flags(expr),
+        | AggFunc::Avg(expr)
+        | AggFunc::AvgDistinct(expr) => scalar_window_flags(expr),
     };
     if let Some(f) = &agg.filter {
         acc = merge_flags(acc, filter_window_flags(f));
