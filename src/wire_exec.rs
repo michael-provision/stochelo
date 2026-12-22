@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use postgres::types::{private::BytesMut, to_sql_checked, FromSql, IsNull, ToSql, Type};
+use postgres::types::{private::BytesMut, to_sql_checked, FromSql, IsNull, Kind, ToSql, Type};
 use postgres::{Client, Config, NoTls, Row as PgRow, Statement as PgStatement};
 use rusqlite::types::{ToSqlOutput as SqliteToSqlOutput, ValueRef as SqliteValueRef};
 use rusqlite::{
@@ -90,6 +90,64 @@ pub enum WireParam {
         micros: i64,
     },
     Json(String),
+    Jsonb(String),
+}
+
+pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
+    match p {
+        WireParam::Null | WireParam::Str(_) => 0,
+        WireParam::Bool(_) => Type::BOOL.oid(),
+        WireParam::Int(n) => {
+            if i16::try_from(*n).is_ok() {
+                Type::INT2.oid()
+            } else if i32::try_from(*n).is_ok() {
+                Type::INT4.oid()
+            } else {
+                Type::INT8.oid()
+            }
+        }
+        WireParam::Float(_) => Type::FLOAT8.oid(),
+        WireParam::Bytes(_) => Type::BYTEA.oid(),
+        WireParam::Uuid(_) => Type::UUID.oid(),
+        WireParam::Decimal(_) => Type::NUMERIC.oid(),
+        WireParam::Date { .. } => Type::DATE.oid(),
+        WireParam::Time { .. } => Type::TIME.oid(),
+        WireParam::DateTime { aware, .. } => {
+            if *aware {
+                Type::TIMESTAMPTZ.oid()
+            } else {
+                Type::TIMESTAMP.oid()
+            }
+        }
+        WireParam::Duration { .. } => Type::INTERVAL.oid(),
+        WireParam::Json(_) => Type::JSON.oid(),
+        WireParam::Jsonb(_) => Type::JSONB.oid(),
+    }
+}
+
+pub(crate) fn infer_wire_param_oids(params: &[WireParam]) -> Vec<u32> {
+    params.iter().map(infer_wire_param_oid).collect()
+}
+
+pub(crate) fn pg_type_from_hint_oid(oid: u32) -> Type {
+    if oid == 0 {
+        Type::new(String::new(), 0, Kind::Simple, String::new())
+    } else if let Some(ty) = Type::from_oid(oid) {
+        ty
+    } else {
+        Type::new(String::new(), oid, Kind::Simple, String::new())
+    }
+}
+
+pub(crate) fn build_pg_prepare_types(param_oids: &[u32]) -> Vec<Type> {
+    if param_oids.iter().all(|&oid| oid == 0) {
+        Vec::new()
+    } else {
+        param_oids
+            .iter()
+            .map(|&oid| pg_type_from_hint_oid(oid))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1217,6 +1275,49 @@ pub(crate) fn bind_pg_params(
                 }
                 Type::JSON => PgBoundParam::Json(s.clone()),
                 Type::JSONB => PgBoundParam::Jsonb(s.clone()),
+                Type::INT2 => PgBoundParam::Int2(
+                    s.trim()
+                        .parse::<i16>()
+                        .map_err(|_| WireError::UnsupportedParam)?,
+                ),
+                Type::INT4 => PgBoundParam::Int4(
+                    s.trim()
+                        .parse::<i32>()
+                        .map_err(|_| WireError::UnsupportedParam)?,
+                ),
+                Type::INT8 => PgBoundParam::Int8(
+                    s.trim()
+                        .parse::<i64>()
+                        .map_err(|_| WireError::UnsupportedParam)?,
+                ),
+                Type::OID => PgBoundParam::Oid(
+                    s.trim()
+                        .parse::<u32>()
+                        .map_err(|_| WireError::UnsupportedParam)?,
+                ),
+                Type::FLOAT4 => {
+                    let f = s
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(WireError::UnsupportedParam)?;
+                    PgBoundParam::Float4(f)
+                }
+                Type::FLOAT8 => {
+                    let f = s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(WireError::UnsupportedParam)?;
+                    PgBoundParam::Float8(f)
+                }
+                Type::BOOL => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "t" | "1" | "yes" | "y" | "on" => PgBoundParam::Bool(true),
+                    "false" | "f" | "0" | "no" | "n" | "off" => PgBoundParam::Bool(false),
+                    _ => return Err(WireError::UnsupportedParam),
+                },
                 _ => return Err(WireError::UnsupportedParam),
             },
             WireParam::Bytes(b) => match *ty {
@@ -1283,7 +1384,7 @@ pub(crate) fn bind_pg_params(
                 Type::INTERVAL => PgBoundParam::Interval(*micros, *days, 0),
                 _ => return Err(WireError::UnsupportedParam),
             },
-            WireParam::Json(s) => match *ty {
+            WireParam::Json(s) | WireParam::Jsonb(s) => match *ty {
                 Type::JSONB => PgBoundParam::Jsonb(s.clone()),
                 Type::JSON => PgBoundParam::Json(s.clone()),
                 Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
@@ -1338,7 +1439,7 @@ impl SqliteToSql for WireParam {
                     total_us,
                 )))
             }
-            Self::Json(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
+            Self::Json(s) | Self::Jsonb(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
                 s.as_bytes(),
             ))),
         }
@@ -1388,39 +1489,63 @@ impl SqliteConnEntry {
     }
 }
 
+type PgCachedStmtVariant = (Vec<u32>, PgStatement, usize);
+type PgStmtMap = HashMap<String, Vec<PgCachedStmtVariant>>;
+
 struct PgConnEntry {
     client: Client,
-    stmts: HashMap<String, (PgStatement, usize)>,
+    stmts: PgStmtMap,
+    total_stmts: usize,
 }
 
 impl PgConnEntry {
     fn connect(dsn: &str) -> Result<Self, WireError> {
         let cfg = Config::from_str(dsn).map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
-        let client = cfg
+        let mut client = cfg
             .connect(NoTls)
+            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+        client
+            .batch_execute("SET TIME ZONE 'UTC'")
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         Ok(Self {
             client,
             stmts: HashMap::new(),
+            total_stmts: 0,
         })
     }
 
     fn get_or_prepare<'a>(
         client: &mut Client,
-        stmts: &'a mut HashMap<String, (PgStatement, usize)>,
+        stmts: &'a mut PgStmtMap,
+        total_stmts: &mut usize,
         django_sql: &str,
-    ) -> Result<&'a (PgStatement, usize), WireError> {
-        if !stmts.contains_key(django_sql) {
-            if stmts.len() >= MAX_CACHED_STMTS {
-                stmts.clear();
-            }
-            let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
-            let stmt = client
-                .prepare(&pg_sql)
-                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            stmts.insert(django_sql.to_owned(), (stmt, count));
+        param_oids: &[u32],
+    ) -> Result<&'a PgCachedStmtVariant, WireError> {
+        let hit_idx = stmts
+            .get(django_sql)
+            .and_then(|variants| variants.iter().position(|(oids, _, _)| oids.as_slice() == param_oids));
+        if let Some(idx) = hit_idx {
+            return Ok(&stmts.get(django_sql).expect("present")[idx]);
         }
-        Ok(stmts.get(django_sql).expect("inserted"))
+        if *total_stmts >= MAX_CACHED_STMTS {
+            stmts.clear();
+            *total_stmts = 0;
+        }
+        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        if count != param_oids.len() {
+            return Err(WireError::ParamCountMismatch);
+        }
+        let prep_types = build_pg_prepare_types(param_oids);
+        let stmt = if prep_types.is_empty() {
+            client.prepare(&pg_sql)
+        } else {
+            client.prepare_typed(&pg_sql, &prep_types)
+        }
+        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        let variants = stmts.entry(django_sql.to_owned()).or_default();
+        variants.push((param_oids.to_vec(), stmt, count));
+        *total_stmts += 1;
+        Ok(variants.last().expect("inserted"))
     }
 }
 
@@ -1493,10 +1618,16 @@ impl WireConnectionPool {
                 let entry = PgConnEntry::connect(dsn)?;
                 self.postgres.insert(dsn.to_owned(), entry);
             }
-            let PgConnEntry { client, stmts } = self.postgres.get_mut(dsn).expect("inserted");
-            let prep_res = PgConnEntry::get_or_prepare(client, stmts, django_sql);
-            let (stmt, expected_params) = match prep_res {
-                Ok(pair) => pair,
+            let PgConnEntry {
+                client,
+                stmts,
+                total_stmts,
+            } = self.postgres.get_mut(dsn).expect("inserted");
+            let param_oids = infer_wire_param_oids(params);
+            let prep_res =
+                PgConnEntry::get_or_prepare(client, stmts, total_stmts, django_sql, &param_oids);
+            let (_, stmt, expected_params) = match prep_res {
+                Ok(entry) => entry,
                 Err(WireError::QueryFailed(_)) if attempt == 0 => {
                     self.postgres.remove(dsn);
                     continue;
@@ -1644,7 +1775,9 @@ pub mod py_wire {
     static CACHED_UTC_TZ: PyOnceLock<Py<PyTzInfo>> = PyOnceLock::new();
 
     #[inline]
-    fn get_cached_uuid_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+    pub(crate) fn get_cached_uuid_cls<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyAny>, WireError> {
         let obj = CACHED_UUID_CLS
             .get_or_try_init(py, || {
                 py.import("uuid")
@@ -1656,7 +1789,9 @@ pub mod py_wire {
     }
 
     #[inline]
-    fn get_cached_decimal_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+    pub(crate) fn get_cached_decimal_cls<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyAny>, WireError> {
         let obj = CACHED_DECIMAL_CLS
             .get_or_try_init(py, || {
                 py.import("decimal")
@@ -1720,7 +1855,9 @@ pub mod py_wire {
     }
 
     #[inline]
-    fn get_cached_utc_tz<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyTzInfo>, WireError> {
+    pub(crate) fn get_cached_utc_tz<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyTzInfo>, WireError> {
         let obj = CACHED_UTC_TZ
             .get_or_try_init(py, || PyTzInfo::utc(py).map(|tz| tz.to_owned().unbind()))
             .map_err(|_| WireError::CoercionFailed)?;
@@ -2236,6 +2373,13 @@ pub mod py_wire {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(n) => coerce_int_to_py(py, n, coercion, cache),
                     },
+                    PgType::OID => match self
+                        .try_get::<_, Option<u32>>(idx)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        None => coerce_null_to_py(py, coercion, cache),
+                        Some(n) => coerce_int_to_py(py, i64::from(n), coercion, cache),
+                    },
                     PgType::FLOAT4 => match self
                         .try_get::<_, Option<f32>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -2250,7 +2394,11 @@ pub mod py_wire {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(f) => coerce_float_to_py(py, f, coercion, cache),
                     },
-                    PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME => match self
+                    PgType::TEXT
+                    | PgType::VARCHAR
+                    | PgType::BPCHAR
+                    | PgType::NAME
+                    | PgType::UNKNOWN => match self
                         .try_get::<_, Option<&str>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
@@ -2263,7 +2411,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(num) => match coercion {
-                            COERCE_DECIMAL => {
+                            COERCE_NONE | COERCE_DECIMAL => {
                                 let s = if num.is_nan() {
                                     "NaN".to_string()
                                 } else if num.is_pos_inf() {
@@ -2314,7 +2462,7 @@ pub mod py_wire {
                                 .try_into()
                                 .map_err(|_| WireError::CoercionFailed)?;
                             match coercion {
-                                COERCE_UUID => cache.uuid_from_bytes(py, &arr),
+                                COERCE_NONE | COERCE_UUID => cache.uuid_from_bytes(py, &arr),
                                 COERCE_STR => {
                                     py_str_from_rust(py, &format_uuid_hyphenated(&arr))
                                 }
@@ -2328,7 +2476,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) if raw.0.len() == 4 => match coercion {
-                            COERCE_DATE => {
+                            COERCE_NONE | COERCE_DATE => {
                                 let days =
                                     i32::from_be_bytes([raw.0[0], raw.0[1], raw.0[2], raw.0[3]]);
                                 let (y, m, d) =
@@ -2345,7 +2493,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) if raw.0.len() == 8 => match coercion {
-                            COERCE_TIME => {
+                            COERCE_NONE | COERCE_TIME => {
                                 let us = i64::from_be_bytes(
                                     raw.0.try_into().map_err(|_| WireError::CoercionFailed)?,
                                 );
@@ -2369,7 +2517,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) if raw.0.len() == 8 => match coercion {
-                            COERCE_DATETIME_NAIVE => {
+                            COERCE_NONE | COERCE_DATETIME_NAIVE => {
                                 let us = i64::from_be_bytes(
                                     raw.0.try_into().map_err(|_| WireError::CoercionFailed)?,
                                 );
@@ -2445,7 +2593,9 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(bytes) => match coercion {
-                            COERCE_BYTES => Ok(OwnedPyPtr::from_bound(PyBytes::new(py, bytes))),
+                            COERCE_NONE | COERCE_BYTES => {
+                                Ok(OwnedPyPtr::from_bound(PyBytes::new(py, bytes)))
+                            }
                             _ => Err(WireError::UnsupportedColumnType),
                         },
                     },
@@ -2528,10 +2678,15 @@ pub mod py_wire {
                     .map_err(|_| WireError::UnsupportedParam)?;
                 out.push(WireParam::Bool(b));
             } else if item.is_instance_of::<PyInt>() {
-                let n = item
-                    .extract::<i64>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                out.push(WireParam::Int(n));
+                if let Ok(n) = item.extract::<i64>() {
+                    out.push(WireParam::Int(n));
+                } else {
+                    let s: String = item
+                        .str()
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    out.push(WireParam::Decimal(s));
+                }
             } else if item.is_instance_of::<PyFloat>() {
                 let f = item
                     .extract::<f64>()
@@ -2695,7 +2850,11 @@ pub mod py_wire {
                                 .and_then(|v| v.extract())
                                 .map_err(|_| WireError::UnsupportedParam)?
                         };
-                        out.push(WireParam::Json(json_str));
+                        if type_name_str == "Jsonb" {
+                            out.push(WireParam::Jsonb(json_str));
+                        } else {
+                            out.push(WireParam::Json(json_str));
+                        }
                     }
                     "UUID" => {
                         let raw: Vec<u8> = item
@@ -3727,6 +3886,10 @@ pub mod py_wire {
                                 .try_get::<_, Option<i32>>(0)
                                 .map(|v| v.unwrap_or(0) as i64)
                                 .map_err(|e| WireError::QueryFailed(e.to_string())),
+                            Ok(PgType::INT2) => row
+                                .try_get::<_, Option<i16>>(0)
+                                .map(|v| v.unwrap_or(0) as i64)
+                                .map_err(|e| WireError::QueryFailed(e.to_string())),
                             _ => Err(WireError::UnsupportedColumnType),
                         }
                     }
@@ -4292,5 +4455,73 @@ mod tests {
             bound[2],
             PgBoundParam::Interval(10_000_005, -3, 0)
         );
+    }
+
+    #[test]
+    fn wire_param_oid_inference_matches_psycopg() {
+        assert_eq!(infer_wire_param_oid(&WireParam::Null), 0);
+        assert_eq!(infer_wire_param_oid(&WireParam::Str("abc".to_string())), 0);
+        assert_eq!(infer_wire_param_oid(&WireParam::Bool(true)), Type::BOOL.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(-32768)), Type::INT2.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(32767)), Type::INT2.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(32768)), Type::INT4.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(-32769)), Type::INT4.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Int(i64::from(i32::MAX) + 1)), Type::INT8.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Float(1.5)), Type::FLOAT8.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Bytes(vec![1])), Type::BYTEA.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Uuid([0u8; 16])), Type::UUID.oid());
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Decimal("1.23".to_string())),
+            Type::NUMERIC.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Date {
+                pg_days: 0,
+                iso: "2000-01-01".to_string()
+            }),
+            Type::DATE.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Time {
+                micros: 0,
+                iso: "00:00:00".to_string()
+            }),
+            Type::TIME.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::DateTime {
+                pg_micros: 0,
+                iso: "2000-01-01 00:00:00".to_string(),
+                aware: false
+            }),
+            Type::TIMESTAMP.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::DateTime {
+                pg_micros: 0,
+                iso: "2000-01-01 00:00:00+00:00".to_string(),
+                aware: true
+            }),
+            Type::TIMESTAMPTZ.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Duration { days: 1, micros: 0 }),
+            Type::INTERVAL.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Json("{}".to_string())),
+            Type::JSON.oid()
+        );
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Jsonb("{}".to_string())),
+            Type::JSONB.oid()
+        );
+
+        assert!(build_pg_prepare_types(&[]).is_empty());
+        assert!(build_pg_prepare_types(&[0, 0]).is_empty());
+        let mixed = build_pg_prepare_types(&[0, Type::UUID.oid()]);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].oid(), 0);
+        assert_eq!(mixed[1].oid(), Type::UUID.oid());
     }
 }
