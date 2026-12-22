@@ -104,3 +104,5 @@ import Stochelo.Wave12SchemaCloneJson
 import Stochelo.Wave12SchemaCloneJsonProofs
 import Stochelo.Wave13FastAggFilterDecouple
 import Stochelo.Wave13FastAggFilterDecoupleProofs
+import Stochelo.Wave13FallbackCoverage
+import Stochelo.Wave13FallbackCoverageProofs

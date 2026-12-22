@@ -7585,4 +7585,168 @@ mod tests {
         );
         assert_eq!(pg.params, sq.params);
     }
+
+    #[test]
+    fn split_mv_joins_compile_distinct_aliases_and_independent_join_kinds() {
+        let mut null_map = HashMap::new();
+        null_map.insert("id".to_string(), false);
+        null_map.insert("name".to_string(), false);
+        let schema = TableSchema {
+            table: "owners".to_string(),
+            nullable_by_col: null_map,
+            default_columns: vec!["id".to_string(), "name".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        let j1 = JoinSpec {
+            fk_name: "items#1".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "owner_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let j2 = JoinSpec {
+            fk_name: "items".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j2".to_string(),
+            target_pk_col: "owner_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let joins = vec![j1, j2];
+        let flt_both_strict = FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items#1", "title"),
+                lookup: Lookup::Exact(SqlParam::Str("a".to_string())),
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items", "score"),
+                lookup: Lookup::Exact(SqlParam::Int(10)),
+            }),
+        );
+        let items = vec![
+            SelectItem::Col(ColRef::base("id")),
+            SelectItem::Col(ColRef::base("name")),
+        ];
+        let sel = compile_select(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &items,
+            &flt_both_strict,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sel.sql,
+            "SELECT \"owners\".\"id\", \"owners\".\"name\" FROM \"owners\" INNER JOIN \"items\" AS \"j1\" ON (\"owners\".\"id\" = \"j1\".\"owner_id\") INNER JOIN \"items\" AS \"j2\" ON (\"owners\".\"id\" = \"j2\".\"owner_id\") WHERE (\"j1\".\"title\" = %s AND \"j2\".\"score\" = %s)"
+        );
+
+        let flt_mixed_null = FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items#1", "title"),
+                lookup: Lookup::Exact(SqlParam::Str("a".to_string())),
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items", "score"),
+                lookup: Lookup::IsNull(true),
+            }),
+        );
+        let sel_mixed = compile_select(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &items,
+            &flt_mixed_null,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sel_mixed.sql.contains("INNER JOIN \"items\" AS \"j1\""));
+        assert!(sel_mixed.sql.contains("LEFT OUTER JOIN \"items\" AS \"j2\""));
+        assert!(sel_mixed.sql.ends_with("WHERE (\"j1\".\"title\" = %s AND \"j2\".\"score\" IS NULL)"));
+
+        let cnt = compile_count(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &items,
+            &flt_both_strict,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            true,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(cnt.sql.contains("INNER JOIN \"items\" AS \"j1\""));
+        assert!(cnt.sql.contains("INNER JOIN \"items\" AS \"j2\""));
+    }
+
+    #[test]
+    fn postgres_select_for_update_of_self_on_projected_values_with_left_join() {
+        let mut null_map = HashMap::new();
+        null_map.insert("id".to_string(), false);
+        null_map.insert("author_id".to_string(), true);
+        let schema = TableSchema {
+            table: "books".to_string(),
+            nullable_by_col: null_map,
+            default_columns: vec!["id".to_string(), "author_id".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+        let joins = vec![author_join(true)];
+        let items = vec![
+            SelectItem::Col(ColRef::base("id")),
+            SelectItem::Col(ColRef::joined("author", "name")),
+        ];
+        let fu = SelectForUpdateSpec {
+            nowait: false,
+            skip_locked: true,
+            no_key: true,
+            of_join_keys: vec![None],
+        };
+        let pg = compile_select_with_options(
+            &schema,
+            &joins,
+            Dialect::Postgres,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[OrderTerm {
+                target: OrderTarget::Col(ColRef::base("id")),
+                descending: false,
+                nulls_first: None,
+            }],
+            false,
+            false,
+            &[],
+            SliceSpec::default(),
+            false,
+            Some(&fu),
+        );
+        assert_eq!(
+            pg.sql,
+            "SELECT \"books\".\"id\", \"j1\".\"name\" FROM \"books\" LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"books\".\"author_id\" = \"j1\".\"id\") ORDER BY \"books\".\"id\" ASC FOR NO KEY UPDATE OF \"books\" SKIP LOCKED"
+        );
+    }
 }
