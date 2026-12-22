@@ -975,7 +975,7 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
             native = _run_sqlite_fallbacks()
             snap = stochelo.get_telemetry()
         assert native == stock
-        assert snap.fallback_executions >= 7
+        assert snap.fallback_executions >= 6
         assert native[2] == ["k1_all_active", "k4_no_tags"]
         assert native[3] == ["k1_all_active", "k4_no_tags"]
         assert native[4] == "k1_all_active"

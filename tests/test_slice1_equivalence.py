@@ -372,8 +372,20 @@ def test_sound_fallbacks_preserve_exact_django_behavior():
         assert "WHERE" in sql_text
         assert len(list(qs)) == 2
 
+        qs_mut = Article.objects.filter(tag="rust")
+        qs_mut.query.add_extra(
+            select={"extra_flag": "1"},
+            select_params=None,
+            where=None,
+            params=None,
+            tables=None,
+            order_by=None,
+        )
+        mut_rows = list(qs_mut)
+        assert len(mut_rows) == 2 and all(r.extra_flag == 1 for r in mut_rows)
+
         snap = stochelo.get_telemetry()
-        assert snap.native_executions == 3
+        assert snap.native_executions == 4
         assert snap.fallback_executions == 1
         assert "has_custom_init_or_signals" not in snap.fallback_reasons
         assert "direct_query_access" in snap.fallback_reasons
