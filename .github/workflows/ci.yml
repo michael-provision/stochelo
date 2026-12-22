@@ -130,6 +130,7 @@ jobs:
             tests/test_pr25_related_defer_aggref_distinct_count.py \
             tests/test_pr26_pg_array_prefetch.py \
             tests/test_pr27_hotpath_perf_debug_aliases.py \
+            tests/test_wave9_recovery_and_sr.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -242,6 +243,7 @@ jobs:
             tests/test_pr25_related_defer_aggref_distinct_count.py \
             tests/test_pr26_pg_array_prefetch.py \
             tests/test_pr27_hotpath_perf_debug_aliases.py \
+            tests/test_wave9_recovery_and_sr.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

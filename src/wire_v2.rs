@@ -41,8 +41,8 @@ use crate::wire_exec::{
     PgRawBytes, MICROS_PER_DAY,
 };
 use crate::wire_exec::{
-    bind_pg_params, build_pg_prepare_types, infer_wire_param_oids, rewrite_django_sql, WireDialect,
-    WireError, WireParam,
+    bind_pg_params, build_pg_prepare_types, infer_wire_param_oids, is_pg_prepare_type_mismatch,
+    rewrite_django_sql, WireDialect, WireError, WireParam,
 };
 
 #[cfg(any(feature = "python", test))]
@@ -685,6 +685,7 @@ impl PgSessionCore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_and_cache<'a>(
         runtime: &TokioRuntime,
         client: &AsyncPgClient,
@@ -694,6 +695,7 @@ impl PgSessionCore {
         param_oids: &[u32],
         begin_sql: Option<&str>,
         in_tx: &mut bool,
+        allow_untyped_retry: bool,
     ) -> Result<&'a PgStmtEntry, Result<(usize, usize), postgres::Error>> {
         if stmts.get(sql, is_raw, param_oids).is_some() {
             if let Some(bsql) = begin_sql {
@@ -737,9 +739,15 @@ impl PgSessionCore {
         } else if prep_types.is_empty() {
             runtime.block_on(client.prepare(pg_sql)).map_err(Err)?
         } else {
-            runtime
-                .block_on(client.prepare_typed(pg_sql, &prep_types))
-                .map_err(Err)?
+            match runtime.block_on(client.prepare_typed(pg_sql, &prep_types)) {
+                Ok(s) => s,
+                Err(e) if allow_untyped_retry && !*in_tx && is_pg_prepare_type_mismatch(&e) => {
+                    runtime
+                        .block_on(client.prepare(pg_sql))
+                        .map_err(|_| Err(e))?
+                }
+                Err(e) => return Err(Err(e)),
+            }
         };
         Ok(stmts.insert(sql, is_raw, param_oids, stmt, expected_params))
     }
@@ -862,6 +870,7 @@ impl PgSessionCore {
                 &param_oids,
                 begin_opt,
                 in_tx,
+                true,
             ) {
                 Ok(e) => e,
                 Err(Ok(_)) => return Err(WireError::ParamCountMismatch),
@@ -937,7 +946,13 @@ impl AsyncPgClientEntry {
         let stmt = if prep_types.is_empty() {
             self.client.prepare(&pg_sql).await
         } else {
-            self.client.prepare_typed(&pg_sql, &prep_types).await
+            match self.client.prepare_typed(&pg_sql, &prep_types).await {
+                Ok(s) => Ok(s),
+                Err(e) if is_pg_prepare_type_mismatch(&e) => {
+                    self.client.prepare(&pg_sql).await.or(Err(e))
+                }
+                Err(e) => Err(e),
+            }
         }
         .map_err(|e| WireError::QueryFailed(e.to_string()))?;
         self.stmts
@@ -4238,7 +4253,7 @@ mod py_wire_v2 {
                                     None
                                 };
                                 match PgSessionCore::prepare_and_cache(
-                                    runtime, client, stmts, sql, true, &[], begin_opt, in_tx,
+                                    runtime, client, stmts, sql, true, &[], begin_opt, in_tx, false,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok((exp, got))) => {
@@ -4354,7 +4369,7 @@ mod py_wire_v2 {
                             None
                         };
                         let entry = match PgSessionCore::prepare_and_cache(
-                            runtime, client, stmts, sql, false, oids_slice, begin_opt, in_tx,
+                            runtime, client, stmts, sql, false, oids_slice, begin_opt, in_tx, false,
                         ) {
                             Ok(e) => e,
                             Err(Ok((exp, got))) => return Err(PgExecErr::ParamCount(exp, got)),
@@ -4374,6 +4389,7 @@ mod py_wire_v2 {
                                     oids_slice,
                                     retry_begin,
                                     in_tx,
+                                    false,
                                 )
                                 .map_err(|err| match err {
                                     Ok((exp, got)) => PgExecErr::ParamCount(exp, got),
@@ -4468,6 +4484,7 @@ mod py_wire_v2 {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
                                         runtime, client, stmts, sql, false, oids_slice, None, in_tx,
+                                        false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
@@ -4495,6 +4512,7 @@ mod py_wire_v2 {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
                                         runtime, client, stmts, sql, false, oids_slice, None, in_tx,
+                                        false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
@@ -4586,6 +4604,7 @@ mod py_wire_v2 {
                         &param_oids,
                         begin_opt,
                         in_tx,
+                        false,
                     )
                     .map_err(|err| match err {
                         Ok((exp, got)) => PgExecErr::ParamCount(exp, got),
@@ -4940,6 +4959,7 @@ mod py_wire_v2 {
                             &param_oids,
                             begin_opt,
                             in_tx,
+                            true,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteOutcome::Fallback),
@@ -4959,6 +4979,7 @@ mod py_wire_v2 {
                                     &param_oids,
                                     retry_begin,
                                     in_tx,
+                                    true,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok(_)) => return Ok(WriteOutcome::Fallback),
