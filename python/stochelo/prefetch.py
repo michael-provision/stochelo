@@ -192,26 +192,27 @@ def _is_compatible_custom_qs(
     has_expr_order = bool(getattr(qs, "_native_has_expr_order", False))
     if plan.is_distinct() and (selected_annotations or has_expr_order):
         return False
-    has_win, has_excl, has_bounded = plan.window_feature_flags()
-    if annotations:
-        for ann in annotations.values():
-            sc = ann.scalar
-            if sc is not None and sc.contains_window:
-                has_win = True
-                if sc.has_frame_exclusion:
-                    has_excl = True
-                if sc.has_bounded_value_range:
-                    has_bounded = True
-    if has_win:
-        if for_m2m:
-            return False
-        conn = connections[db_alias]
-        if not conn.features.supports_over_clause:
-            return False
-        if has_excl and not conn.features.supports_frame_exclusion:
-            return False
-        if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
-            return False
+    if getattr(qs, "_native_state_mask", 0) & 64:
+        has_win, has_excl, has_bounded = plan.window_feature_flags()
+        if annotations:
+            for ann in annotations.values():
+                sc = ann.scalar
+                if sc is not None and sc.contains_window:
+                    has_win = True
+                    if sc.has_frame_exclusion:
+                        has_excl = True
+                    if sc.has_bounded_value_range:
+                        has_bounded = True
+        if has_win:
+            if for_m2m:
+                return False
+            conn = connections[db_alias]
+            if not conn.features.supports_over_clause:
+                return False
+            if has_excl and not conn.features.supports_frame_exclusion:
+                return False
+            if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
+                return False
     if for_m2m and plan.has_group_by():
         gb_items = getattr(qs, "_native_group_by", ())
         if not gb_items or any(k != "col" for k, _ in gb_items):

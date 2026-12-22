@@ -75,6 +75,7 @@ from stochelo.bridge import (
     coerce_output_value,
     commit_uncommitted_file_fields,
     expr_empty_result_set_value,
+    get_subquery_window_seq,
     kwargs_has_uncommitted_file,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
@@ -191,6 +192,7 @@ _MASK_ANNOTATIONS = 4
 _MASK_STICKY_FILTER = 8
 _MASK_STICKY_MV = 16
 _MASK_OUTER_REF = 32
+_MASK_HAS_WINDOW = 64
 _MASK_FILTER_DISQUALIFY = (
     _MASK_FILTERED_RELS
     | _MASK_ANNOTATIONS
@@ -453,25 +455,42 @@ def _attach_joins_to_plan(
 ) -> tuple[NativeQueryPlan, dict[str, JoinEdge], frozenset[str]]:
     if not new_joins:
         return plan, existing_joins, existing_mv
-    merged = dict(existing_joins)
-    mv_set = set(existing_mv)
+    all_present = True
+    mv_missing = False
+    for jk, edge in new_joins.items():
+        if jk not in existing_joins:
+            all_present = False
+            break
+        if edge.is_multi_valued and jk not in existing_mv:
+            mv_missing = True
+    if all_present and not mv_missing:
+        return plan, existing_joins, existing_mv
+    merged = existing_joins if all_present else dict(existing_joins)
+    mv_set: set[str] | None = None
     next_plan = plan
     for join_key, edge in new_joins.items():
-        if edge.is_multi_valued:
+        if edge.is_multi_valued and join_key not in existing_mv:
+            if mv_set is None:
+                mv_set = set(existing_mv)
             mv_set.add(join_key)
         if join_key not in merged:
             merged[join_key] = edge
+            t_schema = edge.target_schema
+            t_cols = t_schema.__dict__.get("_join_target_cols")
+            if t_cols is None:
+                t_cols = [(s.column, s.nullable) for s in t_schema.local_concrete_fields]
+                t_schema.__dict__["_join_target_cols"] = t_cols
             next_plan = next_plan.with_join(
                 edge.join_key,
                 edge.left_col,
-                edge.target_schema.table,
+                t_schema.table,
                 edge.right_col,
                 edge.nullable,
-                [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
+                t_cols,
                 edge.parent_join_key,
                 getattr(edge, "extra_on", None),
             )
-    return next_plan, merged, frozenset(mv_set)
+    return next_plan, merged, (frozenset(mv_set) if mv_set is not None else existing_mv)
 
 
 def _clone_native_queryset(
@@ -609,24 +628,25 @@ def _can_execute_plan(
     if conn.vendor not in SUPPORTED_VENDORS:
         return False, "unsupported_vendor", None
 
-    has_win, has_excl, has_bounded = plan.window_feature_flags()
-    annotations = qs._native_annotations
-    if annotations:
-        for ann in annotations.values():
-            sc = ann.scalar
-            if sc is not None and sc.contains_window:
-                has_win = True
-                if sc.has_frame_exclusion:
-                    has_excl = True
-                if sc.has_bounded_value_range:
-                    has_bounded = True
-    if has_win:
-        if not conn.features.supports_over_clause:
-            return False, "has_annotations_or_expressions", None
-        if has_excl and not conn.features.supports_frame_exclusion:
-            return False, "has_annotations_or_expressions", None
-        if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
-            return False, "has_annotations_or_expressions", None
+    if qs._native_state_mask & _MASK_HAS_WINDOW:
+        has_win, has_excl, has_bounded = plan.window_feature_flags()
+        annotations = qs._native_annotations
+        if annotations:
+            for ann in annotations.values():
+                sc = ann.scalar
+                if sc is not None and sc.contains_window:
+                    has_win = True
+                    if sc.has_frame_exclusion:
+                        has_excl = True
+                    if sc.has_bounded_value_range:
+                        has_bounded = True
+        if has_win:
+            if not conn.features.supports_over_clause:
+                return False, "has_annotations_or_expressions", None
+            if has_excl and not conn.features.supports_frame_exclusion:
+                return False, "has_annotations_or_expressions", None
+            if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
+                return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -826,31 +846,104 @@ def _resolve_fast_filter_key(schema: ModelNativeSchema, k: Any) -> Any:
             if cached is _NOT_FAST_KEY:
                 return _NOT_FAST_KEY
             spec = cached[0]
+            target_wref = cached[10]
             if (
                 spec.field_class_lookups_fn() is cached[7]
                 and not spec.field_dict.get("instance_lookups")
+                and (
+                    target_wref is None
+                    or ((ts := target_wref()) is not None and get_native_schema(ts.model) is ts)
+                )
             ):
                 return cached
             del key_cache[k]
+
+    spec = None
+    lookup_name = ""
+    join_edge: JoinEdge | None = None
+    target_wref: Any = None
+    target_cols_meta: list[tuple[str, bool]] | None = None
 
     if "__" not in k:
         spec = schema.fields_by_lookup_name.get(k)
         lookup_name = "exact"
     else:
-        part0, _, part1 = k.partition("__")
-        if "__" in part1 or part1 not in _FAST_FILTER_LOOKUPS:
-            spec = None
-            lookup_name = ""
+        part0, _, rest = k.partition("__")
+        if "__" not in rest:
+            fk_spec = schema.forward_fks_by_name.get(part0)
+            if fk_spec is not None:
+                if not fk_spec.is_parent_link:
+                    target_schema = get_native_schema(fk_spec.target_model)
+                    if target_schema is not None and not target_schema.is_mti:
+                        t_spec = target_schema.fields_by_lookup_name.get(rest)
+                        if t_spec is not None:
+                            spec = t_spec
+                            lookup_name = "exact"
+                            join_edge = JoinEdge(
+                                join_key=fk_spec.fk_name,
+                                parent_join_key=fk_spec.parent_join_key,
+                                left_col=fk_spec.fk_col,
+                                target_schema=target_schema,
+                                right_col=fk_spec.target_join_col,
+                                nullable=fk_spec.nullable,
+                                is_multi_valued=False,
+                                cache_name=fk_spec.fk_name,
+                                reverse_cache_name=fk_spec.reverse_cache_name,
+                            )
+                            target_wref = _weakref_ref(target_schema)
+                            t_cols = target_schema.__dict__.get("_join_target_cols")
+                            if t_cols is None:
+                                t_cols = [
+                                    (s.column, s.nullable)
+                                    for s in target_schema.local_concrete_fields
+                                ]
+                                target_schema.__dict__["_join_target_cols"] = t_cols
+                            target_cols_meta = t_cols
+                if spec is None and rest in _FAST_FILTER_LOOKUPS:
+                    local_spec = schema.fields_by_lookup_name.get(part0)
+                    if local_spec is not None and not _field_name_exists_on_related(
+                        local_spec, rest
+                    ):
+                        spec = local_spec
+                        lookup_name = rest
+            elif rest in _FAST_FILTER_LOOKUPS:
+                spec = schema.fields_by_lookup_name.get(part0)
+                lookup_name = rest
         else:
-            spec = schema.fields_by_lookup_name.get(part0)
-            lookup_name = part1
-            if (
-                spec is not None
-                and spec.is_foreign_key
-                and part0 == spec.name
-                and _field_name_exists_on_related(spec, part1)
-            ):
-                spec = None
+            part1, _, part2 = rest.partition("__")
+            if "__" not in part2 and part2 in _FAST_FILTER_LOOKUPS:
+                fk_spec = schema.forward_fks_by_name.get(part0)
+                if fk_spec is not None and not fk_spec.is_parent_link:
+                    target_schema = get_native_schema(fk_spec.target_model)
+                    if target_schema is not None and not target_schema.is_mti:
+                        t_spec = target_schema.fields_by_lookup_name.get(part1)
+                        if t_spec is not None and not (
+                            t_spec.is_foreign_key
+                            and part1 == t_spec.name
+                            and _field_name_exists_on_related(t_spec, part2)
+                        ):
+                            spec = t_spec
+                            lookup_name = part2
+                            join_edge = JoinEdge(
+                                join_key=fk_spec.fk_name,
+                                parent_join_key=fk_spec.parent_join_key,
+                                left_col=fk_spec.fk_col,
+                                target_schema=target_schema,
+                                right_col=fk_spec.target_join_col,
+                                nullable=fk_spec.nullable,
+                                is_multi_valued=False,
+                                cache_name=fk_spec.fk_name,
+                                reverse_cache_name=fk_spec.reverse_cache_name,
+                            )
+                            target_wref = _weakref_ref(target_schema)
+                            t_cols = target_schema.__dict__.get("_join_target_cols")
+                            if t_cols is None:
+                                t_cols = [
+                                    (s.column, s.nullable)
+                                    for s in target_schema.local_concrete_fields
+                                ]
+                                target_schema.__dict__["_join_target_cols"] = t_cols
+                            target_cols_meta = t_cols
 
     if spec is None or (
         lookup_name != "isnull"
@@ -909,6 +1002,9 @@ def _resolve_fast_filter_key(schema: ModelNativeSchema, k: Any) -> Any:
         int_hi,
         class_lookups,
         is_std,
+        join_edge,
+        target_wref,
+        target_cols_meta,
     )
     if key_cache is None:
         key_cache = {}
@@ -969,15 +1065,16 @@ def _prep_fast_filter_scalar(
 def _try_fast_filter_kwargs(
     plan: NativeQueryPlan,
     schema: ModelNativeSchema,
+    existing_joins: dict[str, JoinEdge],
     kwargs: dict[str, Any],
     negate: bool,
-) -> tuple[NativeQueryPlan | None, dict[str, Any]]:
+) -> tuple[NativeQueryPlan | None, dict[str, JoinEdge] | None, dict[str, Any]]:
     n_kw = len(kwargs)
     if n_kw == 1:
         ((k, v),) = kwargs.items()
         entry = _resolve_fast_filter_key(schema, k)
         if entry is _NOT_FAST_KEY or not entry[8]:
-            return None, kwargs
+            return None, None, kwargs
         (
             spec,
             lookup_name,
@@ -988,46 +1085,36 @@ def _try_fast_filter_kwargs(
             int_hi,
             _,
             _,
+            join_edge,
+            _,
+            target_cols_meta,
         ) = entry
+        snap_kw = kwargs
         if lookup_name == "isnull":
             if type(v) is not bool:
-                return None, kwargs
-            return (
-                plan.with_simple_atom_filter(
-                    spec.parent_join_key, spec.column, "isnull", v, negate
-                ),
-                kwargs,
-            )
-        if lookup_name == "exact":
+                return None, None, kwargs
+            val_arg: Any = v
+        elif lookup_name == "exact":
             if v is None:
-                return (
-                    plan.with_simple_eq_filter(
-                        spec.parent_join_key, spec.column, None, negate
-                    ),
-                    kwargs,
+                val_arg = None
+            else:
+                ok, prepped = _prep_fast_filter_scalar(
+                    v,
+                    spec.fast_type_tag,
+                    "exact",
+                    fk_rel_model,
+                    fk_target_att,
+                    uuid_target,
+                    int_lo,
+                    int_hi,
                 )
-            ok, prepped = _prep_fast_filter_scalar(
-                v,
-                spec.fast_type_tag,
-                "exact",
-                fk_rel_model,
-                fk_target_att,
-                uuid_target,
-                int_lo,
-                int_hi,
-            )
-            if not ok:
-                return None, kwargs
-            return (
-                plan.with_simple_eq_filter(
-                    spec.parent_join_key, spec.column, prepped, negate
-                ),
-                kwargs,
-            )
-        if lookup_name == "in":
+                if not ok:
+                    return None, None, kwargs
+                val_arg = prepped
+        elif lookup_name == "in":
             vt = type(v)
             if vt not in _FAST_IN_CONTAINER_TYPES:
-                return None, kwargs
+                return None, None, kwargs
             tag = spec.fast_type_tag
             prepped_items: list[Any] = []
             for item in v:
@@ -1045,42 +1132,81 @@ def _try_fast_filter_kwargs(
                     int_hi,
                 )
                 if not ok_i:
-                    return None, kwargs
+                    return None, None, kwargs
                 prepped_items.append(prepped_i)
-            snap_kw = kwargs if vt is tuple else {k: tuple(v)}
+            val_arg = prepped_items
+            if vt is not tuple:
+                snap_kw = {k: tuple(v)}
+        else:
+            if v is None:
+                return None, None, kwargs
+            ok, prepped = _prep_fast_filter_scalar(
+                v,
+                spec.fast_type_tag,
+                lookup_name,
+                fk_rel_model,
+                fk_target_att,
+                uuid_target,
+                int_lo,
+                int_hi,
+            )
+            if not ok:
+                return None, None, kwargs
+            val_arg = prepped
+
+        if join_edge is None:
+            if lookup_name == "exact":
+                return (
+                    plan.with_simple_eq_filter(spec.parent_join_key, spec.column, val_arg, negate),
+                    None,
+                    snap_kw,
+                )
             return (
                 plan.with_simple_atom_filter(
-                    spec.parent_join_key, spec.column, "in", prepped_items, negate
+                    spec.parent_join_key, spec.column, lookup_name, val_arg, negate
                 ),
+                None,
                 snap_kw,
             )
-        if v is None:
-            return None, kwargs
-        ok, prepped = _prep_fast_filter_scalar(
-            v,
-            spec.fast_type_tag,
-            lookup_name,
-            fk_rel_model,
-            fk_target_att,
-            uuid_target,
-            int_lo,
-            int_hi,
-        )
-        if not ok:
-            return None, kwargs
+        jk = join_edge.join_key
+        if jk in existing_joins:
+            if lookup_name == "exact":
+                return (
+                    plan.with_simple_eq_filter(jk, spec.column, val_arg, negate),
+                    None,
+                    snap_kw,
+                )
+            return (
+                plan.with_simple_atom_filter(jk, spec.column, lookup_name, val_arg, negate),
+                None,
+                snap_kw,
+            )
         return (
-            plan.with_simple_atom_filter(
-                spec.parent_join_key, spec.column, lookup_name, prepped, negate
+            plan.with_join_and_simple_atom(
+                jk,
+                join_edge.left_col,
+                join_edge.target_schema.table,
+                join_edge.right_col,
+                join_edge.nullable,
+                target_cols_meta,
+                join_edge.parent_join_key,
+                spec.column,
+                lookup_name,
+                val_arg,
+                negate,
             ),
-            kwargs,
+            {jk: join_edge},
+            snap_kw,
         )
 
     atoms: list[tuple[str | None, str, str, Any]] = []
-    snap_kw: dict[str, Any] | None = None
+    missing_joins: list[tuple[str, str, str, str, bool, list[tuple[str, bool]], str | None]] = []
+    added_joins: dict[str, JoinEdge] | None = None
+    snap_kw_multi: dict[str, Any] | None = None
     for k, v in kwargs.items():
         entry = _resolve_fast_filter_key(schema, k)
         if entry is _NOT_FAST_KEY or not entry[8]:
-            return None, kwargs
+            return None, None, kwargs
         (
             spec,
             lookup_name,
@@ -1091,14 +1217,39 @@ def _try_fast_filter_kwargs(
             int_hi,
             _,
             _,
+            join_edge,
+            _,
+            target_cols_meta,
         ) = entry
+        if join_edge is not None:
+            atom_jk: str | None = join_edge.join_key
+            if atom_jk not in existing_joins and (
+                added_joins is None or atom_jk not in added_joins
+            ):
+                if added_joins is None:
+                    added_joins = {}
+                added_joins[atom_jk] = join_edge
+                missing_joins.append(
+                    (
+                        atom_jk,
+                        join_edge.left_col,
+                        join_edge.target_schema.table,
+                        join_edge.right_col,
+                        join_edge.nullable,
+                        target_cols_meta,
+                        join_edge.parent_join_key,
+                    )
+                )
+        else:
+            atom_jk = spec.parent_join_key
+
         if lookup_name == "isnull":
             if type(v) is not bool:
-                return None, kwargs
-            atoms.append((spec.parent_join_key, spec.column, "isnull", v))
+                return None, None, kwargs
+            atoms.append((atom_jk, spec.column, "isnull", v))
         elif lookup_name == "exact":
             if v is None:
-                atoms.append((spec.parent_join_key, spec.column, "exact", None))
+                atoms.append((atom_jk, spec.column, "exact", None))
             else:
                 ok, prepped = _prep_fast_filter_scalar(
                     v,
@@ -1111,12 +1262,12 @@ def _try_fast_filter_kwargs(
                     int_hi,
                 )
                 if not ok:
-                    return None, kwargs
-                atoms.append((spec.parent_join_key, spec.column, "exact", prepped))
+                    return None, None, kwargs
+                atoms.append((atom_jk, spec.column, "exact", prepped))
         elif lookup_name == "in":
             vt = type(v)
             if vt not in _FAST_IN_CONTAINER_TYPES:
-                return None, kwargs
+                return None, None, kwargs
             tag = spec.fast_type_tag
             prepped_items = []
             for item in v:
@@ -1134,16 +1285,16 @@ def _try_fast_filter_kwargs(
                     int_hi,
                 )
                 if not ok_i:
-                    return None, kwargs
+                    return None, None, kwargs
                 prepped_items.append(prepped_i)
-            atoms.append((spec.parent_join_key, spec.column, "in", prepped_items))
+            atoms.append((atom_jk, spec.column, "in", prepped_items))
             if vt is not tuple:
-                if snap_kw is None:
-                    snap_kw = dict(kwargs)
-                snap_kw[k] = tuple(v)
+                if snap_kw_multi is None:
+                    snap_kw_multi = dict(kwargs)
+                snap_kw_multi[k] = tuple(v)
         else:
             if v is None:
-                return None, kwargs
+                return None, None, kwargs
             ok, prepped = _prep_fast_filter_scalar(
                 v,
                 spec.fast_type_tag,
@@ -1155,13 +1306,13 @@ def _try_fast_filter_kwargs(
                 int_hi,
             )
             if not ok:
-                return None, kwargs
-            atoms.append((spec.parent_join_key, spec.column, lookup_name, prepped))
+                return None, None, kwargs
+            atoms.append((atom_jk, spec.column, lookup_name, prepped))
 
-    return (
-        plan.with_simple_atoms_filter(atoms, negate),
-        snap_kw if snap_kw is not None else kwargs,
-    )
+    out_kw = snap_kw_multi if snap_kw_multi is not None else kwargs
+    if missing_joins:
+        return plan.with_joins_and_simple_atoms(missing_joins, atoms, negate), added_joins, out_kw
+    return plan.with_simple_atoms_filter(atoms, negate), None, out_kw
 
 
 def _patched_filter_or_exclude(
@@ -1186,13 +1337,22 @@ def _patched_filter_or_exclude(
             ):
                 schema = self._native_schema
                 if schema is not None:
-                    next_plan, snap_kw = _try_fast_filter_kwargs(plan, schema, kwargs, negate)
+                    next_plan, added_joins, snap_kw = _try_fast_filter_kwargs(
+                        plan, schema, self._native_joins, kwargs, negate
+                    )
                     if next_plan is not None:
-                        return _clone_native_queryset(
+                        clone = _clone_native_queryset(
                             self,
                             next_plan,
                             self._native_ops + (("filter", (negate, args, snap_kw)),),
                         )
+                        if added_joins:
+                            if clone._native_state_mask & _MASK_JOINS:
+                                clone._native_joins.update(added_joins)
+                            else:
+                                clone._native_joins = added_joins
+                                clone._native_state_mask |= _MASK_JOINS
+                        return clone
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         clone = self._chain()
         if self._defer_next_filter:
@@ -1246,6 +1406,7 @@ def _filter_or_exclude_inplace_materialized(
         promote_cols: frozenset[tuple[str | None, str]] | None = None
         if self._native_has_agg_annotations and self._native_group_by:
             promote_cols = frozenset(p for k, p in self._native_group_by if k == "col")
+        win_seq_before = get_subquery_window_seq()
         where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
             schema,
             args,
@@ -1288,6 +1449,9 @@ def _filter_or_exclude_inplace_materialized(
         if qualify_out:
             q_filter, q_refs = qualify_out[0]
             next_plan = next_plan.with_qualify(q_filter, negate, list(q_refs.items()))
+            self._native_state_mask |= _MASK_HAS_WINDOW
+        elif get_subquery_window_seq() != win_seq_before:
+            self._native_state_mask |= _MASK_HAS_WINDOW
         op_kind = "filter_sticky" if sticky_used_mv else "filter"
         self._native_plan = next_plan
         self._native_ops = self._native_ops + ((op_kind, (negate, args, kwargs)),)
@@ -1403,7 +1567,9 @@ def _apply_native_annotate(
     required_joins: dict[str, JoinEdge] = {}
     subquery_dbs: set[str] = set()
     added_has_agg = False
+    added_has_window = False
     added_fr_aliases: set[str] = set()
+    win_seq_before = get_subquery_window_seq()
 
     for alias, expr in incoming.items():
         if isinstance(expr, FilteredRelation):
@@ -1458,6 +1624,8 @@ def _apply_native_annotate(
             )
             if existing_ann.is_agg:
                 added_has_agg = True
+            if existing_ann.scalar is not None and existing_ann.scalar.contains_window:
+                added_has_window = True
             continue
 
         is_agg = type(expr) in SUPPORTED_AGG_TYPES
@@ -1527,6 +1695,8 @@ def _apply_native_annotate(
             )
             if is_expr_agg:
                 added_has_agg = True
+            if scalar_meta.contains_window:
+                added_has_window = True
 
     was_agg = bool(self._native_has_agg_annotations)
     next_has_agg = was_agg or added_has_agg
@@ -1664,6 +1834,8 @@ def _apply_native_annotate(
     if merged_annotations:
         clone._native_annotations = merged_annotations
         next_mask |= _MASK_ANNOTATIONS
+    if added_has_window or get_subquery_window_seq() != win_seq_before:
+        next_mask |= _MASK_HAS_WINDOW
     if next_mask:
         clone._native_state_mask = next_mask
     clone._native_has_agg_annotations = next_has_agg
@@ -2060,6 +2232,12 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
     clone._native_multi_valued_joins = merged_mv
     clone._native_order_explicit = True
     clone._native_has_expr_order = has_non_col
+    if (
+        has_non_col
+        and not (clone._native_state_mask & _MASK_HAS_WINDOW)
+        and next_plan.window_feature_flags()[0]
+    ):
+        clone._native_state_mask |= _MASK_HAS_WINDOW
     if order_subquery_dbs:
         clone._native_subquery_dbs = self._native_subquery_dbs | frozenset(order_subquery_dbs)
     return clone
@@ -2890,7 +3068,7 @@ def _resolve_for_update_exec(
     return True, (nowait, skip_locked, no_key, of_join_keys), None
 
 
-def _execute_native_fetch(
+def _execute_native_fetch_results(
     self: QuerySet,
     conn: Any,
     base_specs: tuple[Any, ...] | None,
@@ -2902,7 +3080,8 @@ def _execute_native_fetch(
     deferred: tuple[frozenset[str], bool],
     *,
     db_alias: str | None = None,
-) -> None:
+    limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
+) -> list[Any]:
     plan: NativeQueryPlan = self._native_plan
     schema = self._native_schema
     iterable_cls = self._iterable_class
@@ -3020,7 +3199,11 @@ def _execute_native_fetch(
                         debug_rust_items.append(("agg", payload.native_agg))
                 exec_plan = exec_plan.with_select_items(debug_rust_items)
 
-    if schema.default_ordering_edges and not self._native_order_explicit:
+    if (
+        schema.default_ordering_edges
+        and not self._native_order_explicit
+        and (limit_one_spec is None or limit_one_spec[0] is None)
+    ):
         exec_plan, joins_by_key = attach_default_ordering_joins(
             exec_plan,
             schema,
@@ -3032,13 +3215,15 @@ def _execute_native_fetch(
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
-    is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
+    if limit_one_spec is not None:
+        is_empty, sql_str, params = exec_plan.compile_select_limit_one(
+            conn.vendor, limit_one_spec[0], limit_one_spec[1]
+        )
+    else:
+        is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
-        self._result_cache = []
-        if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
-        return
+        return []
 
     use_rust_hydrate = True
     if iterable_cls is ModelIterable:
@@ -3068,11 +3253,8 @@ def _execute_native_fetch(
     if wire_ok:
         if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
             _apply_known_related_objects(self, wire_result)
-        self._result_cache = wire_result
         record_native_execution()
-        if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
-        return
+        return wire_result
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -3133,7 +3315,7 @@ def _execute_native_fetch(
                     )
                 )
         if not use_rust_hydrate:
-            self._result_cache = hydrate_models_from_db(
+            results: list[Any] = hydrate_models_from_db(
                 self.model,
                 db_alias,
                 base_field_attnames,
@@ -3143,7 +3325,7 @@ def _execute_native_fetch(
                 rel_payload=rel_payload if rel_payload else None,
             )
         elif rel_payload:
-            self._result_cache = hydrate_models_with_relations(
+            results = hydrate_models_with_relations(
                 self.model,
                 ModelState,
                 db_alias,
@@ -3153,7 +3335,7 @@ def _execute_native_fetch(
                 rows,
             )
         else:
-            self._result_cache = hydrate_models(
+            results = hydrate_models(
                 self.model,
                 ModelState,
                 db_alias,
@@ -3161,23 +3343,51 @@ def _execute_native_fetch(
                 bool_mask,
                 rows,
             )
-        if self._known_related_objects and self._result_cache:
-            _apply_known_related_objects(self, self._result_cache)
+        if self._known_related_objects and results:
+            _apply_known_related_objects(self, results)
     elif iterable_cls is ValuesIterable:
-        self._result_cache = hydrate_values(
+        results = hydrate_values(
             self._native_select_keys,
             bool_mask,
             rows,
         )
     elif iterable_cls is FlatValuesListIterable:
-        self._result_cache = hydrate_values_list(bool_mask, True, rows)
+        results = hydrate_values_list(bool_mask, True, rows)
     elif iterable_cls is NamedValuesListIterable:
         tuple_cls = create_namedtuple_class(*self._native_select_keys)
-        self._result_cache = hydrate_named_values_list(tuple_cls, bool_mask, rows)
+        results = hydrate_named_values_list(tuple_cls, bool_mask, rows)
     else:
-        self._result_cache = hydrate_values_list(bool_mask, False, rows)
+        results = hydrate_values_list(bool_mask, False, rows)
 
     record_native_execution()
+    return results
+
+
+def _execute_native_fetch(
+    self: QuerySet,
+    conn: Any,
+    base_specs: tuple[Any, ...] | None,
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None,
+    selected_annotations: dict[str, AnnotationMeta],
+    select_related_keys: tuple[str, ...],
+    joins_by_key: dict[str, JoinEdge],
+    deferred: tuple[frozenset[str], bool],
+    *,
+    db_alias: str | None = None,
+) -> None:
+    self._result_cache = _execute_native_fetch_results(
+        self,
+        conn,
+        base_specs,
+        rel_specs_by_key,
+        for_update_args,
+        selected_annotations,
+        select_related_keys,
+        joins_by_key,
+        deferred,
+        db_alias=db_alias,
+    )
     if self._prefetch_related_lookups and not self._prefetch_done:
         self._prefetch_related_objects()
 
@@ -3897,7 +4107,7 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                     and not plan.has_distinct_on()
                     and not plan.has_group_by()
                     and not plan.has_qualify()
-                    and not plan.window_feature_flags()[0]
+                    and not (self._native_state_mask & _MASK_HAS_WINDOW)
                 ):
                     db_alias = _resolve_qs_db(self)
                     conn = connections[db_alias]
@@ -4030,6 +4240,121 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
     )
 
 
+def _try_direct_first_or_last(
+    self: QuerySet,
+    plan: NativeQueryPlan,
+    *,
+    is_last: bool,
+) -> tuple[bool, Any]:
+    if (
+        self._result_cache is not None
+        or _shadow._SHADOW_ENABLED
+        or self._query is not None
+        or self._native_combinator_plan is not None
+        or self._prefetch_related_lookups
+        or plan.is_sliced()
+        or plan.has_qualify()
+    ):
+        return False, None
+    cls = type(self)
+    if cls is not QuerySet and not (
+        cls.first is _patched_first
+        and cls.last is _patched_last
+        and cls._fetch_all is _patched_fetch_all
+        and cls.__iter__ is QuerySet.__iter__
+        and cls.order_by is _patched_order_by
+        and cls.reverse is _patched_reverse
+        and cls.__getitem__ is _patched_getitem
+        and cls._clone is _patched_clone
+        and cls._chain is QuerySet._chain
+    ):
+        return False, None
+
+    db_alias = _resolve_qs_db(self)
+    ok, _, conn = _can_execute_plan(self, db_alias=db_alias)
+    if not ok:
+        return False, None
+
+    schema: ModelNativeSchema = self._native_schema
+    is_ordered = plan.is_ordered()
+    if plan.has_group_by() and not is_ordered:
+        return False, None
+
+    iterable_cls = self._iterable_class
+    select_related_keys: tuple[str, ...] = self._native_select_related
+    joins_by_key: dict[str, JoinEdge] = self._native_joins
+    annotations: dict[str, AnnotationMeta] = self._native_annotations
+    selected_annotations = (
+        {k: v for k, v in annotations.items() if v.selected} if annotations else _EMPTY_DICT
+    )
+    deferred: tuple[frozenset[str], bool] = self._native_deferred
+
+    if plan.has_distinct_on():
+        if plan.is_known_empty():
+            record_native_execution(empty_short_circuit=True)
+            return True, None
+        if not conn.features.can_distinct_on_fields:
+            raise NotSupportedError(
+                "DISTINCT ON fields is not supported by this database backend"
+            )
+        if plan.has_group_by() or self._native_has_agg_annotations:
+            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+
+    ok_fu, for_update_args, _ = _resolve_for_update_exec(
+        self._native_for_update, conn, iterable_cls, plan, select_related_keys
+    )
+    if not ok_fu:
+        return False, None
+
+    base_specs: tuple[Any, ...] | None = None
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None = None
+    if iterable_cls is ModelIterable:
+        if (
+            bool(deferred[0])
+            and plan.has_group_by()
+            and any(k != "col" for k, _ in self._native_group_by)
+        ):
+            return False, None
+        ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+            schema,
+            deferred,
+            select_related_keys,
+            joins_by_key,
+            select_related_restricted=self._native_select_related_restricted,
+            filtered_relations=self._native_filtered_relations,
+        )
+        if not ok_def:
+            return False, None
+    elif iterable_cls not in (
+        ValuesIterable,
+        ValuesListIterable,
+        FlatValuesListIterable,
+        NamedValuesListIterable,
+    ):
+        return False, None
+
+    if is_ordered:
+        limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] = (None, is_last)
+    else:
+        pk_spec = schema.pk_spec
+        limit_one_spec = ((pk_spec.parent_join_key, pk_spec.column, is_last), False)
+
+    results = _execute_native_fetch_results(
+        self,
+        conn,
+        base_specs,
+        rel_specs_by_key,
+        for_update_args,
+        selected_annotations,
+        select_related_keys,
+        joins_by_key,
+        deferred,
+        db_alias=db_alias,
+        limit_one_spec=limit_one_spec,
+    )
+    return True, (results[0] if results else None)
+
+
 def _patched_first(self: QuerySet) -> Any:
     if self._native_combinator_plan is not None:
         return execute_combinator_first(self)
@@ -4039,30 +4364,14 @@ def _patched_first(self: QuerySet) -> Any:
         if recovered is not None:
             return _patched_first(recovered)
         return _ORIG_METHODS["first"](self)
+    handled, res = _try_direct_first_or_last(self, plan, is_last=False)
+    if handled:
+        return res
     is_ordered = self.ordered
     if plan.has_group_by() and not is_ordered:
         return _ORIG_METHODS["first"](self)
-    if type(self) is QuerySet and not _shadow._SHADOW_ENABLED and self._query is None:
-        if is_ordered:
-            if self._result_cache is not None:
-                return self._result_cache[0] if self._result_cache else None
-            next_plan = plan.with_slice(0, 1)
-            next_ops = self._native_ops + (("slice", (0, 1)),)
-            clone = _clone_native_queryset(self, next_plan, next_ops)
-            clone._fetch_all()
-            return clone._result_cache[0] if clone._result_cache else None
-        if not plan.is_sliced() and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY):
-            schema = self._native_schema
-            if schema is not None:
-                pk_spec = schema.pk_spec
-                next_plan = plan.with_order_by([(pk_spec.parent_join_key, pk_spec.column, False)]).with_slice(0, 1)
-                next_ops = self._native_ops + (("order_by", ("pk",)), ("slice", (0, 1)))
-                clone = _clone_native_queryset(self, next_plan, next_ops)
-                clone._native_order_explicit = True
-                if self._native_has_expr_order:
-                    clone._native_has_expr_order = False
-                clone._fetch_all()
-                return clone._result_cache[0] if clone._result_cache else None
+    if is_ordered and self._result_cache is not None:
+        return self._result_cache[0] if self._result_cache else None
     queryset = self if is_ordered else self.order_by("pk")
     for obj in queryset[:1]:
         return obj
@@ -4078,35 +4387,12 @@ def _patched_last(self: QuerySet) -> Any:
         if recovered is not None:
             return _patched_last(recovered)
         return _ORIG_METHODS["last"](self)
+    handled, res = _try_direct_first_or_last(self, plan, is_last=True)
+    if handled:
+        return res
     is_ordered = self.ordered
     if plan.has_group_by() and not is_ordered:
         return _ORIG_METHODS["last"](self)
-    if (
-        type(self) is QuerySet
-        and not _shadow._SHADOW_ENABLED
-        and self._query is None
-        and not plan.is_sliced()
-    ):
-        schema = self._native_schema
-        if schema is not None:
-            if is_ordered and not (
-                schema.has_unsupported_default_ordering and not self._native_order_explicit
-            ):
-                next_plan = plan.with_reversed().with_slice(0, 1)
-                next_ops = self._native_ops + (("reverse", None), ("slice", (0, 1)))
-                clone = _clone_native_queryset(self, next_plan, next_ops)
-                clone._fetch_all()
-                return clone._result_cache[0] if clone._result_cache else None
-            if not is_ordered and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY):
-                pk_spec = schema.pk_spec
-                next_plan = plan.with_order_by([(pk_spec.parent_join_key, pk_spec.column, True)]).with_slice(0, 1)
-                next_ops = self._native_ops + (("order_by", ("-pk",)), ("slice", (0, 1)))
-                clone = _clone_native_queryset(self, next_plan, next_ops)
-                clone._native_order_explicit = True
-                if self._native_has_expr_order:
-                    clone._native_has_expr_order = False
-                clone._fetch_all()
-                return clone._result_cache[0] if clone._result_cache else None
     queryset = self.reverse() if is_ordered else self.order_by("-pk")
     for obj in queryset[:1]:
         return obj

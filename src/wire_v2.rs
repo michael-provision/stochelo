@@ -41,8 +41,8 @@ use crate::wire_exec::{
     PgRawBytes, MICROS_PER_DAY,
 };
 use crate::wire_exec::{
-    bind_pg_params, build_pg_prepare_types, infer_wire_param_oids, is_pg_prepare_type_mismatch,
-    rewrite_django_sql, WireDialect, WireError, WireParam,
+    bind_pg_params, build_pg_prepare_types, infer_wire_param_oid, infer_wire_param_oids,
+    is_pg_prepare_type_mismatch, rewrite_django_sql, WireDialect, WireError, WireParam,
 };
 
 #[cfg(any(feature = "python", test))]
@@ -564,8 +564,39 @@ pub(crate) fn widen_pg_param_oid(a: u32, b: u32) -> u32 {
     0
 }
 
-#[cfg(feature = "python")]
-const PG_STACK_PARAM_CAP: usize = 8;
+const PG_STACK_PARAM_CAP: usize = 16;
+
+enum ParamOids {
+    Inline {
+        buf: [u32; PG_STACK_PARAM_CAP],
+        len: usize,
+    },
+    Heap(Vec<u32>),
+}
+
+impl ParamOids {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[inline]
+fn infer_wire_param_oids_inline(params: &[WireParam]) -> ParamOids {
+    let len = params.len();
+    if len <= PG_STACK_PARAM_CAP {
+        let mut buf = [0u32; PG_STACK_PARAM_CAP];
+        for (slot, p) in buf.iter_mut().zip(params.iter()) {
+            *slot = infer_wire_param_oid(p);
+        }
+        ParamOids::Inline { buf, len }
+    } else {
+        ParamOids::Heap(infer_wire_param_oids(params))
+    }
+}
 
 #[cfg(feature = "python")]
 enum PgCoreConnectErr {
@@ -810,9 +841,10 @@ impl PgSessionCore {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
-        let param_oids = infer_wire_param_oids(params);
+        let param_oids = infer_wire_param_oids_inline(params);
+        let oids_slice = param_oids.as_slice();
         let needs_begin = !self.autocommit && !self.in_tx;
-        if let Some(entry) = self.stmts.get(django_sql, false, &param_oids) {
+        if let Some(entry) = self.stmts.get(django_sql, false, oids_slice) {
             if entry.expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
@@ -867,7 +899,7 @@ impl PgSessionCore {
                 stmts,
                 django_sql,
                 false,
-                &param_oids,
+                oids_slice,
                 begin_opt,
                 in_tx,
                 true,
@@ -1011,10 +1043,11 @@ impl AsyncPgDsnPool {
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
 
-        let param_oids = infer_wire_param_oids(params);
+        let param_oids = infer_wire_param_oids_inline(params);
+        let oids_slice = param_oids.as_slice();
         for attempt in 0..2 {
             let mut entry = self.checkout().await?;
-            let (stmt, expected_params) = match entry.get_or_prepare(django_sql, &param_oids).await {
+            let (stmt, expected_params) = match entry.get_or_prepare(django_sql, oids_slice).await {
                 Ok(pair) => pair,
                 Err(WireError::ParamCountMismatch) => {
                     self.checkin(entry).await;
@@ -1039,8 +1072,9 @@ impl AsyncPgDsnPool {
                         return Err(e);
                     }
                 };
-                if bound.len() <= 8 {
-                    let mut refs: [&(dyn ToSql + Sync); 8] = [&bound[0]; 8];
+                if bound.len() <= PG_STACK_PARAM_CAP {
+                    let mut refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP] =
+                        [&bound[0]; PG_STACK_PARAM_CAP];
                     for (dst, src) in refs.iter_mut().zip(bound.iter()) {
                         *dst = src;
                     }
@@ -1291,14 +1325,14 @@ mod py_wire_v2 {
     use super::{
         close_all_async_pg_pools, contains_ascii_ignore_case, days_from_civil,
         decode_pg_binary_array_1d, encode_pg_inet, first_sql_keyword, format_pg_db_error_message,
-        format_pg_inet, has_multiple_sql_statements, invalidates_sqlite_stmt_cache,
-        is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_rollback_to_savepoint, is_valid_ymd,
-        parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd,
-        push_pg_array_text_str,
-        pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu, pipeline_ordered,
-        run_async_pg_query, scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid,
-        ymdhmsu_to_pg_micros, Limit, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
-        PgSessionCore, SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
+        format_pg_inet, has_multiple_sql_statements, infer_wire_param_oids_inline,
+        invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
+        is_rollback_to_savepoint, is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time,
+        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
+        pg_micros_to_ymdhmsu, pipeline_ordered, push_pg_array_text_str, run_async_pg_query,
+        scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit,
+        ParamOids, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes, PgSessionCore,
+        SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
     };
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_params,
@@ -1306,9 +1340,7 @@ mod py_wire_v2 {
         get_wire_common_keys, hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr,
         WirePyCache, WireRelationSpec, WireRow,
     };
-    use crate::wire_exec::{
-        bind_pg_params, infer_wire_param_oids, PgNumeric, WireError, COERCE_NONE,
-    };
+    use crate::wire_exec::{bind_pg_params, PgNumeric, WireError, COERCE_NONE};
 
     const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
 
@@ -1322,24 +1354,6 @@ mod py_wire_v2 {
                 .map(|c| c.unbind())
         })?;
         Ok(obj.bind(py))
-    }
-
-    enum ParamOids {
-        Inline {
-            buf: [u32; super::PG_STACK_PARAM_CAP],
-            len: usize,
-        },
-        Heap(Vec<u32>),
-    }
-
-    impl ParamOids {
-        #[inline]
-        fn as_slice(&self) -> &[u32] {
-            match self {
-                Self::Inline { buf, len } => &buf[..*len],
-                Self::Heap(v) => v.as_slice(),
-            }
-        }
     }
 
     fn infer_pg_scalar_oid_py(obj: &Bound<'_, PyAny>) -> PyResult<(u32, bool)> {
@@ -1773,6 +1787,7 @@ mod py_wire_v2 {
 
     fn parse_wire_relation_specs<'py>(
         relations: &Bound<'py, PyList>,
+        dunder_new: &Bound<'py, PyString>,
     ) -> PyResult<Vec<WireRelationSpec<'py>>> {
         let mut rel_specs: Vec<WireRelationSpec<'py>> = Vec::with_capacity(relations.len());
         for rel_item in relations.iter() {
@@ -1793,7 +1808,7 @@ mod py_wire_v2 {
             let parent_rel_idx: Option<usize> = tup.get_item(7)?.extract()?;
             let use_inline_setattr: bool = tup.get_item(8)?.extract()?;
 
-            let rel_new = rel_cls.getattr("__new__")?;
+            let rel_new = rel_cls.getattr(dunder_new)?;
             let mut attname_ptrs = Vec::with_capacity(rel_attnames.len());
             unsafe {
                 for idx in 0..rel_attnames.len() {
@@ -1835,6 +1850,9 @@ mod py_wire_v2 {
         col_coercions: &[u8],
         use_inline_setattr: bool,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
+        if pg_rows.is_empty() {
+            return Ok(Some(PyList::empty(py)));
+        }
         let field_count = attnames.len();
         let keys = get_wire_common_keys(py);
         let key_state = keys.state.as_ptr();
@@ -1844,12 +1862,24 @@ mod py_wire_v2 {
 
         let model_new = model_cls.getattr(keys.dunder_new.bind(py))?;
         let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
-        let mut attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
-        unsafe {
-            for idx in 0..field_count {
-                attname_ptrs.push(ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize));
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let attname_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize);
+                }
             }
-        }
+            &stack_ptrs[..field_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(field_count);
+            unsafe {
+                for idx in 0..field_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
 
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
@@ -1875,7 +1905,7 @@ mod py_wire_v2 {
                     inst.as_ptr(),
                     state.as_ptr(),
                     key_state,
-                    &attname_ptrs,
+                    attname_ptrs,
                     col_coercions,
                     0,
                     use_inline_setattr,
@@ -1907,6 +1937,9 @@ mod py_wire_v2 {
         base_use_inline: bool,
         relations: &Bound<'py, PyList>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
+        if pg_rows.is_empty() {
+            return Ok(Some(PyList::empty(py)));
+        }
         let base_count = base_attnames.len();
         let keys = get_wire_common_keys(py);
         let key_state = keys.state.as_ptr();
@@ -1915,15 +1948,28 @@ mod py_wire_v2 {
         let key_fields_cache = keys.fields_cache.as_ptr();
         let mut cache = WirePyCache::new(py)?;
 
-        let base_new = model_cls.getattr(keys.dunder_new.bind(py))?;
-        let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
-        let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
-        unsafe {
-            for idx in 0..base_count {
-                base_attname_ptrs.push(ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize));
+        let dunder_new = keys.dunder_new.bind(py);
+        let base_new = model_cls.getattr(dunder_new)?;
+        let state_new = state_cls.getattr(dunder_new)?;
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let base_attname_ptrs: &[*mut ffi::PyObject] = if base_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(base_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize);
+                }
             }
-        }
-        let rel_specs = parse_wire_relation_specs(relations)?;
+            &stack_ptrs[..base_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(base_count);
+            unsafe {
+                for idx in 0..base_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
+        let rel_specs = parse_wire_relation_specs(relations, dunder_new)?;
 
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
@@ -1944,7 +1990,7 @@ mod py_wire_v2 {
                     key_db,
                     key_adding,
                     key_fields_cache,
-                    &base_attname_ptrs,
+                    base_attname_ptrs,
                     base_coercions,
                     base_use_inline,
                     &rel_specs,
@@ -1973,14 +2019,29 @@ mod py_wire_v2 {
         field_names: &Bound<'py, PyTuple>,
         col_coercions: &[u8],
     ) -> PyResult<Option<Bound<'py, PyList>>> {
+        if pg_rows.is_empty() {
+            return Ok(Some(PyList::empty(py)));
+        }
         let field_count = field_names.len();
         let mut cache = WirePyCache::new(py)?;
-        let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
-        unsafe {
-            for idx in 0..field_count {
-                key_ptrs.push(ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize));
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let key_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize);
+                }
             }
-        }
+            &stack_ptrs[..field_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(field_count);
+            unsafe {
+                for idx in 0..field_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
             return Err(PyErr::fetch(py));
@@ -2021,6 +2082,9 @@ mod py_wire_v2 {
         col_coercions: &[u8],
         flat: bool,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
+        if pg_rows.is_empty() {
+            return Ok(Some(PyList::empty(py)));
+        }
         let mut cache = WirePyCache::new(py)?;
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
@@ -2569,16 +2633,28 @@ mod py_wire_v2 {
             let key_adding = keys.adding.as_ptr();
             let key_fields_cache = keys.fields_cache.as_ptr();
             let mut cache = WirePyCache::new(py)?;
-            let base_new = model_cls.getattr(keys.dunder_new.bind(py))?;
-            let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
-            let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
-            unsafe {
-                for idx in 0..base_count {
-                    base_attname_ptrs
-                        .push(ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize));
+            let dunder_new = keys.dunder_new.bind(py);
+            let base_new = model_cls.getattr(dunder_new)?;
+            let state_new = state_cls.getattr(dunder_new)?;
+            let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+            let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+            let base_attname_ptrs: &[*mut ffi::PyObject] = if base_count <= 32 {
+                unsafe {
+                    for (idx, dst) in stack_ptrs.iter_mut().take(base_count).enumerate() {
+                        *dst = ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize);
+                    }
                 }
-            }
-            let rel_specs = parse_wire_relation_specs(relations)?;
+                &stack_ptrs[..base_count]
+            } else {
+                heap_ptrs = Vec::with_capacity(base_count);
+                unsafe {
+                    for idx in 0..base_count {
+                        heap_ptrs.push(ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize));
+                    }
+                }
+                &heap_ptrs
+            };
+            let rel_specs = parse_wire_relation_specs(relations, dunder_new)?;
 
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
@@ -2602,7 +2678,7 @@ mod py_wire_v2 {
                             key_db,
                             key_adding,
                             key_fields_cache,
-                            &base_attname_ptrs,
+                            base_attname_ptrs,
                             base_coercions,
                             base_use_inline,
                             &rel_specs,
@@ -2634,12 +2710,24 @@ mod py_wire_v2 {
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             let field_count = field_names.len();
             let mut cache = WirePyCache::new(py)?;
-            let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
-            unsafe {
-                for idx in 0..field_count {
-                    key_ptrs.push(ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize));
+            let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+            let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+            let key_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+                unsafe {
+                    for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                        *dst = ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize);
+                    }
                 }
-            }
+                &stack_ptrs[..field_count]
+            } else {
+                heap_ptrs = Vec::with_capacity(field_count);
+                unsafe {
+                    for idx in 0..field_count {
+                        heap_ptrs.push(ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize));
+                    }
+                }
+                &heap_ptrs
+            };
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
@@ -5000,14 +5088,13 @@ mod py_wire_v2 {
                 Affected(u64),
                 Returning(Vec<PgRow>),
             }
-            let param_oids = infer_wire_param_oids(&wire_params);
+            let param_oids = infer_wire_param_oids_inline(&wire_params);
+            let oids_slice = param_oids.as_slice();
             let outcome = py
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     let autocommit = guard.autocommit;
                     let needs_begin = !autocommit && !guard.in_tx;
-                    let cached_hit = guard.stmts.get(sql, false, &param_oids).is_some();
-                    let pipeline_begin = cached_hit && needs_begin;
                     let PgSessionCore {
                         runtime,
                         client,
@@ -5019,8 +5106,10 @@ mod py_wire_v2 {
                     let Some(client) = client.as_ref() else {
                         return Ok(WriteOutcome::Fallback);
                     };
-                    let entry = if cached_hit {
-                        stmts.get(sql, false, &param_oids).expect("present")
+                    let mut pipeline_begin = false;
+                    let entry = if stmts.get(sql, false, oids_slice).is_some() {
+                        pipeline_begin = needs_begin;
+                        stmts.get(sql, false, oids_slice).expect("present")
                     } else {
                         let begin_opt = if needs_begin {
                             Some(begin_sql.as_str())
@@ -5033,7 +5122,7 @@ mod py_wire_v2 {
                             stmts,
                             sql,
                             false,
-                            &param_oids,
+                            oids_slice,
                             begin_opt,
                             in_tx,
                             true,
@@ -5053,7 +5142,7 @@ mod py_wire_v2 {
                                     stmts,
                                     sql,
                                     false,
-                                    &param_oids,
+                                    oids_slice,
                                     retry_begin,
                                     in_tx,
                                     true,
@@ -5179,14 +5268,13 @@ mod py_wire_v2 {
                 Fallback,
                 Rows(Vec<PgRow>),
             }
-            let param_oids = infer_wire_param_oids(&wire_params);
+            let param_oids = infer_wire_param_oids_inline(&wire_params);
+            let oids_slice = param_oids.as_slice();
             let outcome = py
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     let autocommit = guard.autocommit;
                     let needs_begin = !autocommit && !guard.in_tx;
-                    let cached_hit = guard.stmts.get(sql, false, &param_oids).is_some();
-                    let pipeline_begin = cached_hit && needs_begin;
                     let PgSessionCore {
                         runtime,
                         client,
@@ -5198,8 +5286,10 @@ mod py_wire_v2 {
                     let Some(client) = client.as_ref() else {
                         return Ok(WriteRetOutcome::Fallback);
                     };
-                    let entry = if cached_hit {
-                        stmts.get(sql, false, &param_oids).expect("present")
+                    let mut pipeline_begin = false;
+                    let entry = if stmts.get(sql, false, oids_slice).is_some() {
+                        pipeline_begin = needs_begin;
+                        stmts.get(sql, false, oids_slice).expect("present")
                     } else {
                         let begin_opt = if needs_begin {
                             Some(begin_sql.as_str())
@@ -5212,7 +5302,7 @@ mod py_wire_v2 {
                             stmts,
                             sql,
                             false,
-                            &param_oids,
+                            oids_slice,
                             begin_opt,
                             in_tx,
                             true,
@@ -5232,7 +5322,7 @@ mod py_wire_v2 {
                                     stmts,
                                     sql,
                                     false,
-                                    &param_oids,
+                                    oids_slice,
                                     retry_begin,
                                     in_tx,
                                     true,
@@ -5836,5 +5926,28 @@ mod tests {
             ),
             "duplicate key\nDETAIL:  Key (id)=(1) already exists.\nHINT:  Use another key.\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE"
         );
+    }
+
+    #[test]
+    fn infer_wire_param_oids_inline_matches_vec_across_cap_boundary() {
+        for len in [0usize, 1, 8, 16, 17, 25] {
+            let params: Vec<WireParam> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => WireParam::Int(i as i64),
+                    1 => WireParam::Str(format!("s{i}")),
+                    2 => WireParam::Bool(i % 2 == 0),
+                    3 => WireParam::Null,
+                    _ => WireParam::Int(i64::from(i32::MAX) + 10),
+                })
+                .collect();
+            let inline_oids = infer_wire_param_oids_inline(&params);
+            let vec_oids = infer_wire_param_oids(&params);
+            assert_eq!(inline_oids.as_slice(), vec_oids.as_slice());
+            if len <= PG_STACK_PARAM_CAP {
+                assert!(matches!(inline_oids, ParamOids::Inline { .. }));
+            } else {
+                assert!(matches!(inline_oids, ParamOids::Heap(_)));
+            }
+        }
     }
 }
