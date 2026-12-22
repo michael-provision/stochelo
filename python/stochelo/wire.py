@@ -4,12 +4,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime
 import getpass
+import itertools
 import os
 import threading
 from typing import Any, Iterator
+import weakref
 
 from django.conf import settings
 from django.db import models
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.models.base import ModelState
 from django.db.models.query import (
@@ -19,6 +22,7 @@ from django.db.models.query import (
     ValuesListIterable,
 )
 from django.utils import timezone
+from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import (
     async_wire_close_pools,
@@ -69,6 +73,9 @@ _SQLITE_NO_TZ_KEY: tuple[str, bool, Any, str | None] = ("sqlite", False, None, N
 
 _DIRECT_DRIVER_ENABLED = False
 _PG_DSN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
+_WIRE_PER_SCHEMA_CACHE_MAX = 128
+_BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
+_OBJ_GETATTR = object.__getattribute__
 
 
 @dataclass
@@ -81,13 +88,13 @@ class WireTelemetrySnapshot:
 class _WireTelemetryStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._executions = 0
+        self._exec_counter = itertools.count()
+        self._exec_inc = self._exec_counter.__next__
         self._fallbacks = 0
         self._reasons: Counter[str] = Counter()
 
     def record_execution(self) -> None:
-        with self._lock:
-            self._executions += 1
+        self._exec_inc()
 
     def record_fallback(self, reason: str) -> None:
         with self._lock:
@@ -97,19 +104,39 @@ class _WireTelemetryStore:
     def snapshot(self) -> WireTelemetrySnapshot:
         with self._lock:
             return WireTelemetrySnapshot(
-                direct_wire_executions=self._executions,
+                direct_wire_executions=int(repr(self._exec_counter)[6:-1]),
                 direct_wire_fallbacks=self._fallbacks,
                 fallback_reasons=dict(self._reasons),
             )
 
     def reset(self) -> None:
+        global _WIRE_EXEC_INC
         with self._lock:
-            self._executions = 0
+            self._exec_counter = itertools.count()
+            self._exec_inc = self._exec_counter.__next__
+            _WIRE_EXEC_INC = self._exec_inc
             self._fallbacks = 0
             self._reasons.clear()
 
 
 _WIRE_TELEMETRY = _WireTelemetryStore()
+_WIRE_EXEC_INC = _WIRE_TELEMETRY._exec_inc
+
+
+def is_debug_or_logged(conn: Any) -> bool:
+    if conn.force_debug_cursor:
+        return True
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    if wrapped is not _EMPTY_SETTING and type(conn).queries_logged is _BASE_QUERIES_LOGGED_PROP:
+        return bool(wrapped.DEBUG)
+    return bool(conn.queries_logged)
+
+
+def _is_unified_conn(conn: Any) -> bool:
+    try:
+        return bool(conn._stochelo_is_unified_backend)
+    except AttributeError:
+        return False
 
 
 def enable_direct_driver() -> None:
@@ -143,7 +170,7 @@ def close_direct_connections() -> None:
 
 
 def record_external_wire_execution() -> None:
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
 
 
 def get_wire_telemetry() -> WireTelemetrySnapshot:
@@ -264,7 +291,7 @@ def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | Non
 
 
 def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
-    if conn.force_debug_cursor or conn.queries_logged:
+    if is_debug_or_logged(conn):
         return None, "debug_cursor_or_queries_logged"
     if conn.execute_wrappers:
         return None, "execute_wrappers_active"
@@ -294,7 +321,7 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
     elif not conn.get_autocommit():
         return None, None, "autocommit_disabled"
 
-    if conn.force_debug_cursor or conn.queries_logged:
+    if is_debug_or_logged(conn):
         return None, None, "debug_cursor_or_queries_logged"
 
     if getattr(conn, "execute_wrappers", None):
@@ -328,7 +355,8 @@ def _is_standard_field(field: Any) -> bool:
 
 
 def _wire_tz_cache_key(conn: Any) -> tuple[str, bool, Any, str | None]:
-    use_tz = bool(settings.USE_TZ)
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
     vendor = conn.vendor
     if not use_tz:
         if vendor == "sqlite":
@@ -885,6 +913,156 @@ def _hydrate_wire_rows_from_db(
     return out
 
 
+def _get_select_related_wire_meta(
+    schema: ModelNativeSchema,
+    rel_offsets: list[tuple[Any, ...]],
+    conn: Any,
+) -> tuple[
+    bool,
+    bytes,
+    bytes,
+    bool,
+    tuple[tuple[str, tuple[str, ...], bytes, int, int, str | None, int | None, bool], ...],
+    tuple[tuple[int, Any, list[Any]], ...],
+] | None:
+    any_tz = schema.has_tz_sensitive_field
+    rel_key_parts: list[Any] = []
+    for entry in rel_offsets:
+        edge = entry[1]
+        target_schema = edge.target_schema
+        if target_schema.is_mti:
+            return None
+        if len(entry) >= 5 and entry[4] is not None and entry[4] is not target_schema.concrete_fields:
+            return None
+        if target_schema.has_tz_sensitive_field:
+            any_tz = True
+        rel_key_parts.append(
+            (entry[0], id(target_schema), entry[2], entry[3], edge.cache_name, edge.reverse_cache_name)
+        )
+    rel_cache_key = tuple(rel_key_parts)
+    if any_tz:
+        conn_cache_key: Any = (conn.alias, type(conn.ops), *_wire_tz_cache_key(conn))
+    else:
+        conn_cache_key = (conn.alias, conn.vendor, type(conn.ops))
+
+    sdict = schema.__dict__
+    sr_cache = sdict.get("_wire_sr_cache")
+    if sr_cache is None:
+        sr_cache = {}
+        sdict["_wire_sr_cache"] = sr_cache
+
+    full_key = (rel_cache_key, conn_cache_key)
+    cached = sr_cache.get(full_key)
+    if cached is not None:
+        target_wrefs = cached[0]
+        if len(target_wrefs) == len(rel_offsets):
+            refs_valid = True
+            for i, w in enumerate(target_wrefs):
+                if w() is not rel_offsets[i][1].target_schema:
+                    refs_valid = False
+                    break
+            if refs_valid:
+                return cached[1]
+        del sr_cache[full_key]
+
+    base_eligible, base_coercions_b, base_use_inline, base_converters = _get_model_wire_meta_hybrid(
+        schema, conn
+    )
+    if not base_eligible:
+        result_entry = (False, b"", b"", False, (), ())
+        target_wrefs = tuple(weakref.ref(entry[1].target_schema) for entry in rel_offsets)
+        if len(sr_cache) >= _WIRE_PER_SCHEMA_CACHE_MAX:
+            sr_cache.clear()
+        sr_cache[full_key] = (target_wrefs, result_entry)
+        return result_entry
+
+    coercion_chunks: list[bytes] = [base_coercions_b]
+    all_converters: list[tuple[int, Any, list[Any]]] = list(base_converters)
+    rel_templates: list[
+        tuple[str, tuple[str, ...], bytes, int, int, str | None, int | None, bool]
+    ] = []
+    target_wrefs_list: list[weakref.ref[ModelNativeSchema]] = []
+
+    for entry in rel_offsets:
+        edge = entry[1]
+        col_start = entry[2]
+        parent_rel_idx = entry[3]
+        target_schema = edge.target_schema
+        target_wrefs_list.append(weakref.ref(target_schema))
+        t_eligible, t_coercions_b, t_use_inline, t_converters = _get_model_wire_meta_hybrid(
+            target_schema, conn
+        )
+        if not t_eligible:
+            result_entry = (False, b"", b"", False, (), ())
+            target_wrefs = tuple(weakref.ref(e[1].target_schema) for e in rel_offsets)
+            if len(sr_cache) >= _WIRE_PER_SCHEMA_CACHE_MAX:
+                sr_cache.clear()
+            sr_cache[full_key] = (target_wrefs, result_entry)
+            return result_entry
+        coercion_chunks.append(t_coercions_b)
+        if t_converters:
+            for c_idx, col_expr, convs in t_converters:
+                all_converters.append((col_start + c_idx, col_expr, convs))
+        rel_templates.append(
+            (
+                edge.cache_name,
+                target_schema.attnames,
+                t_coercions_b,
+                col_start,
+                col_start + target_schema.pk_index,
+                edge.reverse_cache_name,
+                parent_rel_idx,
+                t_use_inline,
+            )
+        )
+
+    result_entry = (
+        True,
+        b"".join(coercion_chunks),
+        base_coercions_b,
+        base_use_inline,
+        tuple(rel_templates),
+        tuple(all_converters),
+    )
+    if len(sr_cache) >= _WIRE_PER_SCHEMA_CACHE_MAX:
+        sr_cache.clear()
+    sr_cache[full_key] = (tuple(target_wrefs_list), result_entry)
+    return result_entry
+
+
+def _get_base_cols_wire_coercions_hybrid(
+    schema: ModelNativeSchema,
+    exec_items: tuple[tuple[str, Any], ...],
+    conn: Any,
+) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]] | None:
+    if not exec_items or any(k != "col" or p[0] is not None for k, p in exec_items):
+        return None
+    if schema.has_tz_sensitive_field:
+        conn_key: Any = (conn.alias, type(conn.ops), *_wire_tz_cache_key(conn))
+    else:
+        conn_key = (conn.alias, conn.vendor, type(conn.ops))
+    sdict = schema.__dict__
+    vals_cache = sdict.get("_wire_vals_cache")
+    if vals_cache is None:
+        vals_cache = {}
+        sdict["_wire_vals_cache"] = vals_cache
+    full_key = (exec_items, conn_key)
+    cached = vals_cache.get(full_key)
+    if cached is not None:
+        return cached
+
+    res = _resolve_wire_items_coercions_hybrid(schema, exec_items, {}, conn)
+    if res is None:
+        entry = (False, b"", ())
+    else:
+        coercions, custom_converters = res
+        entry = (True, bytes(coercions), tuple(custom_converters))
+    if len(vals_cache) >= _WIRE_PER_SCHEMA_CACHE_MAX:
+        vals_cache.clear()
+    vals_cache[full_key] = entry
+    return entry
+
+
 def try_execute_wire_select(
     qs: Any,
     conn: Any,
@@ -899,6 +1077,7 @@ def try_execute_wire_select(
     *,
     can_hydrate_natively: bool | None = None,
     is_deferred_active: bool | None = None,
+    db_alias: str | None = None,
 ) -> tuple[bool, Any]:
     if not _DIRECT_DRIVER_ENABLED:
         return False, None
@@ -906,7 +1085,7 @@ def try_execute_wire_select(
     unified_session = None
     vendor: str | None = None
     target: str | None = None
-    if getattr(conn, "_stochelo_is_unified_backend", False):
+    if _is_unified_conn(conn):
         unified_session, reason = _resolve_unified_session(conn)
         if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
@@ -946,6 +1125,9 @@ def try_execute_wire_select(
     if resolved_params is None:
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
+
+    if db_alias is None:
+        db_alias = conn.alias if hasattr(conn, "alias") else qs.db
 
     if (
         iterable_cls is ModelIterable
@@ -990,14 +1172,14 @@ def try_execute_wire_select(
                 result = hydrate_models(
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     schema.attnames,
                     [False] * len(schema.attnames),
                     rows,
                 )
             else:
                 result = _hydrate_wire_rows_from_db(
-                    qs.model, qs.db, schema.attnames, (), [], rows
+                    qs.model, db_alias, schema.attnames, (), [], rows
                 )
         elif can_native:
             if unified_session is not None:
@@ -1006,7 +1188,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     schema.attnames,
                     coercions_b,
                     use_inline,
@@ -1019,7 +1201,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     schema.attnames,
                     coercions_b,
                     use_inline,
@@ -1042,23 +1224,165 @@ def try_execute_wire_select(
                     False,
                 )
             result = (
-                _hydrate_wire_rows_from_db(qs.model, qs.db, schema.attnames, (), [], rows)
+                _hydrate_wire_rows_from_db(qs.model, db_alias, schema.attnames, (), [], rows)
                 if rows is not None
                 else None
             )
         if result is None:
             _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
             return False, None
-        _WIRE_TELEMETRY.record_execution()
+        _WIRE_EXEC_INC()
         return True, result
 
-    hybrid_resolved = _resolve_wire_items_coercions_hybrid(schema, exec_items, joins_by_key, conn)
-    if hybrid_resolved is None:
-        _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-        return False, None
-    coercions, custom_converters = hybrid_resolved
+    if (
+        iterable_cls is ModelIterable
+        and rel_offsets
+        and not ann_aliases
+        and not is_deferred_active
+    ):
+        sr_meta = _get_select_related_wire_meta(schema, rel_offsets, conn)
+        if sr_meta is not None:
+            (
+                sr_eligible,
+                all_coercions_b,
+                base_coercions_b,
+                base_use_inline,
+                rel_templates,
+                sr_converters,
+            ) = sr_meta
+            if not sr_eligible:
+                _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return False, None
+            if can_hydrate_natively is not None:
+                all_native_hydrate = can_hydrate_natively
+            else:
+                all_native_hydrate = can_hydrate_model_natively(schema) and all(
+                    can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
+                )
+            if not sr_converters and all_native_hydrate:
+                rel_payload = [
+                    (
+                        cache_name,
+                        rel_offsets[idx][1].target_schema.model,
+                        t_attnames,
+                        t_coercions_b,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        t_use_inline,
+                    )
+                    for idx, (
+                        cache_name,
+                        t_attnames,
+                        t_coercions_b,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        t_use_inline,
+                    ) in enumerate(rel_templates)
+                ]
+                if unified_session is not None:
+                    result = unified_session.exec_models_with_relations(
+                        sql_str,
+                        resolved_params,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        base_coercions_b,
+                        base_use_inline,
+                        rel_payload,
+                    )
+                else:
+                    result = wire_exec_models_with_relations(
+                        vendor,
+                        target,
+                        sql_str,
+                        resolved_params,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        base_coercions_b,
+                        base_use_inline,
+                        rel_payload,
+                    )
+                if result is None:
+                    _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
+                    return False, None
+                _WIRE_EXEC_INC()
+                return True, result
+            if unified_session is not None:
+                rows = unified_session.exec_values_list(
+                    sql_str,
+                    resolved_params,
+                    all_coercions_b,
+                    False,
+                )
+            else:
+                rows = wire_exec_values_list(
+                    vendor,
+                    target,
+                    sql_str,
+                    resolved_params,
+                    all_coercions_b,
+                    False,
+                )
+            if rows is None:
+                _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
+                return False, None
+            if sr_converters:
+                rows = apply_row_converters(rows, list(sr_converters), conn)
+            rel_meta = [
+                (
+                    cache_name,
+                    rel_offsets[idx][1].target_schema.model,
+                    t_attnames,
+                    col_start,
+                    len(t_attnames),
+                    pk_col_offset,
+                    reverse_cache_name,
+                    parent_rel_idx,
+                )
+                for idx, (
+                    cache_name,
+                    t_attnames,
+                    _t_cb,
+                    col_start,
+                    pk_col_offset,
+                    reverse_cache_name,
+                    parent_rel_idx,
+                    _t_inl,
+                ) in enumerate(rel_templates)
+            ]
+            result = _hydrate_wire_rows_from_db(
+                qs.model, db_alias, schema.attnames, (), rel_meta, rows
+            )
+            _WIRE_EXEC_INC()
+            return True, result
 
-    coercions_b = bytes(coercions)
+    cached_vals = (
+        _get_base_cols_wire_coercions_hybrid(schema, exec_items, conn)
+        if iterable_cls is not ModelIterable and not joins_by_key
+        else None
+    )
+    if cached_vals is not None:
+        v_eligible, coercions_b, v_convs = cached_vals
+        if not v_eligible:
+            _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return False, None
+        custom_converters = list(v_convs) if v_convs else []
+    else:
+        hybrid_resolved = _resolve_wire_items_coercions_hybrid(
+            schema, exec_items, joins_by_key, conn
+        )
+        if hybrid_resolved is None:
+            _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return False, None
+        coercions, custom_converters = hybrid_resolved
+        coercions_b = bytes(coercions)
     if custom_converters:
         if iterable_cls is ModelIterable:
             base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
@@ -1112,7 +1436,7 @@ def try_execute_wire_select(
                 result = hydrate_models(
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     base_field_attnames,
                     [False] * len(base_field_attnames),
                     rows,
@@ -1150,7 +1474,7 @@ def try_execute_wire_select(
                         )
                     )
                 result = _hydrate_wire_rows_from_db(
-                    qs.model, qs.db, base_field_attnames, ann_aliases, rel_meta, rows
+                    qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
                 )
         elif iterable_cls is ValuesIterable:
             keys = qs._native_select_keys
@@ -1159,7 +1483,7 @@ def try_execute_wire_select(
             result = [row[0] for row in rows]
         else:
             result = rows
-        _WIRE_TELEMETRY.record_execution()
+        _WIRE_EXEC_INC()
         return True, result
 
     if iterable_cls is ModelIterable:
@@ -1246,9 +1570,9 @@ def try_execute_wire_select(
                     )
                 )
             result = _hydrate_wire_rows_from_db(
-                qs.model, qs.db, base_field_attnames, ann_aliases, rel_meta, rows
+                qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
             )
-            _WIRE_TELEMETRY.record_execution()
+            _WIRE_EXEC_INC()
             return True, result
 
         base_use_inline = not any(
@@ -1300,7 +1624,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     base_attnames,
                     base_coercions_b,
                     base_use_inline,
@@ -1314,7 +1638,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     base_attnames,
                     base_coercions_b,
                     base_use_inline,
@@ -1327,7 +1651,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     base_attnames,
                     coercions_b,
                     base_use_inline,
@@ -1340,7 +1664,7 @@ def try_execute_wire_select(
                     resolved_params,
                     qs.model,
                     ModelState,
-                    qs.db,
+                    db_alias,
                     base_attnames,
                     coercions_b,
                     base_use_inline,
@@ -1400,7 +1724,7 @@ def try_execute_wire_select(
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, None
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
     return True, result
 
 
@@ -1415,7 +1739,7 @@ def try_execute_wire_count(
     unified_session = None
     vendor: str | None = None
     target: str | None = None
-    if getattr(conn, "_stochelo_is_unified_backend", False):
+    if _is_unified_conn(conn):
         unified_session, reason = _resolve_unified_session(conn)
         if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
@@ -1444,7 +1768,7 @@ def try_execute_wire_count(
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, 0
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
     return True, int(result)
 
 
@@ -1459,7 +1783,7 @@ def try_execute_wire_exists(
     unified_session = None
     vendor: str | None = None
     target: str | None = None
-    if getattr(conn, "_stochelo_is_unified_backend", False):
+    if _is_unified_conn(conn):
         unified_session, reason = _resolve_unified_session(conn)
         if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
@@ -1488,7 +1812,7 @@ def try_execute_wire_exists(
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, False
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
     return True, bool(result)
 
 
@@ -1504,7 +1828,7 @@ def try_execute_wire_aggregate(
     unified_session = None
     vendor: str | None = None
     target: str | None = None
-    if getattr(conn, "_stochelo_is_unified_backend", False):
+    if _is_unified_conn(conn):
         unified_session, reason = _resolve_unified_session(conn)
         if reason is not None or unified_session is None:
             _WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
@@ -1558,7 +1882,7 @@ def try_execute_wire_aggregate(
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, None
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
     return True, result
 
 
@@ -1569,7 +1893,7 @@ def try_execute_wire_write(
     *,
     returning_single: bool = False,
 ) -> tuple[bool, tuple[int, Any] | None]:
-    if not _DIRECT_DRIVER_ENABLED or not getattr(conn, "_stochelo_is_unified_backend", False):
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn):
         return False, None
     session, reason = _resolve_unified_session(conn)
     if reason is not None or session is None:
@@ -1581,5 +1905,5 @@ def try_execute_wire_write(
         result = session.exec_write(sql_str, resolved_params, returning_single)
     if result is None:
         return False, None
-    _WIRE_TELEMETRY.record_execution()
+    _WIRE_EXEC_INC()
     return True, result

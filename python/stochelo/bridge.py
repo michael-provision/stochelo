@@ -6564,6 +6564,104 @@ def prepare_bulk_create_rich_params(
     return tuple(flat_params)
 
 
+@dataclass(frozen=True)
+class _CreateFastMeta:
+    eligible: bool
+    pk_index: int
+    fast_kwarg_map: dict[str, tuple[int, int]]
+    default_py_values: tuple[Any, ...]
+    default_db_values: tuple[Any, ...]
+    has_distinct_db_defaults: bool
+
+
+_INELIGIBLE_CREATE_FAST_META = _CreateFastMeta(
+    eligible=False,
+    pk_index=0,
+    fast_kwarg_map={},
+    default_py_values=(),
+    default_db_values=(),
+    has_distinct_db_defaults=False,
+)
+
+
+def _build_create_fast_meta(schema: ModelNativeSchema) -> _CreateFastMeta:
+    if (
+        not schema.pk_is_auto
+        or schema.auto_now_or_add_fields
+        or schema.const_db_default_fields
+        or schema.now_db_default_fields
+        or schema.is_mti
+    ):
+        return _INELIGIBLE_CREATE_FAST_META
+
+    fields = schema.concrete_fields
+    n = len(fields)
+    pk_idx = schema.pk_index
+    if (
+        len(schema.insert_fields_with_pk) != n
+        or len(schema.insert_fields_without_pk) != n - 1
+        or tuple(s.attname for s in schema.insert_fields_with_pk) != schema.attnames
+        or tuple(s.attname for s in schema.insert_fields_without_pk)
+        != schema.attnames[:pk_idx] + schema.attnames[pk_idx + 1 :]
+    ):
+        return _INELIGIBLE_CREATE_FAST_META
+
+    default_py: list[Any] = []
+    default_db: list[Any] = []
+    att_to_idx_tag: dict[str, tuple[int, int]] = {}
+    has_distinct_db = False
+
+    for idx, spec in enumerate(fields):
+        tag = spec.fast_type_tag
+        if (
+            tag not in (1, 2, 3, 4)
+            or spec.is_file
+            or spec.is_custom_presave_ok
+            or spec.auto_now
+            or spec.auto_now_add
+            or spec.has_const_db_default
+            or spec.has_now_db_default
+            or (spec.field.default is not models.NOT_PROVIDED and callable(spec.field.default))
+        ):
+            return _INELIGIBLE_CREATE_FAST_META
+        att_to_idx_tag[spec.attname] = (idx, tag)
+        if idx == pk_idx:
+            default_py.append(None)
+            default_db.append(None)
+        else:
+            raw_def = spec.field.get_default()
+            if isinstance(raw_def, DatabaseDefault):
+                return _INELIGIBLE_CREATE_FAST_META
+            if raw_def is None:
+                default_py.append(None)
+                default_db.append(None)
+            else:
+                ok_d, db_v, py_v = _prep_write_scalar(spec, raw_def)
+                if not ok_d or type(db_v) is DeferredDbPrep:
+                    return _INELIGIBLE_CREATE_FAST_META
+                if db_v is not py_v and (db_v != py_v or type(db_v) is not type(py_v)):
+                    has_distinct_db = True
+                default_py.append(py_v)
+                default_db.append(db_v)
+
+    fast_kwarg_map: dict[str, tuple[int, int]] = {}
+    for lookup_name, spec in schema.fields_by_lookup_name.items():
+        if spec.is_foreign_key and lookup_name == spec.name:
+            continue
+        entry = att_to_idx_tag.get(spec.attname)
+        if entry is not None:
+            fast_kwarg_map[lookup_name] = entry
+
+    return _CreateFastMeta(
+        eligible=True,
+        pk_index=pk_idx,
+        fast_kwarg_map=fast_kwarg_map,
+        default_py_values=tuple(default_py),
+        default_db_values=tuple(default_db),
+        has_distinct_db_defaults=has_distinct_db,
+    )
+
+
 def prepare_create_payload(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
@@ -6576,6 +6674,62 @@ def prepare_create_payload(
     tuple[tuple[int, FieldSpec], ...],
     str | None,
 ]:
+    meta: _CreateFastMeta | None = schema.__dict__.get("_create_fast_meta")
+    if meta is None:
+        meta = _build_create_fast_meta(schema)
+        schema.__dict__["_create_fast_meta"] = meta
+    if meta.eligible:
+        all_vals = list(meta.default_py_values)
+        db_vals = list(meta.default_db_values) if meta.has_distinct_db_defaults else all_vals
+        kw_map = meta.fast_kwarg_map
+        pk_idx = meta.pk_index
+        seen_mask = 0
+        include_pk = False
+        fast_ok = True
+        for key, val in kwargs.items():
+            entry = kw_map.get(key)
+            if entry is None:
+                fast_ok = False
+                break
+            col_idx, tag = entry
+            bit = 1 << col_idx
+            if seen_mask & bit:
+                fast_ok = False
+                break
+            seen_mask |= bit
+            if val is None:
+                pass
+            elif tag == 1:
+                if type(val) is not int or not (I64_MIN <= val <= I64_MAX):
+                    fast_ok = False
+                    break
+            elif tag == 2:
+                if type(val) is not str:
+                    fast_ok = False
+                    break
+            elif tag == 3:
+                if type(val) is not bool:
+                    fast_ok = False
+                    break
+            else:
+                if type(val) is not float or not math.isfinite(val):
+                    fast_ok = False
+                    break
+            all_vals[col_idx] = val
+            if db_vals is not all_vals:
+                db_vals[col_idx] = val
+            if col_idx == pk_idx and val is not None:
+                include_pk = True
+        if fast_ok:
+            all_tuple = tuple(all_vals)
+            if include_pk:
+                db_tuple = all_tuple if db_vals is all_vals else tuple(db_vals)
+            elif pk_idx == 0:
+                db_tuple = tuple(db_vals[1:])
+            else:
+                db_tuple = tuple(db_vals[:pk_idx] + db_vals[pk_idx + 1 :])
+            return True, db_tuple, all_tuple, None, include_pk, (), None
+
     provided_py_by_attname: dict[str, Any] = {}
     provided_db_by_attname: dict[str, Any] = {}
     explicit_now_default_attnames: set[str] = set()
