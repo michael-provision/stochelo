@@ -1,4 +1,5 @@
 import _thread
+from collections import namedtuple
 from collections.abc import Mapping
 import datetime
 from decimal import Decimal
@@ -8,6 +9,7 @@ import os
 import re
 from typing import Any
 import uuid
+import zoneinfo
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -27,6 +29,33 @@ from django.utils.asyncio import async_unsafe
 from stochelo._native import RustPgSession
 
 _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
+_ZONEINFO_CACHE: dict[str, zoneinfo.ZoneInfo | None] = {"UTC": None, "Etc/UTC": None}
+
+
+def _resolve_session_zoneinfo(tz_name: str | None) -> zoneinfo.ZoneInfo | None:
+    if not tz_name:
+        return None
+    if tz_name in _ZONEINFO_CACHE:
+        return _ZONEINFO_CACHE[tz_name]
+    try:
+        zi: zoneinfo.ZoneInfo | None = zoneinfo.ZoneInfo(tz_name)
+    except Exception:
+        zi = None
+    _ZONEINFO_CACHE[tz_name] = zi
+    return zi
+
+Column = namedtuple(
+    "Column",
+    (
+        "name",
+        "type_code",
+        "display_size",
+        "internal_size",
+        "precision",
+        "scale",
+        "null_ok",
+    ),
+)
 
 _ISOLATION_LEVEL_SQL = {
     IsolationLevel.READ_UNCOMMITTED: "READ UNCOMMITTED",
@@ -182,7 +211,8 @@ class _RustPgDbapiCursor:
         self.connection = conn
         self._session: RustPgSession = conn._session
         self._wrapper = wrapper
-        self.description: tuple[tuple[Any, ...], ...] | None = None
+        self._col_meta: list[tuple[Any, ...]] | None = None
+        self._description_cache: tuple[Column, ...] | None = None
         self.rowcount: int = -1
         self._last_sql: str | None = None
         self._last_params: Any = None
@@ -190,6 +220,20 @@ class _RustPgDbapiCursor:
         self._rows: list[tuple[Any, ...]] = []
         self._idx: int = 0
         self._closed: bool = False
+
+    @property
+    def description(self) -> tuple[Column, ...] | None:
+        if self._description_cache is None and self._col_meta is not None:
+            self._description_cache = tuple(
+                Column(name, oid, dsize, isize, prec, scale, None)
+                for name, oid, dsize, isize, prec, scale in self._col_meta
+            )
+        return self._description_cache
+
+    @description.setter
+    def description(self, value: tuple[Column, ...] | None) -> None:
+        self._col_meta = None
+        self._description_cache = value
 
     @property
     def last_query(self) -> str | None:
@@ -213,7 +257,11 @@ class _RustPgDbapiCursor:
         self._last_query_cache = None
 
         use_tz = bool(settings.USE_TZ)
-        tz = self._wrapper.timezone if use_tz else None
+        tz = (
+            self._wrapper.timezone
+            if use_tz
+            else _resolve_session_zoneinfo(self._wrapper.timezone_name)
+        )
         rows, col_meta, rowcount = self._session.dbapi_execute(
             sql_str,
             exec_params,
@@ -222,13 +270,12 @@ class _RustPgDbapiCursor:
         )
         self.rowcount = rowcount
         self._idx = 0
+        self._description_cache = None
         if col_meta is None:
-            self.description = None
+            self._col_meta = None
             self._rows = []
         else:
-            self.description = tuple(
-                (name, oid, None, None, None, None, None) for name, oid in col_meta
-            )
+            self._col_meta = col_meta
             self._rows = rows
         return self
 
@@ -238,7 +285,8 @@ class _RustPgDbapiCursor:
         self._last_params = None
         self._last_query_cache = sql_str
         self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
-        self.description = None
+        self._col_meta = None
+        self._description_cache = None
         self._rows = []
         self._idx = 0
         return self

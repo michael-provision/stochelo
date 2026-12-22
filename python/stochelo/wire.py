@@ -646,6 +646,8 @@ def _map_expr_coercion(coerce_kind: str | None, value_kind: str, conn: Any) -> i
         return COERCE_TIME
     if coerce_kind == "uuid" or (coerce_kind is None and value_kind == "uuid"):
         return COERCE_UUID
+    if coerce_kind == "duration" or (coerce_kind is None and value_kind == "duration"):
+        return COERCE_DURATION
     if coerce_kind is None:
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None
@@ -681,6 +683,8 @@ def _map_agg_coercion(coerce_kind: str, value_kind: str, conn: Any) -> int | Non
         return COERCE_TIME
     if coerce_kind == "uuid":
         return COERCE_UUID
+    if coerce_kind == "duration":
+        return COERCE_DURATION
     if coerce_kind == "none":
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None
