@@ -66,5 +66,7 @@ import Stochelo.IterInNegSubqHaving
 import Stochelo.IterInNegSubqHavingProofs
 import Stochelo.WireDecimalIpParity
 import Stochelo.WireDecimalIpParityProofs
+import Stochelo.PgDbapiTypedPrepare
+import Stochelo.PgDbapiTypedPrepareProofs
 import Stochelo.DeferredUpsertsJoinedIterator
 import Stochelo.DeferredUpsertsJoinedIteratorProofs
