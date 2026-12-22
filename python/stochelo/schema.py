@@ -28,7 +28,7 @@ from django.db.models.signals import (
 )
 from django.utils import timezone
 
-from stochelo._native import NativeSchema, compile_insert
+from stochelo._native import NativeSchema, RustSchemaMeta, compile_insert
 
 try:
     from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
@@ -1830,3 +1830,182 @@ def resolve_column_converters(
 ) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
     refs = tuple((None, col) for col in columns)
     return resolve_colref_converters(schema, refs, {}, connection)
+
+
+_RUST_STD_LOOKUPS: tuple[tuple[str, int, type], ...] = (
+    ("exact", 1 << 0, django_lookups.Exact),
+    ("isnull", 1 << 1, django_lookups.IsNull),
+    ("in", 1 << 2, django_lookups.In),
+    ("gt", 1 << 3, django_lookups.GreaterThan),
+    ("gte", 1 << 4, django_lookups.GreaterThanOrEqual),
+    ("lt", 1 << 5, django_lookups.LessThan),
+    ("lte", 1 << 6, django_lookups.LessThanOrEqual),
+    ("range", 1 << 7, django_lookups.Range),
+    ("iexact", 1 << 8, django_lookups.IExact),
+    ("contains", 1 << 9, django_lookups.Contains),
+    ("icontains", 1 << 10, django_lookups.IContains),
+    ("startswith", 1 << 11, django_lookups.StartsWith),
+    ("istartswith", 1 << 12, django_lookups.IStartsWith),
+    ("endswith", 1 << 13, django_lookups.EndsWith),
+    ("iendswith", 1 << 14, django_lookups.IEndsWith),
+)
+
+_RUST_STD_LOOKUP_MASK_CACHE: dict[type, tuple[dict[str, Any], int]] = {}
+
+
+def _compute_std_lookup_mask(field_cls: type, class_lookups: dict[str, Any]) -> int:
+    cached = _RUST_STD_LOOKUP_MASK_CACHE.get(field_cls)
+    if cached is not None and cached[0] is class_lookups:
+        return cached[1]
+    mask = 0
+    for name, bit, expected in _RUST_STD_LOOKUPS:
+        actual = class_lookups.get(name)
+        if actual is None:
+            continue
+        if actual is expected or (
+            isinstance(actual, type)
+            and issubclass(actual, expected)
+            and actual.__module__
+            in ("django.db.models.lookups", "django.db.models.fields.related_lookups")
+        ):
+            mask |= bit
+    if len(_RUST_STD_LOOKUP_MASK_CACHE) >= 512:
+        _RUST_STD_LOOKUP_MASK_CACHE.clear()
+    _RUST_STD_LOOKUP_MASK_CACHE[field_cls] = (class_lookups, mask)
+    return mask
+
+
+def _collect_related_field_names(related_model: type[models.Model]) -> list[str]:
+    names: list[str] = ["pk"]
+    for rf in related_model._meta.get_fields():
+        rname = getattr(rf, "name", None)
+        if isinstance(rname, str) and rname:
+            names.append(rname)
+        ratt = getattr(rf, "attname", None)
+        if isinstance(ratt, str) and ratt and ratt != rname:
+            names.append(ratt)
+    return names
+
+
+def get_target_rust_schema(
+    model: type[models.Model],
+) -> tuple[ModelNativeSchema, RustSchemaMeta] | None:
+    target_schema = get_native_schema(model)
+    if target_schema is None or target_schema.is_mti:
+        return None
+    return target_schema, get_rust_schema_meta(target_schema)
+
+
+def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
+    local_cols = [(s.column, s.nullable) for s in schema.local_concrete_fields]
+    spec_to_idx: dict[int, int] = {}
+    field_specs_payload: list[tuple[Any, ...]] = []
+    field_indices: dict[str, int] = {}
+
+    for lookup_name, spec in schema.fields_by_lookup_name.items():
+        sid = id(spec)
+        idx = spec_to_idx.get(sid)
+        if idx is None:
+            idx = len(field_specs_payload)
+            spec_to_idx[sid] = idx
+            flags = (
+                (1 if spec.nullable else 0)
+                | (2 if spec.is_uuid else 0)
+                | (4 if spec.is_foreign_key else 0)
+                | (8 if spec.is_file else 0)
+                | (16 if spec.is_date else 0)
+                | (32 if spec.is_datetime else 0)
+                | (64 if spec.is_decimal else 0)
+                | (128 if spec.is_json else 0)
+                | (256 if spec.is_pg_array else 0)
+                | (512 if spec.is_binary else 0)
+            )
+            if spec.is_foreign_key:
+                fk = spec.field
+                fk_rel_model = fk.related_model
+                rel_pk = fk_rel_model._meta.pk
+                fk_target_att = (
+                    None
+                    if rel_pk is not None and fk.target_field == rel_pk
+                    else fk.target_field.attname
+                )
+                target_field = fk.target_field
+                fk_rel_names = _collect_related_field_names(fk_rel_model)
+            else:
+                fk_rel_model = None
+                fk_target_att = None
+                target_field = spec.field
+                fk_rel_names = []
+            cl_fn = spec.field_class_lookups_fn
+            if cl_fn is not None:
+                expected_cl = cl_fn()
+                std_mask = _compute_std_lookup_mask(type(spec.field), expected_cl)
+            else:
+                expected_cl = None
+                std_mask = 0
+            fdict = spec.field_dict if spec.field_dict is not None else spec.field.__dict__
+            field_specs_payload.append(
+                (
+                    spec.name,
+                    spec.column,
+                    spec.parent_join_key,
+                    spec.fast_type_tag,
+                    spec.int_min,
+                    spec.int_max,
+                    flags,
+                    fk_rel_model,
+                    fk_target_att,
+                    fk_rel_names,
+                    target_field,
+                    fdict,
+                    cl_fn,
+                    expected_cl,
+                    std_mask,
+                )
+            )
+        field_indices[lookup_name] = idx
+
+    forward_fk_payload: list[tuple[Any, ...]] = []
+    for fk_spec in schema.forward_fks_by_name.values():
+        if fk_spec.is_parent_link:
+            continue
+        t_model = fk_spec.target_model
+        t_meta = t_model._meta
+        if t_meta.abstract or t_meta.parents:
+            continue
+        forward_fk_payload.append(
+            (
+                fk_spec.fk_name,
+                fk_spec.fk_col,
+                t_meta.db_table,
+                fk_spec.target_join_col,
+                fk_spec.nullable,
+                fk_spec.parent_join_key,
+                fk_spec.reverse_cache_name,
+                t_model,
+                t_model.__dict__,
+                t_meta,
+                _collect_related_field_names(t_model),
+            )
+        )
+
+    return RustSchemaMeta(
+        schema.table,
+        schema.is_mti,
+        local_cols,
+        field_specs_payload,
+        field_indices,
+        forward_fk_payload,
+        JoinEdge,
+        get_target_rust_schema,
+        settings,
+    )
+
+
+def get_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
+    meta = schema.__dict__.get("_rust_schema_meta")
+    if meta is not None and not meta.is_stale():
+        return meta
+    meta = _build_rust_schema_meta(schema)
+    schema.__dict__["_rust_schema_meta"] = meta
+    return meta

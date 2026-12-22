@@ -1,6 +1,7 @@
 pub mod combinators;
 pub mod compiler;
 pub mod coverage_ext;
+pub mod fast_filter;
 pub mod hydrate;
 pub mod ir;
 pub mod router;
@@ -16,7 +17,7 @@ mod py_bindings {
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyTuple};
+    use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyTuple};
 
     use crate::combinators::{
         compile_combinator_count, compile_combinator_exists, compile_combinator_select,
@@ -2377,6 +2378,70 @@ mod py_bindings {
             Ok(next)
         }
 
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn apply_filter_fast<'py>(
+            &self,
+            py: Python<'py>,
+            rust_schema: &crate::fast_filter::py_fast_filter::RustSchemaMeta,
+            args: &Bound<'py, PyAny>,
+            kwargs: &Bound<'py, PyAny>,
+            negate: bool,
+            deferred_db_prep_cls: &Bound<'py, PyAny>,
+            q_cls: &Bound<'py, PyAny>,
+            model_cls: &Bound<'py, PyAny>,
+            uuid_cls: &Bound<'py, PyAny>,
+            datetime_cls: &Bound<'py, PyAny>,
+            date_cls: &Bound<'py, PyAny>,
+            decimal_cls: &Bound<'py, PyAny>,
+        ) -> PyResult<
+            Option<(
+                Option<Self>,
+                Option<Bound<'py, PyDict>>,
+                Option<Bound<'py, PyTuple>>,
+                Option<Bound<'py, PyDict>>,
+            )>,
+        > {
+            let Some(out) = crate::fast_filter::py_fast_filter::apply_filter_fast_plan(
+                py,
+                &self.joins,
+                self.opaque_values.len(),
+                rust_schema,
+                args,
+                kwargs,
+                negate,
+                deferred_db_prep_cls,
+                q_cls,
+                model_cls,
+                uuid_cls,
+                datetime_cls,
+                date_cls,
+                decimal_cls,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(node) = out.filter_node else {
+                return Ok(Some((None, None, None, None)));
+            };
+            let mut next = self.clone_with_py(py);
+            if !out.added_joins.is_empty() {
+                next.joins.extend(out.added_joins);
+            }
+            if !out.new_opaque_values.is_empty() {
+                next.opaque_values.extend(out.new_opaque_values);
+            }
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            Ok(Some((
+                Some(next),
+                out.added_join_edges,
+                out.snap_args,
+                out.snap_kwargs,
+            )))
+        }
+
         fn with_having(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
             let mut next = self.clone_with_py(py);
             let mut added = expr.clone_with_py(py);
@@ -3252,6 +3317,7 @@ mod py_bindings {
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<NativeSchema>()?;
+        m.add_class::<crate::fast_filter::py_fast_filter::RustSchemaMeta>()?;
         m.add_class::<NativeExpr>()?;
         m.add_class::<NativeAgg>()?;
         m.add_class::<NativeFilter>()?;

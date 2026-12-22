@@ -5554,7 +5554,9 @@ def _build_atom_filter(
                 return wf, None, None, reason
         else:
             spec = schema.fields_by_lookup_name.get(part0)
-            if spec is not None:
+            if spec is not None and not (
+                spec.is_foreign_key and _field_name_exists_on_related(spec, part1)
+            ):
                 wf, reason = _build_field_filter(spec, part0, part1, spec.parent_join_key)
                 return wf, None, None, reason
 
@@ -5688,7 +5690,6 @@ def _build_atom_filter(
             target_spec = target_schema2.fields_by_lookup_name.get(target_field_name)
             if target_spec is not None and not (
                 target_spec.is_foreign_key
-                and target_field_name == target_spec.name
                 and _field_name_exists_on_related(target_spec, lookup_name)
             ):
                 return _finalize_joined_atom(
