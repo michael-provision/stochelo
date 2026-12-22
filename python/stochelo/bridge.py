@@ -60,7 +60,7 @@ from django.db.models.sql.query import FORBIDDEN_ALIAS_PATTERN
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
-from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
+from stochelo._native import FastFilterTypes, NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
 from stochelo.coverage_ext import (
     _synth_field_for_kind,
@@ -83,6 +83,7 @@ from stochelo.schema import (
     get_native_schema,
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
+    get_rust_schema_meta,
     resolve_const_db_default,
 )
 from stochelo.windows import (
@@ -387,6 +388,22 @@ class DeferredDbPrep:
     value: Any
     lookup_name: str
     for_save: bool = False
+
+
+_BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
+    DeferredDbPrep,
+    Q,
+    models.Model,
+    QuerySet,
+    Exists,
+    NegatedExpression,
+    F,
+    OuterRef,
+    uuid.UUID,
+    datetime.datetime,
+    datetime.date,
+    Decimal,
+)
 
 
 def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
@@ -4360,27 +4377,56 @@ def build_native_agg(
         ):
             return None, "has_annotations_or_expressions"
         q_cond = raw_filter.source_expressions[0]
-        wf, hf, flt_joins, flt_reason, flt_empty = build_native_filter(
-            schema,
-            (q_cond,),
-            {},
-            annotations=(filter_annotations if filter_annotations is not None else annotations),
-            under_negation=False,
-            existing_multi_valued_joins=frozenset(),
-            outer_ctx=outer_ctx,
-            allow_antijoin=False,
-            subquery_dbs=subquery_dbs,
-            for_join_on=allow_multi_valued,
-        )
-        if flt_reason is not None or hf is not None:
-            return None, flt_reason or "has_annotations_or_expressions"
-        if not allow_multi_valued and any(edge.is_multi_valued for edge in flt_joins.values()):
-            return None, "has_joins_or_relations"
-        if not flt_empty and wf is not None:
-            native_agg_filter = wf
-            for k, edge in flt_joins.items():
-                if k not in required_joins:
-                    required_joins[k] = edge
+        fast_agg_done = False
+        if outer_ctx is None and not _get_active_filtered_relations(None):
+            rust_meta = schema.__dict__.get("_rust_schema_meta")
+            if rust_meta is None:
+                rust_meta = get_rust_schema_meta(schema)
+            eff_ann = filter_annotations if filter_annotations is not None else annotations
+            fast_res = rust_meta.compile_q_filter_fast(
+                q_cond,
+                _BRIDGE_FAST_FILTER_TYPES,
+                eff_ann if eff_ann else None,
+                allow_multi_valued,
+                subquery_dbs is not None,
+            )
+            if fast_res is not None:
+                wf_fast, flt_joins_fast, sub_dbs_fast, has_win_fast = fast_res
+                if sub_dbs_fast is not None and subquery_dbs is not None:
+                    subquery_dbs.update(sub_dbs_fast)
+                if has_win_fast:
+                    _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
+                if wf_fast is not None:
+                    native_agg_filter = wf_fast
+                    if flt_joins_fast is not None:
+                        for k, edge in flt_joins_fast.items():
+                            if k not in required_joins:
+                                required_joins[k] = edge
+                fast_agg_done = True
+            elif rust_meta.is_stale():
+                schema.__dict__.pop("_rust_schema_meta", None)
+        if not fast_agg_done:
+            wf, hf, flt_joins, flt_reason, flt_empty = build_native_filter(
+                schema,
+                (q_cond,),
+                {},
+                annotations=(filter_annotations if filter_annotations is not None else annotations),
+                under_negation=False,
+                existing_multi_valued_joins=frozenset(),
+                outer_ctx=outer_ctx,
+                allow_antijoin=False,
+                subquery_dbs=subquery_dbs,
+                for_join_on=allow_multi_valued,
+            )
+            if flt_reason is not None or hf is not None:
+                return None, flt_reason or "has_annotations_or_expressions"
+            if not allow_multi_valued and any(edge.is_multi_valued for edge in flt_joins.values()):
+                return None, "has_joins_or_relations"
+            if not flt_empty and wf is not None:
+                native_agg_filter = wf
+                for k, edge in flt_joins.items():
+                    if k not in required_joins:
+                        required_joins[k] = edge
 
     src0 = src_exprs[0]
 

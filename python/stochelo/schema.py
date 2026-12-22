@@ -1925,6 +1925,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
                 | (128 if spec.is_json else 0)
                 | (256 if spec.is_pg_array else 0)
                 | (512 if spec.is_binary else 0)
+                | (1024 if spec.is_time else 0)
             )
             if spec.is_foreign_key:
                 fk = spec.field
@@ -1935,11 +1936,13 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
                     if rel_pk is not None and fk.target_field == rel_pk
                     else fk.target_field.attname
                 )
+                fk_target_col = fk.target_field.column
                 target_field = fk.target_field
                 fk_rel_names = _collect_related_field_names(fk_rel_model)
             else:
                 fk_rel_model = None
                 fk_target_att = None
+                fk_target_col = None
                 target_field = spec.field
                 fk_rel_names = []
             cl_fn = spec.field_class_lookups_fn
@@ -1967,6 +1970,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
                     cl_fn,
                     expected_cl,
                     std_mask,
+                    fk_target_col,
                 )
             )
         field_indices[lookup_name] = idx
@@ -1977,7 +1981,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             continue
         t_model = fk_spec.target_model
         t_meta = t_model._meta
-        if t_meta.abstract or t_meta.parents:
+        if t_meta.abstract or (not t_meta.proxy and t_meta.parents):
             continue
         forward_fk_payload.append(
             (
@@ -1995,6 +1999,68 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             )
         )
 
+    rev_by_qname, _, _, m2m_by_qname = _get_relation_maps(schema)
+    model_meta = schema.model._meta
+    rel_objs = model_meta.related_objects
+    m2m_fields = model_meta.many_to_many
+
+    reverse_fk_payload: list[tuple[Any, ...]] = []
+    for rev in rev_by_qname.values():
+        t_model = rev.target_model
+        t_meta = t_model._meta
+        if t_meta.abstract or (not t_meta.proxy and t_meta.parents):
+            continue
+        reverse_fk_payload.append(
+            (
+                rev.query_name,
+                rev.cache_name,
+                rev.source_col,
+                rev.source_join_key,
+                t_meta.db_table,
+                rev.target_fk_col,
+                rev.is_one_to_one,
+                rev.target_fk_name if rev.is_one_to_one else None,
+                t_model,
+                t_model.__dict__,
+                t_meta,
+                _collect_related_field_names(t_model),
+            )
+        )
+
+    m2m_rel_payload: list[tuple[Any, ...]] = []
+    for m2m in m2m_by_qname.values():
+        th_model = m2m.through_model
+        th_meta = th_model._meta
+        t_model = m2m.target_model
+        t_meta = t_model._meta
+        if (
+            th_meta.abstract
+            or (not th_meta.proxy and th_meta.parents)
+            or t_meta.abstract
+            or (not t_meta.proxy and t_meta.parents)
+        ):
+            continue
+        m2m_rel_payload.append(
+            (
+                m2m.query_name,
+                m2m.cache_name,
+                m2m.source_col,
+                m2m.source_join_key,
+                m2m.through_table,
+                m2m.through_from_col,
+                m2m.through_to_col,
+                th_model,
+                th_model.__dict__,
+                th_meta,
+                t_meta.db_table,
+                m2m.target_pk_col,
+                t_model,
+                t_model.__dict__,
+                t_meta,
+                _collect_related_field_names(t_model),
+            )
+        )
+
     return RustSchemaMeta(
         schema.table,
         schema.is_mti,
@@ -2002,6 +2068,13 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
         field_specs_payload,
         field_indices,
         forward_fk_payload,
+        reverse_fk_payload,
+        m2m_rel_payload,
+        schema.model,
+        model_meta.__dict__,
+        rel_objs,
+        m2m_fields,
+        schema.pk_spec.attname,
         JoinEdge,
         get_target_rust_schema,
         settings,

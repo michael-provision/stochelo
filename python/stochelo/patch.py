@@ -15,7 +15,15 @@ from django.db import NotSupportedError, connections, models, router, transactio
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import F, Q, lookups as django_lookups, query as django_query, sql
 from django.db.models.base import ModelState
-from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Exists, Subquery
+from django.db.models.expressions import (
+    BaseExpression,
+    Combinable,
+    DatabaseDefault,
+    Exists,
+    NegatedExpression,
+    OuterRef,
+    Subquery,
+)
 from django.db.models.fields import related_lookups
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -34,6 +42,7 @@ from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
+    FastFilterTypes,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -211,6 +220,20 @@ _UUID_CLS = uuid.UUID
 _DATETIME_CLS = datetime.datetime
 _DATE_CLS = datetime.date
 _DECIMAL_CLS = Decimal
+_FAST_FILTER_TYPES = FastFilterTypes(
+    DeferredDbPrep,
+    Q,
+    _MODEL_CLS,
+    QuerySet,
+    Exists,
+    NegatedExpression,
+    F,
+    OuterRef,
+    _UUID_CLS,
+    _DATETIME_CLS,
+    _DATE_CLS,
+    _DECIMAL_CLS,
+)
 _MASK_JOINS = 1
 _MASK_FILTERED_RELS = 2
 _MASK_ANNOTATIONS = 4
@@ -218,12 +241,18 @@ _MASK_STICKY_FILTER = 8
 _MASK_STICKY_MV = 16
 _MASK_OUTER_REF = 32
 _MASK_HAS_WINDOW = 64
+_MASK_OUTER_REF_DEFERRED = 128
 _MASK_FILTER_DISQUALIFY = (
     _MASK_FILTERED_RELS
     | _MASK_ANNOTATIONS
     | _MASK_STICKY_FILTER
     | _MASK_STICKY_MV
     | _MASK_OUTER_REF
+)
+_MASK_FAST_FILTER_DISQUALIFY = (
+    _MASK_FILTERED_RELS
+    | _MASK_OUTER_REF_DEFERRED
+    | _MASK_HAS_WINDOW
 )
 _MASK_CLONE_MUTABLE = (
     _MASK_JOINS
@@ -570,13 +599,89 @@ def _clone_native_queryset(
     return clone
 
 
+def _try_apply_filter_fast_inplace(
+    qs: QuerySet, negate: bool, args: Any, kwargs: Any
+) -> bool:
+    plan = qs._native_plan
+    if plan is None or qs._query is not None:
+        return False
+    if not args and not kwargs:
+        return True
+    mask = qs._native_state_mask
+    if (
+        (mask & _MASK_FAST_FILTER_DISQUALIFY)
+        or qs._native_has_agg_annotations
+        or plan.has_group_by()
+    ):
+        return False
+    schema = qs._native_schema
+    if schema is None:
+        return False
+    rust_meta = schema.__dict__.get("_rust_schema_meta")
+    if rust_meta is None:
+        rust_meta = get_rust_schema_meta(schema)
+    annotations = qs._native_annotations if (mask & _MASK_ANNOTATIONS) else None
+    existing_mv = qs._native_multi_valued_joins
+    fast_res = plan.apply_filter_fast(
+        rust_meta,
+        args,
+        kwargs,
+        negate,
+        _FAST_FILTER_TYPES,
+        annotations,
+        existing_mv if existing_mv else None,
+    )
+    if fast_res is None:
+        if rust_meta.is_stale():
+            schema.__dict__.pop("_rust_schema_meta", None)
+        return False
+    (
+        next_plan,
+        added_joins,
+        added_mv,
+        sub_dbs,
+        has_outer_ref,
+        has_window,
+        snap_args,
+        snap_kwargs,
+    ) = fast_res
+    if next_plan is None:
+        return True
+    sticky_used_mv = qs._native_sticky_used_mv
+    op_kind = "filter_sticky" if sticky_used_mv else "filter"
+    op_args = args if snap_args is None else snap_args
+    op_kwargs = kwargs if snap_kwargs is None else snap_kwargs
+    qs._native_plan = next_plan
+    qs._native_ops = _push_op(qs._native_ops, op_kind, (negate, op_args, op_kwargs))
+    if added_joins is not None:
+        if (mask & _MASK_JOINS) and qs._native_joins is not _EMPTY_DICT:
+            qs._native_joins.update(added_joins)
+        else:
+            qs._native_joins = added_joins
+            mask |= _MASK_JOINS
+    if added_mv is not None:
+        qs._native_multi_valued_joins = existing_mv | added_mv
+        qs._native_sticky_used_mv = sticky_used_mv | added_mv
+        mask |= _MASK_STICKY_MV
+    if sub_dbs is not None:
+        qs._native_subquery_dbs = qs._native_subquery_dbs | sub_dbs
+    if has_outer_ref:
+        qs._native_has_outer_ref = True
+        mask |= _MASK_OUTER_REF
+    if has_window:
+        mask |= _MASK_HAS_WINDOW
+    qs._native_state_mask = mask
+    return True
+
+
 def _flush_deferred_filter(qs: QuerySet) -> None:
     deferred = qs._deferred_filter
     if deferred is not None:
         negate, args, kwargs = deferred
         qs._deferred_filter = None
         if type(qs)._filter_or_exclude_inplace is _patched_filter_or_exclude_inplace:
-            _filter_or_exclude_inplace_materialized(qs, negate, args, kwargs)
+            if not _try_apply_filter_fast_inplace(qs, negate, args, kwargs):
+                _filter_or_exclude_inplace_materialized(qs, negate, args, kwargs)
         else:
             qs._filter_or_exclude_inplace(negate, args, kwargs)
 
@@ -1368,11 +1473,13 @@ def _patched_filter_or_exclude(
     if plan is not None and self._query is None:
         if (args or kwargs) and plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
+        mask = self._native_state_mask
         if (
             (args or kwargs)
-            and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY)
+            and not (mask & _MASK_FAST_FILTER_DISQUALIFY)
             and not self._defer_next_filter
-            and not self._sticky_filter
+            and not self._native_has_agg_annotations
+            and not plan.has_group_by()
         ):
             cls = self.__class__
             if cls is QuerySet or (
@@ -1385,36 +1492,68 @@ def _patched_filter_or_exclude(
                     rust_meta = schema.__dict__.get("_rust_schema_meta")
                     if rust_meta is None:
                         rust_meta = get_rust_schema_meta(schema)
+                    annotations = (
+                        self._native_annotations if (mask & _MASK_ANNOTATIONS) else None
+                    )
+                    existing_mv = self._native_multi_valued_joins
                     fast_res = plan.apply_filter_fast(
                         rust_meta,
                         args,
                         kwargs,
                         negate,
-                        DeferredDbPrep,
-                        Q,
-                        _MODEL_CLS,
-                        _UUID_CLS,
-                        _DATETIME_CLS,
-                        _DATE_CLS,
-                        _DECIMAL_CLS,
+                        _FAST_FILTER_TYPES,
+                        annotations,
+                        existing_mv if existing_mv else None,
                     )
                     if fast_res is not None:
-                        next_plan, added_joins, snap_args, snap_kwargs = fast_res
+                        (
+                            next_plan,
+                            added_joins,
+                            added_mv,
+                            sub_dbs,
+                            has_outer_ref,
+                            has_window,
+                            snap_args,
+                            snap_kwargs,
+                        ) = fast_res
                         if next_plan is None:
                             return _clone_native_queryset(self, plan, self._native_ops)
+                        cur_sticky_mv = (
+                            self._native_sticky_used_mv
+                            if (mask & _MASK_STICKY_FILTER)
+                            else _EMPTY_FROZENSET
+                        )
+                        op_kind = "filter_sticky" if cur_sticky_mv else "filter"
                         op_args = args if snap_args is None else snap_args
                         op_kwargs = kwargs if snap_kwargs is None else snap_kwargs
                         clone = _clone_native_queryset(
                             self,
                             next_plan,
-                            _push_op(self._native_ops, "filter", (negate, op_args, op_kwargs)),
+                            _push_op(
+                                self._native_ops,
+                                op_kind,
+                                (negate, op_args, op_kwargs),
+                            ),
                         )
+                        clone_mask = clone._native_state_mask
                         if added_joins is not None:
-                            if clone._native_state_mask & _MASK_JOINS:
+                            if (clone_mask & _MASK_JOINS) and clone._native_joins is not _EMPTY_DICT:
                                 clone._native_joins.update(added_joins)
                             else:
                                 clone._native_joins = added_joins
-                                clone._native_state_mask |= _MASK_JOINS
+                                clone_mask |= _MASK_JOINS
+                        if added_mv is not None:
+                            clone._native_multi_valued_joins = existing_mv | added_mv
+                            clone._native_sticky_used_mv = cur_sticky_mv | added_mv
+                            clone_mask |= _MASK_STICKY_MV
+                        if sub_dbs is not None:
+                            clone._native_subquery_dbs = clone._native_subquery_dbs | sub_dbs
+                        if has_outer_ref:
+                            clone._native_has_outer_ref = True
+                            clone_mask |= _MASK_OUTER_REF
+                        if has_window:
+                            clone_mask |= _MASK_HAS_WINDOW
+                        clone._native_state_mask = clone_mask
                         return clone
                     if rust_meta.is_stale():
                         schema.__dict__.pop("_rust_schema_meta", None)
@@ -1438,6 +1577,8 @@ def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
     if self._native_plan is not None and self._query is None:
+        if _try_apply_filter_fast_inplace(self, negate, args, kwargs):
+            return
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         _filter_or_exclude_inplace_materialized(self, negate, args, kwargs)
         return
@@ -1495,7 +1636,7 @@ def _filter_or_exclude_inplace_materialized(
                 op_kind = "filter_sticky" if sticky_used_mv else "filter"
                 self._native_ops = _push_op(self._native_ops, op_kind, (negate, args, kwargs))
                 self._native_has_outer_ref = True
-                self._native_state_mask |= _MASK_OUTER_REF
+                self._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                 return
             _materialize_django_query(self, reason)
             _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
@@ -1654,7 +1795,7 @@ def _apply_native_annotate(
                     next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF
+                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                     return clone
                 return _fallback(fr_reason or "has_annotations_or_expressions")
             if is_post_slice_or_qualify and fr_meta.has_multi_valued:
@@ -1715,7 +1856,7 @@ def _apply_native_annotate(
                     next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF
+                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
             merged_annotations[alias] = AnnotationMeta(
@@ -1741,7 +1882,7 @@ def _apply_native_annotate(
                     next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF
+                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
             if is_post_slice_or_qualify and (
@@ -2300,7 +2441,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
             next_ops = _push_op(self._native_ops, "order_by", field_names)
             clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
             clone._native_has_outer_ref = True
-            clone._native_state_mask |= _MASK_OUTER_REF
+            clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
             clone._native_order_explicit = True
             return clone
         clone = self._chain()
@@ -2736,7 +2877,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
             clone._native_select_keys = eff_fields
             clone._native_select_related = ()
             clone._native_has_outer_ref = True
-            clone._native_state_mask |= _MASK_OUTER_REF
+            clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
             return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
@@ -2903,7 +3044,7 @@ def _patched_values_list(
             clone._native_select_keys = eff_fields
             clone._native_select_related = ()
             clone._native_has_outer_ref = True
-            clone._native_state_mask |= _MASK_OUTER_REF
+            clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
             return clone
         clone = self._chain()
         _materialize_django_query(clone, reason or "has_joins_or_relations")
