@@ -60,3 +60,5 @@ import Stochelo.FilteredRelJoinedUpdate
 import Stochelo.FilteredRelJoinedUpdateProofs
 import Stochelo.NestedJsonRichWritesCache
 import Stochelo.NestedJsonRichWritesCacheProofs
+import Stochelo.IterInNegSubqHaving
+import Stochelo.IterInNegSubqHavingProofs
