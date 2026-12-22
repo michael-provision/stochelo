@@ -1309,3 +1309,19 @@ def test_pg18_json_container_db_default_and_custom_prefetch_zero_fallbacks(pg_al
     if mode == "unified_wire":
         assert wtel.direct_wire_executions >= 10
         assert wtel.direct_wire_fallbacks == 0
+
+
+def test_has_custom_placeholder_handles_mock_array_field(monkeypatch):
+    from stochelo import schema as stochelo_schema
+
+    class _MockArrayField(models.JSONField):
+        pass
+
+    class _CustomPlaceholderField(models.TextField):
+        def get_placeholder(self, value, compiler, connection):
+            return "LOWER(%s)"
+
+    monkeypatch.setattr(stochelo_schema, "_PgArrayField", _MockArrayField)
+    assert stochelo_schema._has_custom_placeholder(models.BinaryField()) is False
+    assert stochelo_schema._has_custom_placeholder(_CustomPlaceholderField()) is True
+    assert stochelo_schema._has_custom_placeholder(_MockArrayField()) is False
