@@ -6,7 +6,6 @@ from itertools import chain
 import sys
 from typing import Any
 import uuid
-from weakref import WeakKeyDictionary
 
 from django.conf import settings
 from django.db import connections, models, router, transaction
@@ -82,10 +81,7 @@ class CascadeGraphPlan:
     referenced_specs_by_model: dict[type[models.Model], tuple[FieldSpec, ...]]
 
 
-_CASCADE_GRAPH_CACHE: WeakKeyDictionary[
-    type[models.Model],
-    tuple[tuple[tuple[type[models.Model], int], ...], CascadeGraphPlan | None, str | None],
-] = WeakKeyDictionary()
+_CASCADE_GRAPH_CACHE_ATTR = "_stochelo_cascade_graph_entry"
 
 
 def _has_standard_base_manager(model: type[models.Model]) -> bool:
@@ -158,22 +154,30 @@ def _convert_pk_values(schema: ModelNativeSchema, raw_pks: list[Any], conn: Any)
 
 
 def _prep_pk_param(pk_spec: FieldSpec, pk: Any, conn: Any) -> Any:
-    if _pk_is_fast_primitive(pk_spec):
+    if (pk_spec.is_fast_int and type(pk) is int) or (pk_spec.is_fast_str and type(pk) is str):
         return pk
     return pk_spec.field.get_db_prep_value(pk, connection=conn, prepared=False)
 
 
 def _prep_pk_params(pk_spec: FieldSpec, pks: list[Any], conn: Any) -> list[Any]:
-    if _pk_is_fast_primitive(pk_spec):
-        return pks
+    if pk_spec.is_fast_int:
+        if all(type(pk) is int for pk in pks):
+            return pks
+    elif pk_spec.is_fast_str:
+        if all(type(pk) is str for pk in pks):
+            return pks
     field = pk_spec.field
     return [field.get_db_prep_value(pk, connection=conn, prepared=False) for pk in pks]
 
 
 def _normalize_instance_pk(pk_spec: FieldSpec, pk: Any) -> Any:
-    if _pk_is_fast_primitive(pk_spec):
+    if pk_spec.is_fast_int:
+        if type(pk) is int:
+            return pk
+        return pk_spec.field.get_prep_value(pk)
+    if pk_spec.is_fast_str and type(pk) is str:
         return pk
-    if pk_spec.is_uuid and isinstance(pk, uuid.UUID):
+    if pk_spec.is_uuid and type(pk) is uuid.UUID:
         return pk
     return pk_spec.field.to_python(pk)
 
@@ -651,12 +655,14 @@ def build_cascade_graph(
     root_schema: ModelNativeSchema,
 ) -> tuple[CascadeGraphPlan | None, str | None]:
     root_model = root_schema.model
-    cached = _CASCADE_GRAPH_CACHE.get(root_model)
+    cached = root_model.__dict__.get(_CASCADE_GRAPH_CACHE_ATTR)
     graph: CascadeGraphPlan | None = None
     reason: str | None = None
     if cached is not None:
         stamp, c_graph, c_reason = cached
-        if all(id(m._meta.related_objects) == rel_id for m, rel_id in stamp):
+        if (
+            c_graph is None or c_graph.schemas_by_model.get(root_model) is root_schema
+        ) and all(id(m._meta.related_objects) == rel_id for m, rel_id in stamp):
             graph, reason = c_graph, c_reason
         else:
             cached = None
@@ -666,7 +672,7 @@ def build_cascade_graph(
             stamp = tuple((m, id(m._meta.related_objects)) for m in graph.visited_models)
         else:
             stamp = ((root_model, id(root_model._meta.related_objects)),)
-        _CASCADE_GRAPH_CACHE[root_model] = (stamp, graph, reason)
+        setattr(root_model, _CASCADE_GRAPH_CACHE_ATTR, (stamp, graph, reason))
 
     if graph is None:
         return None, reason

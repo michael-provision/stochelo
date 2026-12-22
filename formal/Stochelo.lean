@@ -60,5 +60,7 @@ import Stochelo.FilteredRelJoinedUpdate
 import Stochelo.FilteredRelJoinedUpdateProofs
 import Stochelo.NestedJsonRichWritesCache
 import Stochelo.NestedJsonRichWritesCacheProofs
+import Stochelo.CascadePkFilteredUpserts
+import Stochelo.CascadePkFilteredUpsertsProofs
 import Stochelo.WireDecimalIpParity
 import Stochelo.WireDecimalIpParityProofs
