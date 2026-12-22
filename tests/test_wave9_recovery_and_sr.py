@@ -597,11 +597,16 @@ def test_mutated_pre_install_querysets_are_never_misrecovered(sqlite_data):
     # Compute stock Django baseline before installing stochelo
     stock_expected = {name: extract(list(qs._clone())) for name, qs, extract in mutated_cases}
 
+    wave10_recoverable = frozenset({"filter", "exclude", "order_by", "select_related_arg"})
+
     with stochelo.patch_django():
         for name, qs, extract in mutated_cases:
-            assert can_recover_clean_queryset(qs) is None, f"Mutated QS {name} must NOT recover!"
+            assert can_recover_clean_queryset(qs) is None, f"Mutated QS {name} must NOT be clean!"
             clone = qs._clone()
-            assert clone._native_plan is None, f"Mutated clone {name} must NOT have native plan!"
+            if name in wave10_recoverable:
+                assert clone._native_plan is not None, f"Recoverable clone {name} should have native plan!"
+            else:
+                assert clone._native_plan is None, f"Mutated clone {name} must NOT have native plan!"
             assert extract(list(clone)) == stock_expected[name], f"Parity mismatch on {name}"
 
         # Aliased sql.Query mutated after QuerySet(model, query=q) must honor mutation

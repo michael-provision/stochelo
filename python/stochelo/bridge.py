@@ -2083,9 +2083,9 @@ def build_native_subquery_plan(
         inner_qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
 
     if getattr(inner_qs, "_query", None) is not None:
-        from stochelo.query_recovery import can_recover_clean_queryset
+        from stochelo.query_recovery import can_recover_queryset
 
-        if can_recover_clean_queryset(inner_qs) is not None:
+        if can_recover_queryset(inner_qs) is not None:
             recovered_inner = inner_qs._clone()
             if getattr(recovered_inner, "_native_plan", None) is not None:
                 inner_qs = recovered_inner

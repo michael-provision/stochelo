@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import datetime
+from decimal import Decimal
+import ipaddress
+import math
 from typing import Any
+import uuid
 
 from django.db import models
-from django.db.models import sql
+from django.db.models import Q, lookups as django_lookups, sql
+from django.db.models.expressions import Col
+from django.db.models.fields import related_lookups
 from django.db.models.query import ModelIterable, QuerySet
-from django.db.models.sql.datastructures import BaseTable
-from django.db.models.sql.where import AND, WhereNode
+from django.db.models.sql.datastructures import BaseTable, Join
+from django.db.models.sql.where import AND, OR, WhereNode
 
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
@@ -14,6 +22,39 @@ from stochelo.schema import JoinEdge, ModelNativeSchema, get_native_schema
 
 _OBJ_NEW = object.__new__
 _DEFAULT_SUBQ_ALIASES = frozenset({"T"})
+_RECOVERABLE_LOOKUP_TYPES: dict[type[Any], str] = {
+    django_lookups.IsNull: "isnull",
+    related_lookups.RelatedIsNull: "isnull",
+    django_lookups.Exact: "exact",
+    django_lookups.IntegerFieldExact: "exact",
+    related_lookups.RelatedExact: "exact",
+    django_lookups.In: "in",
+    related_lookups.RelatedIn: "in",
+    django_lookups.GreaterThan: "gt",
+    django_lookups.IntegerGreaterThan: "gt",
+    related_lookups.RelatedGreaterThan: "gt",
+    django_lookups.GreaterThanOrEqual: "gte",
+    django_lookups.IntegerGreaterThanOrEqual: "gte",
+    related_lookups.RelatedGreaterThanOrEqual: "gte",
+    django_lookups.LessThan: "lt",
+    django_lookups.IntegerLessThan: "lt",
+    related_lookups.RelatedLessThan: "lt",
+    django_lookups.LessThanOrEqual: "lte",
+    django_lookups.IntegerLessThanOrEqual: "lte",
+    related_lookups.RelatedLessThanOrEqual: "lte",
+}
+_RECOVERABLE_SCALAR_TYPES = (
+    int,
+    str,
+    bytes,
+    Decimal,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+    ipaddress.IPv4Address,
+    ipaddress.IPv6Address,
+)
 _CLEAN_QUERY_ALLOWED_DICT_KEYS = frozenset(
     {
         "model",
@@ -65,6 +106,9 @@ _CLEAN_QUERY_ALLOWED_DICT_KEYS = frozenset(
         "compiler",
         "max_depth",
     }
+)
+_RECOVERABLE_QUERY_ALLOWED_DICT_KEYS = _CLEAN_QUERY_ALLOWED_DICT_KEYS | frozenset(
+    {"_lookup_joins"}
 )
 
 
@@ -197,6 +241,337 @@ def is_clean_unmodified_django_query(q: Any, model: type[models.Model]) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class RecoveredQuerySpec:
+    schema: ModelNativeSchema
+    filter_q: Q | None = None
+    select_related_paths: tuple[str, ...] = ()
+    order_by_terms: tuple[str, ...] = ()
+
+
+def _is_recoverable_scalar_rhs(val: Any) -> bool:
+    if val is None or hasattr(val, "resolve_expression") or hasattr(val, "as_sql"):
+        return False
+    if isinstance(val, float):
+        return math.isfinite(val)
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    return isinstance(val, _RECOVERABLE_SCALAR_TYPES)
+
+
+def _translate_where_node(
+    node: Any,
+    schema: ModelNativeSchema,
+    base_table: str,
+) -> Q | None:
+    if type(node) is not WhereNode or node.connector not in (AND, OR):
+        return None
+    if not node.children:
+        return None
+    q_children: list[Any] = []
+    for child in node.children:
+        if type(child) is WhereNode:
+            sub_q = _translate_where_node(child, schema, base_table)
+            if sub_q is None:
+                return None
+            q_children.append(sub_q)
+            continue
+        lookup_name = _RECOVERABLE_LOOKUP_TYPES.get(type(child))
+        if lookup_name is None:
+            return None
+        if getattr(child, "bilateral_transforms", None):
+            return None
+        lhs = getattr(child, "lhs", None)
+        if type(lhs) is not Col or lhs.alias != base_table:
+            return None
+        target_field = lhs.target
+        col_name = getattr(target_field, "column", None)
+        if not isinstance(col_name, str):
+            return None
+        spec = schema.fields_by_column.get(col_name)
+        if spec is None or spec.parent_join_key is not None or target_field is not spec.field:
+            return None
+        if lhs.output_field is not spec.field and not (
+            spec.is_foreign_key and lhs.output_field is spec.field.target_field
+        ):
+            return None
+        rhs = getattr(child, "rhs", None)
+        if hasattr(rhs, "resolve_expression") or hasattr(rhs, "as_sql"):
+            return None
+        if lookup_name == "isnull":
+            if type(rhs) is not bool:
+                return None
+            rhs_val: Any = rhs
+        elif lookup_name == "in":
+            if type(rhs) not in (list, tuple, set, frozenset):
+                return None
+            items: list[Any] = []
+            for item in rhs:
+                if item is None:
+                    items.append(None)
+                elif _is_recoverable_scalar_rhs(item):
+                    items.append(item)
+                else:
+                    return None
+            rhs_val = items
+        else:
+            if not _is_recoverable_scalar_rhs(rhs):
+                return None
+            rhs_val = rhs
+        q_children.append((f"{spec.attname}__{lookup_name}", rhs_val))
+    return Q(*q_children, _connector=node.connector, _negated=bool(node.negated))
+
+
+def _extract_select_related_paths(
+    sr_dict: dict[Any, Any],
+    root_schema: ModelNativeSchema,
+) -> tuple[str, ...] | None:
+    paths: list[str] = []
+
+    def _walk(node: Any, cur_schema: ModelNativeSchema, prefix: str | None, depth: int) -> bool:
+        if type(node) is not dict or depth > 32:
+            return False
+        for key, sub in node.items():
+            if type(key) is not str or not key or "__" in key:
+                return False
+            fk = cur_schema.forward_fks_by_name.get(key)
+            if fk is None or fk.is_parent_link:
+                return False
+            target_schema = get_native_schema(fk.target_model)
+            if target_schema is None or target_schema.is_mti:
+                return False
+            if type(sub) is not dict:
+                return False
+            path = f"{prefix}__{key}" if prefix is not None else key
+            if sub:
+                if not _walk(sub, target_schema, path, depth + 1):
+                    return False
+            else:
+                paths.append(path)
+        return True
+
+    if not _walk(sr_dict, root_schema, None, 1):
+        return None
+    return tuple(paths)
+
+
+def _extract_order_by_terms(
+    order_by: Any,
+    default_ordering: bool,
+    schema: ModelNativeSchema,
+) -> tuple[str, ...] | None:
+    if not order_by:
+        if default_ordering is not True:
+            return None
+        return ()
+    if type(order_by) not in (tuple, list):
+        return None
+    terms: list[str] = []
+    for term in order_by:
+        if type(term) is not str or not term or term == "?" or "__" in term:
+            return None
+        raw = term[1:] if term[0] in ("-", "+") else term
+        if not raw:
+            return None
+        spec = schema.fields_by_lookup_name.get(raw)
+        if spec is None or spec.parent_join_key is not None:
+            return None
+        if spec.is_foreign_key and raw == spec.name:
+            return None
+        terms.append(term)
+    return tuple(terms)
+
+
+def extract_recoverable_django_query(
+    q: Any,
+    model: type[models.Model],
+) -> RecoveredQuerySpec | None:
+    """Inspect `q` without mutating it and return a `RecoveredQuerySpec` when
+    `q` is either an untouched `sql.Query(model)` or carries only sound base-table
+    filters, forward FK/O2O `select_related` paths, and simple base-table `order_by`
+    clauses. Returns `None` for any disallowed feature or mutation.
+    """
+    if type(q) is not sql.Query or q.model is not model:
+        return None
+
+    q_dict = q.__dict__
+    if not _RECOVERABLE_QUERY_ALLOWED_DICT_KEYS.issuperset(q_dict):
+        return None
+
+    if q.annotations or q._filtered_relations:
+        return None
+
+    if (
+        q.extra
+        or q.extra_tables
+        or q.extra_order_by
+        or q.extra_select_mask is not None
+        or q._extra_select_cache is not None
+    ):
+        return None
+
+    if q.annotation_select_mask is not None or q._annotation_select_cache is not None:
+        return None
+
+    if q.max_depth != sql.Query.max_depth:
+        return None
+
+    deferred = q.deferred_loading
+    if (
+        type(deferred) is not tuple
+        or len(deferred) != 2
+        or deferred[0]
+        or deferred[1] is not True
+    ):
+        return None
+
+    if q.low_mark != 0 or q.high_mark is not None:
+        return None
+
+    if q.distinct or q.distinct_fields:
+        return None
+
+    if q.combinator is not None or q.combinator_all or q.combined_queries:
+        return None
+
+    if q.standard_ordering is not True or q.default_cols is not True:
+        return None
+
+    if q.group_by is not None:
+        return None
+
+    if (
+        q.select_for_update
+        or q.select_for_update_nowait
+        or q.select_for_update_skip_locked
+        or q.select_for_update_of
+        or q.select_for_no_key_update
+    ):
+        return None
+
+    if q.values_select or q.select or q.selected is not None:
+        return None
+
+    if (
+        q.subq_aliases != _DEFAULT_SUBQ_ALIASES
+        or q.alias_prefix != "T"
+        or q.alias_cols is not True
+        or q.compiler != "SQLCompiler"
+    ):
+        return None
+
+    if (
+        q.explain_info is not None
+        or q.filter_is_sticky
+        or q.subquery
+        or q.contains_subquery
+    ):
+        return None
+
+    if q.external_aliases or q.is_empty():
+        return None
+
+    table = model._meta.db_table
+    if "base_table" in q_dict and q_dict["base_table"] != table:
+        return None
+
+    where = q.where
+    if type(where) is not WhereNode or where.connector not in (AND, OR):
+        return None
+
+    is_bare_where = not where.children and not where.negated and where.connector == AND
+    is_bare_sr = q.select_related is False
+    is_bare_order = not q.order_by and q.default_ordering is True
+
+    if is_bare_where and is_bare_sr and is_bare_order:
+        if q.used_aliases:
+            return None
+        alias_map = q.alias_map
+        if not alias_map:
+            if q.alias_refcount or q.table_map:
+                return None
+        else:
+            if len(alias_map) != 1 or table not in alias_map:
+                return None
+            base_entry = alias_map[table]
+            if (
+                type(base_entry) is not BaseTable
+                or base_entry.table_name != table
+                or base_entry.table_alias != table
+            ):
+                return None
+            if q.alias_refcount != {table: 1} or q.table_map != {table: [table]}:
+                return None
+        schema = get_native_schema(model)
+        if schema is None:
+            return None
+        return RecoveredQuerySpec(schema=schema)
+
+    schema = get_native_schema(model)
+    if schema is None or schema.is_mti:
+        return None
+
+    if q.select_related is False:
+        sr_paths: tuple[str, ...] = ()
+    elif type(q.select_related) is dict:
+        extracted_sr = _extract_select_related_paths(q.select_related, schema)
+        if extracted_sr is None:
+            return None
+        sr_paths = extracted_sr
+    else:
+        return None
+
+    order_by_terms = _extract_order_by_terms(q.order_by, q.default_ordering, schema)
+    if order_by_terms is None:
+        return None
+
+    if q.used_aliases and any(a != table for a in q.used_aliases):
+        return None
+
+    alias_map = q.alias_map
+    if not alias_map:
+        if q.alias_refcount or q.table_map:
+            return None
+    else:
+        if table not in alias_map:
+            return None
+        base_entry = alias_map[table]
+        if (
+            type(base_entry) is not BaseTable
+            or base_entry.table_name != table
+            or base_entry.table_alias != table
+        ):
+            return None
+        if table not in q.table_map or not q.table_map[table] or q.table_map[table][0] != table:
+            return None
+        for alias, entry in alias_map.items():
+            if alias == table:
+                continue
+            if type(entry) is not Join or getattr(entry, "filtered_relation", None) is not None:
+                return None
+            if q.alias_refcount.get(alias, 0) != 0:
+                return None
+        for alias, count in q.alias_refcount.items():
+            if alias != table and count != 0:
+                return None
+
+    if not where.children:
+        if where.negated:
+            return None
+        filter_q: Q | None = None
+    else:
+        filter_q = _translate_where_node(where, schema, table)
+        if filter_q is None:
+            return None
+
+    return RecoveredQuerySpec(
+        schema=schema,
+        filter_q=filter_q,
+        select_related_paths=sr_paths,
+        order_by_terms=order_by_terms,
+    )
+
+
 def can_recover_clean_queryset(qs: QuerySet) -> ModelNativeSchema | None:
     """Return the native schema iff `qs` holds a clean unmodified `sql.Query`
     with default `QuerySet` presentation state eligible for native recovery.
@@ -218,6 +593,32 @@ def can_recover_clean_queryset(qs: QuerySet) -> ModelNativeSchema | None:
     if not is_clean_unmodified_django_query(qs._query, qs.model):
         return None
     return get_native_schema(qs.model)
+
+
+def can_recover_queryset(
+    qs: QuerySet,
+    *,
+    allow_cached: bool = False,
+) -> RecoveredQuerySpec | None:
+    """Return a `RecoveredQuerySpec` iff `qs` holds a recoverable `sql.Query`
+    (empty, filtered, `select_related`, and/or simple `order_by`) with default
+    `QuerySet` presentation state. Never mutates `qs`.
+    """
+    if (
+        qs._native_plan is not None
+        or qs._native_combinator_plan is not None
+        or qs._query is None
+        or qs.model is None
+        or qs._fields is not None
+        or qs._iterable_class is not ModelIterable
+        or qs._prefetch_related_lookups
+        or qs._sticky_filter
+        or qs._defer_next_filter
+        or qs._deferred_filter is not None
+        or (not allow_cached and qs._result_cache is not None)
+    ):
+        return None
+    return extract_recoverable_django_query(qs._query, qs.model)
 
 
 def _attach_recovered_plan(
@@ -246,29 +647,85 @@ def _attach_recovered_plan(
     target.__dict__.pop("_native_fallback_reason", None)
 
 
-def try_build_recovered_clone(qs: QuerySet, *, joins_mask: int) -> QuerySet | None:
-    """Fast-path native clone builder for exact `QuerySet` instances carrying a
-    clean unmodified `sql.Query`. Never mutates `qs`.
+def _apply_recovered_spec(
+    shell: QuerySet,
+    spec: RecoveredQuerySpec,
+    *,
+    joins_mask: int,
+) -> QuerySet | None:
+    _attach_recovered_plan(shell, spec.schema, joins_mask)
+    cur = shell
+
+    if spec.filter_q is not None:
+        from stochelo.bridge import build_native_filter
+
+        subquery_dbs: set[str] = set()
+        where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
+            spec.schema,
+            (spec.filter_q,),
+            {},
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or having_filter is not None or required_joins or subquery_dbs:
+            return None
+        if where_filter is not None:
+            cur._native_plan = cur._native_plan.with_filter(where_filter, False)
+            cur._native_ops = cur._native_ops + (("filter", (False, (spec.filter_q,), {})),)
+        elif not is_empty:
+            return None
+
+    if spec.select_related_paths:
+        from stochelo.patch import _patched_select_related
+
+        cur = _patched_select_related(cur, *spec.select_related_paths)
+        if cur._native_plan is None or cur._query is not None:
+            return None
+
+    if spec.order_by_terms:
+        from stochelo.patch import _patched_order_by
+
+        cur = _patched_order_by(cur, *spec.order_by_terms)
+        if cur._native_plan is None or cur._query is not None:
+            return None
+
+    return cur
+
+
+def _make_blank_shell(qs: QuerySet) -> QuerySet:
+    shell = _OBJ_NEW(qs.__class__)
+    shell.model = qs.model
+    shell._db = qs._db
+    shell._hints = qs._hints.copy() if qs._hints else {}
+    shell._result_cache = None
+    shell._sticky_filter = False
+    shell._for_write = qs._for_write
+    shell._prefetch_related_lookups = ()
+    shell._prefetch_done = False
+    shell._known_related_objects = qs._known_related_objects
+    shell._iterable_class = ModelIterable
+    shell._fields = None
+    shell._defer_next_filter = False
+    shell._deferred_filter = None
+    return shell
+
+
+def try_build_recovered_clone(
+    qs: QuerySet,
+    *,
+    joins_mask: int,
+    allow_cached: bool = False,
+) -> QuerySet | None:
+    """Fast-path native clone builder for `QuerySet` instances carrying a
+    recoverable `sql.Query`. Never mutates `qs`.
     """
-    schema = can_recover_clean_queryset(qs)
-    if schema is None:
+    spec = can_recover_queryset(qs, allow_cached=allow_cached)
+    if spec is None:
         return None
-    clone = _OBJ_NEW(qs.__class__)
-    clone.model = qs.model
-    clone._db = qs._db
-    clone._hints = qs._hints.copy() if qs._hints else {}
-    clone._result_cache = None
-    clone._sticky_filter = False
-    clone._for_write = qs._for_write
-    clone._prefetch_related_lookups = ()
-    clone._prefetch_done = False
-    clone._known_related_objects = qs._known_related_objects
-    clone._iterable_class = ModelIterable
-    clone._fields = None
-    clone._defer_next_filter = False
-    clone._deferred_filter = None
-    _attach_recovered_plan(clone, schema, joins_mask)
-    return clone
+    shell = _make_blank_shell(qs)
+    if spec.filter_q is None and not spec.select_related_paths and not spec.order_by_terms:
+        _attach_recovered_plan(shell, spec.schema, joins_mask)
+        return shell
+    return _apply_recovered_spec(shell, spec, joins_mask=joins_mask)
 
 
 def try_recover_native_plan_on_clone(
@@ -276,14 +733,25 @@ def try_recover_native_plan_on_clone(
     clone: QuerySet,
     *,
     joins_mask: int,
+    allow_cached: bool = False,
 ) -> bool:
-    """Attach a fresh `NativeQueryPlan` to `clone` when `qs` carries a clean
-    unmodified `sql.Query`. Never mutates `qs`.
+    """Attach a recovered `NativeQueryPlan` to `clone` when `qs` carries a
+    recoverable `sql.Query`. Never mutates `qs` and leaves `clone` untouched on failure.
     """
-    schema = can_recover_clean_queryset(qs)
-    if schema is None:
+    spec = can_recover_queryset(qs, allow_cached=allow_cached)
+    if spec is None:
         return False
-    _attach_recovered_plan(clone, schema, joins_mask)
+    if spec.filter_q is None and not spec.select_related_paths and not spec.order_by_terms:
+        _attach_recovered_plan(clone, spec.schema, joins_mask)
+        return True
+    shell = _make_blank_shell(qs)
+    recovered = _apply_recovered_spec(shell, spec, joins_mask=joins_mask)
+    if recovered is None:
+        return False
+    for key, val in recovered.__dict__.items():
+        if key == "_query" or key.startswith("_native_"):
+            clone.__dict__[key] = val
+    clone.__dict__.pop("_native_fallback_reason", None)
     return True
 
 

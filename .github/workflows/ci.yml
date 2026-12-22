@@ -133,6 +133,7 @@ jobs:
             tests/test_wave9_hotpath_wire_writes.py \
             tests/test_wave9_query_plans.py \
             tests/test_wave9_recovery_and_sr.py \
+            tests/test_wave10_recovery_prefetch.py \
             tests/test_wave10_wire_perf.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
@@ -249,6 +250,7 @@ jobs:
             tests/test_wave9_hotpath_wire_writes.py \
             tests/test_wave9_query_plans.py \
             tests/test_wave9_recovery_and_sr.py \
+            tests/test_wave10_recovery_prefetch.py \
             tests/test_wave10_wire_perf.py \
             tests/test_upstream_django_bugs.py
           do
