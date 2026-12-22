@@ -1,17 +1,18 @@
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import operator
 import threading
 from typing import Any, Iterator
-from weakref import WeakKeyDictionary
 
 from django.db import IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
 from django.db.models.fields.json import JSONExact
-from django.db.models.query import MAX_GET_RESULTS, PROHIBITED_FILTER_KWARGS, QuerySet
+from django.db.models.query import MAX_GET_RESULTS, ModelIterable, PROHIBITED_FILTER_KWARGS, QuerySet
 from django.db.models.signals import post_save, pre_save
 from django.db.models.utils import resolve_callables
+from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
     apply_refresh_row,
@@ -35,6 +36,7 @@ from stochelo.bridge import (
     _prep_scalar_value,
     _prep_write_scalar,
     apply_row_converters,
+    build_native_filter,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_related_fields_for_bulk,
@@ -107,14 +109,14 @@ class _ModelWriteMeta:
     standard_base_manager: bool
     standard_returning_fields: bool
     extra_uoc_update_fields: frozenset[str] = frozenset()
+    update_fields_plan_cache: dict[
+        frozenset[str],
+        tuple[tuple[FieldSpec, ...], tuple[str, ...], list[int], str, bool],
+    ] = field(default_factory=dict)
 
 
-_WRITE_META_CACHE: WeakKeyDictionary[type[models.Model], _ModelWriteMeta] = WeakKeyDictionary()
+_WRITE_META_CACHE_ATTR = "_stochelo_write_meta_entry"
 _PK_UPDATE_SQL_CACHE: dict[tuple[str, str, tuple[str, ...]], str] = {}
-_UPDATE_FIELDS_PLAN_CACHE: dict[
-    tuple[type[models.Model], frozenset[str]],
-    tuple[tuple[FieldSpec, ...], tuple[str, ...], list[int], str, bool],
-] = {}
 _EXACT_LOOKUP_SQL_CACHE: dict[
     tuple[str, tuple[str, ...], tuple[tuple[str, bool], ...], int | None, bool], str
 ] = {}
@@ -122,8 +124,8 @@ _EXACT_LOOKUP_SQL_CACHE: dict[
 
 def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     model = schema.model
-    cached = _WRITE_META_CACHE.get(model)
-    if cached is not None:
+    cached = model.__dict__.get(_WRITE_META_CACHE_ATTR)
+    if cached is not None and cached.schema is schema:
         return cached
 
     opts = model._meta
@@ -190,7 +192,7 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
         standard_returning_fields=standard_returning_fields,
         extra_uoc_update_fields=frozenset(extra_uoc),
     )
-    _WRITE_META_CACHE[model] = meta
+    setattr(model, _WRITE_META_CACHE_ATTR, meta)
     return meta
 
 
@@ -545,6 +547,152 @@ def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) ->
     return types
 
 
+def _has_active_deferred(qs: QuerySet) -> bool:
+    deferred = getattr(qs, "_native_deferred", None)
+    return bool(deferred is not None and (deferred[0] or not deferred[1]))
+
+
+def _has_standard_qs_methods(qs: QuerySet, names: tuple[str, ...]) -> bool:
+    qs_cls = type(qs)
+    if qs_cls is QuerySet:
+        return True
+    if qs_cls.__name__ == "StocheloQuerySet" and qs_cls.__module__ == "stochelo.queryset":
+        return True
+    return all(getattr(qs_cls, name) is getattr(QuerySet, name) for name in names)
+
+
+def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
+    known_map = getattr(qs, "_known_related_objects", None)
+    if not known_map or not objs:
+        return
+    known = [
+        (
+            field_obj,
+            related_objs,
+            operator.attrgetter(
+                *[
+                    (
+                        field_obj.attname
+                        if from_field == "self"
+                        else qs.model._meta.get_field(from_field).attname
+                    )
+                    for from_field in field_obj.from_fields
+                ]
+            ),
+        )
+        for field_obj, related_objs in known_map.items()
+    ]
+    for obj in objs:
+        for field_obj, rel_objs, rel_getter in known:
+            if field_obj.is_cached(obj):
+                continue
+            rel_obj_id = rel_getter(obj)
+            try:
+                rel_obj = rel_objs[rel_obj_id]
+            except KeyError:
+                pass
+            else:
+                setattr(obj, field_obj.name, rel_obj)
+
+
+def _compile_bulk_update_where(
+    qs: QuerySet,
+    plan: Any,
+    schema: ModelNativeSchema,
+    conn: Any,
+    db_alias: str,
+) -> tuple[bool, bool, str, tuple[Any, ...], str | None]:
+    sub_dbs = getattr(qs, "_native_subquery_dbs", None)
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        return False, False, "", (), "cross_db_subquery"
+
+    if not getattr(qs, "_native_ops", ()) and not plan.is_force_empty():
+        return True, False, "", (), None
+
+    is_empty, del_sql, del_params = plan.compile_delete(conn.vendor)
+    if is_empty:
+        return True, True, "", (), None
+
+    del_prefix = f"DELETE FROM {conn.ops.quote_name(schema.table)}"
+    if del_sql == del_prefix:
+        return True, False, "", (), None
+    where_prefix = f"{del_prefix} WHERE "
+    if del_sql.startswith(where_prefix):
+        where_expr = del_sql[len(where_prefix) :]
+        return True, False, f" AND ({where_expr})", resolve_db_params(del_params, conn), None
+    return False, False, "", (), "direct_query_access"
+
+
+def _compile_upsert_lookup(
+    qs: QuerySet,
+    plan: Any,
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+    conn: Any,
+    db_alias: str,
+    *,
+    force_for_update: bool,
+) -> tuple[bool, bool, str, tuple[Any, ...], str | None]:
+    if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
+        return False, False, "", (), "unsupported_filter_or_value"
+
+    sub_dbs: set[str] = set(getattr(qs, "_native_subquery_dbs", ()))
+    lookup_plan = plan
+    if kwargs:
+        where_filter, having_filter, required_joins, reason, filter_is_empty = build_native_filter(
+            schema,
+            (),
+            kwargs,
+            annotations={},
+            under_negation=False,
+            existing_multi_valued_joins=frozenset(),
+            allow_antijoin=True,
+            subquery_dbs=sub_dbs,
+            filtered_relations={},
+        )
+        if reason is not None or having_filter is not None or required_joins:
+            return False, False, "", (), reason or "unsupported_filter_or_value"
+        if not filter_is_empty and where_filter is not None:
+            lookup_plan = lookup_plan.with_filter(where_filter, False)
+
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        return False, False, "", (), "cross_db_subquery"
+
+    lookup_plan = (
+        lookup_plan.with_order_by([])
+        .with_select_columns(list(schema.select_refs))
+        .with_slice(0, MAX_GET_RESULTS)
+    )
+
+    for_update_spec = (
+        (False, False, (), False)
+        if force_for_update
+        else getattr(qs, "_native_for_update", None)
+    )
+    if for_update_spec is not None and conn.features.has_select_for_update:
+        fu_nowait, fu_skip, fu_of, fu_nokey = for_update_spec
+        of_join_keys: list[str | None] = []
+        for name in fu_of:
+            if name == "self":
+                of_join_keys.append(None)
+            else:
+                return False, False, "", (), "has_joins_or_relations"
+        is_empty_check, _, _ = lookup_plan.compile_select(conn.vendor)
+        if is_empty_check:
+            return True, True, "", (), None
+        if not force_for_update and conn.get_autocommit():
+            raise TransactionManagementError(
+                "select_for_update cannot be used outside of a transaction."
+            )
+        lookup_plan = lookup_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, of_join_keys)
+
+    is_empty, sql_sel, raw_params = lookup_plan.compile_select(conn.vendor)
+    if is_empty:
+        return True, True, "", (), None
+
+    return True, False, sql_sel, resolve_db_params(raw_params, conn), None
+
+
 def native_bulk_update(
     qs: QuerySet,
     objs: Any,
@@ -598,12 +746,17 @@ def native_bulk_update(
     if (
         plan is None
         or getattr(qs, "_query", None) is not None
+        or getattr(qs, "_native_combinator_plan", None) is not None
         or getattr(qs, "_deferred_filter", None) is not None
-        or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
+        or plan.is_distinct()
+        or plan.has_distinct_on()
         or getattr(qs, "_native_annotations", None)
+        or getattr(qs, "_native_filtered_relations", None)
+        or getattr(qs, "_native_has_outer_ref", False)
+        or not _has_standard_qs_methods(qs, ("filter", "update"))
     ):
         return _fallback("direct_query_access")
 
@@ -640,6 +793,12 @@ def native_bulk_update(
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor")
 
+    ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
+        _compile_bulk_update_where(qs, plan, schema, conn, db_alias)
+    )
+    if not ok_where:
+        return _fallback(where_reason or "direct_query_access")
+
     prepare_related_fields_for_bulk(
         objs_list,
         schema,
@@ -649,8 +808,19 @@ def native_bulk_update(
         field_objs=field_objs,
     )
 
+    if where_is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return 0
+
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     effective_batch = max(min(batch_size, max_batch_size) if batch_size else max_batch_size, 1)
+    max_query_params = conn.features.max_query_params
+    if extra_where_params and max_query_params is not None:
+        params_per_row = 2 * len(field_specs) + 1
+        avail = max_query_params - len(extra_where_params)
+        if avail < params_per_row:
+            return _fallback("unsupported_filter_or_value")
+        effective_batch = min(effective_batch, avail // params_per_row)
 
     field_attnames = tuple(spec.attname for spec in field_specs)
     field_type_tags = [spec.fast_type_tag for spec in field_specs]
@@ -694,8 +864,13 @@ def native_bulk_update(
                         chunk_len,
                         pg_cast,
                     )
+                    if extra_where_sql:
+                        sql_str = f"{sql_str}{extra_where_sql}"
                     sql_by_chunk_len[chunk_len] = sql_str
-                cursor.execute(sql_str, batch_params)
+                exec_params = (
+                    batch_params + extra_where_params if extra_where_params else batch_params
+                )
+                cursor.execute(sql_str, exec_params)
                 if cursor.rowcount and cursor.rowcount > 0:
                     rows_updated += int(cursor.rowcount)
                 start = end
@@ -1322,7 +1497,13 @@ def native_get_or_create(
         with suppress_nested_fallback_telemetry():
             return orig_get_or_create(qs, defaults=defaults, **kwargs)
 
-    if plan is None or schema is None or schema.is_mti or getattr(qs, "_query", None) is not None:
+    if (
+        plan is None
+        or schema is None
+        or schema.is_mti
+        or getattr(qs, "_query", None) is not None
+        or getattr(qs, "_native_combinator_plan", None) is not None
+    ):
         return _fallback(
             "model_inheritance_or_proxy"
             if schema is not None and schema.is_mti
@@ -1331,13 +1512,20 @@ def native_get_or_create(
 
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
+        or plan.has_distinct_on()
         or getattr(qs, "_native_annotations", None)
+        or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
+        or getattr(qs, "_native_select_related", ())
+        or _has_active_deferred(qs)
+        or getattr(qs, "_prefetch_related_lookups", ())
+        or qs._iterable_class is not ModelIterable
+        or qs._fields is not None
+        or not _has_standard_qs_methods(qs, ("get", "create"))
     ):
         return _fallback("direct_query_access")
 
@@ -1350,28 +1538,48 @@ def native_get_or_create(
     if has_custom_save and not model_save_patched:
         return _fallback("custom_save_or_init")
 
-    ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
-    if not ok_lookup or filter_terms is None or filter_params is None:
-        return _fallback("unsupported_filter_or_value")
-
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
     if conn.vendor not in SUPPORTED_VENDORS:
         return _fallback("unsupported_vendor")
 
-    write_meta = _get_write_meta(schema)
-    sql_sel = _get_exact_lookup_sql(
-        schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, False
-    )
+    has_qs_ops = bool(getattr(qs, "_native_ops", ())) or plan.is_force_empty()
+    for_update_spec = getattr(qs, "_native_for_update", None)
+    lookup_is_empty = False
+    sql_sel = ""
+    resolved_filter_params: tuple[Any, ...] = ()
 
-    resolved_filter_params = resolve_db_params(filter_params, conn)
-    with conn.cursor() as cursor:
-        cursor.execute(sql_sel, resolved_filter_params)
-        rows = cursor.fetchall()
+    used_fast_lookup = False
+    if not has_qs_ops and for_update_spec is None:
+        ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
+        if ok_lookup and filter_terms is not None and filter_params is not None:
+            sql_sel = _get_exact_lookup_sql(
+                schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, False
+            )
+            resolved_filter_params = resolve_db_params(filter_params, conn)
+            used_fast_lookup = True
+
+    if not used_fast_lookup:
+        ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
+            _compile_upsert_lookup(
+                qs, plan, schema, kwargs, conn, db_alias, force_for_update=False
+            )
+        )
+        if not ok_plan:
+            return _fallback(lookup_reason or "unsupported_filter_or_value")
+
+    write_meta = _get_write_meta(schema)
+    if lookup_is_empty:
+        rows: list[tuple[Any, ...]] = []
+    else:
+        with conn.cursor() as cursor:
+            cursor.execute(sql_sel, resolved_filter_params)
+            rows = cursor.fetchall()
 
     if len(rows) == 1:
         hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)
+        _apply_known_related_objects(qs, hydrated)
         record_native_execution(empty_short_circuit=False)
         return hydrated[0], False
     if len(rows) > 1:
@@ -1393,11 +1601,14 @@ def native_get_or_create(
             )
             return instance, True
     except IntegrityError:
+        if lookup_is_empty:
+            raise
         with conn.cursor() as cursor:
             cursor.execute(sql_sel, resolved_filter_params)
             retry_rows = cursor.fetchall()
         if len(retry_rows) == 1:
             hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
+            _apply_known_related_objects(qs, hydrated)
             record_native_execution(empty_short_circuit=False)
             return hydrated[0], False
         if len(retry_rows) > 1:
@@ -1437,7 +1648,13 @@ def native_update_or_create(
                 qs, defaults=defaults, create_defaults=create_defaults, **kwargs
             )
 
-    if plan is None or schema is None or schema.is_mti or getattr(qs, "_query", None) is not None:
+    if (
+        plan is None
+        or schema is None
+        or schema.is_mti
+        or getattr(qs, "_query", None) is not None
+        or getattr(qs, "_native_combinator_plan", None) is not None
+    ):
         return _fallback(
             "model_inheritance_or_proxy"
             if schema is not None and schema.is_mti
@@ -1446,13 +1663,20 @@ def native_update_or_create(
 
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        or getattr(qs, "_native_ops", ())
         or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
+        or plan.has_distinct_on()
         or getattr(qs, "_native_annotations", None)
+        or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
+        or getattr(qs, "_native_select_related", ())
+        or _has_active_deferred(qs)
+        or getattr(qs, "_prefetch_related_lookups", ())
+        or qs._iterable_class is not ModelIterable
+        or qs._fields is not None
+        or not _has_standard_qs_methods(qs, ("get", "create", "select_for_update"))
     ):
         return _fallback("direct_query_access")
 
@@ -1480,10 +1704,6 @@ def native_update_or_create(
     if update_defaults and not concrete_non_pk_names.issuperset(update_defaults):
         return _fallback("unsupported_write_option")
 
-    ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
-    if not ok_lookup or filter_terms is None or filter_params is None:
-        return _fallback("unsupported_filter_or_value")
-
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
@@ -1491,19 +1711,43 @@ def native_update_or_create(
         return _fallback("unsupported_vendor")
 
     use_for_update = bool(conn.features.has_select_for_update)
-    sql_sel = _get_exact_lookup_sql(
-        schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, use_for_update
-    )
+    has_qs_ops = bool(getattr(qs, "_native_ops", ())) or plan.is_force_empty()
+    lookup_is_empty = False
+    sql_sel = ""
+    resolved_filter_params: tuple[Any, ...] = ()
 
-    resolved_filter_params = resolve_db_params(filter_params, conn)
+    used_fast_lookup = False
+    if not has_qs_ops:
+        ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
+        if ok_lookup and filter_terms is not None and filter_params is not None:
+            sql_sel = _get_exact_lookup_sql(
+                schema.table, schema.columns, filter_terms, MAX_GET_RESULTS, use_for_update
+            )
+            resolved_filter_params = resolve_db_params(filter_params, conn)
+            used_fast_lookup = True
+
+    if not used_fast_lookup:
+        ok_plan, lookup_is_empty, sql_sel, resolved_filter_params, lookup_reason = (
+            _compile_upsert_lookup(
+                qs, plan, schema, kwargs, conn, db_alias, force_for_update=use_for_update
+            )
+        )
+        if not ok_plan:
+            return _fallback(lookup_reason or "unsupported_filter_or_value")
+
     with transaction.atomic(using=db_alias):
-        with conn.cursor() as cursor:
-            cursor.execute(sql_sel, resolved_filter_params)
-            rows = cursor.fetchall()
+        if lookup_is_empty:
+            rows: list[tuple[Any, ...]] = []
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_sel, resolved_filter_params)
+                rows = cursor.fetchall()
 
         obj = None
         if len(rows) == 1:
-            obj = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)[0]
+            hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, rows)
+            _apply_known_related_objects(qs, hydrated)
+            obj = hydrated[0]
         elif len(rows) > 1:
             _raise_multiple_objects(qs.model, len(rows))
         else:
@@ -1523,11 +1767,15 @@ def native_update_or_create(
                     )
                     return instance, True
             except IntegrityError:
+                if lookup_is_empty:
+                    raise
                 with conn.cursor() as cursor:
                     cursor.execute(sql_sel, resolved_filter_params)
                     retry_rows = cursor.fetchall()
                 if len(retry_rows) == 1:
-                    obj = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)[0]
+                    hydrated = _hydrate_fetched_rows(schema, write_meta, db_alias, conn, retry_rows)
+                    _apply_known_related_objects(qs, hydrated)
+                    obj = hydrated[0]
                 elif len(retry_rows) > 1:
                     _raise_multiple_objects(qs.model, len(retry_rows))
                 else:
@@ -1786,8 +2034,8 @@ def native_model_save(
         if not std_update_base_mgr:
             return _fallback_after_pre_save("custom_save_or_init")
         if update_fields_set is not None:
-            plan_key = (origin, update_fields_set)
-            cached_plan = _UPDATE_FIELDS_PLAN_CACHE.get(plan_key)
+            plan_cache = write_meta.update_fields_plan_cache
+            cached_plan = plan_cache.get(update_fields_set)
             if cached_plan is not None:
                 upd_specs, upd_attnames, upd_tags, sql_upd, upd_all_fast = cached_plan
             else:
@@ -1805,8 +2053,8 @@ def native_model_save(
                 sql_upd = _get_pk_update_sql(
                     schema.table, schema.pk_column, tuple(s.column for s in target_specs)
                 )
-                if len(_UPDATE_FIELDS_PLAN_CACHE) < 4096:
-                    _UPDATE_FIELDS_PLAN_CACHE[plan_key] = (
+                if len(plan_cache) < 256:
+                    plan_cache[update_fields_set] = (
                         upd_specs,
                         upd_attnames,
                         upd_tags,
