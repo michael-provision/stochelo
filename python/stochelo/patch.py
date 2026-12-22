@@ -205,7 +205,13 @@ _STANDARD_IN_LOOKUPS = frozenset(
 )
 
 _OBJ_NEW = object.__new__
+_UNSET = object()
 _ORIG_QS_DB_PROP = QuerySet.db
+_DEFAULT_DB_ALIAS = "default"
+_CONN_ROUTER_CLS = type(router)
+_ORIG_ROUTER_DB_FOR_READ = _CONN_ROUTER_CLS.db_for_read
+_ORIG_ROUTER_DB_FOR_WRITE = _CONN_ROUTER_CLS.db_for_write
+_ROUTER_DICT = router.__dict__
 _MODEL_CLS = models.Model
 _UUID_CLS = uuid.UUID
 _DATETIME_CLS = datetime.datetime
@@ -232,6 +238,7 @@ _MASK_CLONE_MUTABLE = (
     | _MASK_STICKY_FILTER
     | _MASK_STICKY_MV
 )
+_MASK_VALUES_FAST_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_OUTER_REF
 
 _ORIG_METHODS: dict[str, Any] = {}
 _ORIG_MODEL_METHODS: dict[str, Any] = {}
@@ -279,10 +286,24 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
 
 
 def _resolve_qs_db(qs: QuerySet, *, for_write: bool = False) -> str:
-    if type(qs) is QuerySet or type(qs).db is _ORIG_QS_DB_PROP:
+    qs_type = type(qs)
+    if qs_type is QuerySet or qs_type.db is _ORIG_QS_DB_PROP:
         db = qs._db
         if db is not None:
             return db
+        if (
+            _ROUTER_DICT.get("routers") == []
+            and len(_ROUTER_DICT) == 2
+            and _CONN_ROUTER_CLS.db_for_read is _ORIG_ROUTER_DB_FOR_READ
+            and _CONN_ROUTER_CLS.db_for_write is _ORIG_ROUTER_DB_FOR_WRITE
+        ):
+            hints = qs._hints
+            if not hints:
+                return _DEFAULT_DB_ALIAS
+            inst = hints.get("instance")
+            if inst is not None and inst._state.db:
+                return inst._state.db
+            return _DEFAULT_DB_ALIAS
         if for_write or qs._for_write:
             return router.db_for_write(qs.model, **qs._hints)
         return router.db_for_read(qs.model, **qs._hints)
@@ -341,6 +362,18 @@ def _init_native_qs_shell(
     order_explicit: bool = False,
 ) -> QuerySet:
     qs = qs_cls.__new__(qs_cls)
+    base_qs_dict = schema._base_qs_dict
+    if base_qs_dict is not None:
+        d = base_qs_dict.copy()
+        d["_db"] = db_alias
+        d["_hints"] = hints if hints else {}
+        d["_known_related_objects"] = {}
+        d["_native_plan"] = plan
+        d["_native_ops"] = ops
+        if order_explicit:
+            d["_native_order_explicit"] = True
+        qs.__dict__ = d
+        return qs
     qs.model = schema.model
     qs._db = db_alias
     qs._hints = hints or {}
@@ -475,10 +508,57 @@ def _attach_joins_to_plan(
     plan: NativeQueryPlan,
     existing_joins: dict[str, JoinEdge],
     new_joins: dict[str, JoinEdge],
-    existing_mv: frozenset[Any] = frozenset(),
+    existing_mv: frozenset[Any] = _EMPTY_FROZENSET,
 ) -> tuple[NativeQueryPlan, dict[str, JoinEdge], frozenset[Any]]:
     if not new_joins:
         return plan, existing_joins, existing_mv
+    if not existing_joins:
+        merged: dict[str, JoinEdge] = {}
+        mv_set: set[Any] | None = None
+        next_plan = plan
+        for join_key, edge in new_joins.items():
+            merged[join_key] = edge
+            if edge.is_multi_valued:
+                mv_entry = _mv_edge_entry(edge)
+                if mv_entry not in existing_mv:
+                    if mv_set is None:
+                        mv_set = set(existing_mv)
+                    mv_set.add(mv_entry)
+            t_schema = edge.target_schema
+            next_plan = next_plan.with_join(
+                edge.join_key,
+                edge.left_col,
+                t_schema.table,
+                edge.right_col,
+                edge.nullable,
+                t_schema._join_target_cols,
+                edge.parent_join_key,
+                None if type(edge) is JoinEdge else getattr(edge, "extra_on", None),
+            )
+        return next_plan, merged, (frozenset(mv_set) if mv_set is not None else existing_mv)
+    if len(new_joins) == 1:
+        join_key, edge = next(iter(new_joins.items()))
+        in_existing = join_key in existing_joins
+        need_mv = edge.is_multi_valued and _mv_edge_entry(edge) not in existing_mv
+        if in_existing and not need_mv:
+            return plan, existing_joins, existing_mv
+        if in_existing:
+            return plan, existing_joins, existing_mv | {_mv_edge_entry(edge)}
+        merged = existing_joins.copy()
+        merged[join_key] = edge
+        t_schema = edge.target_schema
+        next_plan = plan.with_join(
+            edge.join_key,
+            edge.left_col,
+            t_schema.table,
+            edge.right_col,
+            edge.nullable,
+            t_schema._join_target_cols,
+            edge.parent_join_key,
+            None if type(edge) is JoinEdge else getattr(edge, "extra_on", None),
+        )
+        next_mv = existing_mv | {_mv_edge_entry(edge)} if need_mv else existing_mv
+        return next_plan, merged, next_mv
     all_present = True
     mv_missing = False
     for jk, edge in new_joins.items():
@@ -489,8 +569,8 @@ def _attach_joins_to_plan(
             mv_missing = True
     if all_present and not mv_missing:
         return plan, existing_joins, existing_mv
-    merged = existing_joins if all_present else dict(existing_joins)
-    mv_set: set[Any] | None = None
+    merged = existing_joins if all_present else existing_joins.copy()
+    mv_set = None
     next_plan = plan
     for join_key, edge in new_joins.items():
         if edge.is_multi_valued:
@@ -502,19 +582,15 @@ def _attach_joins_to_plan(
         if join_key not in merged:
             merged[join_key] = edge
             t_schema = edge.target_schema
-            t_cols = t_schema.__dict__.get("_join_target_cols")
-            if t_cols is None:
-                t_cols = [(s.column, s.nullable) for s in t_schema.local_concrete_fields]
-                t_schema.__dict__["_join_target_cols"] = t_cols
             next_plan = next_plan.with_join(
                 edge.join_key,
                 edge.left_col,
                 t_schema.table,
                 edge.right_col,
                 edge.nullable,
-                t_cols,
+                t_schema._join_target_cols,
                 edge.parent_join_key,
-                getattr(edge, "extra_on", None),
+                None if type(edge) is JoinEdge else getattr(edge, "extra_on", None),
             )
     return next_plan, merged, (frozenset(mv_set) if mv_set is not None else existing_mv)
 
@@ -526,20 +602,15 @@ def _clone_native_queryset(
     *,
     for_clone: bool = False,
 ) -> QuerySet:
-    clone = _OBJ_NEW(qs.__class__)
+    clone = _OBJ_NEW(type(qs))
     d = qs.__dict__.copy()
     d["_native_plan"] = next_plan
     d["_native_ops"] = next_ops
-    if qs._result_cache is not None:
-        d["_result_cache"] = None
-    if qs._query is not None:
-        d["_query"] = None
-    if qs._prefetch_done:
-        d["_prefetch_done"] = False
-    if qs._defer_next_filter:
-        d["_defer_next_filter"] = False
-    if qs._deferred_filter is not None:
-        d["_deferred_filter"] = None
+    d["_result_cache"] = None
+    d["_query"] = None
+    d["_prefetch_done"] = False
+    d["_defer_next_filter"] = False
+    d["_deferred_filter"] = None
     lookups = qs._prefetch_related_lookups
     if lookups and type(lookups) is not tuple:
         d["_prefetch_related_lookups"] = lookups[:]
@@ -627,7 +698,7 @@ def _can_execute_plan(
     db_alias: str | None = None,
     conn: Any = None,
 ) -> tuple[bool, str | None, Any]:
-    plan = _ensure_native_plan(qs)
+    plan = qs._native_plan if qs._deferred_filter is None else _ensure_native_plan(qs)
     if plan is None:
         return False, qs._native_fallback_reason or "direct_query_access", None
 
@@ -676,18 +747,25 @@ def _can_execute_plan(
             if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
                 return False, "has_annotations_or_expressions", None
 
-    ann_map = qs._native_annotations
-    if (
-        plan.has_json_object()
-        or (
-            ann_map
-            and any(
-                ann.scalar is not None and ann.scalar.native_expr.has_json_object()
-                for ann in ann_map.values()
+    feats = conn.features
+    has_json_fn_cached = feats.__dict__.get("has_json_object_function", _UNSET)
+    if has_json_fn_cached is _UNSET:
+        json_fn_known_true = type(feats).has_json_object_function is True
+    else:
+        json_fn_known_true = has_json_fn_cached is True
+    if not json_fn_known_true:
+        ann_map = qs._native_annotations
+        if (plan is not schema._base_native_plan or ann_map) and (
+            plan.has_json_object()
+            or (
+                ann_map
+                and any(
+                    ann.scalar is not None and ann.scalar.native_expr.has_json_object()
+                    for ann in ann_map.values()
+                )
             )
-        )
-    ) and not conn.features.has_json_object_function:
-        return False, "has_annotations_or_expressions", None
+        ) and not feats.has_json_object_function:
+            return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -696,6 +774,18 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
     if query is None and model is not None:
         schema = get_native_schema(model)
         if schema is not None:
+            base_qs_dict = schema._base_qs_dict
+            if base_qs_dict is not None:
+                d = base_qs_dict.copy()
+                if using is not None:
+                    d["_db"] = using
+                d["_hints"] = hints if hints else {}
+                d["_known_related_objects"] = {}
+                if type(self) is QuerySet or not self.__dict__:
+                    self.__dict__ = d
+                else:
+                    self.__dict__.update(d)
+                return
             self.model = model
             self._db = using
             self._hints = hints or {}
@@ -710,18 +800,11 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._fields = None
             self._defer_next_filter = False
             self._deferred_filter = None
-            if schema.is_mti:
-                init_plan, init_joins = make_initial_plan(schema)
-                self._native_plan = init_plan
-                if init_joins:
-                    self._native_joins = init_joins
-                    self._native_state_mask = _MASK_JOINS
-            else:
-                base_plan = schema.__dict__.get("_base_native_plan")
-                if base_plan is None:
-                    base_plan = NativeQueryPlan(schema.native_schema)
-                    schema.__dict__["_base_native_plan"] = base_plan
-                self._native_plan = base_plan
+            init_plan, init_joins = make_initial_plan(schema)
+            self._native_plan = init_plan
+            if init_joins:
+                self._native_joins = init_joins
+                self._native_state_mask = _MASK_JOINS
             self._native_schema = schema
             self._native_select_keys = schema.attnames
             self._native_select_refs = schema.select_refs
@@ -2683,17 +2766,135 @@ def _patched_none(self: QuerySet) -> QuerySet:
     return _clone_native_queryset(self, next_plan, next_ops)
 
 
+def _try_fast_local_values_clone(
+    qs: QuerySet,
+    plan: NativeQueryPlan,
+    fields: tuple[Any, ...],
+    iterable_class: type,
+    flat: bool,
+    named: bool,
+) -> QuerySet | None:
+    if (
+        (qs._native_state_mask & _MASK_VALUES_FAST_DISQUALIFY)
+        or qs._native_has_agg_annotations
+        or qs._native_group_by
+    ):
+        return None
+    schema = qs._native_schema
+    if schema is None or schema.is_mti:
+        return None
+    base_plan = schema._base_native_plan
+    is_base_plan = plan is base_plan
+    if not is_base_plan and plan.has_group_by():
+        return None
+
+    n_fields = len(fields)
+    if n_fields == 1:
+        f0 = fields[0]
+        if type(f0) is not str:
+            return None
+        entry = schema._local_single_col_proj.get(f0)
+        if entry is None or (named and not entry[4]):
+            return None
+        keys, col_refs, select_items, col_refs_list, _ = entry
+        if is_base_plan:
+            next_plan = schema._base_single_col_plans.get(f0)
+            if next_plan is None:
+                next_plan = plan.with_select_columns(col_refs_list)
+                schema._base_single_col_plans[f0] = next_plan
+        else:
+            next_plan = plan.with_select_columns(col_refs_list)
+        out_fields = fields
+    elif n_fields == 2:
+        f0, f1 = fields
+        if type(f0) is not str or type(f1) is not str:
+            return None
+        single_map = schema._local_single_col_proj
+        e0 = single_map.get(f0)
+        e1 = single_map.get(f1)
+        if e0 is None or e1 is None:
+            return None
+        if named and (not e0[4] or not e1[4] or f0 == f1):
+            return None
+        r0 = e0[1][0]
+        r1 = e1[1][0]
+        keys = fields
+        col_refs = (r0, r1)
+        select_items = (e0[2][0], e1[2][0])
+        out_fields = fields
+        next_plan = plan.with_select_columns([r0, r1])
+    elif n_fields == 0:
+        if flat:
+            flat_empty = schema._flat_empty_proj
+            if flat_empty is None:
+                return None
+            keys, col_refs, select_items, col_refs_list = flat_empty
+            out_fields = keys
+            next_plan = plan.with_select_columns(col_refs_list)
+        else:
+            if named and not schema._attnames_valid_named:
+                return None
+            keys = schema.attnames
+            col_refs = schema.select_refs
+            select_items = schema.default_select_items
+            out_fields = fields
+            next_plan = plan if is_base_plan else plan.with_select_columns(list(col_refs))
+    else:
+        single_map = schema._local_single_col_proj
+        col_refs_list_m: list[tuple[None, str]] = []
+        select_items_list_m: list[tuple[str, tuple[None, str]]] = []
+        if named:
+            seen_named: set[str] = set()
+            for f in fields:
+                if type(f) is not str:
+                    return None
+                entry = single_map.get(f)
+                if entry is None or not entry[4] or f in seen_named:
+                    return None
+                seen_named.add(f)
+                col_refs_list_m.append(entry[1][0])
+                select_items_list_m.append(entry[2][0])
+        else:
+            for f in fields:
+                if type(f) is not str:
+                    return None
+                entry = single_map.get(f)
+                if entry is None:
+                    return None
+                col_refs_list_m.append(entry[1][0])
+                select_items_list_m.append(entry[2][0])
+        keys = fields
+        col_refs = tuple(col_refs_list_m)
+        select_items = tuple(select_items_list_m)
+        out_fields = fields
+        next_plan = plan.with_select_columns(col_refs_list_m)
+
+    clone = _clone_native_queryset(qs, next_plan, (qs._native_ops, "values", fields))
+    cd = clone.__dict__
+    cd["_fields"] = out_fields
+    cd["_iterable_class"] = iterable_class
+    cd["_native_select_keys"] = keys
+    cd["_native_select_refs"] = col_refs
+    cd["_native_select_items"] = select_items
+    cd["_native_select_related"] = ()
+    return clone
+
+
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     if self._native_combinator_plan is not None:
         return apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
-    plan = _ensure_native_plan(self)
+    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_values(recovered, *fields, **expressions)
         return _ORIG_METHODS["values"](self, *fields, **expressions)
+    if not expressions:
+        fast = _try_fast_local_values_clone(self, plan, fields, ValuesIterable, False, False)
+        if fast is not None:
+            return fast
     has_agg = bool(self._native_has_agg_annotations)
     if has_agg and expressions:
         clone = self._chain()
@@ -2757,9 +2958,12 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
     existing_mv: frozenset[str] = target_qs._native_multi_valued_joins
-    plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, target_qs._native_joins, required_joins, existing_mv
-    )
+    if required_joins:
+        plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
+            plan, target_qs._native_joins, required_joins, existing_mv
+        )
+    else:
+        plan_with_joins, merged_joins, merged_mv = plan, target_qs._native_joins, existing_mv
     all_cols = all(kind == "col" for kind, _ in select_items)
     if all_cols:
         col_refs = tuple(payload for _, payload in select_items)
@@ -2798,12 +3002,22 @@ def _patched_values_list(
             self, fields, flat, named, _ORIG_METHODS["values_list"], _materialize_django_query
         )
 
-    plan = _ensure_native_plan(self)
+    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_values_list(recovered, *fields, flat=flat, named=named)
         return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
+
+    iter_cls = (
+        NamedValuesListIterable
+        if named
+        else (FlatValuesListIterable if flat else ValuesListIterable)
+    )
+    fast = _try_fast_local_values_clone(self, plan, fields, iter_cls, flat, named)
+    if fast is not None:
+        return fast
+
     has_agg = bool(self._native_has_agg_annotations)
     if has_agg and any(hasattr(f, "resolve_expression") for f in fields):
         clone = self._chain()
@@ -2895,11 +3109,7 @@ def _patched_values_list(
             next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
             clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
             clone._fields = eff_fields
-            clone._iterable_class = (
-                NamedValuesListIterable
-                if named
-                else (FlatValuesListIterable if flat else ValuesListIterable)
-            )
+            clone._iterable_class = iter_cls
             clone._native_select_keys = eff_fields
             clone._native_select_related = ()
             clone._native_has_outer_ref = True
@@ -2924,9 +3134,12 @@ def _patched_values_list(
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     existing_mv: frozenset[str] = target_qs._native_multi_valued_joins
-    plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, target_qs._native_joins, required_joins, existing_mv
-    )
+    if required_joins:
+        plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
+            plan, target_qs._native_joins, required_joins, existing_mv
+        )
+    else:
+        plan_with_joins, merged_joins, merged_mv = plan, target_qs._native_joins, existing_mv
     all_cols = all(kind == "col" for kind, _ in select_items)
     if all_cols:
         col_refs = tuple(payload for _, payload in select_items)
@@ -2937,11 +3150,7 @@ def _patched_values_list(
     next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     clone._fields = keys if (flat and not eff_fields) else eff_fields
-    clone._iterable_class = (
-        NamedValuesListIterable
-        if named
-        else (FlatValuesListIterable if flat else ValuesListIterable)
-    )
+    clone._iterable_class = iter_cls
     clone._native_select_keys = keys
     clone._native_select_refs = col_refs
     clone._native_select_items = select_items

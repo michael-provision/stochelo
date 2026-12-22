@@ -139,6 +139,7 @@ jobs:
             tests/test_wave11_direct_plan_exec.py \
             tests/test_wave11_rust_filter_builder.py \
             tests/test_wave11_wire_writes_pipeline.py \
+            tests/test_wave12_schema_clone_json.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -260,6 +261,7 @@ jobs:
             tests/test_wave11_direct_plan_exec.py \
             tests/test_wave11_rust_filter_builder.py \
             tests/test_wave11_wire_writes_pipeline.py \
+            tests/test_wave12_schema_clone_json.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
