@@ -26,7 +26,7 @@ mod py_bindings {
     use crate::compiler::{
         compile_aggregate, compile_aggregate_items, compile_count_with_options, compile_delete,
         compile_exists_with_options, compile_insert_sql, compile_pg_unnest_insert_sql,
-        compile_select_with_options, compile_update, CompiledQuery,
+        compile_select_with_options, compile_update_with_joins, CompiledQuery,
     };
     use crate::coverage_ext::{
         visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
@@ -138,6 +138,11 @@ mod py_bindings {
     }
 
     fn map_opaque_subquery(subq: &mut SubqueryPlan, map_idx: &impl Fn(usize) -> usize) {
+        for join in &mut subq.joins {
+            if let Some(extra_on) = &mut join.extra_on {
+                map_opaque_node(extra_on, map_idx);
+            }
+        }
         for item in &mut subq.select_items {
             match item {
                 SelectItem::Col(_) => {}
@@ -1805,6 +1810,11 @@ mod py_bindings {
 
         fn subquery_depth(&self) -> usize {
             let mut depth = self.filter.subquery_depth().max(self.having.subquery_depth());
+            for join in &self.joins {
+                if let Some(cond) = &join.extra_on {
+                    depth = depth.max(cond.subquery_depth());
+                }
+            }
             for item in &self.select_items {
                 let d = match item {
                     SelectItem::Col(_) => 0,
@@ -1860,7 +1870,7 @@ mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key=None))]
+        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key=None, extra_on=None))]
         fn with_join(
             &self,
             py: Python<'_>,
@@ -1871,6 +1881,7 @@ mod py_bindings {
             fk_nullable: bool,
             target_columns: Vec<(String, bool)>,
             parent_join_key: Option<String>,
+            extra_on: Option<&NativeFilter>,
         ) -> Self {
             let mut next = self.clone_with_py(py);
             if next.joins.iter().any(|j| j.fk_name == fk_name) {
@@ -1881,6 +1892,13 @@ mod py_bindings {
             for (col, nullable) in target_columns {
                 target_nullable_by_col.insert(col, nullable);
             }
+            let extra_on_node = extra_on.map(|f| {
+                let mut cloned = f.clone_with_py(py);
+                let offset = next.opaque_values.len();
+                rebase_opaque_node(&mut cloned.node, offset);
+                next.opaque_values.extend(cloned.opaque_values);
+                cloned.node
+            });
             next.joins.push(JoinSpec {
                 fk_name,
                 parent_join_key,
@@ -1890,6 +1908,7 @@ mod py_bindings {
                 target_pk_col,
                 fk_nullable,
                 target_nullable_by_col,
+                extra_on: extra_on_node,
             });
             next
         }
@@ -2359,8 +2378,9 @@ mod py_bindings {
                     parsed.push((col, UpdateValue::Literal(param)));
                 }
             }
-            let compiled = compile_update(
+            let compiled = compile_update_with_joins(
                 &self.schema,
+                &self.joins,
                 dialect,
                 &parsed,
                 &self.filter,

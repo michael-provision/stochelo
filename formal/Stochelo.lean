@@ -56,5 +56,7 @@ import Stochelo.HotPathEquiv
 import Stochelo.HotPathEquivProofs
 import Stochelo.JsonKeysTransformsExprs
 import Stochelo.JsonKeysTransformsExprsProofs
+import Stochelo.FilteredRelJoinedUpdate
+import Stochelo.FilteredRelJoinedUpdateProofs
 import Stochelo.NestedJsonRichWritesCache
 import Stochelo.NestedJsonRichWritesCacheProofs

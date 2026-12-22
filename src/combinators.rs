@@ -735,6 +735,7 @@ mod tests {
                 target_pk_col: "parent_id".to_string(),
                 fk_nullable: true,
                 target_nullable_by_col: th_nulls,
+                extra_on: None,
             },
             JoinSpec {
                 fk_name: "topics".to_string(),
@@ -745,6 +746,7 @@ mod tests {
                 target_pk_col: "id".to_string(),
                 fk_nullable: true,
                 target_nullable_by_col: tp_nulls,
+                extra_on: None,
             },
         ];
         let m2m_res = compile_select(
@@ -767,5 +769,131 @@ mod tests {
         assert!(m2m_res.sql.contains(
             "INNER JOIN \"parent_topics\" AS \"j1\" ON (\"parent\".\"id\" = \"j1\".\"parent_id\") INNER JOIN \"topic\" AS \"j2\" ON (\"j1\".\"topic_id\" = \"j2\".\"id\")"
         ));
+    }
+
+    #[test]
+    fn combinator_with_joined_and_filtered_relation_branches() {
+        let mut parent_nulls = HashMap::new();
+        parent_nulls.insert("id".to_string(), false);
+        parent_nulls.insert("name".to_string(), false);
+        let parent_schema = TableSchema {
+            table: "parent".to_string(),
+            nullable_by_col: parent_nulls,
+            default_columns: vec!["id".to_string(), "name".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        let mut child_nulls = HashMap::new();
+        child_nulls.insert("id".to_string(), false);
+        child_nulls.insert("parent_id".to_string(), false);
+        child_nulls.insert("code".to_string(), false);
+
+        let j_a = JoinSpec {
+            fk_name: "fr_a".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "child".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "parent_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: child_nulls.clone(),
+            extra_on: Some(FilterNode::Atom {
+                col_ref: ColRef::joined("fr_a", "code"),
+                lookup: Lookup::Exact(SqlParam::Str("A".to_string())),
+            }),
+        };
+        let j_b = JoinSpec {
+            fk_name: "fr_b".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "child".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "parent_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: child_nulls,
+            extra_on: Some(FilterNode::Atom {
+                col_ref: ColRef::joined("fr_b", "code"),
+                lookup: Lookup::Exact(SqlParam::Str("B".to_string())),
+            }),
+        };
+
+        let b1 = CombinatorBranch::Leaf(Box::new(SubqueryPlan {
+            schema: parent_schema.clone(),
+            joins: vec![j_a],
+            select_items: vec![
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::joined("fr_a", "code")),
+            ],
+            filter: FilterNode::Atom {
+                col_ref: ColRef::joined("fr_a", "id"),
+                lookup: Lookup::IsNull(false),
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        }));
+        let b2 = CombinatorBranch::Leaf(Box::new(SubqueryPlan {
+            schema: parent_schema,
+            joins: vec![j_b],
+            select_items: vec![
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Col(ColRef::joined("fr_b", "code")),
+            ],
+            filter: FilterNode::Atom {
+                col_ref: ColRef::joined("fr_b", "id"),
+                lookup: Lookup::IsNull(false),
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        }));
+
+        for (op, kw) in [
+            (CombinatorOp::Union, "UNION"),
+            (CombinatorOp::UnionAll, "UNION ALL"),
+            (CombinatorOp::Intersection, "INTERSECT"),
+            (CombinatorOp::Difference, "EXCEPT"),
+        ] {
+            let plan = CombinatorPlan {
+                op,
+                branches: vec![b1.clone(), b2.clone()],
+                order_by: vec![],
+                reversed: false,
+                slice: SliceSpec::default(),
+                force_empty: false,
+            };
+            let sq = compile_combinator_select(&plan, Dialect::Sqlite).unwrap();
+            assert!(sq.sql.contains(&format!(" {kw} ")));
+            assert_eq!(
+                sq.params,
+                vec![SqlParam::Str("A".to_string()), SqlParam::Str("B".to_string())]
+            );
+            let pg = compile_combinator_select(&plan, Dialect::Postgres).unwrap();
+            assert!(pg.sql.contains(&format!(") {kw} (")));
+            assert_eq!(
+                pg.params,
+                vec![SqlParam::Str("A".to_string()), SqlParam::Str("B".to_string())]
+            );
+            let cnt = compile_combinator_count(&plan, Dialect::Postgres).unwrap();
+            assert!(cnt.sql.starts_with("SELECT COUNT(*) FROM ("));
+            assert_eq!(
+                cnt.params,
+                vec![SqlParam::Str("A".to_string()), SqlParam::Str("B".to_string())]
+            );
+            let ex = compile_combinator_exists(&plan, Dialect::Sqlite).unwrap();
+            assert_eq!(
+                ex.params,
+                vec![SqlParam::Str("A".to_string()), SqlParam::Str("B".to_string())]
+            );
+        }
     }
 }
