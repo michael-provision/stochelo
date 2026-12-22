@@ -787,16 +787,19 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     )
 
 
+_MODEL_INIT = models.Model.__init__
+_MODEL_FROM_DB_FUNC = getattr(models.Model.from_db, "__func__", None)
+_MODEL_SAVE_BASE = models.Model.save_base
+
+
 def _has_standard_model_methods(model: type[models.Model]) -> bool:
-    if model.__init__ is not models.Model.__init__:
+    if model.__init__ is not _MODEL_INIT:
         return False
-    from_db_func = getattr(model.from_db, "__func__", None)
-    base_from_db_func = getattr(models.Model.from_db, "__func__", None)
-    return from_db_func is base_from_db_func
+    return getattr(model.from_db, "__func__", None) is _MODEL_FROM_DB_FUNC
 
 
 def _has_standard_save_methods(model: type[models.Model]) -> bool:
-    return model.save is models.Model.save and model.save_base is models.Model.save_base
+    return model.save is models.Model.save and model.save_base is _MODEL_SAVE_BASE
 
 
 def has_standard_save_internals(model: type[models.Model]) -> bool:
@@ -1466,29 +1469,44 @@ def get_m2m_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, M2MRelSpe
 
 
 def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
-    model = schema.model
-    if not (schema.standard_model_methods and _has_standard_model_methods(model)):
+    if not schema.standard_model_methods:
         return False
-    if pre_init.has_listeners(model) or post_init.has_listeners(model):
+    model = schema.model
+    if (
+        model.__init__ is not _MODEL_INIT
+        or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
+    ):
+        return False
+    if (pre_init.receivers and pre_init.has_listeners(model)) or (
+        post_init.receivers and post_init.has_listeners(model)
+    ):
         return False
     return True
 
 
 def can_fast_direct_create(schema: ModelNativeSchema) -> bool:
-    if schema.has_custom_descriptor:
-        return False
-    model = schema.model
-    if not (
-        schema.standard_model_methods
-        and schema.standard_save_methods
-        and _has_standard_model_methods(model)
-        and _has_standard_save_methods(model)
+    if schema.has_custom_descriptor or not (
+        schema.standard_model_methods and schema.standard_save_methods
     ):
         return False
-    if pre_init.has_listeners(model) or post_init.has_listeners(model):
+    model = schema.model
+    if (
+        model.__init__ is not _MODEL_INIT
+        or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
+        or model.save is not models.Model.save
+        or model.save_base is not _MODEL_SAVE_BASE
+    ):
+        return False
+    if (pre_init.receivers and pre_init.has_listeners(model)) or (
+        post_init.receivers and post_init.has_listeners(model)
+    ):
         return False
     concrete = model._meta.concrete_model if model._meta.proxy else model
-    if not concrete._meta.auto_created and pre_save.has_listeners(model):
+    if (
+        not concrete._meta.auto_created
+        and pre_save.receivers
+        and pre_save.has_listeners(model)
+    ):
         return False
     return True
 
@@ -1529,7 +1547,9 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     if schema.is_mti:
         return False, "model_inheritance_or_proxy"
     model = schema.model
-    if pre_delete.has_listeners(model) or post_delete.has_listeners(model):
+    if (pre_delete.receivers and pre_delete.has_listeners(model)) or (
+        post_delete.receivers and post_delete.has_listeners(model)
+    ):
         return False, "has_signals"
     opts = model._meta
     if opts.many_to_many:

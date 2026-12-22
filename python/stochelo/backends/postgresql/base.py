@@ -35,6 +35,19 @@ _ISOLATION_LEVEL_SQL = {
 }
 
 
+def _normalize_pg_host(raw_host: Any) -> str:
+    if raw_host:
+        host = os.fspath(raw_host) if isinstance(raw_host, (str, os.PathLike)) else str(raw_host)
+    else:
+        host = os.environ.get("PGHOST") or "localhost"
+    if host.startswith("/"):
+        if os.path.basename(host).startswith(".s.PGSQL."):
+            return os.path.dirname(host) or "/"
+        stripped = host.rstrip("/")
+        return stripped or "/"
+    return host
+
+
 def _quote_pg_dsn_value(val: str) -> str:
     escaped = val.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
@@ -170,11 +183,23 @@ class _RustPgDbapiCursor:
         self._wrapper = wrapper
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1
-        self.last_query: str | None = None
-        self.query: bytes | None = None
+        self._last_sql: str | None = None
+        self._last_params: Any = None
+        self._last_query_cache: str | None = None
         self._rows: list[tuple[Any, ...]] = []
         self._idx: int = 0
         self._closed: bool = False
+
+    @property
+    def last_query(self) -> str | None:
+        if self._last_query_cache is None and self._last_sql is not None:
+            self._last_query_cache = _compose_pg_sql(self._last_sql, self._last_params)
+        return self._last_query_cache
+
+    @property
+    def query(self) -> bytes | None:
+        q = self.last_query
+        return q.encode("utf-8") if q is not None else None
 
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
         sql_str = str(query)
@@ -182,8 +207,9 @@ class _RustPgDbapiCursor:
         if params is not None and isinstance(params, Mapping):
             sql_str, exec_params = _convert_named_pg_params(sql_str, params)
 
-        self.last_query = _compose_pg_sql(sql_str, exec_params)
-        self.query = self.last_query.encode("utf-8")
+        self._last_sql = sql_str
+        self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
+        self._last_query_cache = None
 
         use_tz = bool(settings.USE_TZ)
         tz = self._wrapper.timezone if use_tz else None
@@ -207,8 +233,9 @@ class _RustPgDbapiCursor:
 
     def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
         sql_str = str(query)
-        self.last_query = sql_str
-        self.query = sql_str.encode("utf-8")
+        self._last_sql = sql_str
+        self._last_params = None
+        self._last_query_cache = sql_str
         self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
         self.description = None
         self._rows = []
@@ -299,7 +326,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         super().__init__(settings_dict, alias=alias)
 
     def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
-        host = str(conn_params.get("host") or os.environ.get("PGHOST") or "localhost")
+        host = _normalize_pg_host(conn_params.get("host"))
         port = str(conn_params.get("port") or os.environ.get("PGPORT") or "5432")
         dbname = str(conn_params.get("dbname") or os.environ.get("PGDATABASE") or "postgres")
         user = str(conn_params.get("user") or os.environ.get("PGUSER") or getpass.getuser())
