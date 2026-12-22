@@ -2182,43 +2182,63 @@ mod py_wire_v2 {
         }
 
         if type_name == "datetime" {
-            let dt_mod = py.import("datetime")?;
-            let tzinfo = obj.getattr("tzinfo")?;
-            let pg_epoch = if tzinfo.is_none() {
-                dt_mod.getattr("datetime")?.call1((2000, 1, 1, 0, 0, 0))?
-            } else {
-                let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-                dt_mod
-                    .getattr("datetime")?
-                    .call1((2000, 1, 1, 0, 0, 0, 0, utc))?
-            };
-            let delta = obj.sub(&pg_epoch)?;
-            let days: i64 = delta.getattr("days")?.extract()?;
-            let secs: i64 = delta.getattr("seconds")?.extract()?;
-            let usecs: i64 = delta.getattr("microseconds")?.extract()?;
-            let total_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
-            return Ok(PgDbapiBoundParam::Timestamp(total_us));
+            if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ) {
+                let dt_mod = py.import("datetime")?;
+                let tzinfo = obj.getattr("tzinfo")?;
+                let pg_epoch = if tzinfo.is_none() {
+                    dt_mod.getattr("datetime")?.call1((2000, 1, 1, 0, 0, 0))?
+                } else {
+                    let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+                    dt_mod
+                        .getattr("datetime")?
+                        .call1((2000, 1, 1, 0, 0, 0, 0, utc))?
+                };
+                let delta = obj.sub(&pg_epoch)?;
+                let days: i64 = delta.getattr("days")?.extract()?;
+                let secs: i64 = delta.getattr("seconds")?.extract()?;
+                let usecs: i64 = delta.getattr("microseconds")?.extract()?;
+                let total_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
+                return Ok(PgDbapiBoundParam::Timestamp(total_us));
+            }
+            if *ty == PgType::DATE {
+                let ord: i64 = obj.call_method0("toordinal")?.extract()?;
+                return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "date" {
-            let ord: i64 = obj.call_method0("toordinal")?.extract()?;
-            return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            if *ty == PgType::DATE {
+                let ord: i64 = obj.call_method0("toordinal")?.extract()?;
+                return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "time" {
-            let h: i64 = obj.getattr("hour")?.extract()?;
-            let m: i64 = obj.getattr("minute")?.extract()?;
-            let s: i64 = obj.getattr("second")?.extract()?;
-            let us: i64 = obj.getattr("microsecond")?.extract()?;
-            let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
-            return Ok(PgDbapiBoundParam::Time(total_us));
+            if *ty == PgType::TIME {
+                let h: i64 = obj.getattr("hour")?.extract()?;
+                let m: i64 = obj.getattr("minute")?.extract()?;
+                let s: i64 = obj.getattr("second")?.extract()?;
+                let us: i64 = obj.getattr("microsecond")?.extract()?;
+                let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
+                return Ok(PgDbapiBoundParam::Time(total_us));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "timedelta" {
-            let days: i32 = obj.getattr("days")?.extract()?;
-            let secs: i64 = obj.getattr("seconds")?.extract()?;
-            let us: i64 = obj.getattr("microseconds")?.extract()?;
-            return Ok(PgDbapiBoundParam::Interval(secs * 1_000_000 + us, days, 0));
+            if *ty == PgType::INTERVAL {
+                let days: i32 = obj.getattr("days")?.extract()?;
+                let secs: i64 = obj.getattr("seconds")?.extract()?;
+                let us: i64 = obj.getattr("microseconds")?.extract()?;
+                return Ok(PgDbapiBoundParam::Interval(secs * 1_000_000 + us, days, 0));
+            }
+            let s: String = obj.str()?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {

@@ -1,7 +1,7 @@
 from collections.abc import KeysView, ValuesView
 from dataclasses import dataclass
 import datetime
-from decimal import Context as DecimalContext, Decimal
+from decimal import Context as DecimalContext, Decimal, InvalidOperation
 import math
 import sys
 from typing import Any
@@ -30,7 +30,9 @@ from django.db.models.fields.files import FieldFile
 from django.db.models.fields.json import JSONExact
 from django.db.models.functions import Coalesce, Concat, ConcatPair, Length, Lower, NullIf, Upper
 from django.db.models.query import FlatValuesListIterable, QuerySet
+from django.db.models.query_utils import RegisterLookupMixin
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
 from stochelo._native import NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
@@ -546,7 +548,15 @@ def _lookup_class_is_standard(field: models.Field, lookup_name: str) -> bool:
     expected = STANDARD_LOOKUP_CLASSES.get(lookup_name)
     if expected is None:
         return False
-    actual = field.get_lookup(lookup_name)
+    field_cls = type(field)
+    if field_cls.get_lookup is RegisterLookupMixin.get_lookup:
+        inst_lookups = field.__dict__.get("instance_lookups")
+        if inst_lookups and lookup_name in inst_lookups:
+            actual = inst_lookups[lookup_name]
+        else:
+            actual = field_cls.get_class_lookups().get(lookup_name)
+    else:
+        actual = field.get_lookup(lookup_name)
     if actual is None:
         return False
     if actual is expected:
@@ -629,25 +639,70 @@ def _prep_scalar_value(
     if spec.is_decimal:
         if isinstance(value, Decimal) and value.is_finite():
             return True, DeferredDbPrep(target, value, lookup_name)
-        if type(value) is int and I64_MIN <= value <= I64_MAX:
+        if type(value) is int:
             return True, DeferredDbPrep(target, Decimal(value), lookup_name)
+        if type(value) is float and math.isfinite(value):
+            return True, DeferredDbPrep(target, value, lookup_name)
+        if isinstance(value, str):
+            try:
+                dec_v = Decimal(value)
+            except (InvalidOperation, ValueError, TypeError):
+                return False, None
+            if dec_v.is_finite():
+                return True, DeferredDbPrep(target, dec_v, lookup_name)
         return False, None
 
     if spec.is_date:
         if type(value) is datetime.date:
             return True, DeferredDbPrep(target, value, lookup_name)
+        if type(value) is datetime.datetime:
+            return True, DeferredDbPrep(target, value, lookup_name)
+        if isinstance(value, str):
+            try:
+                parsed_d = parse_date(value)
+            except ValueError:
+                return False, None
+            if parsed_d is not None:
+                return True, DeferredDbPrep(target, parsed_d, lookup_name)
         return False, None
 
     if spec.is_datetime:
         if type(value) is datetime.datetime:
             if settings.USE_TZ and timezone.is_naive(value):
                 return False, None
+            if not settings.USE_TZ and timezone.is_aware(value):
+                return False, None
             return True, DeferredDbPrep(target, value, lookup_name)
+        if isinstance(value, str):
+            try:
+                parsed_dt = parse_datetime(value)
+            except ValueError:
+                return False, None
+            if parsed_dt is None and not settings.USE_TZ:
+                try:
+                    parsed_d = parse_date(value)
+                except ValueError:
+                    return False, None
+                if parsed_d is not None:
+                    parsed_dt = datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
+            if parsed_dt is not None:
+                if settings.USE_TZ and timezone.is_naive(parsed_dt):
+                    return False, None
+                if not settings.USE_TZ and timezone.is_aware(parsed_dt):
+                    return False, None
+                return True, DeferredDbPrep(target, parsed_dt, lookup_name)
         return False, None
 
     if spec.is_time:
         if type(value) is datetime.time and value.tzinfo is None:
             return True, DeferredDbPrep(target, value, lookup_name)
+        if isinstance(value, str):
+            try:
+                parsed_t = parse_time(value)
+            except ValueError:
+                return False, None
+            if parsed_t is not None and parsed_t.tzinfo is None:
+                return True, DeferredDbPrep(target, parsed_t, lookup_name)
         return False, None
 
     if spec.is_uuid:
@@ -4889,23 +4944,67 @@ def _prep_write_scalar(
     if spec.is_decimal:
         if isinstance(value, Decimal) and value.is_finite():
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
-        if type(value) is int and I64_MIN <= value <= I64_MAX:
-            dec_v = Decimal(value)
-            return True, DeferredDbPrep(target, dec_v, "save", for_save=True), dec_v
+        if type(value) is int:
+            return True, DeferredDbPrep(target, Decimal(value), "save", for_save=True), value
+        if type(value) is float and math.isfinite(value):
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if isinstance(value, str):
+            try:
+                dec_v = Decimal(value)
+            except (InvalidOperation, ValueError, TypeError):
+                return False, None, None
+            if dec_v.is_finite():
+                return True, DeferredDbPrep(target, dec_v, "save", for_save=True), value
         return False, None, None
     if spec.is_date:
         if type(value) is datetime.date:
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if type(value) is datetime.datetime:
+            return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if isinstance(value, str):
+            try:
+                parsed_d = parse_date(value)
+            except ValueError:
+                return False, None, None
+            if parsed_d is not None:
+                return True, DeferredDbPrep(target, parsed_d, "save", for_save=True), value
         return False, None, None
     if spec.is_datetime:
         if type(value) is datetime.datetime:
             if settings.USE_TZ and timezone.is_naive(value):
                 return False, None, None
+            if not settings.USE_TZ and timezone.is_aware(value):
+                return False, None, None
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if isinstance(value, str):
+            try:
+                parsed_dt = parse_datetime(value)
+            except ValueError:
+                return False, None, None
+            if parsed_dt is None and not settings.USE_TZ:
+                try:
+                    parsed_d = parse_date(value)
+                except ValueError:
+                    return False, None, None
+                if parsed_d is not None:
+                    parsed_dt = datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
+            if parsed_dt is not None:
+                if settings.USE_TZ and timezone.is_naive(parsed_dt):
+                    return False, None, None
+                if not settings.USE_TZ and timezone.is_aware(parsed_dt):
+                    return False, None, None
+                return True, DeferredDbPrep(target, parsed_dt, "save", for_save=True), value
         return False, None, None
     if spec.is_time:
         if type(value) is datetime.time and value.tzinfo is None:
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
+        if isinstance(value, str):
+            try:
+                parsed_t = parse_time(value)
+            except ValueError:
+                return False, None, None
+            if parsed_t is not None and parsed_t.tzinfo is None:
+                return True, DeferredDbPrep(target, parsed_t, "save", for_save=True), value
         return False, None, None
     if spec.is_uuid:
         if isinstance(value, uuid.UUID):

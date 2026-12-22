@@ -1,3 +1,4 @@
+from collections.abc import KeysView, ValuesView
 from decimal import Decimal
 import datetime
 import json
@@ -11,7 +12,7 @@ from django.db.models.sql import compiler as django_sql_compiler
 from django.db.models import Q
 from django.db.models.base import ModelState
 from django.db.models.expressions import BaseExpression, Combinable, Subquery
-from django.db.models.fields.json import HasAnyKeys, HasKey, HasKeys, JSONExact
+from django.db.models.fields.json import HasAnyKeys, HasKey, HasKeys, JSONExact, KeyTransform
 from django.db.models.lookups import Lookup
 from django.db.models.functions import (
     Abs,
@@ -1382,24 +1383,28 @@ def build_json_path_filter(
         return None, "has_annotations_or_expressions"
     if spec.field.get_lookup("exact") is not JSONExact:
         return None, "has_unsupported_lookup"
-    if getattr(spec.field, "encoder", None) is not None:
-        return None, "has_unsupported_lookup"
 
     target = spec.field.target_field if spec.is_foreign_key else spec.field
     last = segments[-1]
+    is_nested = len(segments) >= 2
 
     if last == "has_key":
+        if is_nested and KeyTransform.get_class_lookups().get("has_key") is not None:
+            return None, "has_unsupported_lookup"
         if spec.field.get_lookup("has_key") is not HasKey:
             return None, "has_unsupported_lookup"
-        if type(value) is not str:
+        if not isinstance(value, str):
             return None, "has_unsupported_lookup"
-        return NativeFilter.json_has_key(spec.column, segments[:-1], value, join_key), None
+        key_str = value if type(value) is str else str.__str__(value)
+        return NativeFilter.json_has_key(spec.column, segments[:-1], key_str, join_key), None
 
     if last in ("has_keys", "has_any_keys"):
+        if is_nested and KeyTransform.get_class_lookups().get(last) is not None:
+            return None, "has_unsupported_lookup"
         expected_cls = HasKeys if last == "has_keys" else HasAnyKeys
         if spec.field.get_lookup(last) is not expected_cls:
             return None, "has_unsupported_lookup"
-        if not isinstance(value, (list, tuple, set, frozenset)):
+        if not isinstance(value, (list, tuple, set, frozenset, dict, KeysView, ValuesView)):
             return None, "has_unsupported_lookup"
         prepped_keys: list[str] = []
         for item in value:
@@ -1413,10 +1418,13 @@ def build_json_path_filter(
         ctor = NativeFilter.json_has_keys if last == "has_keys" else NativeFilter.json_has_any_keys
         return ctor(spec.column, segments[:-1], prepped_keys, join_key), None
 
-    if last == "isnull" and len(segments) >= 2:
+    if last == "isnull" and is_nested:
         if type(value) is not bool:
             return None, "has_unsupported_lookup"
         return NativeFilter.json_isnull(spec.column, segments[:-1], value, join_key), None
+
+    if getattr(target, "encoder", None) is not None:
+        return None, "has_unsupported_lookup"
 
     if last in ("gt", "gte", "lt", "lte") and len(segments) >= 2:
         t = type(value)

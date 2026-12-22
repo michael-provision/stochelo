@@ -14,10 +14,11 @@ from django.db import models
 from django.db.models import lookups as django_lookups
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
 from django.db.models.expressions import BaseExpression, Combinable, Value
+from django.db.models.fields import related_lookups
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.functions import Now
-from django.db.models.query_utils import DeferredAttribute
+from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
 from django.db.models.signals import (
     post_delete,
     post_init,
@@ -49,6 +50,14 @@ STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "regex": django_lookups.Regex,
     "iregex": django_lookups.IRegex,
 }
+
+STANDARD_EXACT_LOOKUPS: frozenset[type] = frozenset(
+    {
+        django_lookups.Exact,
+        django_lookups.IntegerFieldExact,
+        related_lookups.RelatedExact,
+    }
+)
 
 FAST_INT_FIELD_TYPES = (
     models.AutoField,
@@ -106,6 +115,22 @@ class FieldSpec:
     const_db_default: Any = None
     const_db_default_mutable: bool = False
     has_now_db_default: bool = False
+    field_class_lookups_fn: Any = None
+    field_dict: dict[str, Any] | None = None
+
+    @property
+    def has_standard_exact_lookup(self) -> bool:
+        fn = self.field_class_lookups_fn
+        if fn is None:
+            return self.field.get_lookup("exact") in STANDARD_EXACT_LOOKUPS
+        fdict = self.field_dict
+        if fdict is not None:
+            inst = fdict.get("instance_lookups")
+            if inst:
+                exact_cls = inst.get("exact")
+                if exact_cls is not None:
+                    return exact_cls in STANDARD_EXACT_LOOKUPS
+        return fn().get("exact") in STANDARD_EXACT_LOOKUPS
 
 
 @dataclass(frozen=True)
@@ -221,6 +246,7 @@ class ModelNativeSchema:
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
     all_fields_without_pk_rich_ok: bool = False
+    has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
     _ordering_deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...] = ()
     _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
@@ -228,6 +254,10 @@ class ModelNativeSchema:
     )
     _full_conv_cache: dict[
         tuple[str, type, bool], tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]
+    ] = field(default_factory=dict)
+    _wire_meta_cache: dict[Any, tuple[bool, bytes, bool]] = field(default_factory=dict)
+    _wire_meta_hybrid_cache: dict[
+        Any, tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]
     ] = field(default_factory=dict)
 
 
@@ -751,6 +781,12 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         fast_type_tag = 4
     else:
         fast_type_tag = 0
+    field_cls = type(field)
+    field_class_lookups_fn = (
+        field_cls.get_class_lookups
+        if field_cls.get_lookup is RegisterLookupMixin.get_lookup
+        else None
+    )
     return FieldSpec(
         name=field.name,
         attname=field.attname,
@@ -784,6 +820,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         const_db_default=const_db_default,
         const_db_default_mutable=const_db_default_mutable,
         has_now_db_default=has_now_db_default,
+        field_class_lookups_fn=field_class_lookups_fn,
+        field_dict=field.__dict__,
     )
 
 
@@ -1166,6 +1204,12 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         spec.fast_type_tag != 0 or spec.is_rich or spec.is_custom_presave_ok
         for spec in insert_fields_without_pk
     )
+    has_tz_sensitive_field = any(
+        spec.is_datetime
+        or not _is_standard_field_class(spec.field)
+        or (spec.is_foreign_key and not _is_standard_field_class(spec.field.target_field))
+        for spec in specs
+    )
     schema = ModelNativeSchema(
         model=model,
         table=meta.db_table,
@@ -1216,6 +1260,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
         all_fields_without_pk_rich_ok=all_fields_without_pk_rich_ok,
+        has_tz_sensitive_field=has_tz_sensitive_field,
     )
     building = _get_building_schemas()
     building[model] = schema
