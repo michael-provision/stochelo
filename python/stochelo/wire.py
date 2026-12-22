@@ -7,7 +7,6 @@ import getpass
 import os
 import threading
 from typing import Any, Iterator
-from weakref import WeakKeyDictionary
 
 from django.conf import settings
 from django.db import models
@@ -67,16 +66,6 @@ _SQLITE_NO_TZ_KEY: tuple[str, bool, Any, str | None] = ("sqlite", False, None, N
 
 _DIRECT_DRIVER_ENABLED = False
 _PG_DSN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
-_MODEL_WIRE_CACHE: WeakKeyDictionary[
-    type, dict[tuple[str, bool, Any, str | None], tuple[bool, bytes, bool]]
-] = WeakKeyDictionary()
-_MODEL_WIRE_HYBRID_CACHE: WeakKeyDictionary[
-    type,
-    dict[
-        tuple[str, str, bool, Any, str | None],
-        tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]],
-    ],
-] = WeakKeyDictionary()
 
 
 @dataclass
@@ -541,11 +530,14 @@ def _get_model_wire_meta_hybrid(
     schema: ModelNativeSchema,
     conn: Any,
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
-    tz_key = _wire_tz_cache_key(conn)
-    cache_key = (conn.alias, *tz_key)
-    by_key = _MODEL_WIRE_HYBRID_CACHE.get(schema.model)
-    if by_key is not None and cache_key in by_key:
-        return by_key[cache_key]
+    cache = schema._wire_meta_hybrid_cache
+    if schema.has_tz_sensitive_field:
+        cache_key: Any = (conn.alias, type(conn.ops), *_wire_tz_cache_key(conn))
+    else:
+        cache_key = (conn.alias, conn.vendor, type(conn.ops))
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     coercions: list[int] = []
     converters: list[tuple[int, Any, list[Any]]] = []
@@ -570,10 +562,7 @@ def _get_model_wire_meta_hybrid(
         )
     )
     entry = (eligible, bytes(coercions), use_inline, tuple(converters))
-    if by_key is None:
-        by_key = {}
-        _MODEL_WIRE_HYBRID_CACHE[schema.model] = by_key
-    by_key[cache_key] = entry
+    cache[cache_key] = entry
     return entry
 
 
@@ -581,10 +570,14 @@ def _get_model_wire_meta(
     schema: ModelNativeSchema,
     conn: Any,
 ) -> tuple[bool, bytes, bool]:
-    cache_key = _wire_tz_cache_key(conn)
-    by_key = _MODEL_WIRE_CACHE.get(schema.model)
-    if by_key is not None and cache_key in by_key:
-        return by_key[cache_key]
+    cache = schema._wire_meta_cache
+    if schema.has_tz_sensitive_field:
+        cache_key: Any = (type(conn.ops), *_wire_tz_cache_key(conn))
+    else:
+        cache_key = (conn.vendor, type(conn.ops))
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     coercions: list[int] = []
     eligible = True
@@ -600,10 +593,7 @@ def _get_model_wire_meta(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline)
-    if by_key is None:
-        by_key = {}
-        _MODEL_WIRE_CACHE[schema.model] = by_key
-    by_key[cache_key] = entry
+    cache[cache_key] = entry
     return entry
 
 

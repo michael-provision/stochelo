@@ -1321,10 +1321,12 @@ pub fn close_all_wire_connections() {
 #[cfg(feature = "python")]
 pub mod py_wire {
     use std::ffi::c_char;
+    use std::marker::PhantomData;
 
     use pyo3::exceptions::PyValueError;
     use pyo3::ffi;
     use pyo3::prelude::*;
+    use pyo3::sync::PyOnceLock;
     use pyo3::types::{
         PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyInt,
         PyList, PyString, PyTime, PyTimeAccess, PyTuple, PyTzInfo,
@@ -1391,127 +1393,133 @@ pub mod py_wire {
         }
     }
 
+    struct SqliteDecHelpers {
+        decimal_cls: Py<PyAny>,
+        from_float: Py<PyAny>,
+        quant_ctx: Py<PyAny>,
+        quant_exps: Vec<Py<PyAny>>,
+        quantize_attr: Py<PyString>,
+    }
+
+    static CACHED_UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_SQLITE_DEC_HELPERS: PyOnceLock<SqliteDecHelpers> = PyOnceLock::new();
+    static CACHED_JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_UTC_TZ: PyOnceLock<Py<PyTzInfo>> = PyOnceLock::new();
+
+    #[inline]
+    fn get_cached_uuid_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_UUID_CLS
+            .get_or_try_init(py, || {
+                py.import("uuid")
+                    .and_then(|m| m.getattr("UUID"))
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_decimal_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_DECIMAL_CLS
+            .get_or_try_init(py, || {
+                py.import("decimal")
+                    .and_then(|m| m.getattr("Decimal"))
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_sqlite_dec_helpers(py: Python<'_>) -> Result<&'static SqliteDecHelpers, WireError> {
+        CACHED_SQLITE_DEC_HELPERS
+            .get_or_try_init(py, || -> PyResult<SqliteDecHelpers> {
+                let dec_mod = py.import("decimal")?;
+                let ctx_cls = dec_mod.getattr("Context")?;
+                let dec_cls = dec_mod.getattr("Decimal")?;
+                let ctx15 = ctx_cls.call1((15,))?;
+                let from_float = ctx15.getattr("create_decimal_from_float")?;
+                let ctx38 = ctx_cls.call1((38,))?;
+                let one = dec_cls.call1((1,))?;
+                let mut exps = Vec::with_capacity((COERCE_DECIMAL_Q_MAX_PLACES as usize) + 1);
+                for dp in 0..=COERCE_DECIMAL_Q_MAX_PLACES {
+                    let q = one.call_method1("scaleb", (-(dp as i32),))?;
+                    exps.push(q.unbind());
+                }
+                let quantize_attr = PyString::intern(py, "quantize").unbind();
+                Ok(SqliteDecHelpers {
+                    decimal_cls: dec_cls.unbind(),
+                    from_float: from_float.unbind(),
+                    quant_ctx: ctx38.unbind(),
+                    quant_exps: exps,
+                    quantize_attr,
+                })
+            })
+            .map_err(|_| WireError::CoercionFailed)
+    }
+
+    #[inline]
+    fn get_cached_json_loads<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_JSON_LOADS
+            .get_or_try_init(py, || {
+                py.import("json")
+                    .and_then(|m| m.getattr("loads"))
+                    .map(|f| f.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_json_dumps<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_JSON_DUMPS
+            .get_or_try_init(py, || {
+                py.import("json")
+                    .and_then(|m| m.getattr("dumps"))
+                    .map(|f| f.unbind())
+            })
+            .map_err(|_| WireError::UnsupportedParam)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_utc_tz<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyTzInfo>, WireError> {
+        let obj = CACHED_UTC_TZ
+            .get_or_try_init(py, || PyTzInfo::utc(py).map(|tz| tz.to_owned().unbind()))
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
     pub(crate) struct WirePyCache<'py> {
-        py_true: Bound<'py, PyBool>,
-        py_false: Bound<'py, PyBool>,
-        py_none: Py<PyAny>,
-        uuid_cls: Option<Bound<'py, PyAny>>,
-        decimal_cls: Option<Bound<'py, PyAny>>,
-        sqlite_dec_from_float: Option<Bound<'py, PyAny>>,
-        sqlite_dec_quant_ctx: Option<Bound<'py, PyAny>>,
-        sqlite_quant_exps: Option<Vec<Bound<'py, PyAny>>>,
-        json_loads: Option<Bound<'py, PyAny>>,
-        utc_tz: Option<Bound<'py, PyTzInfo>>,
+        _marker: PhantomData<&'py ()>,
     }
 
     impl<'py> WirePyCache<'py> {
-        pub(crate) fn new(py: Python<'py>) -> PyResult<Self> {
+        #[inline]
+        pub(crate) fn new(_py: Python<'py>) -> PyResult<Self> {
             Ok(Self {
-                py_true: true.into_pyobject(py)?.to_owned(),
-                py_false: false.into_pyobject(py)?.to_owned(),
-                py_none: py.None(),
-                uuid_cls: None,
-                decimal_cls: None,
-                sqlite_dec_from_float: None,
-                sqlite_dec_quant_ctx: None,
-                sqlite_quant_exps: None,
-                json_loads: None,
-                utc_tz: None,
+                _marker: PhantomData,
             })
         }
 
         #[inline]
         pub(crate) fn py_true_ptr(&self) -> *mut ffi::PyObject {
-            self.py_true.as_ptr()
+            unsafe { ffi::Py_True() }
         }
 
         #[inline]
         pub(crate) fn py_false_ptr(&self) -> *mut ffi::PyObject {
-            self.py_false.as_ptr()
+            unsafe { ffi::Py_False() }
         }
 
         #[inline]
         pub(crate) fn py_none_ptr(&self) -> *mut ffi::PyObject {
-            self.py_none.as_ptr()
+            unsafe { ffi::Py_None() }
         }
 
-        fn ensure_uuid_cls(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.uuid_cls.is_none() {
-                let cls = py
-                    .import("uuid")
-                    .and_then(|m| m.getattr("UUID"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.uuid_cls = Some(cls);
-            }
-            Ok(self.uuid_cls.as_ref().expect("initialized"))
-        }
-
-        fn ensure_decimal_cls(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.decimal_cls.is_none() {
-                let cls = py
-                    .import("decimal")
-                    .and_then(|m| m.getattr("Decimal"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.decimal_cls = Some(cls);
-            }
-            Ok(self.decimal_cls.as_ref().expect("initialized"))
-        }
-
-        fn ensure_sqlite_dec_helpers(&mut self, py: Python<'py>) -> Result<(), WireError> {
-            if self.sqlite_dec_from_float.is_none() {
-                let dec_mod = py.import("decimal").map_err(|_| WireError::CoercionFailed)?;
-                let ctx_cls = dec_mod
-                    .getattr("Context")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let dec_cls = dec_mod
-                    .getattr("Decimal")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let ctx15 = ctx_cls
-                    .call1((15,))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let from_float = ctx15
-                    .getattr("create_decimal_from_float")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let ctx38 = ctx_cls
-                    .call1((38,))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let one = dec_cls.call1((1,)).map_err(|_| WireError::CoercionFailed)?;
-                let mut exps = Vec::with_capacity((COERCE_DECIMAL_Q_MAX_PLACES as usize) + 1);
-                for dp in 0..=COERCE_DECIMAL_Q_MAX_PLACES {
-                    let q = one
-                        .call_method1("scaleb", (-(dp as i32),))
-                        .map_err(|_| WireError::CoercionFailed)?;
-                    exps.push(q);
-                }
-                self.decimal_cls = Some(dec_cls);
-                self.sqlite_dec_from_float = Some(from_float);
-                self.sqlite_dec_quant_ctx = Some(ctx38);
-                self.sqlite_quant_exps = Some(exps);
-            }
-            Ok(())
-        }
-
-        fn ensure_json_loads(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.json_loads.is_none() {
-                let loads = py
-                    .import("json")
-                    .and_then(|m| m.getattr("loads"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.json_loads = Some(loads);
-            }
-            Ok(self.json_loads.as_ref().expect("initialized"))
-        }
-
-        fn ensure_utc_tz(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyTzInfo>, WireError> {
-            if self.utc_tz.is_none() {
-                let tz = PyTzInfo::utc(py)
-                    .map_err(|_| WireError::CoercionFailed)?
-                    .to_owned();
-                self.utc_tz = Some(tz);
-            }
-            Ok(self.utc_tz.as_ref().expect("initialized"))
-        }
-
+        #[inline]
         fn uuid_from_bytes(
             &mut self,
             py: Python<'py>,
@@ -1519,13 +1527,14 @@ pub mod py_wire {
         ) -> Result<OwnedPyPtr, WireError> {
             let py_bytes = PyBytes::new(py, raw);
             let none = py.None();
-            let uuid_cls = self.ensure_uuid_cls(py)?;
+            let uuid_cls = get_cached_uuid_cls(py)?;
             let obj = uuid_cls
                 .call1((none, py_bytes))
                 .map_err(|_| WireError::CoercionFailed)?;
             Ok(OwnedPyPtr::from_bound(obj))
         }
 
+        #[inline]
         fn decimal_from_str(
             &mut self,
             py: Python<'py>,
@@ -1533,36 +1542,41 @@ pub mod py_wire {
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
             let dec_obj = if let Some(dp) = quant_dp {
-                self.ensure_sqlite_dec_helpers(py)?;
-                let dec_cls = self.decimal_cls.as_ref().expect("initialized");
-                let raw = dec_cls.call1((s,)).map_err(|_| WireError::CoercionFailed)?;
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
-                raw.call_method1("quantize", (exp, py.None(), ctx))
+                let helpers = get_cached_sqlite_dec_helpers(py)?;
+                let raw = helpers
+                    .decimal_cls
+                    .bind(py)
+                    .call1((s,))
+                    .map_err(|_| WireError::CoercionFailed)?;
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
+                raw.call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?
             } else {
-                let dec_cls = self.ensure_decimal_cls(py)?;
+                let dec_cls = get_cached_decimal_cls(py)?;
                 dec_cls.call1((s,)).map_err(|_| WireError::CoercionFailed)?
             };
             Ok(OwnedPyPtr::from_bound(dec_obj))
         }
 
+        #[inline]
         fn decimal_from_int(
             &mut self,
             py: Python<'py>,
             n: i64,
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
-            self.ensure_sqlite_dec_helpers(py)?;
-            let from_float = self.sqlite_dec_from_float.as_ref().expect("initialized");
-            let dec = from_float
+            let helpers = get_cached_sqlite_dec_helpers(py)?;
+            let dec = helpers
+                .from_float
+                .bind(py)
                 .call1((n,))
                 .map_err(|_| WireError::CoercionFailed)?;
             if let Some(dp) = quant_dp {
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
                 let q = dec
-                    .call_method1("quantize", (exp, py.None(), ctx))
+                    .call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?;
                 Ok(OwnedPyPtr::from_bound(q))
             } else {
@@ -1570,22 +1584,24 @@ pub mod py_wire {
             }
         }
 
+        #[inline]
         fn decimal_from_float(
             &mut self,
             py: Python<'py>,
             f: f64,
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
-            self.ensure_sqlite_dec_helpers(py)?;
-            let from_float = self.sqlite_dec_from_float.as_ref().expect("initialized");
-            let dec = from_float
+            let helpers = get_cached_sqlite_dec_helpers(py)?;
+            let dec = helpers
+                .from_float
+                .bind(py)
                 .call1((f,))
                 .map_err(|_| WireError::CoercionFailed)?;
             if let Some(dp) = quant_dp {
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
                 let q = dec
-                    .call_method1("quantize", (exp, py.None(), ctx))
+                    .call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?;
                 Ok(OwnedPyPtr::from_bound(q))
             } else {
@@ -1593,14 +1609,16 @@ pub mod py_wire {
             }
         }
 
+        #[inline]
         fn json_loads_str(&mut self, py: Python<'py>, s: &str) -> Result<OwnedPyPtr, WireError> {
-            let loads = self.ensure_json_loads(py)?;
+            let loads = get_cached_json_loads(py)?;
             let obj = loads
                 .call1((s,))
                 .map_err(|_| WireError::CoercionFailed)?;
             Ok(OwnedPyPtr::from_bound(obj))
         }
 
+        #[inline]
         fn date_from_ymd(
             &mut self,
             py: Python<'py>,
@@ -1612,6 +1630,7 @@ pub mod py_wire {
             Ok(OwnedPyPtr::from_bound(d))
         }
 
+        #[inline]
         fn time_from_hmsu(
             &mut self,
             py: Python<'py>,
@@ -1625,6 +1644,7 @@ pub mod py_wire {
             Ok(OwnedPyPtr::from_bound(t))
         }
 
+        #[inline]
         #[allow(clippy::too_many_arguments)]
         fn datetime_from_parts(
             &mut self,
@@ -1639,8 +1659,8 @@ pub mod py_wire {
             utc: bool,
         ) -> Result<OwnedPyPtr, WireError> {
             let dt = if utc {
-                let tz = self.ensure_utc_tz(py)?.clone();
-                PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, Some(&tz))
+                let tz = get_cached_utc_tz(py)?;
+                PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, Some(tz))
                     .map_err(|_| WireError::CoercionFailed)?
             } else {
                 PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, None)
@@ -2379,8 +2399,8 @@ pub mod py_wire {
                                 .and_then(|v| v.extract())
                                 .map_err(|_| WireError::UnsupportedParam)?
                         } else {
-                            py.import("json")
-                                .and_then(|m| m.call_method1("dumps", (inner,)))
+                            get_cached_json_dumps(py)?
+                                .call1((inner,))
                                 .and_then(|v| v.extract())
                                 .map_err(|_| WireError::UnsupportedParam)?
                         };

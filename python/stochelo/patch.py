@@ -698,7 +698,7 @@ def _patched_filter_or_exclude(
                             )
                             if (
                                 val_ok
-                                and spec.field.get_lookup("exact") in _STANDARD_EXACT_LOOKUPS
+                                and spec.has_standard_exact_lookup
                             ):
                                 next_plan = plan.with_simple_eq_filter(
                                     spec.parent_join_key, spec.column, v, negate
