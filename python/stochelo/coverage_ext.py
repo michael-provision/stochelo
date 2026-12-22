@@ -1503,107 +1503,20 @@ def _resolve_iterator_deferred_projection(
     deferred: tuple[frozenset[str], bool],
     select_related_keys: tuple[str, ...],
     joins_by_key: dict[str, Any],
+    *,
+    select_related_restricted: bool = True,
+    filtered_relations: dict[str, Any] | None = None,
 ) -> tuple[bool, tuple[Any, ...] | None, dict[str, tuple[Any, ...]] | None]:
-    fields_set, is_defer = deferred
-    if not fields_set:
-        return (
-            True,
-            schema.concrete_fields,
-            (
-                {jk: joins_by_key[jk].target_schema.concrete_fields for jk in select_related_keys}
-                if select_related_keys
-                else {}
-            ),
-        )
-    if schema.is_mti:
-        return False, None, None
+    from stochelo.related_defer import resolve_deferred_projection
 
-    sr_set = set(select_related_keys)
-    base_names: set[str] = set()
-    rel_names_by_key: dict[str, set[str]] = {jk: set() for jk in select_related_keys}
-
-    for entry in fields_set:
-        if "__" in entry:
-            prefix, leaf = entry.rsplit("__", 1)
-            if prefix not in sr_set:
-                return False, None, None
-            t_schema = joins_by_key[prefix].target_schema
-            if is_defer and leaf == "pk" and t_schema.pk_spec.name != "pk":
-                return False, None, None
-            if leaf not in t_schema.fields_by_lookup_name:
-                return False, None, None
-            rel_names_by_key[prefix].add(leaf)
-        else:
-            if is_defer and entry == "pk" and schema.pk_spec.name != "pk":
-                return False, None, None
-            if entry not in schema.fields_by_lookup_name:
-                return False, None, None
-            base_names.add(entry)
-
-    base_attnames = {schema.fields_by_lookup_name[n].attname for n in base_names}
-    rel_attnames_by_key: dict[str, set[str]] = {
-        jk: {joins_by_key[jk].target_schema.fields_by_lookup_name[n].attname for n in rel_names_by_key[jk]}
-        for jk in select_related_keys
-    }
-
-    required_fk_by_parent: dict[str | None, set[str]] = {None: set()}
-    for jk in select_related_keys:
-        required_fk_by_parent[jk] = set()
-    rel_full_load: set[str] = set()
-
-    for jk in select_related_keys:
-        edge = joins_by_key[jk]
-        parent_jk = edge.parent_join_key
-        parent_schema = schema if parent_jk is None else joins_by_key[parent_jk].target_schema
-        parent_attnames = base_attnames if parent_jk is None else rel_attnames_by_key[parent_jk]
-        fk = parent_schema.forward_fks_by_name.get(edge.cache_name)
-        fk_att = fk.fk_attname if fk is not None else None
-        if is_defer:
-            if fk_att is not None and fk_att in parent_attnames:
-                return False, None, None
-        else:
-            if fk is None:
-                return False, None, None
-            has_rel_sub = bool(rel_names_by_key[jk]) or any(
-                other.startswith(f"{jk}__") and rel_names_by_key[other]
-                for other in select_related_keys
-            )
-            fk_selected = (fk_att in parent_attnames) or (
-                parent_jk is not None and parent_jk in rel_full_load
-            )
-            if not fk_selected and not has_rel_sub:
-                return False, None, None
-            if fk_selected and not has_rel_sub:
-                rel_full_load.add(jk)
-            required_fk_by_parent[parent_jk].add(fk_att)
-
-    pk_att = schema.pk_spec.attname
-    if is_defer:
-        base_specs = tuple(
-            s for s in schema.concrete_fields if s.attname == pk_att or s.attname not in base_attnames
-        )
-    else:
-        keep_base = base_attnames | required_fk_by_parent[None] | {pk_att}
-        base_specs = tuple(s for s in schema.concrete_fields if s.attname in keep_base)
-
-    rel_specs_by_key: dict[str, tuple[Any, ...]] = {}
-    for jk in select_related_keys:
-        t_schema = joins_by_key[jk].target_schema
-        t_pk_att = t_schema.pk_spec.attname
-        t_atts = rel_attnames_by_key[jk]
-        if is_defer:
-            rel_specs_by_key[jk] = tuple(
-                s for s in t_schema.concrete_fields if s.attname == t_pk_att or s.attname not in t_atts
-            )
-        elif jk in rel_full_load:
-            rel_specs_by_key[jk] = t_schema.concrete_fields
-        else:
-            keep_rel = t_atts | required_fk_by_parent[jk] | {t_pk_att}
-            rel_specs_by_key[jk] = tuple(
-                s for s in t_schema.concrete_fields if s.attname in keep_rel
-            )
-
-    return True, base_specs, rel_specs_by_key
+    return resolve_deferred_projection(
+        schema,
+        deferred,
+        select_related_keys,
+        joins_by_key,
+        select_related_restricted=select_related_restricted,
+        filtered_relations=filtered_relations,
+    )
 
 
 def native_queryset_iterator(
@@ -1664,17 +1577,19 @@ def native_queryset_iterator(
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            is_deferred_active = bool(deferred[0])
-            if is_deferred_active and plan_check.has_group_by():
+            ok_def, base_specs, rel_specs_by_key = _resolve_iterator_deferred_projection(
+                schema,
+                deferred,
+                select_related_keys,
+                joins_by_key,
+                select_related_restricted=bool(
+                    getattr(qs, "_native_select_related_restricted", True)
+                ),
+                filtered_relations=getattr(qs, "_native_filtered_relations", None),
+            )
+            if not ok_def:
                 ok = False
-                reason = "has_annotations_or_expressions"
-            else:
-                ok_def, base_specs, rel_specs_by_key = _resolve_iterator_deferred_projection(
-                    schema, deferred, select_related_keys, joins_by_key
-                )
-                if not ok_def:
-                    ok = False
-                    reason = "has_unsupported_lookup"
+                reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -1774,8 +1689,11 @@ def _stream_native_iterator(
             exec_plan = plan.with_select_items(patch_mod._to_rust_select_items(exec_items))
             if extra_group_cols:
                 full_group = [
-                    (spec.parent_join_key, spec.column) for spec in base_specs
-                ] + extra_group_cols
+                    p for k, p in getattr(qs, "_native_group_by", ()) if k == "col"
+                ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+                for g_col in extra_group_cols:
+                    if g_col not in full_group:
+                        full_group.append(g_col)
                 exec_plan = exec_plan.with_group_by(full_group)
         else:
             exec_items = ()

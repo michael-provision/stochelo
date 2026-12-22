@@ -1279,7 +1279,7 @@ def run_native_prefetch_related(
                 continue
 
             m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
-            if m2m is not None:
+            if m2m is not None and m2m.is_auto_created:
                 target_schema = get_native_schema(m2m.target_model)
                 if target_schema is None or target_schema.is_mti:
                     handled = False

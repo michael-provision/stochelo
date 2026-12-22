@@ -179,6 +179,7 @@ class M2MRelSpec:
     through_to_col: str
     is_reverse: bool
     source_join_key: str | None = None
+    is_auto_created: bool = True
 
 
 @dataclass(frozen=True)
@@ -1349,7 +1350,7 @@ def _get_relation_maps(
         elif isinstance(rel, ManyToManyRel):
             m2m_field = rel.field
             through = getattr(rel, "through", None)
-            if through is None or not through._meta.auto_created:
+            if through is None or through._meta.proxy or through._meta.concrete_model is not through:
                 continue
             if rel.hidden:
                 continue
@@ -1364,6 +1365,8 @@ def _get_relation_maps(
                 from_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
                 to_field = through._meta.get_field(m2m_field.m2m_field_name())
             except Exception:
+                continue
+            if from_field == to_field:
                 continue
             from_target = getattr(from_field, "target_field", None)
             to_target = getattr(to_field, "target_field", None)
@@ -1398,6 +1401,7 @@ def _get_relation_maps(
                 through_to_col=to_field.column,
                 is_reverse=True,
                 source_join_key=src_jk_m2m_r,
+                is_auto_created=bool(through._meta.auto_created),
             )
             m2m_by_accessor[accessor] = spec
             if qname and not qname.endswith("+"):
@@ -1406,7 +1410,7 @@ def _get_relation_maps(
     for m2m_field in m2m_fields:
         remote = getattr(m2m_field, "remote_field", None)
         through = getattr(remote, "through", None) if remote is not None else None
-        if through is None or not through._meta.auto_created:
+        if through is None or through._meta.proxy or through._meta.concrete_model is not through:
             continue
         related_model = m2m_field.related_model
         if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
@@ -1415,6 +1419,8 @@ def _get_relation_maps(
             from_field = through._meta.get_field(m2m_field.m2m_field_name())
             to_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
         except Exception:
+            continue
+        if from_field == to_field:
             continue
         from_target = getattr(from_field, "target_field", None)
         to_target = getattr(to_field, "target_field", None)
@@ -1452,6 +1458,7 @@ def _get_relation_maps(
             through_to_col=to_field.column,
             is_reverse=False,
             source_join_key=src_jk_m2m_f,
+            is_auto_created=bool(through._meta.auto_created),
         )
         m2m_by_accessor[m2m_field.name] = spec
         m2m_by_query_name[m2m_field.name] = spec

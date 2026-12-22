@@ -1,7 +1,8 @@
 use crate::ir::{
-    resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode,
-    GroupByTerm, JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
-    SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
+    resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp,
+    FilterNode, GroupByTerm, JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr,
+    ScalarFunc, SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema,
+    UpdateValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1777,32 +1778,6 @@ fn push_order_by_ctx(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_order_by(
-    out: &mut String,
-    params: &mut Vec<SqlParam>,
-    dialect: Dialect,
-    schema: &TableSchema,
-    joins: &[(JoinSpec, JoinKind)],
-    subq_counter: &mut usize,
-    order_by: &[OrderTerm],
-    reversed: bool,
-) {
-    push_order_by_ctx(
-        out,
-        params,
-        dialect,
-        schema,
-        &schema.table,
-        joins,
-        None,
-        subq_counter,
-        order_by,
-        None,
-        reversed,
-    );
-}
-
 fn push_for_update(
     out: &mut String,
     dialect: Dialect,
@@ -1897,6 +1872,46 @@ pub fn compile_select_with_options(
     force_empty: bool,
     for_update: Option<&SelectForUpdateSpec>,
 ) -> CompiledQuery {
+    let targets: Vec<DistinctOnTarget> = distinct_on
+        .iter()
+        .cloned()
+        .map(DistinctOnTarget::Col)
+        .collect();
+    compile_select_with_distinct_targets(
+        schema,
+        joins,
+        dialect,
+        select_items,
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        distinct,
+        &targets,
+        slice,
+        force_empty,
+        for_update,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_select_with_distinct_targets(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct: bool,
+    distinct_on: &[DistinctOnTarget],
+    slice: SliceSpec,
+    force_empty: bool,
+    for_update: Option<&SelectForUpdateSpec>,
+) -> CompiledQuery {
     let simplified_where = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     if force_empty
@@ -1918,11 +1933,16 @@ pub fn compile_select_with_options(
 
     if !distinct_on.is_empty() && dialect == Dialect::Postgres {
         sql.push_str("SELECT DISTINCT ON (");
-        for (idx, cref) in distinct_on.iter().enumerate() {
+        for (idx, target) in distinct_on.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
             }
-            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+            match target {
+                DistinctOnTarget::Col(cref) => {
+                    push_col_ref(&mut sql, &schema.table, &resolved_joins, cref)
+                }
+                DistinctOnTarget::Alias(alias) => quote_identifier(&mut sql, alias),
+            }
         }
         sql.push_str(") ");
     } else if distinct {
@@ -2979,6 +2999,44 @@ pub fn compile_count_with_options(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
+    let targets: Vec<DistinctOnTarget> = distinct_on
+        .iter()
+        .cloned()
+        .map(DistinctOnTarget::Col)
+        .collect();
+    compile_count_with_distinct_targets(
+        schema,
+        joins,
+        dialect,
+        select_items,
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        distinct,
+        &targets,
+        slice,
+        force_empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_count_with_distinct_targets(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct: bool,
+    distinct_on: &[DistinctOnTarget],
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     if force_empty
@@ -2998,13 +3056,34 @@ pub fn compile_count_with_options(
             alias: "__c".to_string(),
             expr: ScalarExpr::Lit(SqlParam::Int(1)),
         }];
+        let has_distinct_alias = distinct_on
+            .iter()
+            .any(|t| matches!(t, DistinctOnTarget::Alias(_)));
+        let has_order_alias = order_by
+            .iter()
+            .any(|t| matches!(t.target, OrderTarget::Alias(_)));
         let pruned_items: Vec<SelectItem>;
         let eff_items: &[SelectItem] = if !distinct_on.is_empty()
-            && !order_by
-                .iter()
-                .any(|t| matches!(t.target, OrderTarget::Alias(_)))
+            && !has_distinct_alias
+            && !has_order_alias
         {
             &dummy_select[..]
+        } else if !distinct_on.is_empty() && has_distinct_alias && !has_order_alias {
+            pruned_items = select_items
+                .iter()
+                .filter(|si| match si {
+                    SelectItem::Expr { alias, .. } => distinct_on.iter().any(|t| {
+                        matches!(t, DistinctOnTarget::Alias(a) if a == alias)
+                    }),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            if pruned_items.is_empty() {
+                select_items
+            } else {
+                &pruned_items
+            }
         } else if !distinct && distinct_on.is_empty() && !group_by.is_empty() && !slice.is_sliced() {
             pruned_items = vec![match &group_by[0] {
                 GroupByTerm::Col(c) => SelectItem::Col(c.clone()),
@@ -3022,7 +3101,7 @@ pub fn compile_count_with_options(
         } else {
             order_by
         };
-        let inner = compile_select_with_options(
+        let inner = compile_select_with_distinct_targets(
             schema,
             joins,
             dialect,
@@ -3130,6 +3209,44 @@ pub fn compile_exists_with_options(
     force_empty: bool,
     for_update: Option<&SelectForUpdateSpec>,
 ) -> CompiledQuery {
+    let targets: Vec<DistinctOnTarget> = distinct_on
+        .iter()
+        .cloned()
+        .map(DistinctOnTarget::Col)
+        .collect();
+    compile_exists_with_distinct_targets(
+        schema,
+        joins,
+        dialect,
+        &[],
+        filter,
+        group_by,
+        having,
+        order_by,
+        reversed,
+        &targets,
+        slice,
+        force_empty,
+        for_update,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_exists_with_distinct_targets(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct_on: &[DistinctOnTarget],
+    slice: SliceSpec,
+    force_empty: bool,
+    for_update: Option<&SelectForUpdateSpec>,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     if force_empty
@@ -3160,15 +3277,62 @@ pub fn compile_exists_with_options(
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
+    let has_distinct_alias = distinct_on
+        .iter()
+        .any(|t| matches!(t, DistinctOnTarget::Alias(_)));
+    let mut alias_items_owned: Vec<SelectItem> = Vec::new();
     if !distinct_on.is_empty() && dialect == Dialect::Postgres {
         sql.push_str("SELECT DISTINCT ON (");
-        for (idx, cref) in distinct_on.iter().enumerate() {
+        for (idx, target) in distinct_on.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
             }
-            push_col_ref(&mut sql, &schema.table, &resolved_joins, cref);
+            match target {
+                DistinctOnTarget::Col(cref) => {
+                    push_col_ref(&mut sql, &schema.table, &resolved_joins, cref)
+                }
+                DistinctOnTarget::Alias(alias) => quote_identifier(&mut sql, alias),
+            }
         }
-        sql.push_str(") 1 AS \"a\"");
+        if has_distinct_alias {
+            sql.push_str(") ");
+            alias_items_owned = select_items
+                .iter()
+                .filter(|si| match si {
+                    SelectItem::Expr { alias, .. } => distinct_on.iter().any(|t| {
+                        matches!(t, DistinctOnTarget::Alias(a) if a == alias)
+                    }),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            if alias_items_owned.is_empty() {
+                sql.push_str("1 AS \"a\"");
+            } else {
+                for (idx, si) in alias_items_owned.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    if let SelectItem::Expr { alias, expr } = si {
+                        render_scalar_expr_ctx(
+                            &mut sql,
+                            &mut params,
+                            dialect,
+                            schema,
+                            &schema.table,
+                            &resolved_joins,
+                            None,
+                            &mut subq_counter,
+                            expr,
+                        );
+                        sql.push_str(" AS ");
+                        quote_identifier(&mut sql, alias);
+                    }
+                }
+            }
+        } else {
+            sql.push_str(") 1 AS \"a\"");
+        }
     } else {
         sql.push_str("SELECT 1 AS \"a\"");
     }
@@ -3227,15 +3391,22 @@ pub fn compile_exists_with_options(
         );
     }
 
-    if slice.is_sliced() {
-        push_order_by(
+    if slice.is_sliced() || has_distinct_alias {
+        push_order_by_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
             &mut subq_counter,
             order_by,
+            if alias_items_owned.is_empty() {
+                None
+            } else {
+                Some(&alias_items_owned)
+            },
             reversed,
         );
     }
@@ -6546,5 +6717,99 @@ mod tests {
         assert_eq!(sq.params[0], SqlParam::Str("$.\"original_hash\"".to_string()));
         assert_eq!(sq.params[3], SqlParam::Str("$.\"nested\"[0].\"id\"".to_string()));
         assert_eq!(sq.params[6], SqlParam::Str("$.\"nested\".\"key\"".to_string()));
+    }
+
+    #[test]
+    fn pr25_distinct_on_alias_count_and_case_with_agg_cond() {
+        let schema = sample_schema();
+        let s2_expr = ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::Col(ColRef::base("score"))),
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(1))),
+        };
+        let pg_alias_cnt = compile_count_with_distinct_targets(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Expr {
+                    alias: "s2".to_string(),
+                    expr: s2_expr.clone(),
+                },
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[OrderTerm {
+                target: OrderTarget::Expr(s2_expr.clone()),
+                descending: false,
+            }],
+            false,
+            true,
+            &[DistinctOnTarget::Alias("s2".to_string())],
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            pg_alias_cnt.sql,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT ON (\"s2\") (\"items\".\"score\" + %s) AS \"s2\" FROM \"items\" ORDER BY 1 ASC) subquery"
+        );
+        assert_eq!(pg_alias_cnt.params, vec![SqlParam::Int(1)]);
+
+        let max_agg = AggSpec {
+            alias: "mx".to_string(),
+            func: AggFunc::Max(ScalarExpr::Col(ColRef::base("score"))),
+            default_val: None,
+            filter: None,
+        };
+        let cond = FilterNode::And(
+            Box::new(FilterNode::AggCmp {
+                agg: max_agg.clone(),
+                op: ExprCmpOp::Gt,
+                rhs: Some(SqlParam::Int(50)),
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("tag"),
+                lookup: Lookup::Exact(SqlParam::Str("x".to_string())),
+            }),
+        );
+        assert!(cond.contains_agg());
+        let mut ungrouped = Vec::new();
+        cond.collect_ungrouped_col_refs(&mut ungrouped);
+        assert_eq!(ungrouped, vec![ColRef::base("tag")]);
+
+        let case_expr = ScalarExpr::Case {
+            branches: vec![(cond, ScalarExpr::Agg(Box::new(max_agg)))],
+            default: Box::new(ScalarExpr::Col(ColRef::base("score"))),
+        };
+        assert!(case_expr.contains_agg());
+        let compiled = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Expr {
+                    alias: "v".to_string(),
+                    expr: case_expr,
+                },
+            ],
+            &FilterNode::AlwaysTrue,
+            &[
+                GroupByTerm::Col(ColRef::base("id")),
+                GroupByTerm::Col(ColRef::base("tag")),
+                GroupByTerm::Col(ColRef::base("score")),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(compiled.sql.contains(
+            "CASE WHEN (MAX(\"items\".\"score\") > %s AND \"items\".\"tag\" = %s) THEN MAX(\"items\".\"score\") ELSE \"items\".\"score\" END AS \"v\""
+        ));
     }
 }
