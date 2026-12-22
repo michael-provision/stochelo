@@ -8,8 +8,10 @@ import sys
 import threading
 from typing import Any
 import uuid
+import weakref
 
 from django.conf import settings
+from django.core.files.base import File
 from django.db import models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.aggregates import AggregateFilter
@@ -839,6 +841,7 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
 
 
 _LOOKUP_SUBCLASS_CACHE: dict[tuple[type, type], bool] = {}
+_LOOKUP_STD_CACHE: dict[tuple[type, str], tuple[dict[str, Any], bool]] = {}
 
 
 def _lookup_class_is_standard(field: models.Field, lookup_name: str) -> bool:
@@ -846,28 +849,42 @@ def _lookup_class_is_standard(field: models.Field, lookup_name: str) -> bool:
     if expected is None:
         return False
     field_cls = type(field)
+    use_class_cache = False
+    class_lookups: dict[str, Any] | None = None
     if field_cls.get_lookup is RegisterLookupMixin.get_lookup:
         inst_lookups = field.__dict__.get("instance_lookups")
         if inst_lookups and lookup_name in inst_lookups:
             actual = inst_lookups[lookup_name]
         else:
-            actual = field_cls.get_class_lookups().get(lookup_name)
+            class_lookups = field_cls.get_class_lookups()
+            std_key = (field_cls, lookup_name)
+            cached_std = _LOOKUP_STD_CACHE.get(std_key)
+            if cached_std is not None and cached_std[0] is class_lookups:
+                return cached_std[1]
+            actual = class_lookups.get(lookup_name)
+            use_class_cache = True
     else:
         actual = field.get_lookup(lookup_name)
     if actual is None:
-        return False
-    if actual is expected:
-        return True
-    cache_key = (actual, expected)
-    cached = _LOOKUP_SUBCLASS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    ok = issubclass(actual, expected) and actual.__module__ in (
-        "django.db.models.lookups",
-        "django.db.models.fields.related_lookups",
-    )
-    if len(_LOOKUP_SUBCLASS_CACHE) < 1024:
-        _LOOKUP_SUBCLASS_CACHE[cache_key] = ok
+        ok = False
+    elif actual is expected:
+        ok = True
+    else:
+        cache_key = (actual, expected)
+        cached = _LOOKUP_SUBCLASS_CACHE.get(cache_key)
+        if cached is not None:
+            ok = cached
+        else:
+            ok = issubclass(actual, expected) and actual.__module__ in (
+                "django.db.models.lookups",
+                "django.db.models.fields.related_lookups",
+            )
+            if len(_LOOKUP_SUBCLASS_CACHE) < 1024:
+                _LOOKUP_SUBCLASS_CACHE[cache_key] = ok
+    if use_class_cache and class_lookups is not None:
+        if len(_LOOKUP_STD_CACHE) >= 2048:
+            _LOOKUP_STD_CACHE.clear()
+        _LOOKUP_STD_CACHE[(field_cls, lookup_name)] = (class_lookups, ok)
     return ok
 
 
@@ -1063,16 +1080,54 @@ def resolve_join_path(
     allow_multi_valued: bool,
     for_select_related: bool,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
-) -> tuple[list[JoinEdge] | None, ModelNativeSchema | None, str | None, bool, str | None]:
+) -> tuple[
+    tuple[JoinEdge, ...] | list[JoinEdge] | None,
+    ModelNativeSchema | None,
+    str | None,
+    bool,
+    str | None,
+]:
     """Walk an arbitrary-length relation path (`a__b__c`) across forward FKs/O2Os,
     reverse O2Os, `FilteredRelation` aliases, and (when `allow_multi_valued=True`) reverse FKs/M2Ms."""
+    active_fr = _get_active_filtered_relations(filtered_relations)
+    use_cache = not active_fr and bool(segments)
+    cache_key: tuple[tuple[str, ...], bool, bool] | None = None
+    jp_cache: dict[Any, Any] | None = None
+    if use_cache:
+        seg_t = segments if type(segments) is tuple else tuple(segments)
+        cache_key = (seg_t, allow_multi_valued, for_select_related)
+        jp_cache = base_schema.__dict__.get("_join_path_cache")
+        if jp_cache is not None:
+            cached = jp_cache.get(cache_key)
+            if cached is not None:
+                c_edges, c_target, c_key, c_mv, c_wrefs, c_rel_snaps = cached
+                valid = True
+                for w in c_wrefs:
+                    ts = w()
+                    if ts is None or get_native_schema(ts.model) is not ts:
+                        valid = False
+                        break
+                if valid and c_rel_snaps:
+                    for mw, r_obj, m_obj in c_rel_snaps:
+                        ms = mw()
+                        if (
+                            ms is None
+                            or ms.model._meta.related_objects is not r_obj
+                            or ms.model._meta.many_to_many is not m_obj
+                        ):
+                            valid = False
+                            break
+                if valid:
+                    return c_edges, c_target, c_key, c_mv, None
+                del jp_cache[cache_key]
+
     cur_schema = base_schema
     cur_key: str | None = None
     edges: list[JoinEdge] = []
+    rel_hop_schemas: list[ModelNativeSchema] = []
     has_multi_valued = False
     start_idx = 0
 
-    active_fr = _get_active_filtered_relations(filtered_relations)
     if active_fr and segments and segments[0] in active_fr:
         if for_select_related:
             return None, None, None, False, "has_joins_or_relations"
@@ -1126,6 +1181,7 @@ def resolve_join_path(
             target_schema = get_native_schema(rev.target_model)
             if target_schema is None or target_schema.is_mti:
                 return None, None, None, False, "model_inheritance_or_proxy"
+            rel_hop_schemas.append(cur_schema)
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
             edge_parent_key = rev.source_join_key if cur_key is None else cur_key
             edges.append(
@@ -1155,6 +1211,7 @@ def resolve_join_path(
         if m2m_reason is not None:
             return None, None, None, False, m2m_reason
         if m2m_edges is not None and m2m_target is not None and m2m_key is not None:
+            rel_hop_schemas.append(cur_schema)
             edges.extend(m2m_edges)
             has_multi_valued = True
             cur_schema = m2m_target
@@ -1163,7 +1220,27 @@ def resolve_join_path(
 
         return None, None, None, False, "has_joins_or_relations"
 
-    return edges, cur_schema, cur_key, has_multi_valued, None
+    edges_t = tuple(edges)
+    if use_cache and cache_key is not None and edges_t:
+        if jp_cache is None:
+            jp_cache = {}
+            base_schema.__dict__["_join_path_cache"] = jp_cache
+        if len(jp_cache) >= 256:
+            jp_cache.clear()
+        target_wrefs = tuple(weakref.ref(e.target_schema) for e in edges_t)
+        rel_snaps = tuple(
+            (weakref.ref(hs), hs.model._meta.related_objects, hs.model._meta.many_to_many)
+            for hs in rel_hop_schemas
+        )
+        jp_cache[cache_key] = (
+            edges_t,
+            cur_schema,
+            cur_key,
+            has_multi_valued,
+            target_wrefs,
+            rel_snaps,
+        )
+    return edges_t, cur_schema, cur_key, has_multi_valued, None
 
 
 def _trim_m2m_pk_hop(
@@ -2454,7 +2531,9 @@ def build_native_scalar_expr(
     allow_mixed_concat: bool = False,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
 ) -> tuple[ScalarExprMeta | None, str | None]:
-    if filtered_relations is not None:
+    if filtered_relations or (
+        filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
+    ):
         prev_fr = getattr(_FR_TLS, "current", None)
         _FR_TLS.current = filtered_relations or None
         try:
@@ -4006,7 +4085,9 @@ def build_native_agg(
     subquery_dbs: set[str] | None = None,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
 ) -> tuple[AggMeta | None, str | None]:
-    if filtered_relations is not None:
+    if filtered_relations or (
+        filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
+    ):
         prev_fr = getattr(_FR_TLS, "current", None)
         _FR_TLS.current = filtered_relations or None
         try:
@@ -5219,28 +5300,24 @@ def _build_atom_filter(
         part0, part1 = parts
         fk_spec = schema.forward_fks_by_name.get(part0)
         if fk_spec is not None:
-            target_schema = get_native_schema(fk_spec.target_model)
+            edges_fk, target_schema, fk_jk, _, fk_reason = resolve_join_path(
+                schema,
+                (part0,),
+                allow_multi_valued=False,
+                for_select_related=False,
+            )
             if (
-                target_schema is not None
-                and not target_schema.is_mti
+                fk_reason is None
+                and edges_fk
+                and target_schema is not None
+                and fk_jk is not None
                 and part1 in target_schema.fields_by_lookup_name
             ):
                 target_spec = target_schema.fields_by_lookup_name[part1]
-                edge = JoinEdge(
-                    join_key=fk_spec.fk_name,
-                    parent_join_key=fk_spec.parent_join_key,
-                    left_col=fk_spec.fk_col,
-                    target_schema=target_schema,
-                    right_col=fk_spec.target_join_col,
-                    nullable=fk_spec.nullable,
-                    is_multi_valued=False,
-                    cache_name=fk_spec.fk_name,
-                    reverse_cache_name=fk_spec.reverse_cache_name,
-                )
-                wf, reason = _build_field_filter(target_spec, part1, "exact", fk_spec.fk_name)
+                wf, reason = _build_field_filter(target_spec, part1, "exact", fk_jk)
                 if reason is not None:
                     return None, None, None, reason
-                _record_edges(required_joins, [edge])
+                _record_edges(required_joins, edges_fk)
                 return wf, None, None, None
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
             if not _field_name_exists_on_related(base_fk_field_spec, part1):
@@ -5703,7 +5780,9 @@ def build_native_filter(
     str | None,
     bool,
 ]:
-    if filtered_relations is not None:
+    if filtered_relations or (
+        filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
+    ):
         prev_fr = getattr(_FR_TLS, "current", None)
         _FR_TLS.current = filtered_relations or None
         try:
@@ -5880,7 +5959,9 @@ def build_native_order_by(
     str | None,
     bool,
 ]:
-    if filtered_relations is not None:
+    if filtered_relations or (
+        filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
+    ):
         prev_fr = getattr(_FR_TLS, "current", None)
         _FR_TLS.current = filtered_relations or None
         try:
@@ -6378,6 +6459,63 @@ def apply_row_coercions(
             mutable[col_idx] = coerce_output_value(mutable[col_idx], kind, is_sqlite, conn=conn)
         converted.append(tuple(mutable))
     return converted
+
+
+def kwargs_has_uncommitted_file(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> bool:
+    file_fields = schema.file_fields
+    if not file_fields:
+        return False
+    for spec in file_fields:
+        if spec.name in kwargs:
+            val = kwargs[spec.name]
+        elif spec.attname in kwargs:
+            val = kwargs[spec.attname]
+        else:
+            if spec.field.has_default():
+                raw_def = spec.field.default
+                if callable(raw_def) or isinstance(raw_def, File):
+                    return True
+            continue
+        if val is None or type(val) is str:
+            continue
+        if isinstance(val, FieldFile):
+            if (not getattr(val, "_committed", False)) or (
+                val.name is None and getattr(val, "_file", None) is not None
+            ):
+                return True
+        elif isinstance(val, File):
+            return True
+    return False
+
+
+def commit_uncommitted_file_fields(
+    instance: models.Model,
+    specs: tuple[FieldSpec, ...] | list[FieldSpec],
+    *,
+    add: bool,
+) -> None:
+    inst_dict = instance.__dict__
+    for spec in specs:
+        if not spec.is_file or spec.is_foreign_key:
+            continue
+        if type(spec.field).pre_save is not models.FileField.pre_save:
+            continue
+        if spec.attname not in inst_dict:
+            continue
+        raw = inst_dict[spec.attname]
+        if raw is None or type(raw) is str:
+            continue
+        if isinstance(raw, FieldFile):
+            if getattr(raw, "_committed", False) and not (
+                raw.name is None and getattr(raw, "_file", None) is not None
+            ):
+                continue
+            spec.field.pre_save(instance, add)
+        elif isinstance(raw, File):
+            spec.field.pre_save(instance, add)
 
 
 def _prep_write_scalar(

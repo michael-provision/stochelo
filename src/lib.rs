@@ -16,7 +16,7 @@ mod py_bindings {
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyTuple};
+    use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyTuple};
 
     use crate::combinators::{
         compile_combinator_count, compile_combinator_exists, compile_combinator_select,
@@ -85,6 +85,38 @@ mod py_bindings {
             let idx = opaque_values.len();
             opaque_values.push(obj.clone().unbind());
             Ok(SqlParam::OpaqueIndex(idx))
+        }
+    }
+
+    fn build_simple_lookup(
+        op: &str,
+        value: &Bound<'_, PyAny>,
+        opaque_values: &mut Vec<Py<PyAny>>,
+    ) -> PyResult<Lookup> {
+        match op {
+            "exact" => {
+                if value.is_none() {
+                    Ok(Lookup::IsNull(true))
+                } else {
+                    Ok(Lookup::Exact(py_to_sql_param(value, opaque_values)?))
+                }
+            }
+            "isnull" => Ok(Lookup::IsNull(value.extract::<bool>()?)),
+            "gt" => Ok(Lookup::Gt(py_to_sql_param(value, opaque_values)?)),
+            "gte" => Ok(Lookup::Gte(py_to_sql_param(value, opaque_values)?)),
+            "lt" => Ok(Lookup::Lt(py_to_sql_param(value, opaque_values)?)),
+            "lte" => Ok(Lookup::Lte(py_to_sql_param(value, opaque_values)?)),
+            "in" => {
+                let items: Vec<Bound<'_, PyAny>> = value.extract()?;
+                let mut params = Vec::with_capacity(items.len());
+                for item in items {
+                    params.push(py_to_sql_param(&item, opaque_values)?);
+                }
+                Ok(Lookup::InList(params))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "unsupported simple lookup: {other}"
+            ))),
         }
     }
 
@@ -2061,6 +2093,74 @@ mod py_bindings {
                 FilterNode::AlwaysTrue => node,
                 existing => FilterNode::And(Box::new(existing), Box::new(node)),
             };
+            Ok(next)
+        }
+
+        #[pyo3(signature = (join_key, col, op, val, negate))]
+        fn with_simple_atom_filter(
+            &self,
+            py: Python<'_>,
+            join_key: Option<String>,
+            col: String,
+            op: &str,
+            val: &Bound<'_, PyAny>,
+            negate: bool,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let lookup = build_simple_lookup(op, val, &mut next.opaque_values)?;
+            let atom = FilterNode::Atom {
+                col_ref: ColRef { join_key, col },
+                lookup,
+            };
+            let node = if negate {
+                FilterNode::Not(Box::new(atom))
+            } else {
+                atom
+            };
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            Ok(next)
+        }
+
+        #[pyo3(signature = (atoms, negate))]
+        fn with_simple_atoms_filter(
+            &self,
+            py: Python<'_>,
+            atoms: &Bound<'_, PyList>,
+            negate: bool,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let mut combined: Option<FilterNode> = None;
+            for item in atoms.iter() {
+                let tup = item.cast::<PyTuple>()?;
+                let join_key: Option<String> = tup.get_item(0)?.extract()?;
+                let col: String = tup.get_item(1)?.extract()?;
+                let op_item = tup.get_item(2)?;
+                let op: &str = op_item.extract()?;
+                let val = tup.get_item(3)?;
+                let lookup = build_simple_lookup(op, &val, &mut next.opaque_values)?;
+                let atom = FilterNode::Atom {
+                    col_ref: ColRef { join_key, col },
+                    lookup,
+                };
+                combined = Some(match combined {
+                    None => atom,
+                    Some(acc) => FilterNode::And(Box::new(acc), Box::new(atom)),
+                });
+            }
+            if let Some(conj) = combined {
+                let node = if negate {
+                    FilterNode::Not(Box::new(conj))
+                } else {
+                    conj
+                };
+                next.filter = match next.filter {
+                    FilterNode::AlwaysTrue => node,
+                    existing => FilterNode::And(Box::new(existing), Box::new(node)),
+                };
+            }
             Ok(next)
         }
 

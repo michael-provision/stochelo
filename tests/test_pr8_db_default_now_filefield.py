@@ -778,7 +778,7 @@ def test_filefield_native_reads_writes_wire_and_uncommitted_fallback():
         assert snap.fallback_executions == 0, f"Unexpected FileField fallbacks: {snap}"
         assert snap.native_executions >= 15
 
-        # 2. Uncommitted uploads MUST fall back and save to storage!
+        # 2. Uncommitted uploads commit to storage natively with zero fallbacks
         stochelo.reset_telemetry()
         uploaded = Pr8Asset.objects.create(
             title="upload_create",
@@ -789,7 +789,8 @@ def test_filefield_native_reads_writes_wire_and_uncommitted_fallback():
         assert _TEST_STORAGE.exists(uploaded.attachment.name)
         with uploaded.attachment.open("rb") as fh:
             assert fh.read() == b"create-payload"
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert stochelo.get_telemetry().native_executions >= 1
 
         stochelo.reset_telemetry()
         saved_up = Pr8Asset(
@@ -801,14 +802,15 @@ def test_filefield_native_reads_writes_wire_and_uncommitted_fallback():
         assert _TEST_STORAGE.exists(saved_up.attachment.name)
         with saved_up.attachment.open("rb") as fh:
             assert fh.read() == b"save-payload"
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert stochelo.get_telemetry().native_executions >= 1
 
-        # Unnamed ContentFile falls back cleanly and raises Django's FieldError
+        # Unnamed ContentFile raises Django's FieldError natively
         stochelo.reset_telemetry()
         unnamed = Pr8Asset(title="bad_upload", attachment=ContentFile(b"no-name"))
         with pytest.raises(FieldError):
             unnamed.save()
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_filefield_and_hybrid_custom_converter_direct_wire_sqlite():

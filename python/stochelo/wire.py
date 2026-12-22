@@ -1921,3 +1921,195 @@ def try_execute_wire_write(
         return False, None
     _WIRE_EXEC_INC()
     return True, result
+
+
+def try_execute_wire_write_returning(
+    conn: Any,
+    schema: ModelNativeSchema,
+    ret_specs: tuple[FieldSpec, ...] | list[FieldSpec],
+    sql_str: str,
+    params: tuple[Any, ...],
+) -> tuple[bool, list[tuple[Any, ...]] | None]:
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn):
+        return False, None
+    session, reason = _resolve_unified_session(conn)
+    if reason is not None or session is None:
+        return False, None
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        return False, None
+    coercions: list[int] = []
+    custom_converters: list[tuple[int, Any, list[Any]]] = []
+    for idx, spec in enumerate(ret_specs):
+        res = _field_hybrid_wire_coercion(spec, schema.table, conn)
+        if res is None:
+            return False, None
+        tag, conv_entry = res
+        coercions.append(tag)
+        if conv_entry is not None:
+            col_expr, combined = conv_entry
+            custom_converters.append((idx, col_expr, combined))
+    with conn.wrap_database_errors:
+        rows = session.exec_write_returning(sql_str, resolved_params, bytes(coercions))
+    if rows is None:
+        return False, None
+    if custom_converters:
+        rows = apply_row_converters(rows, custom_converters, conn)
+    _WIRE_EXEC_INC()
+    return True, rows
+
+
+def try_execute_wire_model_select(
+    conn: Any,
+    schema: ModelNativeSchema,
+    db_alias: str,
+    sql_str: str,
+    params: tuple[Any, ...],
+    selected_specs: tuple[FieldSpec, ...] | None = None,
+) -> tuple[bool, list[Any] | None]:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+        return False, None
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
+    if _is_unified_conn(conn):
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
+            return False, None
+        vendor = conn.vendor
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            return False, None
+
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        return False, None
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        return False, None
+
+    if selected_specs is None:
+        eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+            schema, conn
+        )
+        if not eligible:
+            return False, None
+        attnames = schema.attnames
+    else:
+        exec_items = tuple(("col", (None, s.column)) for s in selected_specs)
+        cached_vals = _get_base_cols_wire_coercions_hybrid(schema, exec_items, conn)
+        if cached_vals is None or not cached_vals[0]:
+            return False, None
+        _, coercions_b, custom_converters = cached_vals
+        attnames = tuple(s.attname for s in selected_specs)
+        use_inline = not custom_converters and not any(
+            hasattr(getattr(schema.model, att, None), "__set__") for att in attnames
+        )
+
+    can_native = can_hydrate_model_natively(schema)
+    if not custom_converters and can_native:
+        if unified_session is not None:
+            result = unified_session.exec_models(
+                sql_str,
+                resolved_params,
+                schema.model,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+        else:
+            result = wire_exec_models(
+                vendor,
+                target,
+                sql_str,
+                resolved_params,
+                schema.model,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+        if result is None:
+            return False, None
+        _WIRE_EXEC_INC()
+        return True, result
+
+    if unified_session is not None:
+        rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+    else:
+        rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+    if rows is None:
+        return False, None
+    if custom_converters:
+        rows = apply_row_converters(rows, list(custom_converters), conn)
+    if can_native:
+        result = hydrate_models(
+            schema.model,
+            ModelState,
+            db_alias,
+            attnames,
+            [False] * len(attnames),
+            rows,
+        )
+    else:
+        result = _hydrate_wire_rows_from_db(schema.model, db_alias, attnames, (), [], rows)
+    _WIRE_EXEC_INC()
+    return True, result
+
+
+def try_execute_wire_rows(
+    conn: Any,
+    schema: ModelNativeSchema,
+    target_specs: tuple[FieldSpec, ...],
+    sql_str: str,
+    params: tuple[Any, ...],
+    *,
+    is_full: bool = False,
+) -> tuple[bool, list[tuple[Any, ...]] | None]:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+        return False, None
+    unified_session = None
+    vendor: str | None = None
+    target: str | None = None
+    if _is_unified_conn(conn):
+        unified_session, reason = _resolve_unified_session(conn)
+        if reason is not None or unified_session is None:
+            return False, None
+        vendor = conn.vendor
+    else:
+        vendor, target, reason = _resolve_wire_target(conn)
+        if reason is not None or vendor is None or target is None:
+            return False, None
+
+    if unified_session is None and vendor == "sqlite" and sql_uses_sqlite_custom_udf(sql_str):
+        return False, None
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        return False, None
+
+    if is_full:
+        eligible, coercions_b, _, custom_converters = _get_model_wire_meta_hybrid(schema, conn)
+        if not eligible:
+            return False, None
+    else:
+        exec_items = tuple(("col", (None, s.column)) for s in target_specs)
+        cached_vals = _get_base_cols_wire_coercions_hybrid(schema, exec_items, conn)
+        if cached_vals is None or not cached_vals[0]:
+            return False, None
+        _, coercions_b, custom_converters = cached_vals
+
+    if unified_session is not None:
+        rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+    else:
+        rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+    if rows is None:
+        return False, None
+    if custom_converters:
+        rows = apply_row_converters(rows, list(custom_converters), conn)
+    _WIRE_EXEC_INC()
+    return True, rows

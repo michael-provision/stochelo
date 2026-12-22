@@ -6,6 +6,7 @@ import math
 import operator
 import time
 from typing import Any, Iterator
+import uuid
 from weakref import WeakSet, ref as _weakref_ref
 
 from django.db import NotSupportedError, connections, models, router, transaction
@@ -48,6 +49,7 @@ from stochelo._native import (
     hydrate_values_list,
 )
 from stochelo.bridge import (
+    DeferredDbPrep,
     I64_MAX,
     I64_MIN,
     RICH_VALUE_KINDS,
@@ -55,8 +57,10 @@ from stochelo.bridge import (
     AggMeta,
     AggregateItemMeta,
     AnnotationMeta,
+    _field_name_exists_on_related,
     _group_by_identity_keys,
     _group_by_items_to_rust,
+    _lookup_class_is_standard,
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -69,7 +73,9 @@ from stochelo.bridge import (
     build_native_select_fields,
     can_project_post_agg_values,
     coerce_output_value,
+    commit_uncommitted_file_fields,
     expr_empty_result_set_value,
+    kwargs_has_uncommitted_file,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
     prepare_bulk_create_rich_params,
@@ -516,7 +522,10 @@ def _flush_deferred_filter(qs: QuerySet) -> None:
     if deferred is not None:
         negate, args, kwargs = deferred
         qs._deferred_filter = None
-        qs._filter_or_exclude_inplace(negate, args, kwargs)
+        if type(qs)._filter_or_exclude_inplace is _patched_filter_or_exclude_inplace:
+            _filter_or_exclude_inplace_materialized(qs, negate, args, kwargs)
+        else:
+            qs._filter_or_exclude_inplace(negate, args, kwargs)
 
 
 def _ensure_native_plan(qs: QuerySet) -> NativeQueryPlan | None:
@@ -759,6 +768,361 @@ def _match_fast_single_exact_kwarg(
     return None
 
 
+_FAST_FILTER_LOOKUPS = frozenset({"exact", "isnull", "gt", "gte", "lt", "lte", "in"})
+_FAST_FILTER_KEY_CACHE_MAX = 512
+_NOT_FAST_KEY = object()
+_FAST_IN_CONTAINER_TYPES = (list, tuple, set, frozenset)
+
+
+def _resolve_fast_filter_key(schema: ModelNativeSchema, k: Any) -> Any:
+    if type(k) is not str or not k or k in PROHIBITED_FILTER_KWARGS:
+        return _NOT_FAST_KEY
+
+    key_cache = schema.__dict__.get("_fast_filter_key_cache")
+    if key_cache is not None:
+        cached = key_cache.get(k)
+        if cached is not None:
+            if cached is _NOT_FAST_KEY:
+                return _NOT_FAST_KEY
+            spec = cached[0]
+            if (
+                spec.field_class_lookups_fn() is cached[7]
+                and not spec.field_dict.get("instance_lookups")
+            ):
+                return cached
+            del key_cache[k]
+
+    if "__" not in k:
+        spec = schema.fields_by_lookup_name.get(k)
+        lookup_name = "exact"
+    else:
+        part0, _, part1 = k.partition("__")
+        if "__" in part1 or part1 not in _FAST_FILTER_LOOKUPS:
+            spec = None
+            lookup_name = ""
+        else:
+            spec = schema.fields_by_lookup_name.get(part0)
+            lookup_name = part1
+            if (
+                spec is not None
+                and spec.is_foreign_key
+                and part0 == spec.name
+                and _field_name_exists_on_related(spec, part1)
+            ):
+                spec = None
+
+    if spec is None or (
+        lookup_name != "isnull"
+        and (
+            spec.is_json
+            or spec.is_pg_array
+            or spec.is_binary
+            or (not spec.fast_type_tag and not spec.is_uuid)
+        )
+    ):
+        if key_cache is None:
+            key_cache = {}
+            schema.__dict__["_fast_filter_key_cache"] = key_cache
+        if len(key_cache) >= _FAST_FILTER_KEY_CACHE_MAX:
+            key_cache.clear()
+        key_cache[k] = _NOT_FAST_KEY
+        return _NOT_FAST_KEY
+
+    cl_fn = spec.field_class_lookups_fn
+    if cl_fn is None or spec.field_dict.get("instance_lookups"):
+        return _NOT_FAST_KEY
+
+    class_lookups = cl_fn()
+    is_std = _lookup_class_is_standard(spec.field, lookup_name)
+    if spec.is_foreign_key:
+        fk = spec.field
+        fk_rel_model = fk.related_model
+        rel_pk = fk_rel_model._meta.pk
+        fk_target_att = (
+            None
+            if rel_pk is not None and fk.target_field == rel_pk
+            else fk.target_field.attname
+        )
+    else:
+        fk_rel_model = None
+        fk_target_att = None
+    uuid_target = (
+        (spec.field.target_field if spec.is_foreign_key else spec.field)
+        if spec.is_uuid
+        else None
+    )
+    if spec.fast_type_tag == 1:
+        int_lo = I64_MIN if spec.int_min is None else max(I64_MIN, spec.int_min)
+        int_hi = I64_MAX if spec.int_max is None else min(I64_MAX, spec.int_max)
+    else:
+        int_lo = 0
+        int_hi = 0
+
+    entry = (
+        spec,
+        lookup_name,
+        fk_rel_model,
+        fk_target_att,
+        uuid_target,
+        int_lo,
+        int_hi,
+        class_lookups,
+        is_std,
+    )
+    if key_cache is None:
+        key_cache = {}
+        schema.__dict__["_fast_filter_key_cache"] = key_cache
+    if len(key_cache) >= _FAST_FILTER_KEY_CACHE_MAX:
+        key_cache.clear()
+    key_cache[k] = entry
+    return entry
+
+
+def _prep_fast_filter_scalar(
+    v: Any,
+    tag: int,
+    lookup_name: str,
+    fk_rel_model: Any,
+    fk_target_att: str | None,
+    uuid_target: Any,
+    int_lo: int,
+    int_hi: int,
+) -> tuple[bool, Any]:
+    if fk_rel_model is not None and isinstance(v, models.Model):
+        if not isinstance(v, fk_rel_model):
+            return False, None
+        pk_val = v.pk
+        if pk_val is None:
+            return False, None
+        if fk_target_att is not None:
+            pk_val = getattr(v, fk_target_att)
+            if pk_val is None:
+                return False, None
+        v = pk_val
+    vt = type(v)
+    if tag == 1:
+        if vt is int and int_lo <= v <= int_hi:
+            return True, v
+        return False, None
+    if tag == 2:
+        if vt is str:
+            return True, v
+        return False, None
+    if tag == 3:
+        if vt is bool:
+            return True, v
+        return False, None
+    if tag == 4:
+        if vt is float and math.isfinite(v):
+            return True, v
+        if vt is int and math.isfinite(float(v)):
+            return True, float(v)
+        return False, None
+    if uuid_target is not None:
+        if isinstance(v, uuid.UUID):
+            return True, DeferredDbPrep(uuid_target, v, lookup_name)
+        return False, None
+    return False, None
+
+
+def _try_fast_filter_kwargs(
+    plan: NativeQueryPlan,
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+    negate: bool,
+) -> tuple[NativeQueryPlan | None, dict[str, Any]]:
+    n_kw = len(kwargs)
+    if n_kw == 1:
+        ((k, v),) = kwargs.items()
+        entry = _resolve_fast_filter_key(schema, k)
+        if entry is _NOT_FAST_KEY or not entry[8]:
+            return None, kwargs
+        (
+            spec,
+            lookup_name,
+            fk_rel_model,
+            fk_target_att,
+            uuid_target,
+            int_lo,
+            int_hi,
+            _,
+            _,
+        ) = entry
+        if lookup_name == "isnull":
+            if type(v) is not bool:
+                return None, kwargs
+            return (
+                plan.with_simple_atom_filter(
+                    spec.parent_join_key, spec.column, "isnull", v, negate
+                ),
+                kwargs,
+            )
+        if lookup_name == "exact":
+            if v is None:
+                return (
+                    plan.with_simple_eq_filter(
+                        spec.parent_join_key, spec.column, None, negate
+                    ),
+                    kwargs,
+                )
+            ok, prepped = _prep_fast_filter_scalar(
+                v,
+                spec.fast_type_tag,
+                "exact",
+                fk_rel_model,
+                fk_target_att,
+                uuid_target,
+                int_lo,
+                int_hi,
+            )
+            if not ok:
+                return None, kwargs
+            return (
+                plan.with_simple_eq_filter(
+                    spec.parent_join_key, spec.column, prepped, negate
+                ),
+                kwargs,
+            )
+        if lookup_name == "in":
+            vt = type(v)
+            if vt not in _FAST_IN_CONTAINER_TYPES:
+                return None, kwargs
+            tag = spec.fast_type_tag
+            prepped_items: list[Any] = []
+            for item in v:
+                if item is None:
+                    prepped_items.append(None)
+                    continue
+                ok_i, prepped_i = _prep_fast_filter_scalar(
+                    item,
+                    tag,
+                    "in",
+                    fk_rel_model,
+                    fk_target_att,
+                    uuid_target,
+                    int_lo,
+                    int_hi,
+                )
+                if not ok_i:
+                    return None, kwargs
+                prepped_items.append(prepped_i)
+            snap_kw = kwargs if vt is tuple else {k: tuple(v)}
+            return (
+                plan.with_simple_atom_filter(
+                    spec.parent_join_key, spec.column, "in", prepped_items, negate
+                ),
+                snap_kw,
+            )
+        if v is None:
+            return None, kwargs
+        ok, prepped = _prep_fast_filter_scalar(
+            v,
+            spec.fast_type_tag,
+            lookup_name,
+            fk_rel_model,
+            fk_target_att,
+            uuid_target,
+            int_lo,
+            int_hi,
+        )
+        if not ok:
+            return None, kwargs
+        return (
+            plan.with_simple_atom_filter(
+                spec.parent_join_key, spec.column, lookup_name, prepped, negate
+            ),
+            kwargs,
+        )
+
+    atoms: list[tuple[str | None, str, str, Any]] = []
+    snap_kw: dict[str, Any] | None = None
+    for k, v in kwargs.items():
+        entry = _resolve_fast_filter_key(schema, k)
+        if entry is _NOT_FAST_KEY or not entry[8]:
+            return None, kwargs
+        (
+            spec,
+            lookup_name,
+            fk_rel_model,
+            fk_target_att,
+            uuid_target,
+            int_lo,
+            int_hi,
+            _,
+            _,
+        ) = entry
+        if lookup_name == "isnull":
+            if type(v) is not bool:
+                return None, kwargs
+            atoms.append((spec.parent_join_key, spec.column, "isnull", v))
+        elif lookup_name == "exact":
+            if v is None:
+                atoms.append((spec.parent_join_key, spec.column, "exact", None))
+            else:
+                ok, prepped = _prep_fast_filter_scalar(
+                    v,
+                    spec.fast_type_tag,
+                    "exact",
+                    fk_rel_model,
+                    fk_target_att,
+                    uuid_target,
+                    int_lo,
+                    int_hi,
+                )
+                if not ok:
+                    return None, kwargs
+                atoms.append((spec.parent_join_key, spec.column, "exact", prepped))
+        elif lookup_name == "in":
+            vt = type(v)
+            if vt not in _FAST_IN_CONTAINER_TYPES:
+                return None, kwargs
+            tag = spec.fast_type_tag
+            prepped_items = []
+            for item in v:
+                if item is None:
+                    prepped_items.append(None)
+                    continue
+                ok_i, prepped_i = _prep_fast_filter_scalar(
+                    item,
+                    tag,
+                    "in",
+                    fk_rel_model,
+                    fk_target_att,
+                    uuid_target,
+                    int_lo,
+                    int_hi,
+                )
+                if not ok_i:
+                    return None, kwargs
+                prepped_items.append(prepped_i)
+            atoms.append((spec.parent_join_key, spec.column, "in", prepped_items))
+            if vt is not tuple:
+                if snap_kw is None:
+                    snap_kw = dict(kwargs)
+                snap_kw[k] = tuple(v)
+        else:
+            if v is None:
+                return None, kwargs
+            ok, prepped = _prep_fast_filter_scalar(
+                v,
+                spec.fast_type_tag,
+                lookup_name,
+                fk_rel_model,
+                fk_target_att,
+                uuid_target,
+                int_lo,
+                int_hi,
+            )
+            if not ok:
+                return None, kwargs
+            atoms.append((spec.parent_join_key, spec.column, lookup_name, prepped))
+
+    return (
+        plan.with_simple_atoms_filter(atoms, negate),
+        snap_kw if snap_kw is not None else kwargs,
+    )
+
+
 def _patched_filter_or_exclude(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> QuerySet:
@@ -768,7 +1132,7 @@ def _patched_filter_or_exclude(
             raise TypeError("Cannot filter a query once a slice has been taken.")
         if (
             not args
-            and len(kwargs) == 1
+            and kwargs
             and not (self._native_state_mask & _MASK_FILTER_DISQUALIFY)
             and not self._defer_next_filter
             and not self._sticky_filter
@@ -779,85 +1143,22 @@ def _patched_filter_or_exclude(
                 and cls._clone is _patched_clone
                 and cls._filter_or_exclude_inplace is _patched_filter_or_exclude_inplace
             ):
-                ((k, v),) = kwargs.items()
                 schema = self._native_schema
                 if schema is not None:
-                    spec = schema.fields_by_lookup_name.get(k)
-                    if spec is not None and k not in PROHIBITED_FILTER_KWARGS:
-                        tag = spec.fast_type_tag
-                        if tag:
-                            vt = type(v)
-                            if (
-                                (
-                                    v is None
-                                    or (
-                                        tag == 1
-                                        and vt is int
-                                        and I64_MIN <= v <= I64_MAX
-                                        and (spec.int_min is None or v >= spec.int_min)
-                                        and (spec.int_max is None or v <= spec.int_max)
-                                    )
-                                    or (tag == 2 and vt is str)
-                                    or (tag == 3 and vt is bool)
-                                    or (tag == 4 and vt is float and math.isfinite(v))
-                                )
-                                and spec.has_standard_exact_lookup
-                            ):
-                                next_plan = plan.with_simple_eq_filter(
-                                    spec.parent_join_key, spec.column, v, negate
-                                )
-                                return _clone_native_queryset(
-                                    self,
-                                    next_plan,
-                                    self._native_ops + (("filter", (negate, args, kwargs)),),
-                                )
-                    elif (
-                        (type(v) is list or type(v) is tuple)
-                        and v
-                        and k.endswith("__in")
-                    ):
-                        field_name = k[:-4]
-                        if "__" not in field_name:
-                            spec = schema.fields_by_lookup_name.get(field_name)
-                            if spec is not None and spec.fast_type_tag and _has_standard_in_lookup(spec):
-                                tag = spec.fast_type_tag
-                                if tag == 1:
-                                    lo = (
-                                        I64_MIN
-                                        if spec.int_min is None
-                                        else max(I64_MIN, spec.int_min)
-                                    )
-                                    hi = (
-                                        I64_MAX
-                                        if spec.int_max is None
-                                        else min(I64_MAX, spec.int_max)
-                                    )
-                                    items_ok = all(type(x) is int and lo <= x <= hi for x in v)
-                                elif tag == 2:
-                                    items_ok = all(type(x) is str for x in v)
-                                elif tag == 3:
-                                    items_ok = all(type(x) is bool for x in v)
-                                else:
-                                    items_ok = all(
-                                        type(x) is float and math.isfinite(x) for x in v
-                                    )
-                                if items_ok:
-                                    in_list = v if type(v) is list else list(v)
-                                    flt = NativeFilter.atom(
-                                        spec.column, "in", in_list, spec.parent_join_key
-                                    )
-                                    next_plan = plan.with_filter(flt, negate)
-                                    snap_kw = {k: tuple(v)}
-                                    return _clone_native_queryset(
-                                        self,
-                                        next_plan,
-                                        self._native_ops + (("filter", (negate, args, snap_kw)),),
-                                    )
+                    next_plan, snap_kw = _try_fast_filter_kwargs(plan, schema, kwargs, negate)
+                    if next_plan is not None:
+                        return _clone_native_queryset(
+                            self,
+                            next_plan,
+                            self._native_ops + (("filter", (negate, args, snap_kw)),),
+                        )
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         clone = self._chain()
         if self._defer_next_filter:
             self._defer_next_filter = False
             clone._deferred_filter = (negate, args, kwargs)
+        elif type(clone)._filter_or_exclude_inplace is _patched_filter_or_exclude_inplace:
+            _filter_or_exclude_inplace_materialized(clone, negate, args, kwargs)
         else:
             clone._filter_or_exclude_inplace(negate, args, kwargs)
         return clone
@@ -867,13 +1168,24 @@ def _patched_filter_or_exclude(
 def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
+    if self._native_plan is not None and self._query is None:
+        args, kwargs = materialize_filter_args_kwargs(args, kwargs)
+        _filter_or_exclude_inplace_materialized(self, negate, args, kwargs)
+        return
+    if self._query is None:
+        _materialize_django_query(self, "direct_query_access")
+    _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+
+
+def _filter_or_exclude_inplace_materialized(
+    self: QuerySet, negate: bool, args: Any, kwargs: Any
+) -> None:
     plan = self._native_plan
     if plan is not None and self._query is None:
         if invalid_kwargs := PROHIBITED_FILTER_KWARGS.intersection(kwargs):
             invalid_kwargs_str = ", ".join(f"'{k}'" for k in sorted(invalid_kwargs))
             raise TypeError(f"The following kwargs are invalid: {invalid_kwargs_str}")
 
-        args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         schema: ModelNativeSchema = self._native_schema
         annotations: dict[str, AnnotationMeta] = self._native_annotations
         existing_mv: frozenset[str] = self._native_multi_valued_joins
@@ -3884,7 +4196,9 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
-    if not can_fast_direct_create(schema):
+    if not can_fast_direct_create(schema) or (
+        schema.file_fields and kwargs_has_uncommitted_file(schema, kwargs)
+    ):
         reverse_one_to_one_fields = frozenset(kwargs).intersection(
             cls._meta._reverse_one_to_one_field_names
         )
@@ -4110,6 +4424,10 @@ def _patched_bulk_create(
         return _ORIG_METHODS["bulk_create"](
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
+
+    if schema.file_fields:
+        for obj in objs_list:
+            commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
 
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
