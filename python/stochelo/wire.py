@@ -2183,3 +2183,404 @@ def try_execute_wire_rows(
         rows = apply_row_converters(rows, list(custom_converters), conn)
     _WIRE_EXEC_INC()
     return True, rows
+
+
+def try_execute_wire_plan_select(
+    qs: Any,
+    conn: Any,
+    schema: ModelNativeSchema,
+    iterable_cls: type,
+    exec_plan: Any,
+    exec_items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
+    ann_aliases: tuple[str, ...],
+    rel_offsets: list[tuple[Any, ...]],
+    *,
+    can_hydrate_natively: bool | None = None,
+    is_deferred_active: bool | None = None,
+    db_alias: str | None = None,
+    limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
+) -> tuple[bool, Any]:
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn) or schema.is_mti:
+        return False, None
+
+    if iterable_cls not in (
+        ModelIterable,
+        ValuesIterable,
+        FlatValuesListIterable,
+        ValuesListIterable,
+    ):
+        return False, None
+
+    unified_session, reason = _resolve_unified_session(conn)
+    if reason is not None or unified_session is None:
+        return False, None
+
+    limit_one_arg: tuple[str | None, bool] | None = None
+    if limit_one_spec is not None:
+        order_pk, reverse_existing = limit_one_spec
+        if order_pk is None:
+            limit_one_arg = (None, bool(reverse_existing))
+        else:
+            jk, col, desc = order_pk
+            if jk is not None or reverse_existing:
+                return False, None
+            limit_one_arg = (col, bool(desc))
+
+    if is_deferred_active is None:
+        deferred = getattr(qs, "_native_deferred", None)
+        is_deferred_active = bool(deferred and deferred[0])
+    if is_deferred_active and iterable_cls is ModelIterable and not exec_items:
+        return False, None
+
+    if db_alias is None:
+        db_alias = conn.alias if hasattr(conn, "alias") else qs.db
+
+    if (
+        iterable_cls is ModelIterable
+        and not ann_aliases
+        and not rel_offsets
+        and not is_deferred_active
+        and not exec_items
+    ):
+        eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+            schema, conn
+        )
+        if not eligible or custom_converters:
+            return False, None
+        can_native = (
+            can_hydrate_model_natively(schema)
+            if can_hydrate_natively is None
+            else can_hydrate_natively
+        )
+        if not can_native:
+            return False, None
+        if limit_one_arg is not None:
+            result = unified_session.exec_plan_first(
+                exec_plan,
+                limit_one_arg[0],
+                limit_one_arg[1],
+                qs.model,
+                ModelState,
+                db_alias,
+                schema.attnames,
+                coercions_b,
+                use_inline,
+            )
+        else:
+            result = unified_session.exec_plan_models(
+                exec_plan,
+                qs.model,
+                ModelState,
+                db_alias,
+                schema.attnames,
+                coercions_b,
+                use_inline,
+            )
+        if result is None:
+            return False, None
+        if result or not exec_plan.is_known_empty():
+            _WIRE_EXEC_INC()
+        return True, result
+
+    if (
+        iterable_cls is ModelIterable
+        and rel_offsets
+        and not ann_aliases
+        and not is_deferred_active
+    ):
+        sr_meta = _get_select_related_wire_meta(schema, rel_offsets, conn)
+        if sr_meta is not None:
+            (
+                sr_eligible,
+                _all_coercions_b,
+                base_coercions_b,
+                base_use_inline,
+                rel_templates,
+                sr_converters,
+            ) = sr_meta
+            if not sr_eligible or sr_converters:
+                return False, None
+            if can_hydrate_natively is not None:
+                all_native_hydrate = can_hydrate_natively
+            else:
+                all_native_hydrate = can_hydrate_model_natively(schema) and all(
+                    can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
+                )
+            if not all_native_hydrate:
+                return False, None
+            rel_payload = [
+                (
+                    cache_name,
+                    rel_offsets[idx][1].target_schema.model,
+                    t_attnames,
+                    t_coercions_b,
+                    col_start,
+                    pk_col_offset,
+                    reverse_cache_name,
+                    parent_rel_idx,
+                    t_use_inline,
+                )
+                for idx, (
+                    cache_name,
+                    t_attnames,
+                    t_coercions_b,
+                    col_start,
+                    pk_col_offset,
+                    reverse_cache_name,
+                    parent_rel_idx,
+                    t_use_inline,
+                ) in enumerate(rel_templates)
+            ]
+            result = unified_session.exec_plan_models_with_relations(
+                exec_plan,
+                qs.model,
+                ModelState,
+                db_alias,
+                schema.attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+                limit_one_arg,
+            )
+            if result is None:
+                return False, None
+            if result or not exec_plan.is_known_empty():
+                _WIRE_EXEC_INC()
+            return True, result
+
+    if not exec_items:
+        return False, None
+
+    cached_vals = (
+        _get_base_cols_wire_coercions_hybrid(schema, exec_items, conn)
+        if iterable_cls is not ModelIterable and not joins_by_key
+        else None
+    )
+    if cached_vals is not None:
+        v_eligible, coercions_b, v_convs = cached_vals
+        if not v_eligible or v_convs:
+            return False, None
+    else:
+        hybrid_resolved = _resolve_wire_items_coercions_hybrid(
+            schema, exec_items, joins_by_key, conn
+        )
+        if hybrid_resolved is None:
+            return False, None
+        coercions, custom_converters = hybrid_resolved
+        if custom_converters:
+            return False, None
+        coercions_b = bytes(coercions)
+
+    if iterable_cls is ModelIterable:
+        base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
+        base_field_count = base_total_len - len(ann_aliases)
+        if base_field_count < 0:
+            return False, None
+        if not is_deferred_active and base_field_count == len(schema.attnames):
+            base_field_attnames = schema.attnames
+        else:
+            projected_atts: list[str] = []
+            for item_kind, item_payload in exec_items[:base_field_count]:
+                if item_kind != "col":
+                    return False, None
+                item_jk, item_col = item_payload
+                if item_jk is not None or item_col not in schema.fields_by_column:
+                    return False, None
+                projected_atts.append(schema.fields_by_column[item_col].attname)
+            base_field_attnames = tuple(projected_atts)
+
+        base_attnames = (
+            base_field_attnames + ann_aliases if ann_aliases else base_field_attnames
+        )
+        if can_hydrate_natively is not None:
+            all_native_hydrate = can_hydrate_natively
+        else:
+            all_native_hydrate = can_hydrate_model_natively(schema) and all(
+                can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
+            )
+        if not all_native_hydrate:
+            return False, None
+
+        base_use_inline = not any(
+            hasattr(getattr(qs.model, att, None), "__set__") for att in base_attnames
+        )
+        if rel_offsets:
+            base_len = len(base_attnames)
+            base_coercions_b = coercions_b[:base_len]
+            rel_payload = []
+            for entry in rel_offsets:
+                edge = entry[1]
+                col_start = entry[2]
+                parent_rel_idx = entry[3]
+                target_schema = edge.target_schema
+                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
+                if t_specs is not None:
+                    t_attnames = tuple(s.attname for s in t_specs)
+                    t_len = len(t_specs)
+                    t_pk_idx = next(
+                        i
+                        for i, s in enumerate(t_specs)
+                        if s.attname == target_schema.pk_spec.attname
+                    )
+                else:
+                    t_attnames = target_schema.attnames
+                    t_len = len(target_schema.columns)
+                    t_pk_idx = target_schema.pk_index
+                t_coercions_b = coercions_b[col_start : col_start + t_len]
+                t_use_inline = not any(
+                    hasattr(getattr(target_schema.model, att, None), "__set__")
+                    for att in t_attnames
+                )
+                rel_payload.append(
+                    (
+                        edge.cache_name,
+                        target_schema.model,
+                        t_attnames,
+                        t_coercions_b,
+                        col_start,
+                        col_start + t_pk_idx,
+                        edge.reverse_cache_name,
+                        parent_rel_idx,
+                        t_use_inline,
+                    )
+                )
+            result = unified_session.exec_plan_models_with_relations(
+                exec_plan,
+                qs.model,
+                ModelState,
+                db_alias,
+                base_attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+                limit_one_arg,
+            )
+        elif limit_one_arg is not None:
+            result = unified_session.exec_plan_first(
+                exec_plan,
+                limit_one_arg[0],
+                limit_one_arg[1],
+                qs.model,
+                ModelState,
+                db_alias,
+                base_attnames,
+                coercions_b,
+                base_use_inline,
+            )
+        else:
+            result = unified_session.exec_plan_models(
+                exec_plan,
+                qs.model,
+                ModelState,
+                db_alias,
+                base_attnames,
+                coercions_b,
+                base_use_inline,
+            )
+    elif iterable_cls is ValuesIterable:
+        result = unified_session.exec_plan_values(
+            exec_plan,
+            qs._native_select_keys,
+            coercions_b,
+            limit_one_arg,
+        )
+    elif iterable_cls is FlatValuesListIterable:
+        result = unified_session.exec_plan_values_list(
+            exec_plan,
+            coercions_b,
+            True,
+            limit_one_arg,
+        )
+    else:
+        result = unified_session.exec_plan_values_list(
+            exec_plan,
+            coercions_b,
+            False,
+            limit_one_arg,
+        )
+
+    if result is None:
+        return False, None
+    if result or not exec_plan.is_known_empty():
+        _WIRE_EXEC_INC()
+    return True, result
+
+
+def try_execute_wire_plan_count(
+    conn: Any,
+    exec_plan: Any,
+) -> tuple[bool, int]:
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn):
+        return False, 0
+    unified_session, reason = _resolve_unified_session(conn)
+    if reason is not None or unified_session is None:
+        return False, 0
+    result = unified_session.exec_plan_count(exec_plan)
+    if result is None:
+        return False, 0
+    count_val = int(result)
+    if count_val or not exec_plan.is_known_empty():
+        _WIRE_EXEC_INC()
+    return True, count_val
+
+
+def try_execute_wire_plan_exists(
+    conn: Any,
+    exec_plan: Any,
+) -> tuple[bool, bool]:
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn):
+        return False, False
+    unified_session, reason = _resolve_unified_session(conn)
+    if reason is not None or unified_session is None:
+        return False, False
+    result = unified_session.exec_plan_exists(exec_plan)
+    if result is None:
+        return False, False
+    exists_val = bool(result)
+    if exists_val or not exec_plan.is_known_empty():
+        _WIRE_EXEC_INC()
+    return True, exists_val
+
+
+def try_execute_wire_get_pk(
+    conn: Any,
+    schema: ModelNativeSchema,
+    pk_val: Any,
+    db_alias: str,
+    *,
+    can_hydrate_natively: bool | None = None,
+) -> tuple[bool, list[Any] | None]:
+    if not _DIRECT_DRIVER_ENABLED or not _is_unified_conn(conn) or schema.is_mti:
+        return False, None
+    unified_session, reason = _resolve_unified_session(conn)
+    if reason is not None or unified_session is None:
+        return False, None
+    eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+        schema, conn
+    )
+    if not eligible or custom_converters:
+        return False, None
+    can_native = (
+        can_hydrate_model_natively(schema)
+        if can_hydrate_natively is None
+        else can_hydrate_natively
+    )
+    if not can_native:
+        return False, None
+    result = unified_session.exec_plan_get_pk(
+        schema.table,
+        schema.pk_spec.column,
+        schema.columns,
+        pk_val,
+        schema.model,
+        ModelState,
+        db_alias,
+        schema.attnames,
+        coercions_b,
+        use_inline,
+    )
+    if result is None:
+        return False, None
+    _WIRE_EXEC_INC()
+    return True, result

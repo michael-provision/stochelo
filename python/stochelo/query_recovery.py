@@ -18,6 +18,7 @@ from django.db.models.sql.where import AND, OR, WhereNode
 
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
+from stochelo.oplog import _OPS_EMPTY, _push_op
 from stochelo.schema import JoinEdge, ModelNativeSchema, get_native_schema
 
 _OBJ_NEW = object.__new__
@@ -639,7 +640,7 @@ def _attach_recovered_plan(
             schema.__dict__["_base_native_plan"] = base_plan
         target._native_plan = base_plan
     target._query = None
-    target._native_ops = ()
+    target._native_ops = _OPS_EMPTY
     target._native_schema = schema
     target._native_select_keys = schema.attnames
     target._native_select_refs = schema.select_refs
@@ -670,7 +671,7 @@ def _apply_recovered_spec(
             return None
         if where_filter is not None:
             cur._native_plan = cur._native_plan.with_filter(where_filter, False)
-            cur._native_ops = cur._native_ops + (("filter", (False, (spec.filter_q,), {})),)
+            cur._native_ops = _push_op(cur._native_ops, "filter", (False, (spec.filter_q,), {}))
         elif not is_empty:
             return None
 

@@ -17,7 +17,7 @@ use postgres::types::ToSql;
 use postgres::types::{to_sql_checked, IsNull, Type};
 use postgres::Row as PgRow;
 #[cfg(feature = "python")]
-use pyo3::types::PyTupleMethods;
+use pyo3::types::{PyAnyMethods, PyTupleMethods};
 #[cfg(feature = "python")]
 use rusqlite::limits::Limit;
 #[cfg(any(feature = "python", test))]
@@ -175,6 +175,8 @@ pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
 struct SqliteSessionCore {
     conn: Option<SqliteConnection>,
     sql_cache: HashMap<String, (String, usize)>,
+    #[cfg(feature = "python")]
+    scratch_sql: String,
     isolation_level: Option<String>,
 }
 
@@ -197,6 +199,8 @@ impl SqliteSessionCore {
         Ok(Self {
             conn: Some(conn),
             sql_cache: HashMap::new(),
+            #[cfg(feature = "python")]
+            scratch_sql: String::with_capacity(256),
             isolation_level: Some(String::new()),
         })
     }
@@ -367,6 +371,87 @@ impl SqliteSessionCore {
             stmt.clear_bindings();
         } else {
             crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
+        }
+        let mut rows = stmt.raw_query();
+        f(&mut rows)
+    }
+
+    #[cfg(feature = "python")]
+    fn with_direct_sqlite_rows_sql_params<T, F>(
+        &mut self,
+        py: pyo3::Python<'_>,
+        sqlite_sql: &str,
+        expected_params: usize,
+        sql_params: &[crate::ir::SqlParam],
+        opaque_values: &[pyo3::Py<pyo3::PyAny>],
+        mut f: F,
+    ) -> Result<T, WireError>
+    where
+        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
+    {
+        if expected_params != sql_params.len() {
+            return Err(WireError::ParamCountMismatch);
+        }
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
+        let mut stmt = conn
+            .prepare_cached(sqlite_sql)
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        if sql_params.is_empty() {
+            stmt.clear_bindings();
+        } else {
+            crate::plan_exec::py_plan_exec::bind_sqlite_sql_params(
+                py,
+                &mut stmt,
+                sql_params,
+                opaque_values,
+            )?;
+        }
+        let mut rows = stmt.raw_query();
+        f(&mut rows)
+    }
+
+    #[cfg(feature = "python")]
+    fn with_get_pk_rows<T, F>(
+        &mut self,
+        py: pyo3::Python<'_>,
+        table: &str,
+        pk_col: &str,
+        select_cols: &pyo3::Bound<'_, pyo3::PyAny>,
+        pk_val: &pyo3::Bound<'_, pyo3::PyAny>,
+        mut f: F,
+    ) -> Result<T, WireError>
+    where
+        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
+    {
+        let pk_is_null = pk_val.is_none();
+        let Self {
+            conn, scratch_sql, ..
+        } = self;
+        let conn = conn
+            .as_mut()
+            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
+        crate::plan_exec::py_plan_exec::build_get_pk_sql_from_py(
+            scratch_sql,
+            table,
+            pk_col,
+            select_cols,
+            WireDialect::Sqlite,
+            pk_is_null,
+        )?;
+        let mut stmt = conn
+            .prepare_cached(scratch_sql.as_str())
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        stmt.clear_bindings();
+        if !pk_is_null {
+            if let Err(err) =
+                crate::wire_exec::py_wire::bind_sqlite_wire_param_one(py, &mut stmt, 1, pk_val)
+            {
+                stmt.clear_bindings();
+                return Err(err);
+            }
         }
         let mut rows = stmt.raw_query();
         f(&mut rows)
@@ -605,8 +690,16 @@ enum PgCoreConnectErr {
 }
 
 #[cfg(feature = "python")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PgSqlMode {
+    Django,
+    RawNoParam,
+    Native,
+}
+
+#[cfg(feature = "python")]
 struct PgStmtEntry {
-    is_raw: bool,
+    mode: PgSqlMode,
     param_oids: Vec<u32>,
     stmt: AsyncPgStatement,
     expected_params: usize,
@@ -622,17 +715,17 @@ struct PgStmtCache {
 
 #[cfg(feature = "python")]
 impl PgStmtCache {
-    fn get(&self, sql: &str, is_raw: bool, param_oids: &[u32]) -> Option<&PgStmtEntry> {
+    fn get(&self, sql: &str, mode: PgSqlMode, param_oids: &[u32]) -> Option<&PgStmtEntry> {
         let variants = self.by_sql.get(sql)?;
         variants
             .iter()
-            .find(|e| e.is_raw == is_raw && e.param_oids.as_slice() == param_oids)
+            .find(|e| e.mode == mode && e.param_oids.as_slice() == param_oids)
     }
 
     fn insert(
         &mut self,
         sql: &str,
-        is_raw: bool,
+        mode: PgSqlMode,
         param_oids: &[u32],
         stmt: AsyncPgStatement,
         expected_params: usize,
@@ -643,7 +736,7 @@ impl PgStmtCache {
         let col_meta = Arc::new(extract_pg_col_desc(stmt.columns()));
         let variants = self.by_sql.entry(sql.to_owned()).or_default();
         variants.push(PgStmtEntry {
-            is_raw,
+            mode,
             param_oids: param_oids.to_vec(),
             stmt,
             expected_params,
@@ -722,35 +815,36 @@ impl PgSessionCore {
         client: &AsyncPgClient,
         stmts: &'a mut PgStmtCache,
         sql: &str,
-        is_raw: bool,
+        mode: PgSqlMode,
         param_oids: &[u32],
         begin_sql: Option<&str>,
         in_tx: &mut bool,
         allow_untyped_retry: bool,
     ) -> Result<&'a PgStmtEntry, Result<(usize, usize), postgres::Error>> {
-        if stmts.get(sql, is_raw, param_oids).is_some() {
+        if stmts.get(sql, mode, param_oids).is_some() {
             if let Some(bsql) = begin_sql {
                 runtime
                     .block_on(client.batch_execute(bsql))
                     .map_err(Err)?;
                 *in_tx = true;
             }
-            return Ok(stmts.get(sql, is_raw, param_oids).expect("present"));
+            return Ok(stmts.get(sql, mode, param_oids).expect("present"));
         }
-        let (pg_sql_owned, expected_params) = if is_raw {
-            (None, 0usize)
-        } else {
-            let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
-            if count != param_oids.len() {
-                return Err(Ok((count, param_oids.len())));
+        let (pg_sql_owned, expected_params) = match mode {
+            PgSqlMode::RawNoParam => (None, 0usize),
+            PgSqlMode::Native => (None, param_oids.len()),
+            PgSqlMode::Django => {
+                let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                if count != param_oids.len() {
+                    return Err(Ok((count, param_oids.len())));
+                }
+                (Some(rewritten), count)
             }
-            (Some(rewritten), count)
         };
         let pg_sql: &str = pg_sql_owned.as_deref().unwrap_or(sql);
-        let prep_types = if is_raw {
-            Vec::new()
-        } else {
-            build_pg_prepare_types(param_oids)
+        let prep_types = match mode {
+            PgSqlMode::RawNoParam => Vec::new(),
+            PgSqlMode::Django | PgSqlMode::Native => build_pg_prepare_types(param_oids),
         };
         let stmt = if let Some(bsql) = begin_sql {
             let (b_res, p_res) = if prep_types.is_empty() {
@@ -780,7 +874,7 @@ impl PgSessionCore {
                 Err(e) => return Err(Err(e)),
             }
         };
-        Ok(stmts.insert(sql, is_raw, param_oids, stmt, expected_params))
+        Ok(stmts.insert(sql, mode, param_oids, stmt, expected_params))
     }
 
     fn query_stmt_wire(
@@ -841,10 +935,19 @@ impl PgSessionCore {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
+        self.query_wire_rows_mode(django_sql, PgSqlMode::Django, params)
+    }
+
+    fn query_wire_rows_mode(
+        &mut self,
+        sql: &str,
+        mode: PgSqlMode,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, WireError> {
         let param_oids = infer_wire_param_oids_inline(params);
         let oids_slice = param_oids.as_slice();
         let needs_begin = !self.autocommit && !self.in_tx;
-        if let Some(entry) = self.stmts.get(django_sql, false, oids_slice) {
+        if let Some(entry) = self.stmts.get(sql, mode, oids_slice) {
             if entry.expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
@@ -897,8 +1000,8 @@ impl PgSessionCore {
                 runtime,
                 client,
                 stmts,
-                django_sql,
-                false,
+                sql,
+                mode,
                 oids_slice,
                 begin_opt,
                 in_tx,
@@ -1303,6 +1406,7 @@ fn format_pg_db_error_message(
 #[cfg(feature = "python")]
 mod py_wire_v2 {
     use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use postgres::types::{
@@ -1332,15 +1436,21 @@ mod py_wire_v2 {
         pg_micros_to_ymdhmsu, pipeline_ordered, push_pg_array_text_str, run_async_pg_query,
         scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit,
         ParamOids, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes, PgSessionCore,
-        SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
+        PgSqlMode, SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
     };
+    use crate::ir::Dialect;
+    use crate::plan_exec::py_plan_exec::{
+        build_get_pk_sql_from_py, py_pk_to_wire_param_pg, sql_params_to_wire_params,
+    };
+    use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_params,
         get_cached_decimal_cls, get_cached_json_dumps, get_cached_utc_tz, get_cached_uuid_cls,
         get_wire_common_keys, hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr,
         WirePyCache, WireRelationSpec, WireRow,
     };
-    use crate::wire_exec::{bind_pg_params, PgNumeric, WireError, COERCE_NONE};
+    use crate::wire_exec::{bind_pg_params, PgNumeric, WireDialect, WireError, COERCE_NONE};
+    use crate::NativeQueryPlan;
 
     const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
 
@@ -2123,7 +2233,7 @@ mod py_wire_v2 {
         Ok(Some(bound.cast_into::<PyList>()?))
     }
 
-    fn decode_pg_count(pg_rows: &[PgRow]) -> Option<i64> {
+        fn decode_pg_count(pg_rows: &[PgRow]) -> Option<i64> {
         match pg_rows.first() {
             None => Some(0),
             Some(row) => {
@@ -2142,6 +2252,273 @@ mod py_wire_v2 {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_sqlite_rows_to_models<'py>(
+        py: Python<'py>,
+        rows: &mut rusqlite::Rows<'_>,
+        model_cls: &Bound<'py, PyAny>,
+        state_cls: &Bound<'py, PyAny>,
+        db_alias: &Bound<'py, PyString>,
+        attnames: &Bound<'py, PyTuple>,
+        col_coercions: &[u8],
+        use_inline_setattr: bool,
+    ) -> Result<Bound<'py, PyList>, WireError> {
+        let field_count = attnames.len();
+        let keys = get_wire_common_keys(py);
+        let key_state = keys.state.as_ptr();
+        let key_db = keys.db.as_ptr();
+        let key_adding = keys.adding.as_ptr();
+        let mut cache = WirePyCache::new(py).map_err(|_| WireError::CoercionFailed)?;
+        let model_new = model_cls
+            .getattr(keys.dunder_new.bind(py))
+            .map_err(|_| WireError::CoercionFailed)?;
+        let state_new = state_cls
+            .getattr(keys.dunder_new.bind(py))
+            .map_err(|_| WireError::CoercionFailed)?;
+
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let attname_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize);
+                }
+            }
+            &stack_ptrs[..field_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(field_count);
+            unsafe {
+                for idx in 0..field_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
+
+        let result = PyList::empty(py);
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+        {
+            unsafe {
+                let (inst, state) = alloc_model_and_state(
+                    py,
+                    model_new.as_ptr(),
+                    model_cls.as_ptr(),
+                    state_new.as_ptr(),
+                    state_cls.as_ptr(),
+                    key_db,
+                    key_adding,
+                    db_alias.as_ptr(),
+                    cache.py_false_ptr(),
+                )?;
+                populate_model_attrs(
+                    py,
+                    row,
+                    inst.as_ptr(),
+                    state.as_ptr(),
+                    key_state,
+                    attname_ptrs,
+                    col_coercions,
+                    0,
+                    use_inline_setattr,
+                    &mut cache,
+                )?;
+                if ffi::PyList_Append(result.as_ptr(), inst.as_ptr()) != 0 {
+                    return Err(WireError::CoercionFailed);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_sqlite_rows_to_models_with_relations<'py>(
+        py: Python<'py>,
+        rows: &mut rusqlite::Rows<'_>,
+        model_cls: &Bound<'py, PyAny>,
+        state_cls: &Bound<'py, PyAny>,
+        db_alias: &Bound<'py, PyString>,
+        base_attnames: &Bound<'py, PyTuple>,
+        base_coercions: &[u8],
+        base_use_inline: bool,
+        relations: &Bound<'py, PyList>,
+    ) -> Result<Bound<'py, PyList>, WireError> {
+        let base_count = base_attnames.len();
+        let keys = get_wire_common_keys(py);
+        let key_state = keys.state.as_ptr();
+        let key_db = keys.db.as_ptr();
+        let key_adding = keys.adding.as_ptr();
+        let key_fields_cache = keys.fields_cache.as_ptr();
+        let mut cache = WirePyCache::new(py).map_err(|_| WireError::CoercionFailed)?;
+        let dunder_new = keys.dunder_new.bind(py);
+        let base_new = model_cls
+            .getattr(dunder_new)
+            .map_err(|_| WireError::CoercionFailed)?;
+        let state_new = state_cls
+            .getattr(dunder_new)
+            .map_err(|_| WireError::CoercionFailed)?;
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let base_attname_ptrs: &[*mut ffi::PyObject] = if base_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(base_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize);
+                }
+            }
+            &stack_ptrs[..base_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(base_count);
+            unsafe {
+                for idx in 0..base_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(base_attnames.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
+        let rel_specs =
+            parse_wire_relation_specs(relations, dunder_new).map_err(|_| WireError::CoercionFailed)?;
+
+        let result = PyList::empty(py);
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+        {
+            unsafe {
+                let base_inst = hydrate_row_with_relations(
+                    py,
+                    row,
+                    base_new.as_ptr(),
+                    model_cls.as_ptr(),
+                    state_new.as_ptr(),
+                    state_cls.as_ptr(),
+                    db_alias.as_ptr(),
+                    key_state,
+                    key_db,
+                    key_adding,
+                    key_fields_cache,
+                    base_attname_ptrs,
+                    base_coercions,
+                    base_use_inline,
+                    &rel_specs,
+                    &mut cache,
+                )?;
+                if ffi::PyList_Append(result.as_ptr(), base_inst.as_ptr()) != 0 {
+                    return Err(WireError::CoercionFailed);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn hydrate_sqlite_rows_to_values<'py>(
+        py: Python<'py>,
+        rows: &mut rusqlite::Rows<'_>,
+        field_names: &Bound<'py, PyTuple>,
+        col_coercions: &[u8],
+    ) -> Result<Bound<'py, PyList>, WireError> {
+        let field_count = field_names.len();
+        let mut cache = WirePyCache::new(py).map_err(|_| WireError::CoercionFailed)?;
+        let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+        let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+        let key_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+            unsafe {
+                for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                    *dst = ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize);
+                }
+            }
+            &stack_ptrs[..field_count]
+        } else {
+            heap_ptrs = Vec::with_capacity(field_count);
+            unsafe {
+                for idx in 0..field_count {
+                    heap_ptrs.push(ffi::PyTuple_GET_ITEM(field_names.as_ptr(), idx as isize));
+                }
+            }
+            &heap_ptrs
+        };
+        let result = PyList::empty(py);
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+        {
+            let row_dict = PyDict::new(py);
+            unsafe {
+                for (col_idx, &k_ptr) in key_ptrs.iter().enumerate() {
+                    let coercion = col_coercions.get(col_idx).copied().unwrap_or(COERCE_NONE);
+                    let val = <SqliteRow<'_> as WireRow>::decode_cell(
+                        row,
+                        py,
+                        col_idx,
+                        coercion,
+                        &mut cache,
+                    )?;
+                    if ffi::PyDict_SetItem(row_dict.as_ptr(), k_ptr, val.as_ptr()) != 0 {
+                        return Err(WireError::CoercionFailed);
+                    }
+                }
+                if ffi::PyList_Append(result.as_ptr(), row_dict.as_ptr()) != 0 {
+                    return Err(WireError::CoercionFailed);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn hydrate_sqlite_rows_to_values_list<'py>(
+        py: Python<'py>,
+        rows: &mut rusqlite::Rows<'_>,
+        col_coercions: &[u8],
+        flat: bool,
+    ) -> Result<Bound<'py, PyList>, WireError> {
+        let mut cache = WirePyCache::new(py).map_err(|_| WireError::CoercionFailed)?;
+        let field_count = col_coercions.len();
+        let result = PyList::empty(py);
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+        {
+            unsafe {
+                if flat {
+                    let coercion = col_coercions.first().copied().unwrap_or(COERCE_NONE);
+                    let val = <SqliteRow<'_> as WireRow>::decode_cell(
+                        row,
+                        py,
+                        0,
+                        coercion,
+                        &mut cache,
+                    )?;
+                    if ffi::PyList_Append(result.as_ptr(), val.as_ptr()) != 0 {
+                        return Err(WireError::CoercionFailed);
+                    }
+                } else {
+                    let out_tuple =
+                        OwnedPyPtr::from_new(py, ffi::PyTuple_New(field_count as isize))
+                            .map_err(|_| WireError::CoercionFailed)?;
+                    for col_idx in 0..field_count {
+                        let coercion = col_coercions[col_idx];
+                        let val = <SqliteRow<'_> as WireRow>::decode_cell(
+                            row,
+                            py,
+                            col_idx,
+                            coercion,
+                            &mut cache,
+                        )?;
+                        ffi::PyTuple_SET_ITEM(
+                            out_tuple.as_ptr(),
+                            col_idx as isize,
+                            val.into_raw(),
+                        );
+                    }
+                    if ffi::PyList_Append(result.as_ptr(), out_tuple.as_ptr()) != 0 {
+                        return Err(WireError::CoercionFailed);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn bind_sqlite_params(
@@ -3085,6 +3462,361 @@ mod py_wire_v2 {
             }
             Ok(Some(result))
         }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_plan_models<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = plan.compile_select_compiled(Dialect::Sqlite);
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| {
+                    hydrate_sqlite_rows_to_models(
+                        py,
+                        rows,
+                        model_cls,
+                        state_cls,
+                        db_alias,
+                        attnames,
+                        col_coercions,
+                        use_inline_setattr,
+                    )
+                },
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, model_cls, state_cls, db_alias, base_attnames, base_coercions, base_use_inline, relations, limit_one=None))]
+        fn exec_plan_models_with_relations<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            base_attnames: &Bound<'py, PyTuple>,
+            base_coercions: &[u8],
+            base_use_inline: bool,
+            relations: &Bound<'py, PyList>,
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Sqlite,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Sqlite),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| {
+                    hydrate_sqlite_rows_to_models_with_relations(
+                        py,
+                        rows,
+                        model_cls,
+                        state_cls,
+                        db_alias,
+                        base_attnames,
+                        base_coercions,
+                        base_use_inline,
+                        relations,
+                    )
+                },
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        #[pyo3(signature = (plan, field_names, col_coercions, limit_one=None))]
+        fn exec_plan_values<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            field_names: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Sqlite,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Sqlite),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| hydrate_sqlite_rows_to_values(py, rows, field_names, col_coercions),
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        #[pyo3(signature = (plan, col_coercions, flat, limit_one=None))]
+        fn exec_plan_values_list<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            col_coercions: &[u8],
+            flat: bool,
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Sqlite,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Sqlite),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| hydrate_sqlite_rows_to_values_list(py, rows, col_coercions, flat),
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        fn exec_plan_count(&self, py: Python<'_>, plan: &NativeQueryPlan) -> PyResult<Option<i64>> {
+            let compiled = plan.compile_count_compiled(Dialect::Sqlite);
+            if compiled.empty_result_set {
+                return Ok(Some(0));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| match rows
+                    .next()
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                {
+                    None => Ok(0),
+                    Some(row) => match row
+                        .get_ref(0)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        SqliteValueRef::Integer(n) => Ok(n),
+                        SqliteValueRef::Null => Ok(0),
+                        _ => Err(WireError::CoercionFailed),
+                    },
+                },
+            );
+            Ok(res.ok())
+        }
+
+        fn exec_plan_exists(
+            &self,
+            py: Python<'_>,
+            plan: &NativeQueryPlan,
+        ) -> PyResult<Option<bool>> {
+            let compiled = plan.compile_exists_compiled(Dialect::Sqlite);
+            if compiled.empty_result_set {
+                return Ok(Some(false));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| {
+                    let hit = rows
+                        .next()
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                        .is_some();
+                    Ok(hit)
+                },
+            );
+            Ok(res.ok())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, override_col, override_desc, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
+        fn exec_plan_first<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            override_col: Option<&str>,
+            override_desc: bool,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled =
+                plan.compile_select_limit_one_compiled(Dialect::Sqlite, override_col, override_desc);
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_direct_sqlite_rows_sql_params(
+                py,
+                &sqlite_sql,
+                expected_params,
+                &compiled.params,
+                plan.opaque_values(),
+                |rows| {
+                    hydrate_sqlite_rows_to_models(
+                        py,
+                        rows,
+                        model_cls,
+                        state_cls,
+                        db_alias,
+                        attnames,
+                        col_coercions,
+                        use_inline_setattr,
+                    )
+                },
+            );
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_plan_get_pk<'py>(
+            &self,
+            py: Python<'py>,
+            table: &str,
+            pk_col: &str,
+            select_cols: &Bound<'py, PyAny>,
+            pk_val: &Bound<'py, PyAny>,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let Ok(mut guard) = self.inner.lock() else {
+                return Ok(None);
+            };
+            let run_res = guard.with_get_pk_rows(py, table, pk_col, select_cols, pk_val, |rows| {
+                hydrate_sqlite_rows_to_models(
+                    py,
+                    rows,
+                    model_cls,
+                    state_cls,
+                    db_alias,
+                    attnames,
+                    col_coercions,
+                    use_inline_setattr,
+                )
+            });
+            match run_res {
+                Ok(list) => Ok(Some(list)),
+                Err(_) => {
+                    if PyErr::occurred(py) {
+                        let _ = PyErr::take(py);
+                    }
+                    Ok(None)
+                }
+            }
+        }
     }
 
     fn format_pg_array_text_literal_py(
@@ -4023,6 +4755,7 @@ mod py_wire_v2 {
     #[pyclass]
     pub struct RustPgSession {
         inner: Mutex<PgSessionCore>,
+        tz_is_utc: AtomicBool,
     }
 
     #[pymethods]
@@ -4040,8 +4773,10 @@ mod py_wire_v2 {
                     PgCoreConnectErr::Runtime(msg) => PyRuntimeError::new_err(msg),
                     PgCoreConnectErr::Pg(err) => pg_err_to_py(py, err),
                 })?;
+            let tz_is_utc = AtomicBool::new(core.timezone_name == "UTC");
             Ok(Self {
                 inner: Mutex::new(core),
+                tz_is_utc,
             })
         }
 
@@ -4322,6 +5057,7 @@ mod py_wire_v2 {
                                 runtime.block_on(client.query_one("SHOW TimeZone", &[]))
                             {
                                 let tz_s: String = tz_row.get(0);
+                                self.tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
                                 *timezone_name = tz_s;
                             }
                         }
@@ -4407,10 +5143,10 @@ mod py_wire_v2 {
 
                         let max_attempts = if *in_tx { 1 } else { 2 };
                         for attempt in 0..max_attempts {
-                            let cached_hit = stmts.get(sql, true, &[]).is_some();
+                            let cached_hit = stmts.get(sql, PgSqlMode::RawNoParam, &[]).is_some();
                             let needs_begin = !autocommit && !*in_tx;
                             let entry = if cached_hit {
-                                stmts.get(sql, true, &[]).expect("present")
+                                stmts.get(sql, PgSqlMode::RawNoParam, &[]).expect("present")
                             } else {
                                 let begin_opt = if needs_begin {
                                     Some(begin_sql.as_str())
@@ -4418,7 +5154,15 @@ mod py_wire_v2 {
                                     None
                                 };
                                 match PgSessionCore::prepare_and_cache(
-                                    runtime, client, stmts, sql, true, &[], begin_opt, in_tx, false,
+                                    runtime,
+                                    client,
+                                    stmts,
+                                    sql,
+                                    PgSqlMode::RawNoParam,
+                                    &[],
+                                    begin_opt,
+                                    in_tx,
+                                    false,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok((exp, got))) => {
@@ -4453,6 +5197,8 @@ mod py_wire_v2 {
                                                 .block_on(client.query_one("SHOW TimeZone", &[]))
                                             {
                                                 let tz_s: String = tz_row.get(0);
+                                                self.tz_is_utc
+                                                    .store(tz_s == "UTC", Ordering::Relaxed);
                                                 *timezone_name = tz_s;
                                             }
                                         }
@@ -4510,7 +5256,7 @@ mod py_wire_v2 {
                     .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
                 guard
                     .stmts
-                    .get(sql, false, oids_slice)
+                    .get(sql, PgSqlMode::Django, oids_slice)
                     .map(|e| (e.stmt.clone(), e.expected_params, Arc::clone(&e.col_meta)))
             };
             let (stmt, expected_params, col_meta) = match cached_stmt {
@@ -4534,7 +5280,15 @@ mod py_wire_v2 {
                             None
                         };
                         let entry = match PgSessionCore::prepare_and_cache(
-                            runtime, client, stmts, sql, false, oids_slice, begin_opt, in_tx, false,
+                            runtime,
+                            client,
+                            stmts,
+                            sql,
+                            PgSqlMode::Django,
+                            oids_slice,
+                            begin_opt,
+                            in_tx,
+                            false,
                         ) {
                             Ok(e) => e,
                             Err(Ok((exp, got))) => return Err(PgExecErr::ParamCount(exp, got)),
@@ -4550,7 +5304,7 @@ mod py_wire_v2 {
                                     client,
                                     stmts,
                                     sql,
-                                    false,
+                                    PgSqlMode::Django,
                                     oids_slice,
                                     retry_begin,
                                     in_tx,
@@ -4640,6 +5394,7 @@ mod py_wire_v2 {
                                             runtime.block_on(client.query_one("SHOW TimeZone", &[]))
                                         {
                                             let tz_s: String = tz_row.get(0);
+                                            self.tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
                                             *timezone_name = tz_s;
                                         }
                                     }
@@ -4648,7 +5403,14 @@ mod py_wire_v2 {
                                 Err(e) if attempt == 0 && !*in_tx => {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
-                                        runtime, client, stmts, sql, false, oids_slice, None, in_tx,
+                                        runtime,
+                                        client,
+                                        stmts,
+                                        sql,
+                                        PgSqlMode::Django,
+                                        oids_slice,
+                                        None,
+                                        in_tx,
                                         false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
@@ -4676,7 +5438,14 @@ mod py_wire_v2 {
                                 Err(e) if attempt == 0 && !*in_tx => {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
-                                        runtime, client, stmts, sql, false, oids_slice, None, in_tx,
+                                        runtime,
+                                        client,
+                                        stmts,
+                                        sql,
+                                        PgSqlMode::Django,
+                                        oids_slice,
+                                        None,
+                                        in_tx,
                                         false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
@@ -4765,7 +5534,7 @@ mod py_wire_v2 {
                         client,
                         stmts,
                         sql,
-                        false,
+                        PgSqlMode::Django,
                         &param_oids,
                         begin_opt,
                         in_tx,
@@ -5107,9 +5876,9 @@ mod py_wire_v2 {
                         return Ok(WriteOutcome::Fallback);
                     };
                     let mut pipeline_begin = false;
-                    let entry = if stmts.get(sql, false, oids_slice).is_some() {
+                    let entry = if stmts.get(sql, PgSqlMode::Django, oids_slice).is_some() {
                         pipeline_begin = needs_begin;
-                        stmts.get(sql, false, oids_slice).expect("present")
+                        stmts.get(sql, PgSqlMode::Django, oids_slice).expect("present")
                     } else {
                         let begin_opt = if needs_begin {
                             Some(begin_sql.as_str())
@@ -5121,7 +5890,7 @@ mod py_wire_v2 {
                             client,
                             stmts,
                             sql,
-                            false,
+                            PgSqlMode::Django,
                             oids_slice,
                             begin_opt,
                             in_tx,
@@ -5141,7 +5910,7 @@ mod py_wire_v2 {
                                     client,
                                     stmts,
                                     sql,
-                                    false,
+                                    PgSqlMode::Django,
                                     oids_slice,
                                     retry_begin,
                                     in_tx,
@@ -5287,9 +6056,9 @@ mod py_wire_v2 {
                         return Ok(WriteRetOutcome::Fallback);
                     };
                     let mut pipeline_begin = false;
-                    let entry = if stmts.get(sql, false, oids_slice).is_some() {
+                    let entry = if stmts.get(sql, PgSqlMode::Django, oids_slice).is_some() {
                         pipeline_begin = needs_begin;
-                        stmts.get(sql, false, oids_slice).expect("present")
+                        stmts.get(sql, PgSqlMode::Django, oids_slice).expect("present")
                     } else {
                         let begin_opt = if needs_begin {
                             Some(begin_sql.as_str())
@@ -5301,7 +6070,7 @@ mod py_wire_v2 {
                             client,
                             stmts,
                             sql,
-                            false,
+                            PgSqlMode::Django,
                             oids_slice,
                             begin_opt,
                             in_tx,
@@ -5321,7 +6090,7 @@ mod py_wire_v2 {
                                     client,
                                     stmts,
                                     sql,
-                                    false,
+                                    PgSqlMode::Django,
                                     oids_slice,
                                     retry_begin,
                                     in_tx,
@@ -5399,6 +6168,384 @@ mod py_wire_v2 {
                     }
                 }
             }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_plan_models<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = plan.compile_select_compiled(Dialect::Postgres);
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_models(
+                py,
+                &pg_rows,
+                model_cls,
+                state_cls,
+                db_alias,
+                attnames,
+                col_coercions,
+                use_inline_setattr,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, model_cls, state_cls, db_alias, base_attnames, base_coercions, base_use_inline, relations, limit_one=None))]
+        fn exec_plan_models_with_relations<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            base_attnames: &Bound<'py, PyTuple>,
+            base_coercions: &[u8],
+            base_use_inline: bool,
+            relations: &Bound<'py, PyList>,
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Postgres,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Postgres),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_models_with_relations(
+                py,
+                &pg_rows,
+                model_cls,
+                state_cls,
+                db_alias,
+                base_attnames,
+                base_coercions,
+                base_use_inline,
+                relations,
+            )
+        }
+
+        #[pyo3(signature = (plan, field_names, col_coercions, limit_one=None))]
+        fn exec_plan_values<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            field_names: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Postgres,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Postgres),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_values(py, &pg_rows, field_names, col_coercions)
+        }
+
+        #[pyo3(signature = (plan, col_coercions, flat, limit_one=None))]
+        fn exec_plan_values_list<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            col_coercions: &[u8],
+            flat: bool,
+            limit_one: Option<(Option<String>, bool)>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = match limit_one {
+                Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
+                    Dialect::Postgres,
+                    override_col.as_deref(),
+                    override_desc,
+                ),
+                None => plan.compile_select_compiled(Dialect::Postgres),
+            };
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
+        }
+
+        fn exec_plan_count(
+            &self,
+            py: Python<'_>,
+            plan: &NativeQueryPlan,
+        ) -> PyResult<Option<i64>> {
+            let compiled = plan.compile_count_compiled(Dialect::Postgres);
+            if compiled.empty_result_set {
+                return Ok(Some(0));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let res = py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return None;
+                };
+                let Ok(pg_rows) =
+                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+                else {
+                    return None;
+                };
+                decode_pg_count(&pg_rows)
+            });
+            Ok(res)
+        }
+
+        fn exec_plan_exists(
+            &self,
+            py: Python<'_>,
+            plan: &NativeQueryPlan,
+        ) -> PyResult<Option<bool>> {
+            let compiled = plan.compile_exists_compiled(Dialect::Postgres);
+            if compiled.empty_result_set {
+                return Ok(Some(false));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let res = py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return None;
+                };
+                let Ok(pg_rows) =
+                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+                else {
+                    return None;
+                };
+                Some(!pg_rows.is_empty())
+            });
+            Ok(res)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (plan, override_col, override_desc, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
+        fn exec_plan_first<'py>(
+            &self,
+            py: Python<'py>,
+            plan: &NativeQueryPlan,
+            override_col: Option<&str>,
+            override_desc: bool,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let compiled = plan.compile_select_limit_one_compiled(
+                Dialect::Postgres,
+                override_col,
+                override_desc,
+            );
+            if compiled.empty_result_set {
+                return Ok(Some(PyList::empty(py)));
+            }
+            let Some(wire_params) = sql_params_to_wire_params(
+                py,
+                compiled.params,
+                plan.opaque_values(),
+                WireDialect::Postgres,
+                self.tz_is_utc.load(Ordering::Relaxed),
+            ) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_models(
+                py,
+                &pg_rows,
+                model_cls,
+                state_cls,
+                db_alias,
+                attnames,
+                col_coercions,
+                use_inline_setattr,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_plan_get_pk<'py>(
+            &self,
+            py: Python<'py>,
+            table: &str,
+            pk_col: &str,
+            select_cols: &Bound<'py, PyAny>,
+            pk_val: &Bound<'py, PyAny>,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            let pk_is_null = pk_val.is_none();
+            let mut pg_sql = String::with_capacity(256);
+            if build_get_pk_sql_from_py(
+                &mut pg_sql,
+                table,
+                pk_col,
+                select_cols,
+                WireDialect::Postgres,
+                pk_is_null,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            let single_param = if pk_is_null {
+                None
+            } else {
+                let Some(wp) =
+                    py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc.load(Ordering::Relaxed))
+                else {
+                    return Ok(None);
+                };
+                Some(wp)
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    ));
+                };
+                let slice = match single_param.as_ref() {
+                    Some(p) => std::slice::from_ref(p),
+                    None => &[],
+                };
+                guard.query_wire_rows_mode(&pg_sql, PgSqlMode::Native, slice)
+            }) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            hydrate_pg_rows_to_models(
+                py,
+                &pg_rows,
+                model_cls,
+                state_cls,
+                db_alias,
+                attnames,
+                col_coercions,
+                use_inline_setattr,
+            )
         }
     }
 

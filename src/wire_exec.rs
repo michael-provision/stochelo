@@ -3102,7 +3102,7 @@ pub mod py_wire {
         Err(WireError::UnsupportedParam)
     }
 
-    fn extract_wire_param_item(
+    pub(crate) fn extract_wire_param_item(
         py: Python<'_>,
         item: &Bound<'_, PyAny>,
         allow_array: bool,
@@ -3354,6 +3354,201 @@ pub mod py_wire {
         Ok(out)
     }
 
+    pub(crate) fn bind_sqlite_wire_param_one(
+        py: Python<'_>,
+        stmt: &mut rusqlite::Statement<'_>,
+        bind_idx: usize,
+        item: &Bound<'_, PyAny>,
+    ) -> Result<(), WireError> {
+        if item.is_none() {
+            stmt.raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if item.is_instance_of::<PyBool>() {
+            let b = item
+                .extract::<bool>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            stmt.raw_bind_parameter(bind_idx, if b { 1i64 } else { 0i64 })
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if item.is_instance_of::<PyInt>() {
+            let n = item
+                .extract::<i64>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            stmt.raw_bind_parameter(bind_idx, n)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if item.is_instance_of::<PyFloat>() {
+            let f = item
+                .extract::<f64>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if !f.is_finite() {
+                return Err(WireError::UnsupportedParam);
+            }
+            stmt.raw_bind_parameter(bind_idx, f)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(py_str) = item.cast::<PyString>() {
+            let s = py_str.to_str().map_err(|_| WireError::UnsupportedParam)?;
+            stmt.raw_bind_parameter(bind_idx, s)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(py_bytes) = item.cast::<PyBytes>() {
+            stmt.raw_bind_parameter(bind_idx, py_bytes.as_bytes())
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(py_ba) = item.cast::<PyByteArray>() {
+            let b = unsafe { py_ba.as_bytes() };
+            stmt.raw_bind_parameter(bind_idx, b)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(dt) = item.cast::<PyDateTime>() {
+            let year = dt.get_year();
+            let month = dt.get_month();
+            let day = dt.get_day();
+            let hour = dt.get_hour();
+            let minute = dt.get_minute();
+            let second = dt.get_second();
+            let microsecond = dt.get_microsecond();
+            let tzinfo = item
+                .getattr("tzinfo")
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let iso = if tzinfo.is_none() {
+                if !is_valid_ymd(year, month, day) {
+                    return Err(WireError::UnsupportedParam);
+                }
+                if microsecond == 0 {
+                    format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+                    )
+                } else {
+                    format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
+                    )
+                }
+            } else {
+                item.call_method1("isoformat", (" ",))
+                    .and_then(|s| s.extract::<String>())
+                    .map_err(|_| WireError::UnsupportedParam)?
+            };
+            stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(d) = item.cast::<PyDate>() {
+            let year = d.get_year();
+            let month = d.get_month();
+            let day = d.get_day();
+            if !is_valid_ymd(year, month, day) {
+                return Err(WireError::UnsupportedParam);
+            }
+            let iso = format!("{year:04}-{month:02}-{day:02}");
+            stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(t) = item.cast::<PyTime>() {
+            let tzinfo = item
+                .getattr("tzinfo")
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if !tzinfo.is_none() {
+                return Err(WireError::UnsupportedParam);
+            }
+            let hour = t.get_hour();
+            let minute = t.get_minute();
+            let second = t.get_second();
+            let microsecond = t.get_microsecond();
+            let iso = if microsecond == 0 {
+                format!("{hour:02}:{minute:02}:{second:02}")
+            } else {
+                format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
+            };
+            stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if let Ok(td) = item.cast::<PyDelta>() {
+            let days = i64::from(td.get_days());
+            let micros =
+                i64::from(td.get_seconds()) * 1_000_000 + i64::from(td.get_microseconds());
+            let total_us = days
+                .checked_mul(MICROS_PER_DAY)
+                .and_then(|d| d.checked_add(micros))
+                .ok_or(WireError::UnsupportedParam)?;
+            stmt.raw_bind_parameter(bind_idx, total_us)
+                .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else {
+            let type_name = item
+                .get_type()
+                .name()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let type_name_str = type_name.to_str().map_err(|_| WireError::UnsupportedParam)?;
+            match type_name_str {
+                "memoryview" => {
+                    let b = item
+                        .call_method0("tobytes")
+                        .and_then(|v| v.extract::<Vec<u8>>())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    stmt.raw_bind_parameter(bind_idx, b.as_slice())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                "Binary" => {
+                    let inner = item
+                        .getattr("obj")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let b = extract_bytes_like(&inner)?;
+                    stmt.raw_bind_parameter(bind_idx, b.as_slice())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                "Jsonb" | "Json" => {
+                    let inner = item
+                        .getattr("obj")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let dumps = item
+                        .getattr("dumps")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let json_str: String = if !dumps.is_none() {
+                        dumps
+                            .call1((inner,))
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?
+                    } else {
+                        get_cached_json_dumps(py)?
+                            .call1((inner,))
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?
+                    };
+                    stmt.raw_bind_parameter(bind_idx, json_str.as_str())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                "UUID" => {
+                    let raw: Vec<u8> = item
+                        .getattr("bytes")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let arr: [u8; 16] = raw
+                        .try_into()
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let hex = format_uuid_hex(&arr);
+                    stmt.raw_bind_parameter(bind_idx, hex.as_str())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                "Decimal" => {
+                    let is_snan: bool = item
+                        .call_method0("is_snan")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    if is_snan {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    let s: String = item
+                        .str()
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    stmt.raw_bind_parameter(bind_idx, s.as_str())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
+                    let s: String = item
+                        .str()
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    stmt.raw_bind_parameter(bind_idx, s.as_str())
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                }
+                _ => return Err(WireError::UnsupportedParam),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_sqlite_wire_params_py(
         stmt: &mut rusqlite::Statement<'_>,
         params: &Bound<'_, PyTuple>,
@@ -3362,196 +3557,10 @@ pub mod py_wire {
         let len = params.len();
         stmt.clear_bindings();
         for idx in 0..len {
-            let bind_idx = idx + 1;
             let item = params
                 .get_item(idx)
                 .map_err(|_| WireError::UnsupportedParam)?;
-            if item.is_none() {
-                stmt.raw_bind_parameter(bind_idx, rusqlite::types::Null)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if item.is_instance_of::<PyBool>() {
-                let b = item
-                    .extract::<bool>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                stmt.raw_bind_parameter(bind_idx, if b { 1i64 } else { 0i64 })
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if item.is_instance_of::<PyInt>() {
-                let n = item
-                    .extract::<i64>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                stmt.raw_bind_parameter(bind_idx, n)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if item.is_instance_of::<PyFloat>() {
-                let f = item
-                    .extract::<f64>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                if !f.is_finite() {
-                    return Err(WireError::UnsupportedParam);
-                }
-                stmt.raw_bind_parameter(bind_idx, f)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(py_str) = item.cast::<PyString>() {
-                let s = py_str.to_str().map_err(|_| WireError::UnsupportedParam)?;
-                stmt.raw_bind_parameter(bind_idx, s)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(py_bytes) = item.cast::<PyBytes>() {
-                stmt.raw_bind_parameter(bind_idx, py_bytes.as_bytes())
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(py_ba) = item.cast::<PyByteArray>() {
-                let b = unsafe { py_ba.as_bytes() };
-                stmt.raw_bind_parameter(bind_idx, b)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(dt) = item.cast::<PyDateTime>() {
-                let year = dt.get_year();
-                let month = dt.get_month();
-                let day = dt.get_day();
-                let hour = dt.get_hour();
-                let minute = dt.get_minute();
-                let second = dt.get_second();
-                let microsecond = dt.get_microsecond();
-                let tzinfo = item
-                    .getattr("tzinfo")
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                let iso = if tzinfo.is_none() {
-                    if !is_valid_ymd(year, month, day) {
-                        return Err(WireError::UnsupportedParam);
-                    }
-                    if microsecond == 0 {
-                        format!(
-                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-                        )
-                    } else {
-                        format!(
-                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
-                        )
-                    }
-                } else {
-                    item.call_method1("isoformat", (" ",))
-                        .and_then(|s| s.extract::<String>())
-                        .map_err(|_| WireError::UnsupportedParam)?
-                };
-                stmt.raw_bind_parameter(bind_idx, iso.as_str())
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(d) = item.cast::<PyDate>() {
-                let year = d.get_year();
-                let month = d.get_month();
-                let day = d.get_day();
-                if !is_valid_ymd(year, month, day) {
-                    return Err(WireError::UnsupportedParam);
-                }
-                let iso = format!("{year:04}-{month:02}-{day:02}");
-                stmt.raw_bind_parameter(bind_idx, iso.as_str())
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(t) = item.cast::<PyTime>() {
-                let tzinfo = item
-                    .getattr("tzinfo")
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                if !tzinfo.is_none() {
-                    return Err(WireError::UnsupportedParam);
-                }
-                let hour = t.get_hour();
-                let minute = t.get_minute();
-                let second = t.get_second();
-                let microsecond = t.get_microsecond();
-                let iso = if microsecond == 0 {
-                    format!("{hour:02}:{minute:02}:{second:02}")
-                } else {
-                    format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
-                };
-                stmt.raw_bind_parameter(bind_idx, iso.as_str())
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else if let Ok(td) = item.cast::<PyDelta>() {
-                let days = i64::from(td.get_days());
-                let micros =
-                    i64::from(td.get_seconds()) * 1_000_000 + i64::from(td.get_microseconds());
-                let total_us = days
-                    .checked_mul(MICROS_PER_DAY)
-                    .and_then(|d| d.checked_add(micros))
-                    .ok_or(WireError::UnsupportedParam)?;
-                stmt.raw_bind_parameter(bind_idx, total_us)
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-            } else {
-                let type_name = item
-                    .get_type()
-                    .name()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                let type_name_str = type_name.to_str().map_err(|_| WireError::UnsupportedParam)?;
-                match type_name_str {
-                    "memoryview" => {
-                        let b = item
-                            .call_method0("tobytes")
-                            .and_then(|v| v.extract::<Vec<u8>>())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        stmt.raw_bind_parameter(bind_idx, b.as_slice())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    "Binary" => {
-                        let inner = item
-                            .getattr("obj")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let b = extract_bytes_like(&inner)?;
-                        stmt.raw_bind_parameter(bind_idx, b.as_slice())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    "Jsonb" | "Json" => {
-                        let inner = item
-                            .getattr("obj")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let dumps = item
-                            .getattr("dumps")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let json_str: String = if !dumps.is_none() {
-                            dumps
-                                .call1((inner,))
-                                .and_then(|v| v.extract())
-                                .map_err(|_| WireError::UnsupportedParam)?
-                        } else {
-                            get_cached_json_dumps(py)?
-                                .call1((inner,))
-                                .and_then(|v| v.extract())
-                                .map_err(|_| WireError::UnsupportedParam)?
-                        };
-                        stmt.raw_bind_parameter(bind_idx, json_str.as_str())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    "UUID" => {
-                        let raw: Vec<u8> = item
-                            .getattr("bytes")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let arr: [u8; 16] = raw
-                            .try_into()
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let hex = format_uuid_hex(&arr);
-                        stmt.raw_bind_parameter(bind_idx, hex.as_str())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    "Decimal" => {
-                        let is_snan: bool = item
-                            .call_method0("is_snan")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        if is_snan {
-                            return Err(WireError::UnsupportedParam);
-                        }
-                        let s: String = item
-                            .str()
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        stmt.raw_bind_parameter(bind_idx, s.as_str())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
-                        let s: String = item
-                            .str()
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        stmt.raw_bind_parameter(bind_idx, s.as_str())
-                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                    }
-                    _ => return Err(WireError::UnsupportedParam),
-                }
-            }
+            bind_sqlite_wire_param_one(py, stmt, idx + 1, &item)?;
         }
         Ok(())
     }

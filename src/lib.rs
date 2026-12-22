@@ -3,6 +3,7 @@ pub mod compiler;
 pub mod coverage_ext;
 pub mod hydrate;
 pub mod ir;
+pub mod plan_exec;
 pub mod router;
 pub mod windows;
 pub mod wire_exec;
@@ -10,7 +11,10 @@ pub mod wire_v2;
 pub mod writes_ext;
 
 #[cfg(feature = "python")]
-mod py_bindings {
+pub(crate) use py_bindings::NativeQueryPlan;
+
+#[cfg(feature = "python")]
+pub(crate) mod py_bindings {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1872,6 +1876,196 @@ mod py_bindings {
             let opaque = self.opaque_values.iter().map(|v| v.clone_ref(py)).collect();
             (subq, opaque)
         }
+
+        #[inline]
+        pub(crate) fn opaque_values(&self) -> &[Py<PyAny>] {
+            &self.opaque_values
+        }
+
+        pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_select(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_select_with_distinct_targets(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            }
+        }
+
+        pub(crate) fn compile_select_limit_one_inner(
+            &self,
+            dialect: Dialect,
+            order_pk: Option<(Option<String>, String, bool)>,
+            reverse_existing: bool,
+        ) -> CompiledQuery {
+            let pk_term: [OrderTerm; 1];
+            let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
+                if let Some((join_key, col, descending)) = order_pk {
+                    pk_term = [OrderTerm {
+                        target: OrderTarget::Col(ColRef { join_key, col }),
+                        descending,
+                        nulls_first: None,
+                    }];
+                    (&pk_term, false)
+                } else {
+                    (
+                        self.effective_ordering(),
+                        if reverse_existing {
+                            !self.reversed
+                        } else {
+                            self.reversed
+                        },
+                    )
+                };
+            let limit_one_slice = self.slice.compose(SliceSpec {
+                start: 0,
+                stop: Some(1),
+            });
+            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_select(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    eff_ordering,
+                    eff_reversed,
+                    limit_one_slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_select_with_distinct_targets(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    eff_ordering,
+                    eff_reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    limit_one_slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            }
+        }
+
+        pub(crate) fn compile_select_limit_one_compiled(
+            &self,
+            dialect: Dialect,
+            override_col: Option<&str>,
+            override_desc: bool,
+        ) -> CompiledQuery {
+            let order_pk = override_col.map(|col| (None, col.to_owned(), override_desc));
+            let reverse_existing = override_col.is_none() && override_desc;
+            self.compile_select_limit_one_inner(dialect, order_pk, reverse_existing)
+        }
+
+        pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_count(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_count_with_distinct_targets(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                )
+            }
+        }
+
+        pub(crate) fn compile_exists_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_exists(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_exists_with_distinct_targets(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            }
+        }
     }
 
     #[pymethods]
@@ -1929,6 +2123,11 @@ mod py_bindings {
                     matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
                 } else {
                     matches!(self.having, FilterNode::AlwaysFalse)
+                }
+                || if self.qualify.needs_simplify() {
+                    matches!(self.qualify.clone().simplify(), FilterNode::AlwaysFalse)
+                } else {
+                    matches!(self.qualify, FilterNode::AlwaysFalse)
                 }
         }
 
@@ -2690,40 +2889,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_select(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.slice,
-                    self.force_empty,
-                )
-            } else {
-                compile_select_with_distinct_targets(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.distinct,
-                    &self.distinct_on,
-                    self.slice,
-                    self.force_empty,
-                    self.for_update.as_ref(),
-                )
-            };
+            let compiled = self.compile_select_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2737,63 +2903,8 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let pk_term: [OrderTerm; 1];
-            let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
-                if let Some((join_key, col, descending)) = order_pk {
-                    pk_term = [OrderTerm {
-                        target: OrderTarget::Col(ColRef { join_key, col }),
-                        descending,
-                        nulls_first: None,
-                    }];
-                    (&pk_term, false)
-                } else {
-                    (
-                        self.effective_ordering(),
-                        if reverse_existing {
-                            !self.reversed
-                        } else {
-                            self.reversed
-                        },
-                    )
-                };
-            let limit_one_slice = self.slice.compose(SliceSpec {
-                start: 0,
-                stop: Some(1),
-            });
-            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_select(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
-                    eff_ordering,
-                    eff_reversed,
-                    limit_one_slice,
-                    self.force_empty,
-                )
-            } else {
-                compile_select_with_distinct_targets(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    eff_ordering,
-                    eff_reversed,
-                    self.distinct,
-                    &self.distinct_on,
-                    limit_one_slice,
-                    self.force_empty,
-                    self.for_update.as_ref(),
-                )
-            };
+            let compiled =
+                self.compile_select_limit_one_inner(dialect, order_pk, reverse_existing);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2894,39 +3005,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_count(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.slice,
-                    self.force_empty,
-                )
-            } else {
-                compile_count_with_distinct_targets(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.distinct,
-                    &self.distinct_on,
-                    self.slice,
-                    self.force_empty,
-                )
-            };
+            let compiled = self.compile_count_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2937,39 +3016,7 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_exists(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.slice,
-                    self.force_empty,
-                )
-            } else {
-                compile_exists_with_distinct_targets(
-                    &self.schema,
-                    &self.joins,
-                    dialect,
-                    &self.select_items,
-                    &self.filter,
-                    &self.group_by,
-                    &self.having,
-                    self.effective_ordering(),
-                    self.reversed,
-                    self.distinct,
-                    &self.distinct_on,
-                    self.slice,
-                    self.force_empty,
-                    self.for_update.as_ref(),
-                )
-            };
+            let compiled = self.compile_exists_compiled(dialect);
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
