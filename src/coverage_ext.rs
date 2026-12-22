@@ -636,13 +636,21 @@ fn push_json_quoted_str(out: &mut String, s: &str) {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
-            c => out.push(c),
+            c if (c as u32) < 0x80 => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{:04x}", unit));
+                }
+            }
         }
     }
     out.push('"');
@@ -2262,6 +2270,7 @@ mod tests {
             target_pk_col: "id".to_string(),
             fk_nullable: false,
             target_nullable_by_col: parent_nulls,
+            extra_on: None,
         };
         let mut child_nulls = HashMap::new();
         child_nulls.insert("place_ptr_id".to_string(), false);
@@ -2684,5 +2693,178 @@ mod tests {
         assert!(pg
             .sql
             .contains("SELECT (%s)::boolean AS \"b\", (%s)::integer AS \"i\", (%s)::date AS \"d\""));
+    }
+
+    #[test]
+    fn nested_json_has_keys_and_has_any_keys_arrays_special_chars_joins_and_negation() {
+        let mut parent_nulls = HashMap::new();
+        parent_nulls.insert("id".to_string(), false);
+        parent_nulls.insert("data".to_string(), true);
+
+        let mut child_nulls = HashMap::new();
+        child_nulls.insert("id".to_string(), false);
+        child_nulls.insert("parent_id".to_string(), true);
+        child_nulls.insert("data".to_string(), true);
+        let child_schema = TableSchema {
+            table: "items".to_string(),
+            nullable_by_col: child_nulls,
+            default_columns: vec!["id".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        let parent_join = JoinSpec {
+            fk_name: "parent".to_string(),
+            parent_join_key: None,
+            fk_col: "parent_id".to_string(),
+            target_table: "parents".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: parent_nulls,
+            extra_on: None,
+        };
+
+        // 1. Array-indexed nested has_any_keys with negative index and special characters
+        let arr_any = FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+            col_ref: ColRef::base("data"),
+            path: vec![
+                "a.b".to_string(),
+                "items".to_string(),
+                "0".to_string(),
+                "-1".to_string(),
+            ],
+            op: JsonLookupOp::HasAnyKeys {
+                keys: vec![
+                    "price$".to_string(),
+                    "q\"w".to_string(),
+                    "caf\u{00e9}".to_string(),
+                    "100%s".to_string(),
+                    "[0]".to_string(),
+                ],
+            },
+        }));
+        let sq_arr = compile_select(
+            &child_schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &arr_any,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sq_arr.params,
+            vec![
+                SqlParam::Str("$.\"a.b\".\"items\"[0][#-1].\"price$\"".to_string()),
+                SqlParam::Str("$.\"a.b\".\"items\"[0][#-1].\"q\\\"w\"".to_string()),
+                SqlParam::Str("$.\"a.b\".\"items\"[0][#-1].\"caf\\u00e9\"".to_string()),
+                SqlParam::Str("$.\"a.b\".\"items\"[0][#-1].\"100%s\"".to_string()),
+                SqlParam::Str("$.\"a.b\".\"items\"[0][#-1].\"[0]\"".to_string()),
+            ]
+        );
+
+        let pg_arr = compile_select(
+            &child_schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &arr_any,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_arr.sql.contains(
+            "(\"items\".\"data\" #> ARRAY[%s, %s, %s, %s]::text[]) ?| ARRAY[%s, %s, %s, %s, %s]::text[]"
+        ));
+        assert_eq!(
+            pg_arr.params,
+            vec![
+                SqlParam::Str("a.b".to_string()),
+                SqlParam::Str("items".to_string()),
+                SqlParam::Str("0".to_string()),
+                SqlParam::Str("-1".to_string()),
+                SqlParam::Str("price$".to_string()),
+                SqlParam::Str("q\"w".to_string()),
+                SqlParam::Str("caf\u{00e9}".to_string()),
+                SqlParam::Str("100%s".to_string()),
+                SqlParam::Str("[0]".to_string()),
+            ]
+        );
+
+        // 2. Joined nullable FK nested path: positive promotes to INNER JOIN, negated keeps LEFT OUTER JOIN + IS NOT NULL guard
+        let fk_nested = FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+            col_ref: ColRef::joined("parent", "data"),
+            path: vec!["nested".to_string(), "sub".to_string()],
+            op: JsonLookupOp::HasKeys {
+                keys: vec!["x".to_string(), "y".to_string()],
+            },
+        }));
+        let pg_pos = compile_select(
+            &child_schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &fk_nested,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_pos.sql.contains("INNER JOIN \"parents\" AS \"j1\""));
+        assert!(pg_pos
+            .sql
+            .contains("(\"j1\".\"data\" #> ARRAY[%s, %s]::text[]) ?& ARRAY[%s, %s]::text[]"));
+
+        let fk_nested_neg = FilterNode::Not(Box::new(fk_nested));
+        let sq_neg = compile_select(
+            &child_schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &fk_nested_neg,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq_neg.sql.contains("LEFT OUTER JOIN \"parents\" AS \"j1\""));
+        assert!(sq_neg.sql.contains(
+            "WHERE NOT (((JSON_TYPE(\"j1\".\"data\", %s) IS NOT NULL AND JSON_TYPE(\"j1\".\"data\", %s) IS NOT NULL) AND \"j1\".\"data\" IS NOT NULL))"
+        ));
+
+        let pg_neg = compile_select(
+            &child_schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &fk_nested_neg,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_neg.sql.contains("LEFT OUTER JOIN \"parents\" AS \"j1\""));
+        assert!(pg_neg.sql.contains(
+            "WHERE NOT (((\"j1\".\"data\" #> ARRAY[%s, %s]::text[]) ?& ARRAY[%s, %s]::text[] AND \"j1\".\"data\" IS NOT NULL))"
+        ));
     }
 }

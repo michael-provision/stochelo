@@ -266,11 +266,14 @@ def test_slice3_guards_and_sound_fallbacks():
         with pytest.raises(TypeError, match="Cannot call select_related\\(\\) after \\.values"):
             Album.objects.values("title").select_related("lead")
 
-        # Joined update falls back cleanly
+        # Joined update is now native in PR #14
         stochelo.reset_telemetry()
         updated = Album.objects.filter(lead__name="Django").update(title="Nuages")
         assert updated == 1
-        assert stochelo.get_telemetry().fallback_reasons.get("has_joins_or_relations") == 1
+        snap_upd = stochelo.get_telemetry()
+        assert snap_upd.native_executions == 1
+        assert snap_upd.fallback_executions == 0
+        assert Album.objects.get(lead__name="Django").title == "Nuages"
 
         # post_init on target model hydrates natively via from_db for select_related
         seen: list[str] = []

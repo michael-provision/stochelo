@@ -483,7 +483,7 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
     excl_stock = list(Metric.objects.exclude(score=F("bonus") + 0).values_list("label", flat=True))
     assert excl_nat == excl_stock
 
-    # Nullable Sum under exclude in HAVING matches Django 3VL via fallback
+    # Nullable Sum under exclude in HAVING runs natively with exact Django 3VL
     stock_having_excl = list(
         Metric.objects.values("tag").annotate(s=Sum("score")).exclude(s=30).order_by("tag")
     )
@@ -492,7 +492,8 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         nat_having_excl = list(
             Metric.objects.values("tag").annotate(s=Sum("score")).exclude(s=30).order_by("tag")
         )
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
     assert nat_having_excl == stock_having_excl
 
     # Case/When and Subquery run natively in Slice 6

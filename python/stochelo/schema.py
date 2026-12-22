@@ -7,17 +7,17 @@ import threading
 from typing import Any
 import uuid
 import weakref
-from weakref import WeakKeyDictionary
 
 from django.conf import settings
 from django.db import models
 from django.db.models import lookups as django_lookups
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
 from django.db.models.expressions import BaseExpression, Combinable, Value
+from django.db.models.fields import related_lookups
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.functions import Now
-from django.db.models.query_utils import DeferredAttribute
+from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
 from django.db.models.signals import (
     post_delete,
     post_init,
@@ -49,6 +49,14 @@ STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "regex": django_lookups.Regex,
     "iregex": django_lookups.IRegex,
 }
+
+STANDARD_EXACT_LOOKUPS: frozenset[type] = frozenset(
+    {
+        django_lookups.Exact,
+        django_lookups.IntegerFieldExact,
+        related_lookups.RelatedExact,
+    }
+)
 
 FAST_INT_FIELD_TYPES = (
     models.AutoField,
@@ -106,6 +114,22 @@ class FieldSpec:
     const_db_default: Any = None
     const_db_default_mutable: bool = False
     has_now_db_default: bool = False
+    field_class_lookups_fn: Any = None
+    field_dict: dict[str, Any] | None = None
+
+    @property
+    def has_standard_exact_lookup(self) -> bool:
+        fn = self.field_class_lookups_fn
+        if fn is None:
+            return self.field.get_lookup("exact") in STANDARD_EXACT_LOOKUPS
+        fdict = self.field_dict
+        if fdict is not None:
+            inst = fdict.get("instance_lookups")
+            if inst:
+                exact_cls = inst.get("exact")
+                if exact_cls is not None:
+                    return exact_cls in STANDARD_EXACT_LOOKUPS
+        return fn().get("exact") in STANDARD_EXACT_LOOKUPS
 
 
 @dataclass(frozen=True)
@@ -207,6 +231,7 @@ class ModelNativeSchema:
     select_refs: tuple[tuple[str | None, str], ...] = ()
     local_concrete_fields: tuple[FieldSpec, ...] = ()
     local_fields_by_column: dict[str, FieldSpec] = None  # type: ignore[assignment]
+    col_index_by_column: dict[str, int] = None  # type: ignore[assignment]
     parent_join_key_by_model: dict[type[models.Model], str | None] = None  # type: ignore[assignment]
     default_select_items: tuple[tuple[str, Any], ...] = ()
     auto_now_fields: tuple[FieldSpec, ...] = ()
@@ -221,6 +246,7 @@ class ModelNativeSchema:
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
     all_fields_without_pk_rich_ok: bool = False
+    has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
     _ordering_deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...] = ()
     _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
@@ -229,20 +255,12 @@ class ModelNativeSchema:
     _full_conv_cache: dict[
         tuple[str, type, bool], tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]
     ] = field(default_factory=dict)
+    _wire_meta_cache: dict[Any, tuple[bool, bytes, bool]] = field(default_factory=dict)
+    _wire_meta_hybrid_cache: dict[
+        Any, tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]
+    ] = field(default_factory=dict)
 
 
-_SCHEMA_BY_ID: dict[
-    int,
-    tuple[
-        weakref.ref[type[models.Model]],
-        ModelNativeSchema | None,
-        tuple[Any, ...],
-        tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...],
-    ],
-] = {}
-_SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
-    WeakKeyDictionary()
-)
 _BUILDING_TLS = threading.local()
 
 
@@ -503,17 +521,6 @@ def _resolve_default_ordering(
         default_ordering.append((cur_key, leaf_spec.column, descending))
 
     return default_ordering, list(edges_by_key.values()), False, ordering_deps
-_REL_CACHE: WeakKeyDictionary[
-    type[models.Model],
-    tuple[
-        int,
-        int,
-        dict[str, ReverseRelSpec],
-        dict[str, ReverseRelSpec],
-        dict[str, M2MRelSpec],
-        dict[str, M2MRelSpec],
-    ],
-] = WeakKeyDictionary()
 
 
 def _is_standard_field_class(field: models.Field) -> bool:
@@ -751,6 +758,12 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         fast_type_tag = 4
     else:
         fast_type_tag = 0
+    field_cls = type(field)
+    field_class_lookups_fn = (
+        field_cls.get_class_lookups
+        if field_cls.get_lookup is RegisterLookupMixin.get_lookup
+        else None
+    )
     return FieldSpec(
         name=field.name,
         attname=field.attname,
@@ -784,6 +797,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         const_db_default=const_db_default,
         const_db_default_mutable=const_db_default_mutable,
         has_now_db_default=has_now_db_default,
+        field_class_lookups_fn=field_class_lookups_fn,
+        field_dict=field.__dict__,
     )
 
 
@@ -1166,6 +1181,12 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         spec.fast_type_tag != 0 or spec.is_rich or spec.is_custom_presave_ok
         for spec in insert_fields_without_pk
     )
+    has_tz_sensitive_field = any(
+        spec.is_datetime
+        or not _is_standard_field_class(spec.field)
+        or (spec.is_foreign_key and not _is_standard_field_class(spec.field.target_field))
+        for spec in specs
+    )
     schema = ModelNativeSchema(
         model=model,
         table=meta.db_table,
@@ -1202,6 +1223,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         select_refs=select_refs,
         local_concrete_fields=tuple(local_specs),
         local_fields_by_column=local_by_column,
+        col_index_by_column={spec.column: idx for idx, spec in enumerate(specs)},
         parent_join_key_by_model=parent_join_key_by_model,
         default_select_items=default_select_items,
         auto_now_fields=auto_now_fields,
@@ -1216,6 +1238,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
         all_fields_without_pk_rich_ok=all_fields_without_pk_rich_ok,
+        has_tz_sensitive_field=has_tz_sensitive_field,
     )
     building = _get_building_schemas()
     building[model] = schema
@@ -1243,30 +1266,22 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
 
 
 def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | None:
-    if model is None:
+    if not isinstance(model, type):
         return None
-    mid = id(model)
-    entry = _SCHEMA_BY_ID.get(mid)
-    if entry is not None and entry[0]() is model:
+    entry = model.__dict__.get("_stochelo_schema_entry")
+    if entry is not None:
         cur_ord = model._meta.ordering
-        if (not cur_ord and not entry[2]) or (cur_ord and tuple(cur_ord) == entry[2]):
-            deps = entry[3]
+        if (not cur_ord and not entry[1]) or (cur_ord and tuple(cur_ord) == entry[1]):
+            deps = entry[2]
             if not deps or _ordering_deps_valid(deps):
-                return entry[1]
-    if not isinstance(model, type) or not issubclass(model, models.Model):
+                return entry[0]
+    if not issubclass(model, models.Model):
         return None
     cur_ord = model._meta.ordering
     ord_snap = tuple(cur_ord) if cur_ord else ()
     schema = _build_model_schema(model)
     ord_deps = schema._ordering_deps if schema is not None else ()
-
-    def _evict(ref: weakref.ref[type[models.Model]], key: int = mid) -> None:
-        cur = _SCHEMA_BY_ID.get(key)
-        if cur is not None and cur[0] is ref:
-            _SCHEMA_BY_ID.pop(key, None)
-
-    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema, ord_snap, ord_deps)
-    _SCHEMA_CACHE[model] = schema
+    setattr(model, "_stochelo_schema_entry", (schema, ord_snap, ord_deps))
     return schema
 
 
@@ -1284,7 +1299,7 @@ def _get_relation_maps(
     m2m_fields = meta.many_to_many
     rel_id = id(rel_objs)
     m2m_id = id(m2m_fields)
-    cached = _REL_CACHE.get(model)
+    cached = model.__dict__.get("_stochelo_rel_entry")
     if cached is not None and cached[0] == rel_id and cached[1] == m2m_id:
         return cached[2], cached[3], cached[4], cached[5]
 
@@ -1441,13 +1456,17 @@ def _get_relation_maps(
         m2m_by_accessor[m2m_field.name] = spec
         m2m_by_query_name[m2m_field.name] = spec
 
-    _REL_CACHE[model] = (
-        rel_id,
-        m2m_id,
-        by_query_name,
-        by_accessor,
-        m2m_by_accessor,
-        m2m_by_query_name,
+    setattr(
+        model,
+        "_stochelo_rel_entry",
+        (
+            rel_id,
+            m2m_id,
+            by_query_name,
+            by_accessor,
+            m2m_by_accessor,
+            m2m_by_query_name,
+        ),
     )
     return by_query_name, by_accessor, m2m_by_accessor, m2m_by_query_name
 

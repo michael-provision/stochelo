@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 #[cfg(feature = "python")]
 use std::error::Error as StdError;
+#[cfg(any(feature = "python", test))]
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(any(feature = "python", test))]
+use std::task::Poll;
 #[cfg(any(feature = "python", test))]
 use std::time::Duration;
 
@@ -11,18 +15,17 @@ use postgres::types::private::BytesMut;
 use postgres::types::ToSql;
 #[cfg(feature = "python")]
 use postgres::types::{to_sql_checked, IsNull, Type};
-#[cfg(feature = "python")]
-use postgres::{
-    Client as SyncPgClient, Config as SyncPgConfig, NoTls as SyncPgNoTls, SimpleQueryMessage,
-    Statement as PgStatement,
-};
 use postgres::Row as PgRow;
+#[cfg(feature = "python")]
+use pyo3::types::PyTupleMethods;
 #[cfg(feature = "python")]
 use rusqlite::limits::Limit;
 #[cfg(any(feature = "python", test))]
 use rusqlite::{params_from_iter, Connection as SqliteConnection, OpenFlags};
 use tokio::runtime::Runtime as TokioRuntime;
 use tokio::sync::{Mutex as TokioMutex, Semaphore};
+#[cfg(feature = "python")]
+use tokio_postgres::SimpleQueryMessage;
 use tokio_postgres::{
     Client as AsyncPgClient, Config as AsyncPgConfig, NoTls as AsyncPgNoTls,
     Statement as AsyncPgStatement,
@@ -31,8 +34,38 @@ use tokio_postgres::{
 #[cfg(any(feature = "python", test))]
 use crate::wire_exec::encode_pg_numeric_str;
 #[cfg(feature = "python")]
-use crate::wire_exec::PgRawBytes;
+use crate::wire_exec::{encode_pg_inet, format_pg_inet, pg_interval_to_dsu, PgRawBytes};
 use crate::wire_exec::{bind_pg_params, rewrite_django_sql, WireDialect, WireError, WireParam};
+
+#[cfg(any(feature = "python", test))]
+pub(crate) async fn pipeline_ordered<F1, F2, O1, O2>(f1: F1, f2: F2) -> (O1, O2)
+where
+    F1: Future<Output = O1>,
+    F2: Future<Output = O2>,
+{
+    let mut f1 = std::pin::pin!(f1);
+    let mut f2 = std::pin::pin!(f2);
+    let mut o1: Option<O1> = None;
+    let mut o2: Option<O2> = None;
+    std::future::poll_fn(|cx| {
+        if o1.is_none() {
+            if let Poll::Ready(v) = f1.as_mut().poll(cx) {
+                o1 = Some(v);
+            }
+        }
+        if o2.is_none() {
+            if let Poll::Ready(v) = f2.as_mut().poll(cx) {
+                o2 = Some(v);
+            }
+        }
+        if o1.is_some() && o2.is_some() {
+            Poll::Ready((o1.take().unwrap(), o2.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
 
 const MAX_CACHED_STMTS: usize = 512;
 const MAX_ASYNC_PG_CONNS_PER_DSN: usize = 16;
@@ -110,6 +143,27 @@ pub(crate) fn is_rollback_to_savepoint(sql: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
+pub(crate) fn is_cacheable_sqlite_dbapi_keyword(kw: &str) -> bool {
+    kw.eq_ignore_ascii_case("SELECT")
+        || kw.eq_ignore_ascii_case("WITH")
+        || kw.eq_ignore_ascii_case("INSERT")
+        || kw.eq_ignore_ascii_case("UPDATE")
+        || kw.eq_ignore_ascii_case("DELETE")
+        || kw.eq_ignore_ascii_case("REPLACE")
+        || kw.eq_ignore_ascii_case("BEGIN")
+        || kw.eq_ignore_ascii_case("COMMIT")
+        || kw.eq_ignore_ascii_case("ROLLBACK")
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
+    kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("DETACH")
+        || kw.eq_ignore_ascii_case("VACUUM")
+}
+
+#[cfg(any(feature = "python", test))]
 struct SqliteSessionCore {
     conn: Option<SqliteConnection>,
     sql_cache: HashMap<String, (String, usize)>,
@@ -158,12 +212,71 @@ impl SqliteSessionCore {
             return Ok(());
         };
         if conn.is_autocommit() {
-            let begin_sql = if iso.is_empty() {
-                "BEGIN".to_string()
+            if iso.is_empty() {
+                let mut stmt = conn.prepare_cached("BEGIN")?;
+                stmt.raw_execute()?;
             } else {
-                format!("BEGIN {iso}")
-            };
-            conn.execute_batch(&begin_sql)?;
+                let begin_sql = format!("BEGIN {iso}");
+                let mut stmt = conn.prepare_cached(&begin_sql)?;
+                stmt.raw_execute()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_tx(&mut self, mode: Option<&str>) -> Result<(), rusqlite::Error> {
+        let Some(conn) = self.conn.as_mut() else {
+            return Ok(());
+        };
+        match mode {
+            None | Some("") => {
+                let mut stmt = conn.prepare_cached("BEGIN")?;
+                stmt.raw_execute()?;
+            }
+            Some("DEFERRED") => {
+                let mut stmt = conn.prepare_cached("BEGIN DEFERRED")?;
+                stmt.raw_execute()?;
+            }
+            Some("IMMEDIATE") => {
+                let mut stmt = conn.prepare_cached("BEGIN IMMEDIATE")?;
+                stmt.raw_execute()?;
+            }
+            Some("EXCLUSIVE") => {
+                let mut stmt = conn.prepare_cached("BEGIN EXCLUSIVE")?;
+                stmt.raw_execute()?;
+            }
+            Some(other) => {
+                let begin_sql = format!("BEGIN {other}");
+                let mut stmt = conn.prepare_cached(&begin_sql)?;
+                stmt.raw_execute()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tx(&mut self) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_mut() {
+            if !conn.is_autocommit() {
+                let mut stmt = conn.prepare_cached("COMMIT")?;
+                stmt.raw_execute()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_tx(&mut self) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_mut() {
+            if !conn.is_autocommit() {
+                let mut stmt = conn.prepare_cached("ROLLBACK")?;
+                stmt.raw_execute()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_control_sql(&mut self, sql: &str) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.execute_batch(sql)?;
         }
         Ok(())
     }
@@ -182,6 +295,7 @@ impl SqliteSessionCore {
         sql_cache.get(django_sql).expect("inserted")
     }
 
+    #[allow(dead_code)]
     fn with_wire_rows<T, F>(
         &mut self,
         django_sql: &str,
@@ -213,15 +327,58 @@ impl SqliteSessionCore {
             .map_err(|e| WireError::QueryFailed(e.to_string()))?;
         f(&mut rows)
     }
+
+    #[cfg(feature = "python")]
+    fn with_wire_rows_py<T, F>(
+        &mut self,
+        django_sql: &str,
+        params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
+        mut f: F,
+    ) -> Result<T, WireError>
+    where
+        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
+    {
+        let Self {
+            conn, sql_cache, ..
+        } = self;
+        let conn = conn
+            .as_mut()
+            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
+        let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(django_sql) {
+            hit
+        } else {
+            Self::rewrite_cached(sql_cache, django_sql)
+        };
+        if *expected_params != params.len() {
+            return Err(WireError::ParamCountMismatch);
+        }
+        let mut stmt = conn
+            .prepare_cached(sqlite_sql)
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        if params.is_empty() {
+            stmt.clear_bindings();
+        } else {
+            crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
+        }
+        let mut rows = stmt.raw_query();
+        f(&mut rows)
+    }
 }
 
 #[cfg(feature = "python")]
 const PG_STACK_PARAM_CAP: usize = 8;
 
 #[cfg(feature = "python")]
+enum PgCoreConnectErr {
+    Runtime(String),
+    Pg(postgres::Error),
+}
+
+#[cfg(feature = "python")]
 struct PgSessionCore {
-    client: Option<SyncPgClient>,
-    stmts: HashMap<String, (PgStatement, usize)>,
+    runtime: TokioRuntime,
+    client: Option<AsyncPgClient>,
+    stmts: HashMap<String, (AsyncPgStatement, usize)>,
     autocommit: bool,
     in_tx: bool,
     server_version: i32,
@@ -231,13 +388,28 @@ struct PgSessionCore {
 
 #[cfg(feature = "python")]
 impl PgSessionCore {
-    fn connect(dsn: &str, isolation_level_sql: Option<String>) -> Result<Self, postgres::Error> {
-        let cfg = SyncPgConfig::from_str(dsn)?;
-        let mut client = cfg.connect(SyncPgNoTls)?;
-        let meta_row = client.query_one(
-            "SELECT current_setting('server_version_num'), current_setting('TimeZone')",
-            &[],
-        )?;
+    fn connect(
+        dsn: &str,
+        isolation_level_sql: Option<String>,
+    ) -> Result<Self, PgCoreConnectErr> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|e| PgCoreConnectErr::Runtime(e.to_string()))?;
+        let cfg = AsyncPgConfig::from_str(dsn).map_err(PgCoreConnectErr::Pg)?;
+        let (client, connection) = runtime
+            .block_on(cfg.connect(AsyncPgNoTls))
+            .map_err(PgCoreConnectErr::Pg)?;
+        runtime.spawn(async move {
+            let _ = connection.await;
+        });
+        let meta_row = runtime
+            .block_on(client.query_one(
+                "SELECT current_setting('server_version_num'), current_setting('TimeZone')",
+                &[],
+            ))
+            .map_err(PgCoreConnectErr::Pg)?;
         let ver_str: &str = meta_row.get(0);
         let server_version = ver_str.trim().parse::<i32>().unwrap_or(160000);
         let timezone_name: String = meta_row.get(1);
@@ -246,6 +418,7 @@ impl PgSessionCore {
             None => "BEGIN".to_string(),
         };
         Ok(Self {
+            runtime,
             client: Some(client),
             stmts: HashMap::new(),
             autocommit: false,
@@ -258,8 +431,8 @@ impl PgSessionCore {
 
     fn ensure_tx_started(&mut self) -> Result<(), postgres::Error> {
         if !self.autocommit && !self.in_tx {
-            if let Some(client) = self.client.as_mut() {
-                client.batch_execute(&self.begin_sql)?;
+            if let Some(client) = self.client.as_ref() {
+                self.runtime.block_on(client.batch_execute(&self.begin_sql))?;
                 self.in_tx = true;
             }
         }
@@ -267,28 +440,41 @@ impl PgSessionCore {
     }
 
     fn get_or_prepare<'a>(
-        client: &mut SyncPgClient,
-        stmts: &'a mut HashMap<String, (PgStatement, usize)>,
+        runtime: &TokioRuntime,
+        client: &AsyncPgClient,
+        stmts: &'a mut HashMap<String, (AsyncPgStatement, usize)>,
         django_sql: &str,
-    ) -> Result<&'a (PgStatement, usize), postgres::Error> {
+    ) -> Result<&'a (AsyncPgStatement, usize), postgres::Error> {
         if !stmts.contains_key(django_sql) {
             if stmts.len() >= MAX_CACHED_STMTS {
                 stmts.clear();
             }
             let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
-            let stmt = client.prepare(&pg_sql)?;
+            let stmt = runtime.block_on(client.prepare(&pg_sql))?;
             stmts.insert(django_sql.to_owned(), (stmt, count));
         }
         Ok(stmts.get(django_sql).expect("inserted"))
     }
 
     fn query_stmt_wire(
-        client: &mut SyncPgClient,
-        stmt: &PgStatement,
+        runtime: &TokioRuntime,
+        client: &AsyncPgClient,
+        stmt: &AsyncPgStatement,
         params: &[WireParam],
-    ) -> Result<Result<Vec<PgRow>, postgres::Error>, WireError> {
+        pipeline_begin_sql: Option<&str>,
+    ) -> Result<(Option<Result<(), postgres::Error>>, Result<Vec<PgRow>, postgres::Error>), WireError>
+    {
         if params.is_empty() {
-            return Ok(client.query(stmt, &[]));
+            return Ok(match pipeline_begin_sql {
+                Some(begin_sql) => {
+                    let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(begin_sql),
+                        client.query(stmt, &[]),
+                    ));
+                    (Some(b_res), q_res)
+                }
+                None => (None, runtime.block_on(client.query(stmt, &[]))),
+            });
         }
         let bound = bind_pg_params(params, stmt.params())?;
         if bound.len() <= PG_STACK_PARAM_CAP {
@@ -297,11 +483,30 @@ impl PgSessionCore {
             for (dst, src) in refs.iter_mut().zip(bound.iter()) {
                 *dst = src;
             }
-            return Ok(client.query(stmt, &refs[..bound.len()]));
+            let slice = &refs[..bound.len()];
+            return Ok(match pipeline_begin_sql {
+                Some(begin_sql) => {
+                    let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(begin_sql),
+                        client.query(stmt, slice),
+                    ));
+                    (Some(b_res), q_res)
+                }
+                None => (None, runtime.block_on(client.query(stmt, slice))),
+            });
         }
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        Ok(client.query(stmt, &param_refs))
+        Ok(match pipeline_begin_sql {
+            Some(begin_sql) => {
+                let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                    client.batch_execute(begin_sql),
+                    client.query(stmt, &param_refs),
+                ));
+                (Some(b_res), q_res)
+            }
+            None => (None, runtime.block_on(client.query(stmt, &param_refs))),
+        })
     }
 
     fn query_wire_rows(
@@ -309,39 +514,65 @@ impl PgSessionCore {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
-        self.ensure_tx_started()
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-        let in_tx = self.in_tx;
-        let Self { client, stmts, .. } = self;
-        let client = client
-            .as_mut()
-            .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
-        if let Some((stmt, expected_params)) = stmts.get(django_sql) {
+        let needs_begin = !self.autocommit && !self.in_tx;
+        if let Some((stmt, expected_params)) = self.stmts.get(django_sql) {
             if *expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
-            match Self::query_stmt_wire(client, stmt, params)? {
+            let client = self.client.as_ref().ok_or_else(|| {
+                WireError::ConnectionFailed("PostgreSQL session is closed".to_string())
+            })?;
+            let begin_opt = if needs_begin {
+                Some(self.begin_sql.as_str())
+            } else {
+                None
+            };
+            let (begin_res, query_res) =
+                Self::query_stmt_wire(&self.runtime, client, stmt, params, begin_opt)?;
+            if let Some(b_res) = begin_res {
+                match b_res {
+                    Ok(()) => {
+                        self.in_tx = true;
+                    }
+                    Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+                }
+            }
+            match query_res {
                 Ok(rows) => return Ok(rows),
-                Err(_) if !in_tx => {
-                    stmts.clear();
+                Err(_) if !self.in_tx => {
+                    self.stmts.clear();
                 }
                 Err(e) => return Err(WireError::QueryFailed(e.to_string())),
             }
         }
+        self.ensure_tx_started()
+            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        let in_tx = self.in_tx;
+        let Self {
+            runtime,
+            client,
+            stmts,
+            ..
+        } = self;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
         let max_attempts = if in_tx { 1 } else { 2 };
         for attempt in 0..max_attempts {
-            let (stmt, expected_params) = match Self::get_or_prepare(client, stmts, django_sql) {
-                Ok(pair) => pair,
-                Err(_) if attempt == 0 && !in_tx => {
-                    stmts.clear();
-                    continue;
-                }
-                Err(e) => return Err(WireError::QueryFailed(e.to_string())),
-            };
+            let (stmt, expected_params) =
+                match Self::get_or_prepare(runtime, client, stmts, django_sql) {
+                    Ok(pair) => pair,
+                    Err(_) if attempt == 0 && !in_tx => {
+                        stmts.clear();
+                        continue;
+                    }
+                    Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+                };
             if *expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
-            match Self::query_stmt_wire(client, stmt, params)? {
+            let (_, query_res) = Self::query_stmt_wire(runtime, client, stmt, params, None)?;
+            match query_res {
                 Ok(rows) => return Ok(rows),
                 Err(_) if attempt == 0 && !in_tx => {
                     stmts.clear();
@@ -556,6 +787,7 @@ enum PgDbapiBoundParam {
     Time(i64),
     Timestamp(i64),
     Interval(i64, i32, i32),
+    Inet(Vec<u8>),
     Json(String),
     Jsonb(String),
     GenericArr {
@@ -606,6 +838,10 @@ impl ToSql for PgDbapiBoundParam {
                 out.extend_from_slice(&us.to_be_bytes());
                 out.extend_from_slice(&days.to_be_bytes());
                 out.extend_from_slice(&months.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Inet(raw) => {
+                out.extend_from_slice(raw);
                 Ok(IsNull::No)
             }
             Self::Json(s) => {
@@ -662,21 +898,24 @@ mod py_wire_v2 {
     use pyo3::ffi;
     use pyo3::prelude::*;
     use pyo3::types::{
-        PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence,
-        PyString, PyTuple,
+        PyBool, PyByteArray, PyBytes, PyDelta, PyDict, PyFloat, PyInt, PyList, PyMapping,
+        PySequence, PyString, PyTuple,
     };
     use rusqlite::functions::{Aggregate, Context as SqliteFuncContext, FunctionFlags};
     use rusqlite::types::{Value as SqliteValue, ValueRef as SqliteValueRef};
-    use rusqlite::{params_from_iter, ErrorCode as SqliteErrorCode, Row as SqliteRow};
+    use rusqlite::{ErrorCode as SqliteErrorCode, Row as SqliteRow};
 
     use super::{
-        close_all_async_pg_pools, first_sql_keyword, has_multiple_sql_statements, is_dml_keyword,
-        is_rollback_to_savepoint, run_async_pg_query, Limit, PgDbapiBoundParam, PgRawBytes,
-        PgSessionCore, SimpleQueryMessage, SqliteSessionCore,
+        close_all_async_pg_pools, encode_pg_inet, first_sql_keyword, format_pg_inet,
+        has_multiple_sql_statements, invalidates_sqlite_stmt_cache,
+        is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_rollback_to_savepoint,
+        pg_interval_to_dsu, pipeline_ordered, run_async_pg_query, Limit, PgCoreConnectErr,
+        PgDbapiBoundParam, PgRawBytes, PgSessionCore, SimpleQueryMessage, SqliteSessionCore,
     };
     use crate::wire_exec::py_wire::{
-        alloc_model_and_state, extract_wire_params, hydrate_row_with_relations,
-        populate_model_attrs, OwnedPyPtr, WirePyCache, WireRelationSpec, WireRow,
+        alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_params,
+        get_wire_common_keys, hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr,
+        WirePyCache, WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{bind_pg_params, PgNumeric, WireError, COERCE_NONE};
 
@@ -971,13 +1210,14 @@ mod py_wire_v2 {
         use_inline_setattr: bool,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let field_count = attnames.len();
-        let key_state = PyString::intern(py, "_state");
-        let key_db = PyString::intern(py, "db");
-        let key_adding = PyString::intern(py, "adding");
+        let keys = get_wire_common_keys(py);
+        let key_state = keys.state.as_ptr();
+        let key_db = keys.db.as_ptr();
+        let key_adding = keys.adding.as_ptr();
         let mut cache = WirePyCache::new(py)?;
 
-        let model_new = model_cls.getattr("__new__")?;
-        let state_new = state_cls.getattr("__new__")?;
+        let model_new = model_cls.getattr(keys.dunder_new.bind(py))?;
+        let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
         let mut attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
         unsafe {
             for idx in 0..field_count {
@@ -998,8 +1238,8 @@ mod py_wire_v2 {
                     model_cls.as_ptr(),
                     state_new.as_ptr(),
                     state_cls.as_ptr(),
-                    key_db.as_ptr(),
-                    key_adding.as_ptr(),
+                    key_db,
+                    key_adding,
                     db_alias.as_ptr(),
                     cache.py_false_ptr(),
                 )?;
@@ -1008,7 +1248,7 @@ mod py_wire_v2 {
                     row,
                     inst.as_ptr(),
                     state.as_ptr(),
-                    key_state.as_ptr(),
+                    key_state,
                     &attname_ptrs,
                     col_coercions,
                     0,
@@ -1042,14 +1282,15 @@ mod py_wire_v2 {
         relations: &Bound<'py, PyList>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let base_count = base_attnames.len();
-        let key_state = PyString::intern(py, "_state");
-        let key_db = PyString::intern(py, "db");
-        let key_adding = PyString::intern(py, "adding");
-        let key_fields_cache = PyString::intern(py, "fields_cache");
+        let keys = get_wire_common_keys(py);
+        let key_state = keys.state.as_ptr();
+        let key_db = keys.db.as_ptr();
+        let key_adding = keys.adding.as_ptr();
+        let key_fields_cache = keys.fields_cache.as_ptr();
         let mut cache = WirePyCache::new(py)?;
 
-        let base_new = model_cls.getattr("__new__")?;
-        let state_new = state_cls.getattr("__new__")?;
+        let base_new = model_cls.getattr(keys.dunder_new.bind(py))?;
+        let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
         let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
         unsafe {
             for idx in 0..base_count {
@@ -1073,10 +1314,10 @@ mod py_wire_v2 {
                     state_new.as_ptr(),
                     state_cls.as_ptr(),
                     db_alias.as_ptr(),
-                    key_state.as_ptr(),
-                    key_db.as_ptr(),
-                    key_adding.as_ptr(),
-                    key_fields_cache.as_ptr(),
+                    key_state,
+                    key_db,
+                    key_adding,
+                    key_fields_cache,
                     &base_attname_ptrs,
                     base_coercions,
                     base_use_inline,
@@ -1321,18 +1562,31 @@ mod py_wire_v2 {
             Ok(())
         }
 
+        #[pyo3(signature = (mode=None))]
+        fn begin(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<()> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            guard.begin_tx(mode).map_err(|e| sqlite_err_to_py(py, e))
+        }
+
+        fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            guard
+                .execute_control_sql(sql)
+                .map_err(|e| sqlite_err_to_py(py, e))
+        }
+
         fn commit(&self, py: Python<'_>) -> PyResult<()> {
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            if let Some(conn) = guard.conn.as_mut() {
-                if !conn.is_autocommit() {
-                    conn.execute_batch("COMMIT")
-                        .map_err(|e| sqlite_err_to_py(py, e))?;
-                }
-            }
-            Ok(())
+            guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
@@ -1340,13 +1594,7 @@ mod py_wire_v2 {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            if let Some(conn) = guard.conn.as_mut() {
-                if !conn.is_autocommit() {
-                    conn.execute_batch("ROLLBACK")
-                        .map_err(|e| sqlite_err_to_py(py, e))?;
-                }
-            }
-            Ok(())
+            guard.rollback_tx().map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn getlimit(&self, _py: Python<'_>, category: i32) -> PyResult<i32> {
@@ -1463,72 +1711,93 @@ mod py_wire_v2 {
             if no_params && has_multiple_sql_statements(sql) {
                 conn.execute_batch(sql)
                     .map_err(|e| sqlite_err_to_py(py, e))?;
+                conn.flush_prepared_statement_cache();
                 return Ok((PyList::empty(py), None, -1, None));
             }
 
-            let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-            bind_sqlite_params(py, &mut stmt, params)?;
+            let kw = first_sql_keyword(sql);
+            let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<(
+                Bound<'py, PyList>,
+                Option<Vec<(String, Option<String>)>>,
+                i64,
+                Option<i64>,
+            )> {
+                stmt.clear_bindings();
+                bind_sqlite_params(py, stmt, params)?;
 
-            let col_count = stmt.column_count();
-            if col_count == 0 {
-                let changes = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
-                let kw = first_sql_keyword(sql);
+                let col_count = stmt.column_count();
+                if col_count == 0 {
+                    let changes = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
+                    let rowcount = if is_dml_keyword(kw) {
+                        changes as i64
+                    } else {
+                        -1
+                    };
+                    let lastrowid = if kw.eq_ignore_ascii_case("INSERT")
+                        || kw.eq_ignore_ascii_case("REPLACE")
+                    {
+                        Some(conn.last_insert_rowid())
+                    } else {
+                        None
+                    };
+                    return Ok((PyList::empty(py), None, rowcount, lastrowid));
+                }
+
+                let col_meta: Vec<(String, Option<String>)> = stmt
+                    .columns()
+                    .into_iter()
+                    .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
+                    .collect();
+
+                let out_rows = PyList::empty(py);
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+                    let tup_ptr = unsafe { ffi::PyTuple_New(col_count as isize) };
+                    if tup_ptr.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+                    for idx in 0..col_count {
+                        let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
+                        let py_val = sqlite_value_ref_to_py(py, vref)?;
+                        unsafe {
+                            ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
+                        }
+                    }
+                    unsafe {
+                        if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
+                            return Err(PyErr::fetch(py));
+                        }
+                    }
+                }
+                drop(rows);
                 let rowcount = if is_dml_keyword(kw) {
-                    changes as i64
+                    out_rows.len() as i64
                 } else {
                     -1
                 };
-                let lastrowid = if kw.eq_ignore_ascii_case("INSERT")
-                    || kw.eq_ignore_ascii_case("REPLACE")
-                {
-                    Some(conn.last_insert_rowid())
-                } else {
-                    None
-                };
-                return Ok((PyList::empty(py), None, rowcount, lastrowid));
-            }
-
-            let col_meta: Vec<(String, Option<String>)> = stmt
-                .columns()
-                .into_iter()
-                .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
-                .collect();
-
-            let out_rows = PyList::empty(py);
-            let mut rows = stmt.raw_query();
-            while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                let tup_ptr = unsafe { ffi::PyTuple_New(col_count as isize) };
-                if tup_ptr.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                for idx in 0..col_count {
-                    let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
-                    let py_val = sqlite_value_ref_to_py(py, vref)?;
-                    unsafe {
-                        ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
-                    }
-                }
-                unsafe {
-                    if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                        return Err(PyErr::fetch(py));
-                    }
-                }
-            }
-            drop(rows);
-            let kw = first_sql_keyword(sql);
-            let rowcount = if is_dml_keyword(kw) {
-                out_rows.len() as i64
-            } else {
-                -1
+                let lastrowid =
+                    if kw.eq_ignore_ascii_case("INSERT") || kw.eq_ignore_ascii_case("REPLACE") {
+                        Some(conn.last_insert_rowid())
+                    } else {
+                        None
+                    };
+                Ok((out_rows, Some(col_meta), rowcount, lastrowid))
             };
-            let lastrowid =
-                if kw.eq_ignore_ascii_case("INSERT") || kw.eq_ignore_ascii_case("REPLACE") {
-                    Some(conn.last_insert_rowid())
-                } else {
-                    None
-                };
-            Ok((out_rows, Some(col_meta), rowcount, lastrowid))
+
+            let res = if is_cacheable_sqlite_dbapi_keyword(kw) {
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
+                run_stmt(&mut stmt)
+            } else {
+                let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+                run_stmt(&mut stmt)
+            };
+            if invalidates_sqlite_stmt_cache(kw) {
+                conn.flush_prepared_statement_cache();
+            }
+            res
         }
 
         fn dbapi_executemany(
@@ -1572,29 +1841,39 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let field_count = attnames.len();
-            let key_state = PyString::intern(py, "_state");
-            let key_db = PyString::intern(py, "db");
-            let key_adding = PyString::intern(py, "adding");
+            let keys = get_wire_common_keys(py);
+            let key_state = keys.state.as_ptr();
+            let key_db = keys.db.as_ptr();
+            let key_adding = keys.adding.as_ptr();
             let mut cache = WirePyCache::new(py)?;
-            let model_new = model_cls.getattr("__new__")?;
-            let state_new = state_cls.getattr("__new__")?;
+            let model_new = model_cls.getattr(keys.dunder_new.bind(py))?;
+            let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
 
-            let mut attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
-            unsafe {
-                for idx in 0..field_count {
-                    attname_ptrs.push(ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize));
+            let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
+            let mut heap_ptrs: Vec<*mut ffi::PyObject>;
+            let attname_ptrs: &[*mut ffi::PyObject] = if field_count <= 32 {
+                unsafe {
+                    for (idx, dst) in stack_ptrs.iter_mut().take(field_count).enumerate() {
+                        *dst = ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize);
+                    }
                 }
-            }
+                &stack_ptrs[..field_count]
+            } else {
+                heap_ptrs = Vec::with_capacity(field_count);
+                unsafe {
+                    for idx in 0..field_count {
+                        heap_ptrs.push(ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize));
+                    }
+                }
+                &heap_ptrs
+            };
 
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1606,8 +1885,8 @@ mod py_wire_v2 {
                             model_cls.as_ptr(),
                             state_new.as_ptr(),
                             state_cls.as_ptr(),
-                            key_db.as_ptr(),
-                            key_adding.as_ptr(),
+                            key_db,
+                            key_adding,
                             db_alias.as_ptr(),
                             cache.py_false_ptr(),
                         )?;
@@ -1616,8 +1895,8 @@ mod py_wire_v2 {
                             row,
                             inst.as_ptr(),
                             state.as_ptr(),
-                            key_state.as_ptr(),
-                            &attname_ptrs,
+                            key_state,
+                            attname_ptrs,
                             col_coercions,
                             0,
                             use_inline_setattr,
@@ -1653,17 +1932,15 @@ mod py_wire_v2 {
             base_use_inline: bool,
             relations: &Bound<'py, PyList>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let base_count = base_attnames.len();
-            let key_state = PyString::intern(py, "_state");
-            let key_db = PyString::intern(py, "db");
-            let key_adding = PyString::intern(py, "adding");
-            let key_fields_cache = PyString::intern(py, "fields_cache");
+            let keys = get_wire_common_keys(py);
+            let key_state = keys.state.as_ptr();
+            let key_db = keys.db.as_ptr();
+            let key_adding = keys.adding.as_ptr();
+            let key_fields_cache = keys.fields_cache.as_ptr();
             let mut cache = WirePyCache::new(py)?;
-            let base_new = model_cls.getattr("__new__")?;
-            let state_new = state_cls.getattr("__new__")?;
+            let base_new = model_cls.getattr(keys.dunder_new.bind(py))?;
+            let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
             let mut base_attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(base_count);
             unsafe {
                 for idx in 0..base_count {
@@ -1677,7 +1954,7 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1691,10 +1968,10 @@ mod py_wire_v2 {
                             state_new.as_ptr(),
                             state_cls.as_ptr(),
                             db_alias.as_ptr(),
-                            key_state.as_ptr(),
-                            key_db.as_ptr(),
-                            key_adding.as_ptr(),
-                            key_fields_cache.as_ptr(),
+                            key_state,
+                            key_db,
+                            key_adding,
+                            key_fields_cache,
                             &base_attname_ptrs,
                             base_coercions,
                             base_use_inline,
@@ -1725,9 +2002,6 @@ mod py_wire_v2 {
             field_names: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let field_count = field_names.len();
             let mut cache = WirePyCache::new(py)?;
             let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
@@ -1740,7 +2014,7 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1785,16 +2059,13 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             flat: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1849,13 +2120,10 @@ mod py_wire_v2 {
         }
 
         fn exec_count(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<i64>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
-            let res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let res = guard.with_wire_rows_py(sql, params, |rows| {
                 match rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1875,13 +2143,10 @@ mod py_wire_v2 {
         }
 
         fn exec_exists(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<bool>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
-            let res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let res = guard.with_wire_rows_py(sql, params, |rows| {
                 let hit = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -1901,22 +2166,13 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             empty_defaults: &Bound<'py, PyTuple>,
         ) -> PyResult<Option<Bound<'py, PyDict>>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let col_count = aliases.len();
             let mut cache = WirePyCache::new(py)?;
-            let mut alias_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(col_count);
-            let mut default_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(col_count);
-            for idx in 0..col_count {
-                alias_ptrs.push(aliases.get_item(idx)?.as_ptr());
-                default_ptrs.push(empty_defaults.get_item(idx)?.as_ptr());
-            }
             let out_dict = PyDict::new(py);
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
-            let run_res = guard.with_wire_rows(sql, &wire_params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 let first = rows
                     .next()
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?;
@@ -1926,8 +2182,8 @@ mod py_wire_v2 {
                             for idx in 0..col_count {
                                 if ffi::PyDict_SetItem(
                                     out_dict.as_ptr(),
-                                    alias_ptrs[idx],
-                                    default_ptrs[idx],
+                                    ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
+                                    ffi::PyTuple_GET_ITEM(empty_defaults.as_ptr(), idx as isize),
                                 ) != 0
                                 {
                                     return Err(WireError::CoercionFailed);
@@ -1947,7 +2203,7 @@ mod py_wire_v2 {
                                 )?;
                                 if ffi::PyDict_SetItem(
                                     out_dict.as_ptr(),
-                                    alias_ptrs[idx],
+                                    ffi::PyTuple_GET_ITEM(aliases.as_ptr(), idx as isize),
                                     val.as_ptr(),
                                 ) != 0
                                 {
@@ -1976,47 +2232,61 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             returning_single: bool,
         ) -> PyResult<Option<(i64, Py<PyAny>)>> {
-            let Ok(wire_params) = extract_wire_params(params) else {
-                return Ok(None);
-            };
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard
-                .maybe_begin_implicit_tx(sql)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
+            if guard.isolation_level.is_some() {
+                guard
+                    .maybe_begin_implicit_tx(sql)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
+            }
             let SqliteSessionCore {
                 conn, sql_cache, ..
             } = &mut *guard;
             let Some(conn) = conn.as_mut() else {
                 return Ok(None);
             };
-            let (sqlite_sql, expected_params) = SqliteSessionCore::rewrite_cached(sql_cache, sql);
-            if *expected_params != wire_params.len() {
+            let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(sql) {
+                hit
+            } else {
+                SqliteSessionCore::rewrite_cached(sql_cache, sql)
+            };
+            if *expected_params != params.len() {
                 return Ok(None);
             }
             let mut stmt = conn
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
+            if params.is_empty() {
+                stmt.clear_bindings();
+            } else if bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
+                stmt.clear_bindings();
+                return Ok(None);
+            }
             if returning_single {
-                let mut rows = stmt
-                    .query(params_from_iter(wire_params.iter()))
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
+                let mut rows = stmt.raw_query();
                 let mut ret_val: Option<Py<PyAny>> = None;
                 let mut row_count: i64 = 0;
                 while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
                     if row_count == 0 {
                         let vref = row.get_ref(0).map_err(|e| sqlite_err_to_py(py, e))?;
-                        ret_val = Some(sqlite_value_ref_to_py(py, vref)?.unbind());
+                        ret_val = Some(match vref {
+                            SqliteValueRef::Integer(n) => unsafe {
+                                let ptr = ffi::PyLong_FromLongLong(n);
+                                if ptr.is_null() {
+                                    return Err(PyErr::fetch(py));
+                                }
+                                pyo3::Bound::from_owned_ptr(py, ptr).unbind()
+                            },
+                            other => sqlite_value_ref_to_py(py, other)?.unbind(),
+                        });
                     }
                     row_count += 1;
                 }
                 Ok(Some((row_count, ret_val.unwrap_or_else(|| py.None()))))
             } else {
-                let affected = stmt
-                    .execute(params_from_iter(wire_params.iter()))
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
+                let affected = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
                 Ok(Some((affected as i64, py.None())))
             }
         }
@@ -2100,6 +2370,16 @@ mod py_wire_v2 {
         if let Ok(s) = obj.extract::<String>() {
             return match *ty {
                 PgType::NUMERIC => Ok(PgDbapiBoundParam::Numeric(s)),
+                PgType::INET => {
+                    let raw = encode_pg_inet(&s, false)
+                        .ok_or_else(|| PyValueError::new_err(format!("invalid inet: {s}")))?;
+                    Ok(PgDbapiBoundParam::Inet(raw))
+                }
+                PgType::CIDR => {
+                    let raw = encode_pg_inet(&s, true)
+                        .ok_or_else(|| PyValueError::new_err(format!("invalid cidr: {s}")))?;
+                    Ok(PgDbapiBoundParam::Inet(raw))
+                }
                 PgType::JSONB => Ok(PgDbapiBoundParam::Jsonb(s)),
                 PgType::JSON => Ok(PgDbapiBoundParam::Json(s)),
                 PgType::UUID => {
@@ -2182,43 +2462,63 @@ mod py_wire_v2 {
         }
 
         if type_name == "datetime" {
-            let dt_mod = py.import("datetime")?;
-            let tzinfo = obj.getattr("tzinfo")?;
-            let pg_epoch = if tzinfo.is_none() {
-                dt_mod.getattr("datetime")?.call1((2000, 1, 1, 0, 0, 0))?
-            } else {
-                let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-                dt_mod
-                    .getattr("datetime")?
-                    .call1((2000, 1, 1, 0, 0, 0, 0, utc))?
-            };
-            let delta = obj.sub(&pg_epoch)?;
-            let days: i64 = delta.getattr("days")?.extract()?;
-            let secs: i64 = delta.getattr("seconds")?.extract()?;
-            let usecs: i64 = delta.getattr("microseconds")?.extract()?;
-            let total_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
-            return Ok(PgDbapiBoundParam::Timestamp(total_us));
+            if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ) {
+                let dt_mod = py.import("datetime")?;
+                let tzinfo = obj.getattr("tzinfo")?;
+                let pg_epoch = if tzinfo.is_none() {
+                    dt_mod.getattr("datetime")?.call1((2000, 1, 1, 0, 0, 0))?
+                } else {
+                    let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+                    dt_mod
+                        .getattr("datetime")?
+                        .call1((2000, 1, 1, 0, 0, 0, 0, utc))?
+                };
+                let delta = obj.sub(&pg_epoch)?;
+                let days: i64 = delta.getattr("days")?.extract()?;
+                let secs: i64 = delta.getattr("seconds")?.extract()?;
+                let usecs: i64 = delta.getattr("microseconds")?.extract()?;
+                let total_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
+                return Ok(PgDbapiBoundParam::Timestamp(total_us));
+            }
+            if *ty == PgType::DATE {
+                let ord: i64 = obj.call_method0("toordinal")?.extract()?;
+                return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "date" {
-            let ord: i64 = obj.call_method0("toordinal")?.extract()?;
-            return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            if *ty == PgType::DATE {
+                let ord: i64 = obj.call_method0("toordinal")?.extract()?;
+                return Ok(PgDbapiBoundParam::Date((ord - PG_EPOCH_ORDINAL) as i32));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "time" {
-            let h: i64 = obj.getattr("hour")?.extract()?;
-            let m: i64 = obj.getattr("minute")?.extract()?;
-            let s: i64 = obj.getattr("second")?.extract()?;
-            let us: i64 = obj.getattr("microsecond")?.extract()?;
-            let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
-            return Ok(PgDbapiBoundParam::Time(total_us));
+            if *ty == PgType::TIME {
+                let h: i64 = obj.getattr("hour")?.extract()?;
+                let m: i64 = obj.getattr("minute")?.extract()?;
+                let s: i64 = obj.getattr("second")?.extract()?;
+                let us: i64 = obj.getattr("microsecond")?.extract()?;
+                let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
+                return Ok(PgDbapiBoundParam::Time(total_us));
+            }
+            let s: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if type_name == "timedelta" {
-            let days: i32 = obj.getattr("days")?.extract()?;
-            let secs: i64 = obj.getattr("seconds")?.extract()?;
-            let us: i64 = obj.getattr("microseconds")?.extract()?;
-            return Ok(PgDbapiBoundParam::Interval(secs * 1_000_000 + us, days, 0));
+            if *ty == PgType::INTERVAL {
+                let days: i32 = obj.getattr("days")?.extract()?;
+                let secs: i64 = obj.getattr("seconds")?.extract()?;
+                let us: i64 = obj.getattr("microseconds")?.extract()?;
+                return Ok(PgDbapiBoundParam::Interval(secs * 1_000_000 + us, days, 0));
+            }
+            let s: String = obj.str()?.extract()?;
+            return Ok(PgDbapiBoundParam::Text(s));
         }
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
@@ -2250,6 +2550,16 @@ mod py_wire_v2 {
         }
 
         let s: String = obj.str()?.extract()?;
+        if *ty == PgType::INET {
+            let raw = encode_pg_inet(&s, false)
+                .ok_or_else(|| PyValueError::new_err(format!("invalid inet: {s}")))?;
+            return Ok(PgDbapiBoundParam::Inet(raw));
+        }
+        if *ty == PgType::CIDR {
+            let raw = encode_pg_inet(&s, true)
+                .ok_or_else(|| PyValueError::new_err(format!("invalid cidr: {s}")))?;
+            return Ok(PgDbapiBoundParam::Inet(raw));
+        }
         Ok(PgDbapiBoundParam::Text(s))
     }
 
@@ -2384,6 +2694,29 @@ mod py_wire_v2 {
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
                 }
             }
+            PgType::INET | PgType::CIDR => {
+                match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                    None => Ok(py.None().into_bound(py)),
+                    Some(raw) => match format_pg_inet(&raw.0) {
+                        Some(s) => Ok(s.into_pyobject(py)?.into_any()),
+                        None => Ok(PyBytes::new(py, &raw.0).into_any()),
+                    },
+                }
+            }
+            PgType::INTERVAL => {
+                match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                    None => Ok(py.None().into_bound(py)),
+                    Some(raw) if raw.0.len() == 16 => {
+                        let us = i64::from_be_bytes(raw.0[0..8].try_into().unwrap());
+                        let days = i32::from_be_bytes(raw.0[8..12].try_into().unwrap());
+                        let months = i32::from_be_bytes(raw.0[12..16].try_into().unwrap());
+                        let (d, s, u) = pg_interval_to_dsu(days, us, months)
+                            .ok_or_else(|| PyValueError::new_err("interval out of timedelta range"))?;
+                        Ok(PyDelta::new(py, d, s, u, false)?.into_any())
+                    }
+                    Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
+                }
+            }
             PgType::JSON => {
                 match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                     None => Ok(py.None().into_bound(py)),
@@ -2507,7 +2840,10 @@ mod py_wire_v2 {
         ) -> PyResult<Self> {
             let core = py
                 .detach(|| PgSessionCore::connect(dsn, isolation_level))
-                .map_err(|e| pg_err_to_py(py, e))?;
+                .map_err(|e| match e {
+                    PgCoreConnectErr::Runtime(msg) => PyRuntimeError::new_err(msg),
+                    PgCoreConnectErr::Pg(err) => pg_err_to_py(py, err),
+                })?;
             Ok(Self {
                 inner: Mutex::new(core),
             })
@@ -2590,8 +2926,13 @@ mod py_wire_v2 {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 if guard.in_tx {
-                    if let Some(client) = guard.client.as_mut() {
-                        client.batch_execute("COMMIT").map_err(PgExecErr::Pg)?;
+                    let PgSessionCore {
+                        runtime, client, ..
+                    } = &*guard;
+                    if let Some(client) = client.as_ref() {
+                        runtime
+                            .block_on(client.batch_execute("COMMIT"))
+                            .map_err(PgExecErr::Pg)?;
                     }
                     guard.in_tx = false;
                 }
@@ -2604,8 +2945,13 @@ mod py_wire_v2 {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 if guard.in_tx {
-                    if let Some(client) = guard.client.as_mut() {
-                        client.batch_execute("ROLLBACK").map_err(PgExecErr::Pg)?;
+                    let PgSessionCore {
+                        runtime, client, ..
+                    } = &*guard;
+                    if let Some(client) = client.as_ref() {
+                        runtime
+                            .block_on(client.batch_execute("ROLLBACK"))
+                            .map_err(PgExecErr::Pg)?;
                     }
                     guard.in_tx = false;
                 }
@@ -2614,16 +2960,46 @@ mod py_wire_v2 {
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        fn ping(&self, py: Python<'_>) -> PyResult<bool> {
+        fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                let Some(client) = guard.client.as_mut() else {
+                let needs_begin = !guard.autocommit && !guard.in_tx;
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    begin_sql,
+                    in_tx,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                if needs_begin {
+                    let (b_res, c_res) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(begin_sql),
+                        client.batch_execute(sql),
+                    ));
+                    b_res.map_err(PgExecErr::Pg)?;
+                    *in_tx = true;
+                    c_res.map_err(PgExecErr::Pg)?;
+                } else {
+                    runtime
+                        .block_on(client.batch_execute(sql))
+                        .map_err(PgExecErr::Pg)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn ping(&self, py: Python<'_>) -> PyResult<bool> {
+            py.detach(|| {
+                let guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let Some(client) = guard.client.as_ref() else {
                     return Ok(false);
                 };
                 if client.is_closed() {
                     return Ok(false);
                 }
-                Ok(client.simple_query("SELECT 1").is_ok())
+                Ok(guard.runtime.block_on(client.simple_query("SELECT 1")).is_ok())
             })
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
@@ -2647,13 +3023,28 @@ mod py_wire_v2 {
             if is_commit || is_rollback || is_begin {
                 py.detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                    if let Some(client) = guard.client.as_mut() {
-                        client.batch_execute(sql).map_err(PgExecErr::Pg)?;
+                    let PgSessionCore {
+                        runtime, client, ..
+                    } = &*guard;
+                    if let Some(client) = client.as_ref() {
+                        runtime
+                            .block_on(client.batch_execute(sql))
+                            .map_err(PgExecErr::Pg)?;
                     }
                     guard.in_tx = is_begin;
                     Ok(())
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
+                return Ok((PyList::empty(py), None, -1));
+            }
+
+            if no_params
+                && !has_multiple_sql_statements(sql)
+                && (kw.eq_ignore_ascii_case("SAVEPOINT")
+                    || kw.eq_ignore_ascii_case("RELEASE")
+                    || is_rollback_to_savepoint(sql))
+            {
+                self.execute_control(py, sql)?;
                 return Ok((PyList::empty(py), None, -1));
             }
 
@@ -2679,17 +3070,26 @@ mod py_wire_v2 {
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                         guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
-                        let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
-                        let msgs = client.simple_query(sql).map_err(PgExecErr::Pg)?;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            stmts,
+                            timezone_name,
+                            ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let msgs = runtime
+                            .block_on(client.simple_query(sql))
+                            .map_err(PgExecErr::Pg)?;
                         if clear_stmts {
-                            guard.stmts.clear();
+                            stmts.clear();
                         }
                         if is_set_tz {
-                            if let Some(client) = guard.client.as_mut() {
-                                if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
-                                    let tz_s: String = tz_row.get(0);
-                                    guard.timezone_name = tz_s;
-                                }
+                            if let Ok(tz_row) =
+                                runtime.block_on(client.query_one("SHOW TimeZone", &[]))
+                            {
+                                let tz_s: String = tz_row.get(0);
+                                *timezone_name = tz_s;
                             }
                         }
                         Ok(msgs)
@@ -2750,14 +3150,26 @@ mod py_wire_v2 {
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                         guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
-                        let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
-                        let stmt = client.prepare(sql).map_err(PgExecErr::Pg)?;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            timezone_name,
+                            ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let stmt = runtime
+                            .block_on(client.prepare(sql))
+                            .map_err(PgExecErr::Pg)?;
                         if stmt.columns().is_empty() {
-                            let affected = client.execute(&stmt, &[]).map_err(PgExecErr::Pg)?;
+                            let affected = runtime
+                                .block_on(client.execute(&stmt, &[]))
+                                .map_err(PgExecErr::Pg)?;
                             if is_set_tz {
-                                if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
+                                if let Ok(tz_row) =
+                                    runtime.block_on(client.query_one("SHOW TimeZone", &[]))
+                                {
                                     let tz_s: String = tz_row.get(0);
-                                    guard.timezone_name = tz_s;
+                                    *timezone_name = tz_s;
                                 }
                             }
                             Ok(DbapiOutcome::NonQuery(affected))
@@ -2767,7 +3179,9 @@ mod py_wire_v2 {
                                 .iter()
                                 .map(|c| (c.name().to_owned(), c.type_().oid()))
                                 .collect();
-                            let pg_rows = client.query(&stmt, &[]).map_err(PgExecErr::Pg)?;
+                            let pg_rows = runtime
+                                .block_on(client.query(&stmt, &[]))
+                                .map_err(PgExecErr::Pg)?;
                             Ok(DbapiOutcome::Rows(col_meta, pg_rows))
                         }
                     })
@@ -2780,25 +3194,41 @@ mod py_wire_v2 {
                 };
             }
 
-            let (stmt, expected_params) = py
-                .detach(|| {
-                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                    guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
-                    let in_tx = guard.in_tx;
-                    let PgSessionCore { client, stmts, .. } = &mut *guard;
-                    let client = client.as_mut().ok_or(PgExecErr::Closed)?;
-                    let (st_ref, cnt) = match PgSessionCore::get_or_prepare(client, stmts, sql) {
-                        Ok(pair) => pair,
-                        Err(_) if !in_tx => {
-                            stmts.clear();
-                            PgSessionCore::get_or_prepare(client, stmts, sql)
-                                .map_err(PgExecErr::Pg)?
-                        }
-                        Err(e) => return Err(PgExecErr::Pg(e)),
-                    };
-                    Ok((st_ref.clone(), *cnt))
-                })
-                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let cached_stmt = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                guard.stmts.get(sql).map(|(st, cnt)| (st.clone(), *cnt))
+            };
+            let (stmt, expected_params) = match cached_stmt {
+                Some(hit) => hit,
+                None => py
+                    .detach(|| {
+                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                        let in_tx = guard.in_tx;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            stmts,
+                            ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let (st_ref, cnt) =
+                            match PgSessionCore::get_or_prepare(runtime, client, stmts, sql) {
+                                Ok(pair) => pair,
+                                Err(_) if !in_tx => {
+                                    stmts.clear();
+                                    PgSessionCore::get_or_prepare(runtime, client, stmts, sql)
+                                        .map_err(PgExecErr::Pg)?
+                                }
+                                Err(e) => return Err(PgExecErr::Pg(e)),
+                            };
+                        Ok((st_ref.clone(), *cnt))
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?,
+            };
 
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             if let Some(p) = params {
@@ -2820,7 +3250,16 @@ mod py_wire_v2 {
             let outcome = py
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                    let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                    let needs_begin = !guard.autocommit && !guard.in_tx;
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        begin_sql,
+                        in_tx,
+                        timezone_name,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
                     let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
                     let heap_refs: Vec<&(dyn ToSql + Sync)>;
                     let param_slice: &[&(dyn ToSql + Sync)] = if bound_params.is_empty() {
@@ -2840,13 +3279,25 @@ mod py_wire_v2 {
                     };
 
                     if stmt.columns().is_empty() {
-                        let affected = client
-                            .execute(&stmt, param_slice)
-                            .map_err(PgExecErr::Pg)?;
+                        let affected = if needs_begin {
+                            let (b_res, e_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.execute(&stmt, param_slice),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            e_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.execute(&stmt, param_slice))
+                                .map_err(PgExecErr::Pg)?
+                        };
                         if is_set_tz {
-                            if let Ok(tz_row) = client.query_one("SHOW TimeZone", &[]) {
+                            if let Ok(tz_row) =
+                                runtime.block_on(client.query_one("SHOW TimeZone", &[]))
+                            {
                                 let tz_s: String = tz_row.get(0);
-                                guard.timezone_name = tz_s;
+                                *timezone_name = tz_s;
                             }
                         }
                         Ok(DbapiOutcome::NonQuery(affected))
@@ -2856,7 +3307,19 @@ mod py_wire_v2 {
                             .iter()
                             .map(|c| (c.name().to_owned(), c.type_().oid()))
                             .collect();
-                        let pg_rows = client.query(&stmt, param_slice).map_err(PgExecErr::Pg)?;
+                        let pg_rows = if needs_begin {
+                            let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.query(&stmt, param_slice),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            q_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.query(&stmt, param_slice))
+                                .map_err(PgExecErr::Pg)?
+                        };
                         Ok(DbapiOutcome::Rows(col_meta, pg_rows))
                     }
                 })
@@ -2880,10 +3343,15 @@ mod py_wire_v2 {
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
-                    let PgSessionCore { client, stmts, .. } = &mut *guard;
-                    let client = client.as_mut().ok_or(PgExecErr::Closed)?;
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
                     let (st_ref, expected_params_ref) =
-                        PgSessionCore::get_or_prepare(client, stmts, sql)
+                        PgSessionCore::get_or_prepare(runtime, client, stmts, sql)
                             .map_err(PgExecErr::Pg)?;
                     Ok((st_ref.clone(), *expected_params_ref))
                 })
@@ -2905,28 +3373,33 @@ mod py_wire_v2 {
             }
 
             py.detach(|| {
-                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                let client = guard.client.as_mut().ok_or(PgExecErr::Closed)?;
+                let guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let client = guard.client.as_ref().ok_or(PgExecErr::Closed)?;
                 let mut total: i64 = 0;
                 for bound_params in &all_rows_bound {
                     let affected = if bound_params.is_empty() {
-                        client.execute(&stmt, &[]).map_err(PgExecErr::Pg)?
+                        guard
+                            .runtime
+                            .block_on(client.execute(&stmt, &[]))
+                            .map_err(PgExecErr::Pg)?
                     } else if bound_params.len() <= super::PG_STACK_PARAM_CAP {
                         let mut refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP] =
                             [&bound_params[0]; super::PG_STACK_PARAM_CAP];
                         for (dst, src) in refs.iter_mut().zip(bound_params.iter()) {
                             *dst = src;
                         }
-                        client
-                            .execute(&stmt, &refs[..bound_params.len()])
+                        guard
+                            .runtime
+                            .block_on(client.execute(&stmt, &refs[..bound_params.len()]))
                             .map_err(PgExecErr::Pg)?
                     } else {
                         let param_refs: Vec<&(dyn ToSql + Sync)> = bound_params
                             .iter()
                             .map(|b| b as &(dyn ToSql + Sync))
                             .collect();
-                        client
-                            .execute(&stmt, &param_refs)
+                        guard
+                            .runtime
+                            .block_on(client.execute(&stmt, &param_refs))
                             .map_err(PgExecErr::Pg)?
                     };
                     total += affected as i64;
@@ -3183,18 +3656,30 @@ mod py_wire_v2 {
             let outcome = py
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                    guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
-                    let in_tx = guard.in_tx;
-                    let PgSessionCore { client, stmts, .. } = &mut *guard;
-                    let Some(client) = client.as_mut() else {
+                    let needs_begin = !guard.autocommit && !guard.in_tx;
+                    let cached_hit = guard.stmts.contains_key(sql);
+                    if !cached_hit {
+                        guard.ensure_tx_started().map_err(PgExecErr::Pg)?;
+                    }
+                    let pipeline_begin = cached_hit && needs_begin;
+                    let in_tx_now = guard.in_tx;
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        begin_sql,
+                        in_tx,
+                        ..
+                    } = &mut *guard;
+                    let Some(client) = client.as_ref() else {
                         return Ok(WriteOutcome::Fallback);
                     };
                     let (stmt_ref, expected_params) =
-                        match PgSessionCore::get_or_prepare(client, stmts, sql) {
+                        match PgSessionCore::get_or_prepare(runtime, client, stmts, sql) {
                             Ok(pair) => pair,
-                            Err(_) if !in_tx => {
+                            Err(_) if !in_tx_now => {
                                 stmts.clear();
-                                PgSessionCore::get_or_prepare(client, stmts, sql)
+                                PgSessionCore::get_or_prepare(runtime, client, stmts, sql)
                                     .map_err(PgExecErr::Pg)?
                             }
                             Err(e) => return Err(PgExecErr::Pg(e)),
@@ -3204,10 +3689,34 @@ mod py_wire_v2 {
                     }
                     if wire_params.is_empty() {
                         if returning_single {
-                            let rows = client.query(stmt_ref, &[]).map_err(PgExecErr::Pg)?;
+                            let rows = if pipeline_begin {
+                                let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                                    client.batch_execute(begin_sql),
+                                    client.query(stmt_ref, &[]),
+                                ));
+                                b_res.map_err(PgExecErr::Pg)?;
+                                *in_tx = true;
+                                q_res.map_err(PgExecErr::Pg)?
+                            } else {
+                                runtime
+                                    .block_on(client.query(stmt_ref, &[]))
+                                    .map_err(PgExecErr::Pg)?
+                            };
                             return Ok(WriteOutcome::Returning(rows));
                         }
-                        let affected = client.execute(stmt_ref, &[]).map_err(PgExecErr::Pg)?;
+                        let affected = if pipeline_begin {
+                            let (b_res, e_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.execute(stmt_ref, &[]),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            e_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.execute(stmt_ref, &[]))
+                                .map_err(PgExecErr::Pg)?
+                        };
                         return Ok(WriteOutcome::Affected(affected));
                     }
                     let Ok(bound) = bind_pg_params(&wire_params, stmt_ref.params()) else {
@@ -3227,14 +3736,34 @@ mod py_wire_v2 {
                             &heap_refs
                         };
                     if returning_single {
-                        let rows = client
-                            .query(stmt_ref, param_slice)
-                            .map_err(PgExecErr::Pg)?;
+                        let rows = if pipeline_begin {
+                            let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.query(stmt_ref, param_slice),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            q_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.query(stmt_ref, param_slice))
+                                .map_err(PgExecErr::Pg)?
+                        };
                         Ok(WriteOutcome::Returning(rows))
                     } else {
-                        let affected = client
-                            .execute(stmt_ref, param_slice)
-                            .map_err(PgExecErr::Pg)?;
+                        let affected = if pipeline_begin {
+                            let (b_res, e_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(begin_sql),
+                                client.execute(stmt_ref, param_slice),
+                            ));
+                            b_res.map_err(PgExecErr::Pg)?;
+                            *in_tx = true;
+                            e_res.map_err(PgExecErr::Pg)?
+                        } else {
+                            runtime
+                                .block_on(client.execute(stmt_ref, param_slice))
+                                .map_err(PgExecErr::Pg)?
+                        };
                         Ok(WriteOutcome::Affected(affected))
                     }
                 })
@@ -3578,5 +4107,95 @@ mod tests {
         let p3 = get_async_pg_pool("host=localhost port=5432 dbname=postgres").unwrap();
         assert!(!Arc::ptr_eq(&p1, &p3));
         close_all_async_pg_pools();
+    }
+
+    #[test]
+    fn pipeline_ordered_polls_first_future_strictly_before_second() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let f1 = async move {
+            e1.lock().unwrap().push("begin");
+            tokio::task::yield_now().await;
+            e1.lock().unwrap().push("begin_done");
+            Ok::<(), &'static str>(())
+        };
+        let f2 = async move {
+            e2.lock().unwrap().push("query");
+            tokio::task::yield_now().await;
+            e2.lock().unwrap().push("query_done");
+            Err::<i32, &'static str>("boom")
+        };
+        let (r1, r2) = rt.block_on(pipeline_ordered(f1, f2));
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Err("boom"));
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log, vec!["begin", "query", "begin_done", "query_done"]);
+    }
+
+    #[test]
+    fn sqlite_cached_tx_control_and_savepoints() {
+        let mut session = SqliteSessionCore::open(":memory:", true, 5000).unwrap();
+        session.isolation_level = None;
+        session
+            .conn_mut()
+            .unwrap()
+            .execute_batch("CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+
+        session.begin_tx(Some("IMMEDIATE")).unwrap();
+        assert!(!session.conn_mut().unwrap().is_autocommit());
+        session
+            .conn_mut()
+            .unwrap()
+            .execute("INSERT INTO kv VALUES (1, 'a')", [])
+            .unwrap();
+        session.execute_control_sql("SAVEPOINT \"sp1\"").unwrap();
+        session
+            .conn_mut()
+            .unwrap()
+            .execute("INSERT INTO kv VALUES (2, 'b')", [])
+            .unwrap();
+        session
+            .execute_control_sql("ROLLBACK TO SAVEPOINT \"sp1\"")
+            .unwrap();
+        session
+            .execute_control_sql("RELEASE SAVEPOINT \"sp1\"")
+            .unwrap();
+        session.commit_tx().unwrap();
+        assert!(session.conn_mut().unwrap().is_autocommit());
+
+        let count: i64 = session
+            .conn_mut()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        session.begin_tx(None).unwrap();
+        session
+            .conn_mut()
+            .unwrap()
+            .execute("INSERT INTO kv VALUES (3, 'c')", [])
+            .unwrap();
+        session.rollback_tx().unwrap();
+        assert!(session.conn_mut().unwrap().is_autocommit());
+        let count_after: i64 = session
+            .conn_mut()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after, 1);
+
+        assert!(is_cacheable_sqlite_dbapi_keyword("SELECT"));
+        assert!(is_cacheable_sqlite_dbapi_keyword("INSERT"));
+        assert!(!is_cacheable_sqlite_dbapi_keyword("SAVEPOINT"));
+        assert!(!is_cacheable_sqlite_dbapi_keyword("CREATE"));
+        assert!(invalidates_sqlite_stmt_cache("DROP"));
+        assert!(invalidates_sqlite_stmt_cache("ALTER"));
+        assert!(!invalidates_sqlite_stmt_cache("SELECT"));
     }
 }

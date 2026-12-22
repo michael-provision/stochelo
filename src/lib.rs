@@ -26,7 +26,8 @@ mod py_bindings {
     use crate::compiler::{
         compile_aggregate, compile_aggregate_items, compile_count_with_options, compile_delete,
         compile_exists_with_options, compile_insert_sql, compile_pg_unnest_insert_sql,
-        compile_select_with_options, compile_update, CompiledQuery,
+        compile_qualify_count, compile_qualify_exists, compile_qualify_select,
+        compile_select_with_options, compile_update_with_joins, CompiledQuery,
     };
     use crate::coverage_ext::{
         visit_coverage_ext_expr_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
@@ -45,7 +46,7 @@ mod py_bindings {
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
     use crate::windows::{
-        plan_window_flags, visit_ext_func_mut, visit_window_mut, ExtFuncExpr,
+        plan_window_flags, qualify_window_flags, visit_ext_func_mut, visit_window_mut, ExtFuncExpr,
         WindowFrameExclusion, WindowFrameKind, WindowFrameSpec, WindowFunc, WindowOrderTerm,
         WindowSpec,
     };
@@ -138,6 +139,11 @@ mod py_bindings {
     }
 
     fn map_opaque_subquery(subq: &mut SubqueryPlan, map_idx: &impl Fn(usize) -> usize) {
+        for join in &mut subq.joins {
+            if let Some(extra_on) = &mut join.extra_on {
+                map_opaque_node(extra_on, map_idx);
+            }
+        }
         for item in &mut subq.select_items {
             match item {
                 SelectItem::Col(_) => {}
@@ -1673,6 +1679,8 @@ mod py_bindings {
         filter: FilterNode,
         group_by: Vec<GroupByTerm>,
         having: FilterNode,
+        qualify: FilterNode,
+        qualify_exprs: Vec<(String, ScalarExpr)>,
         opaque_values: Vec<Py<PyAny>>,
         order_by: Vec<OrderTerm>,
         order_by_explicit: bool,
@@ -1693,6 +1701,8 @@ mod py_bindings {
                 filter: self.filter.clone(),
                 group_by: self.group_by.clone(),
                 having: self.having.clone(),
+                qualify: self.qualify.clone(),
+                qualify_exprs: self.qualify_exprs.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
                 order_by: self.order_by.clone(),
                 order_by_explicit: self.order_by_explicit,
@@ -1751,6 +1761,8 @@ mod py_bindings {
                 filter: FilterNode::AlwaysTrue,
                 group_by: Vec::new(),
                 having: FilterNode::AlwaysTrue,
+                qualify: FilterNode::AlwaysTrue,
+                qualify_exprs: Vec::new(),
                 opaque_values: Vec::new(),
                 order_by: Vec::new(),
                 order_by_explicit: false,
@@ -1803,8 +1815,24 @@ mod py_bindings {
             !self.group_by.is_empty()
         }
 
+        fn has_qualify(&self) -> bool {
+            !matches!(self.qualify, FilterNode::AlwaysTrue)
+        }
+
         fn subquery_depth(&self) -> usize {
-            let mut depth = self.filter.subquery_depth().max(self.having.subquery_depth());
+            let mut depth = self
+                .filter
+                .subquery_depth()
+                .max(self.having.subquery_depth())
+                .max(self.qualify.subquery_depth());
+            for (_, q_expr) in &self.qualify_exprs {
+                depth = depth.max(q_expr.subquery_depth());
+            }
+            for join in &self.joins {
+                if let Some(cond) = &join.extra_on {
+                    depth = depth.max(cond.subquery_depth());
+                }
+            }
             for item in &self.select_items {
                 let d = match item {
                     SelectItem::Col(_) => 0,
@@ -1834,12 +1862,14 @@ mod py_bindings {
         }
 
         fn window_feature_flags(&self) -> (bool, bool, bool) {
-            plan_window_flags(
+            let (a0, a1, a2) = plan_window_flags(
                 &self.select_items,
                 &self.filter,
                 &self.having,
                 self.effective_ordering(),
-            )
+            );
+            let (b0, b1, b2) = qualify_window_flags(&self.qualify, &self.qualify_exprs);
+            (a0 || b0, a1 || b1, a2 || b2)
         }
 
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {
@@ -1860,7 +1890,7 @@ mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key=None))]
+        #[pyo3(signature = (fk_name, fk_col, target_table, target_pk_col, fk_nullable, target_columns, parent_join_key=None, extra_on=None))]
         fn with_join(
             &self,
             py: Python<'_>,
@@ -1871,6 +1901,7 @@ mod py_bindings {
             fk_nullable: bool,
             target_columns: Vec<(String, bool)>,
             parent_join_key: Option<String>,
+            extra_on: Option<&NativeFilter>,
         ) -> Self {
             let mut next = self.clone_with_py(py);
             if next.joins.iter().any(|j| j.fk_name == fk_name) {
@@ -1881,6 +1912,13 @@ mod py_bindings {
             for (col, nullable) in target_columns {
                 target_nullable_by_col.insert(col, nullable);
             }
+            let extra_on_node = extra_on.map(|f| {
+                let mut cloned = f.clone_with_py(py);
+                let offset = next.opaque_values.len();
+                rebase_opaque_node(&mut cloned.node, offset);
+                next.opaque_values.extend(cloned.opaque_values);
+                cloned.node
+            });
             next.joins.push(JoinSpec {
                 fk_name,
                 parent_join_key,
@@ -1890,6 +1928,7 @@ mod py_bindings {
                 target_pk_col,
                 fk_nullable,
                 target_nullable_by_col,
+                extra_on: extra_on_node,
             });
             next
         }
@@ -1956,6 +1995,39 @@ mod py_bindings {
                 added.node
             };
             next.having = match next.having {
+                FilterNode::AlwaysTrue => node,
+                existing => FilterNode::And(Box::new(existing), Box::new(node)),
+            };
+            next
+        }
+
+        fn with_qualify(
+            &self,
+            py: Python<'_>,
+            expr: &NativeFilter,
+            negate: bool,
+            extra_exprs: Vec<(String, PyRef<'_, NativeExpr>)>,
+        ) -> Self {
+            let mut next = self.clone_with_py(py);
+            let mut added = expr.clone_with_py(py);
+            let offset = next.opaque_values.len();
+            rebase_opaque_node(&mut added.node, offset);
+            next.opaque_values.extend(added.opaque_values);
+            for (alias, e_ref) in extra_exprs {
+                if next.qualify_exprs.iter().any(|(a, _)| a == &alias) {
+                    continue;
+                }
+                let mut cloned = e_ref.clone_with_py(py);
+                let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
+                remap_opaque_scalar(&mut cloned.expr, &map);
+                next.qualify_exprs.push((alias, cloned.expr));
+            }
+            let node = if negate {
+                FilterNode::Not(Box::new(added.node))
+            } else {
+                added.node
+            };
+            next.qualify = match next.qualify {
                 FilterNode::AlwaysTrue => node,
                 existing => FilterNode::And(Box::new(existing), Box::new(node)),
             };
@@ -2175,22 +2247,40 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_select_with_options(
-                &self.schema,
-                &self.joins,
-                dialect,
-                &self.select_items,
-                &self.filter,
-                &self.group_by,
-                &self.having,
-                self.effective_ordering(),
-                self.reversed,
-                self.distinct,
-                &self.distinct_on,
-                self.slice,
-                self.force_empty,
-                self.for_update.as_ref(),
-            );
+            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_select(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_select_with_options(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            };
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2291,21 +2381,39 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_count_with_options(
-                &self.schema,
-                &self.joins,
-                dialect,
-                &self.select_items,
-                &self.filter,
-                &self.group_by,
-                &self.having,
-                self.effective_ordering(),
-                self.reversed,
-                self.distinct,
-                &self.distinct_on,
-                self.slice,
-                self.force_empty,
-            );
+            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_count(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_count_with_options(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                )
+            };
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2316,20 +2424,37 @@ mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
-            let compiled = compile_exists_with_options(
-                &self.schema,
-                &self.joins,
-                dialect,
-                &self.filter,
-                &self.group_by,
-                &self.having,
-                self.effective_ordering(),
-                self.reversed,
-                &self.distinct_on,
-                self.slice,
-                self.force_empty,
-                self.for_update.as_ref(),
-            );
+            let compiled = if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                compile_qualify_exists(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    &self.qualify,
+                    &self.qualify_exprs,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.slice,
+                    self.force_empty,
+                )
+            } else {
+                compile_exists_with_options(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            };
             compiled_to_py(py, compiled, &self.opaque_values)
         }
 
@@ -2359,8 +2484,9 @@ mod py_bindings {
                     parsed.push((col, UpdateValue::Literal(param)));
                 }
             }
-            let compiled = compile_update(
+            let compiled = compile_update_with_joins(
                 &self.schema,
+                &self.joins,
                 dialect,
                 &parsed,
                 &self.filter,

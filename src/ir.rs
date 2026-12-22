@@ -54,6 +54,7 @@ pub struct JoinSpec {
     pub target_pk_col: String,
     pub fk_nullable: bool,
     pub target_nullable_by_col: HashMap<String, bool>,
+    pub extra_on: Option<FilterNode>,
 }
 
 impl JoinSpec {
@@ -127,6 +128,11 @@ impl SubqueryPlan {
 
     pub fn subquery_depth(&self) -> usize {
         let mut depth = self.filter.subquery_depth().max(self.having.subquery_depth());
+        for join in &self.joins {
+            if let Some(cond) = &join.extra_on {
+                depth = depth.max(cond.subquery_depth());
+            }
+        }
         for item in &self.select_items {
             let d = match item {
                 SelectItem::Col(_) => 0,

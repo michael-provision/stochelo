@@ -262,30 +262,11 @@ pub fn compile_filter(
                 expr
             }
         },
-        FilterNode::AggCmp { agg, op, rhs } => {
-            let base = SqlExpr::AggCmp {
-                agg: agg.clone(),
-                op: *op,
-                rhs: rhs.clone(),
-            };
-            if under_negation && !matches!(op, ExprCmpOp::IsNull(_)) {
-                let is_non_null_agg = matches!(
-                    agg.func,
-                    AggFunc::CountStar | AggFunc::Count { .. }
-                ) || agg.default_val.as_ref().is_some_and(|v| !v.is_null());
-                if !is_non_null_agg {
-                    return SqlExpr::And(
-                        Box::new(base),
-                        Box::new(SqlExpr::AggCmp {
-                            agg: agg.clone(),
-                            op: ExprCmpOp::IsNull(false),
-                            rhs: None,
-                        }),
-                    );
-                }
-            }
-            base
-        }
+        FilterNode::AggCmp { agg, op, rhs } => SqlExpr::AggCmp {
+            agg: agg.clone(),
+            op: *op,
+            rhs: rhs.clone(),
+        },
         FilterNode::Exists(subq) => SqlExpr::Exists(subq.clone()),
         FilterNode::InSubquery { col_ref, subq } => {
             let base = SqlExpr::InSubquery {
@@ -355,23 +336,28 @@ fn alias_subquery_joins(joins: &[(JoinSpec, JoinKind)], prefix: &str) -> Vec<(Jo
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_from_and_joins_aliased(
     out: &mut String,
-    base_table: &str,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    schema: &TableSchema,
     base_alias: Option<&str>,
     joins: &[(JoinSpec, JoinKind)],
+    outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
 ) {
     out.push_str(" FROM ");
-    quote_identifier(out, base_table);
+    quote_identifier(out, &schema.table);
     let effective_base = match base_alias {
         Some(alias) => {
             out.push_str(" AS ");
             quote_identifier(out, alias);
             alias
         }
-        None => base_table,
+        None => schema.table.as_str(),
     };
-    for (spec, kind) in joins {
+    for (idx, (spec, kind)) in joins.iter().enumerate() {
         match kind {
             JoinKind::Inner => out.push_str(" INNER JOIN "),
             JoinKind::LeftOuter => out.push_str(" LEFT OUTER JOIN "),
@@ -382,7 +368,7 @@ fn push_from_and_joins_aliased(
         out.push_str(" ON (");
         let left_qualifier = match &spec.parent_join_key {
             None => effective_base,
-            Some(parent_key) => joins
+            Some(parent_key) => joins[..idx]
                 .iter()
                 .find(|(s, _)| s.fk_name == *parent_key)
                 .map(|(s, _)| s.target_alias.as_str())
@@ -391,6 +377,32 @@ fn push_from_and_joins_aliased(
         push_qualified_col(out, left_qualifier, &spec.fk_col);
         out.push_str(" = ");
         push_qualified_col(out, &spec.target_alias, &spec.target_pk_col);
+        if let Some(extra_cond) = &spec.extra_on {
+            let simplified = extra_cond.clone().simplify();
+            match simplified {
+                FilterNode::AlwaysTrue => {}
+                FilterNode::AlwaysFalse => {
+                    out.push_str(" AND (1 = 0)");
+                }
+                other => {
+                    let visible_joins = &joins[..=idx];
+                    let compiled = compile_filter(schema, visible_joins, false, &other);
+                    out.push_str(" AND (");
+                    render_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        effective_base,
+                        visible_joins,
+                        outer_ctx,
+                        subq_counter,
+                        &compiled,
+                    );
+                    out.push(')');
+                }
+            }
+        }
         out.push(')');
     }
 }
@@ -459,7 +471,16 @@ fn render_subquery_body(
         }
     }
 
-    push_from_and_joins_aliased(out, &subq.schema.table, Some(&sub_alias), &resolved_joins);
+    push_from_and_joins_aliased(
+        out,
+        params,
+        dialect,
+        &subq.schema,
+        Some(&sub_alias),
+        &resolved_joins,
+        Some(outer_ctx),
+        subq_counter,
+    );
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
@@ -1518,31 +1539,25 @@ pub fn render_expr(
     );
 }
 
-fn push_from_and_joins(out: &mut String, base_table: &str, joins: &[(JoinSpec, JoinKind)]) {
-    out.push_str(" FROM ");
-    quote_identifier(out, base_table);
-    for (spec, kind) in joins {
-        match kind {
-            JoinKind::Inner => out.push_str(" INNER JOIN "),
-            JoinKind::LeftOuter => out.push_str(" LEFT OUTER JOIN "),
-        }
-        quote_identifier(out, &spec.target_table);
-        out.push_str(" AS ");
-        quote_identifier(out, &spec.target_alias);
-        out.push_str(" ON (");
-        let left_qualifier = match &spec.parent_join_key {
-            None => base_table,
-            Some(parent_key) => joins
-                .iter()
-                .find(|(s, _)| s.fk_name == *parent_key)
-                .map(|(s, _)| s.target_alias.as_str())
-                .unwrap_or(base_table),
-        };
-        push_qualified_col(out, left_qualifier, &spec.fk_col);
-        out.push_str(" = ");
-        push_qualified_col(out, &spec.target_alias, &spec.target_pk_col);
-        out.push(')');
-    }
+#[allow(clippy::too_many_arguments)]
+fn push_from_and_joins(
+    out: &mut String,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    schema: &TableSchema,
+    joins: &[(JoinSpec, JoinKind)],
+    subq_counter: &mut usize,
+) {
+    push_from_and_joins_aliased(
+        out,
+        params,
+        dialect,
+        schema,
+        None,
+        joins,
+        None,
+        subq_counter,
+    );
 }
 
 fn resolve_joins(joins: &[JoinSpec], simplified_filter: &FilterNode) -> Vec<(JoinSpec, JoinKind)> {
@@ -1904,7 +1919,14 @@ pub fn compile_select_with_options(
             }
         }
     }
-    push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
+    push_from_and_joins(
+        &mut sql,
+        &mut params,
+        dialect,
+        schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified_where);
@@ -1973,6 +1995,585 @@ pub fn compile_select_with_options(
         sql,
         params,
     }
+}
+
+enum QualifyInnerProj<'a> {
+    Col(&'a ColRef),
+    Expr(&'a ScalarExpr),
+    Agg(&'a AggSpec),
+}
+
+fn rewrite_qualify_scalar(
+    expr: &ScalarExpr,
+    alias_map: &std::collections::HashMap<String, String>,
+) -> ScalarExpr {
+    match expr {
+        ScalarExpr::Col(ColRef {
+            join_key: None,
+            col,
+        }) => match alias_map.get(col) {
+            Some(mapped) => ScalarExpr::Col(ColRef::base(mapped.clone())),
+            None => expr.clone(),
+        },
+        ScalarExpr::CastNumeric(inner) => {
+            ScalarExpr::CastNumeric(Box::new(rewrite_qualify_scalar(inner, alias_map)))
+        }
+        ScalarExpr::Neg(inner) => {
+            ScalarExpr::Neg(Box::new(rewrite_qualify_scalar(inner, alias_map)))
+        }
+        other => other.clone(),
+    }
+}
+
+fn rewrite_qualify_filter(
+    node: &FilterNode,
+    alias_map: &std::collections::HashMap<String, String>,
+) -> FilterNode {
+    match node {
+        FilterNode::Atom { col_ref, lookup } => {
+            let next_ref = if col_ref.join_key.is_none() {
+                match alias_map.get(&col_ref.col) {
+                    Some(mapped) => ColRef::base(mapped.clone()),
+                    None => col_ref.clone(),
+                }
+            } else {
+                col_ref.clone()
+            };
+            FilterNode::Atom {
+                col_ref: next_ref,
+                lookup: lookup.clone(),
+            }
+        }
+        FilterNode::ExprCmp {
+            lhs,
+            op,
+            rhs,
+            guard_lhs_null,
+            guard_rhs_null,
+        } => FilterNode::ExprCmp {
+            lhs: rewrite_qualify_scalar(lhs, alias_map),
+            op: *op,
+            rhs: rhs.as_ref().map(|r| rewrite_qualify_scalar(r, alias_map)),
+            guard_lhs_null: *guard_lhs_null,
+            guard_rhs_null: *guard_rhs_null,
+        },
+        FilterNode::ExprInSubquery {
+            lhs,
+            subq,
+            guard_lhs_null,
+        } => FilterNode::ExprInSubquery {
+            lhs: rewrite_qualify_scalar(lhs, alias_map),
+            subq: subq.clone(),
+            guard_lhs_null: *guard_lhs_null,
+        },
+        FilterNode::CoverageExt(ext) => {
+            let next_ext = match ext.as_ref() {
+                crate::coverage_ext::CoverageExtFilter::ExprInList {
+                    lhs,
+                    values,
+                    guard_lhs_null,
+                } => crate::coverage_ext::CoverageExtFilter::ExprInList {
+                    lhs: rewrite_qualify_scalar(lhs, alias_map),
+                    values: values.clone(),
+                    guard_lhs_null: *guard_lhs_null,
+                },
+                crate::coverage_ext::CoverageExtFilter::ExprRange {
+                    lhs,
+                    lo,
+                    hi,
+                    guard_lhs_null,
+                } => crate::coverage_ext::CoverageExtFilter::ExprRange {
+                    lhs: rewrite_qualify_scalar(lhs, alias_map),
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    guard_lhs_null: *guard_lhs_null,
+                },
+                crate::coverage_ext::CoverageExtFilter::ExprTextLookup {
+                    lhs,
+                    op,
+                    pattern,
+                    guard_lhs_null,
+                } => crate::coverage_ext::CoverageExtFilter::ExprTextLookup {
+                    lhs: rewrite_qualify_scalar(lhs, alias_map),
+                    op: *op,
+                    pattern: pattern.clone(),
+                    guard_lhs_null: *guard_lhs_null,
+                },
+                other => other.clone(),
+            };
+            FilterNode::CoverageExt(Box::new(next_ext))
+        }
+        FilterNode::And(l, r) => FilterNode::And(
+            Box::new(rewrite_qualify_filter(l, alias_map)),
+            Box::new(rewrite_qualify_filter(r, alias_map)),
+        ),
+        FilterNode::Or(l, r) => FilterNode::Or(
+            Box::new(rewrite_qualify_filter(l, alias_map)),
+            Box::new(rewrite_qualify_filter(r, alias_map)),
+        ),
+        FilterNode::Not(inner) => {
+            FilterNode::Not(Box::new(rewrite_qualify_filter(inner, alias_map)))
+        }
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_qualify_select(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    qualify: &FilterNode,
+    qualify_exprs: &[(String, ScalarExpr)],
+    order_by: &[OrderTerm],
+    reversed: bool,
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
+    let simplified_where = filter.clone().simplify();
+    let simplified_having = having.clone().simplify();
+    let simplified_qualify = qualify.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified_where, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+        || matches!(simplified_qualify, FilterNode::AlwaysFalse)
+    {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+    if matches!(simplified_qualify, FilterNode::AlwaysTrue) {
+        return compile_select_with_options(
+            schema,
+            joins,
+            dialect,
+            select_items,
+            &simplified_where,
+            group_by,
+            &simplified_having,
+            order_by,
+            reversed,
+            false,
+            &[],
+            slice,
+            false,
+            None,
+        );
+    }
+
+    let resolved_joins = resolve_joins(joins, &simplified_where);
+    let mut inner_projs: Vec<(String, QualifyInnerProj<'_>)> =
+        Vec::with_capacity(select_items.len() + qualify_exprs.len() + order_by.len());
+    let mut outer_aliases: Vec<String> = Vec::with_capacity(select_items.len());
+    let mut alias_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for (idx, item) in select_items.iter().enumerate() {
+        let inner_alias = format!("__q{idx}");
+        match item {
+            SelectItem::Col(cref) => {
+                inner_projs.push((inner_alias.clone(), QualifyInnerProj::Col(cref)));
+            }
+            SelectItem::Expr { expr, .. } => {
+                inner_projs.push((inner_alias.clone(), QualifyInnerProj::Expr(expr)));
+            }
+            SelectItem::Agg(agg) => {
+                inner_projs.push((inner_alias.clone(), QualifyInnerProj::Agg(agg)));
+            }
+        }
+        outer_aliases.push(inner_alias);
+    }
+
+    let mut extra_win_idx = 0usize;
+    for (q_alias, q_expr) in qualify_exprs {
+        if alias_map.contains_key(q_alias) {
+            continue;
+        }
+        let existing = select_items.iter().enumerate().find_map(|(idx, item)| match item {
+            SelectItem::Expr { alias, expr } if alias == q_alias && expr == q_expr => {
+                Some(format!("__q{idx}"))
+            }
+            _ => None,
+        });
+        if let Some(found) = existing {
+            alias_map.insert(q_alias.clone(), found);
+        } else {
+            let hidden = format!("__qw{extra_win_idx}");
+            extra_win_idx += 1;
+            inner_projs.push((hidden.clone(), QualifyInnerProj::Expr(q_expr)));
+            alias_map.insert(q_alias.clone(), hidden);
+        }
+    }
+
+    let mut outer_order: Vec<(String, bool)> = Vec::with_capacity(order_by.len());
+    let mut extra_ord_idx = 0usize;
+    for term in order_by {
+        let eff_desc = term.descending ^ reversed;
+        let resolved_alias = match &term.target {
+            OrderTarget::Col(cref) => {
+                if let Some(idx) = select_items.iter().position(|item| match item {
+                    SelectItem::Col(c) => c == cref,
+                    _ => false,
+                }) {
+                    format!("__q{idx}")
+                } else {
+                    let hidden = format!("__qo{extra_ord_idx}");
+                    extra_ord_idx += 1;
+                    inner_projs.push((hidden.clone(), QualifyInnerProj::Col(cref)));
+                    hidden
+                }
+            }
+            OrderTarget::Alias(a) => {
+                if let Some(idx) = select_items.iter().position(|item| match item {
+                    SelectItem::Expr { alias, .. } => alias == a,
+                    SelectItem::Agg(agg) => agg.alias == *a,
+                    SelectItem::Col(_) => false,
+                }) {
+                    format!("__q{idx}")
+                } else if let Some(mapped) = alias_map.get(a) {
+                    mapped.clone()
+                } else {
+                    a.clone()
+                }
+            }
+            OrderTarget::Expr(e) => {
+                if let Some(idx) = select_items.iter().position(|item| match item {
+                    SelectItem::Expr { expr, .. } => expr == e,
+                    _ => false,
+                }) {
+                    format!("__q{idx}")
+                } else if let Some(mapped) = qualify_exprs
+                    .iter()
+                    .find(|(_, qe)| qe == e)
+                    .and_then(|(qa, _)| alias_map.get(qa))
+                {
+                    mapped.clone()
+                } else {
+                    let hidden = format!("__qo{extra_ord_idx}");
+                    extra_ord_idx += 1;
+                    inner_projs.push((hidden.clone(), QualifyInnerProj::Expr(e)));
+                    hidden
+                }
+            }
+            OrderTarget::Agg(a) => {
+                if let Some(idx) = select_items.iter().position(|item| match item {
+                    SelectItem::Agg(sa) => sa == a,
+                    _ => false,
+                }) {
+                    format!("__q{idx}")
+                } else {
+                    let hidden = format!("__qo{extra_ord_idx}");
+                    extra_ord_idx += 1;
+                    inner_projs.push((hidden.clone(), QualifyInnerProj::Agg(a)));
+                    hidden
+                }
+            }
+        };
+        outer_order.push((resolved_alias, eff_desc));
+    }
+
+    let mut params = Vec::new();
+    let mut subq_counter = 0usize;
+    let mut inner_sql = String::with_capacity(256 + resolved_joins.len() * 96);
+    inner_sql.push_str("SELECT ");
+    for (idx, (alias, proj)) in inner_projs.iter().enumerate() {
+        if idx > 0 {
+            inner_sql.push_str(", ");
+        }
+        match proj {
+            QualifyInnerProj::Col(cref) => {
+                push_col_ref(&mut inner_sql, &schema.table, &resolved_joins, cref);
+            }
+            QualifyInnerProj::Expr(expr) => {
+                render_scalar_expr_ctx(
+                    &mut inner_sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    &schema.table,
+                    &resolved_joins,
+                    None,
+                    &mut subq_counter,
+                    expr,
+                );
+            }
+            QualifyInnerProj::Agg(agg) => {
+                render_agg_expr(
+                    &mut inner_sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    &resolved_joins,
+                    &mut subq_counter,
+                    agg,
+                );
+            }
+        }
+        inner_sql.push_str(" AS ");
+        quote_identifier(&mut inner_sql, alias);
+    }
+
+    push_from_and_joins(
+        &mut inner_sql,
+        &mut params,
+        dialect,
+        schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
+
+    if !matches!(simplified_where, FilterNode::AlwaysTrue) {
+        let compiled = compile_filter(schema, &resolved_joins, false, &simplified_where);
+        inner_sql.push_str(" WHERE ");
+        render_expr_ctx(
+            &mut inner_sql,
+            &mut params,
+            dialect,
+            schema,
+            &schema.table,
+            &resolved_joins,
+            None,
+            &mut subq_counter,
+            &compiled,
+        );
+    }
+
+    push_group_by_with_order_cols(
+        &mut inner_sql,
+        &mut params,
+        dialect,
+        schema,
+        &schema.table,
+        &resolved_joins,
+        None,
+        &mut subq_counter,
+        None,
+        group_by,
+        &[],
+    );
+
+    if !matches!(simplified_having, FilterNode::AlwaysTrue) {
+        let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
+        inner_sql.push_str(" HAVING ");
+        render_expr_ctx(
+            &mut inner_sql,
+            &mut params,
+            dialect,
+            schema,
+            &schema.table,
+            &resolved_joins,
+            None,
+            &mut subq_counter,
+            &compiled_having,
+        );
+    }
+
+    let qualify_schema = TableSchema {
+        table: "qualify".to_string(),
+        pk_column: "__q0".to_string(),
+        default_columns: Vec::new(),
+        default_ordering: Vec::new(),
+        nullable_by_col: std::collections::HashMap::new(),
+    };
+    let rewritten_qualify = rewrite_qualify_filter(&simplified_qualify, &alias_map);
+    let compiled_qualify = compile_filter(&qualify_schema, &[], false, &rewritten_qualify);
+
+    let mut sql = String::with_capacity(inner_sql.len() + 128);
+    sql.push_str("SELECT ");
+    for (idx, alias) in outer_aliases.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        push_qualified_col(&mut sql, "qualify", alias);
+    }
+    sql.push_str(" FROM (");
+    sql.push_str(&inner_sql);
+    sql.push_str(") \"qualify\" WHERE ");
+    render_expr_ctx(
+        &mut sql,
+        &mut params,
+        dialect,
+        &qualify_schema,
+        "qualify",
+        &[],
+        None,
+        &mut subq_counter,
+        &compiled_qualify,
+    );
+
+    if !outer_order.is_empty() {
+        sql.push_str(" ORDER BY ");
+        for (idx, (alias, desc)) in outer_order.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_qualified_col(&mut sql, "qualify", alias);
+            sql.push_str(if *desc { " DESC" } else { " ASC" });
+        }
+    }
+
+    push_limit_offset(&mut sql, dialect, slice);
+
+    CompiledQuery {
+        empty_result_set: false,
+        sql,
+        params,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_qualify_count(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    qualify: &FilterNode,
+    qualify_exprs: &[(String, ScalarExpr)],
+    order_by: &[OrderTerm],
+    reversed: bool,
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
+    let simplified_where = filter.clone().simplify();
+    let simplified_having = having.clone().simplify();
+    let simplified_qualify = qualify.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified_where, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+        || matches!(simplified_qualify, FilterNode::AlwaysFalse)
+    {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+    if matches!(simplified_qualify, FilterNode::AlwaysTrue) {
+        return compile_count_with_options(
+            schema,
+            joins,
+            dialect,
+            select_items,
+            &simplified_where,
+            group_by,
+            &simplified_having,
+            order_by,
+            reversed,
+            false,
+            &[],
+            slice,
+            false,
+        );
+    }
+    let pk_only = [SelectItem::Col(ColRef::base(&schema.pk_column))];
+    let eff_order: &[OrderTerm] = if slice.is_sliced() { order_by } else { &[] };
+    let inner = compile_qualify_select(
+        schema,
+        joins,
+        dialect,
+        &pk_only,
+        &simplified_where,
+        group_by,
+        &simplified_having,
+        &simplified_qualify,
+        qualify_exprs,
+        eff_order,
+        if slice.is_sliced() { reversed } else { false },
+        slice,
+        false,
+    );
+    CompiledQuery {
+        empty_result_set: false,
+        sql: format!("SELECT COUNT(*) FROM ({}) subquery", inner.sql),
+        params: inner.params,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_qualify_exists(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    qualify: &FilterNode,
+    qualify_exprs: &[(String, ScalarExpr)],
+    order_by: &[OrderTerm],
+    reversed: bool,
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
+    let simplified_where = filter.clone().simplify();
+    let simplified_having = having.clone().simplify();
+    let simplified_qualify = qualify.clone().simplify();
+    if force_empty
+        || slice.is_empty()
+        || matches!(simplified_where, FilterNode::AlwaysFalse)
+        || matches!(simplified_having, FilterNode::AlwaysFalse)
+        || matches!(simplified_qualify, FilterNode::AlwaysFalse)
+    {
+        return CompiledQuery {
+            empty_result_set: true,
+            sql: String::new(),
+            params: Vec::new(),
+        };
+    }
+    if matches!(simplified_qualify, FilterNode::AlwaysTrue) {
+        return compile_exists_with_options(
+            schema,
+            joins,
+            dialect,
+            &simplified_where,
+            group_by,
+            &simplified_having,
+            order_by,
+            reversed,
+            &[],
+            slice,
+            false,
+            None,
+        );
+    }
+    let exists_slice = if slice.is_sliced() {
+        slice.compose(SliceSpec {
+            start: 0,
+            stop: Some(1),
+        })
+    } else {
+        SliceSpec {
+            start: 0,
+            stop: Some(1),
+        }
+    };
+    let pk_only = [SelectItem::Col(ColRef::base(&schema.pk_column))];
+    let eff_order: &[OrderTerm] = if slice.is_sliced() { order_by } else { &[] };
+    compile_qualify_select(
+        schema,
+        joins,
+        dialect,
+        &pk_only,
+        &simplified_where,
+        group_by,
+        &simplified_having,
+        &simplified_qualify,
+        qualify_exprs,
+        eff_order,
+        if slice.is_sliced() { reversed } else { false },
+        exists_slice,
+        false,
+    )
 }
 
 pub fn compile_subquery_for_combinator(
@@ -2046,7 +2647,14 @@ pub fn compile_subquery_for_combinator(
         }
     }
 
-    push_from_and_joins(&mut sql, &subq.schema.table, &resolved_joins);
+    push_from_and_joins(
+        &mut sql,
+        &mut params,
+        dialect,
+        &subq.schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
@@ -2231,7 +2839,14 @@ pub fn compile_aggregate_items(
             }
         }
     }
-    push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
+    push_from_and_joins(
+        &mut sql,
+        &mut params,
+        dialect,
+        schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
     if is_empty_filter {
         sql.push_str(" WHERE 1 = 0");
     } else if !matches!(simplified, FilterNode::AlwaysTrue) {
@@ -2390,18 +3005,29 @@ pub fn compile_count_with_options(
     let resolved_joins = resolve_joins(joins, &simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
+    let mut subq_counter = 0usize;
     sql.push_str("SELECT COUNT(*) AS \"__count\"");
-    push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
+    push_from_and_joins(
+        &mut sql,
+        &mut params,
+        dialect,
+        schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
         sql.push_str(" WHERE ");
-        render_expr(
+        render_expr_ctx(
             &mut sql,
             &mut params,
             dialect,
             schema,
+            &schema.table,
             &resolved_joins,
+            None,
+            &mut subq_counter,
             &compiled,
         );
     }
@@ -2499,7 +3125,14 @@ pub fn compile_exists_with_options(
     } else {
         sql.push_str("SELECT 1 AS \"a\"");
     }
-    push_from_and_joins(&mut sql, &schema.table, &resolved_joins);
+    push_from_and_joins(
+        &mut sql,
+        &mut params,
+        dialect,
+        schema,
+        &resolved_joins,
+        &mut subq_counter,
+    );
 
     if !matches!(simplified, FilterNode::AlwaysTrue) {
         let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
@@ -2663,6 +3296,17 @@ pub fn compile_update(
     filter: &FilterNode,
     force_empty: bool,
 ) -> CompiledQuery {
+    compile_update_with_joins(schema, &[], dialect, assignments, filter, force_empty)
+}
+
+pub fn compile_update_with_joins(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    assignments: &[(String, UpdateValue)],
+    filter: &FilterNode,
+    force_empty: bool,
+) -> CompiledQuery {
     let simplified = filter.clone().simplify();
     if assignments.is_empty() || force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
         return CompiledQuery {
@@ -2672,7 +3316,7 @@ pub fn compile_update(
         };
     }
 
-    let mut sql = String::with_capacity(192);
+    let mut sql = String::with_capacity(192 + joins.len() * 96);
     let mut params = Vec::with_capacity(assignments.len() + 4);
     let mut subq_counter = 0usize;
     sql.push_str("UPDATE ");
@@ -2705,20 +3349,59 @@ pub fn compile_update(
         }
     }
 
-    if !matches!(simplified, FilterNode::AlwaysTrue) {
-        let compiled = compile_filter(schema, &[], false, &simplified);
+    if joins.is_empty() {
+        if !matches!(simplified, FilterNode::AlwaysTrue) {
+            let compiled = compile_filter(schema, &[], false, &simplified);
+            sql.push_str(" WHERE ");
+            render_expr_ctx(
+                &mut sql,
+                &mut params,
+                dialect,
+                schema,
+                &schema.table,
+                &[],
+                None,
+                &mut subq_counter,
+                &compiled,
+            );
+        }
+    } else {
+        let subq_id = subq_counter;
+        subq_counter += 1;
+        let sub_alias = format!("u{subq_id}");
+        let resolved_raw = resolve_joins(joins, &simplified);
+        let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
+
         sql.push_str(" WHERE ");
-        render_expr_ctx(
+        push_qualified_col(&mut sql, &schema.table, &schema.pk_column);
+        sql.push_str(" IN (SELECT ");
+        push_qualified_col(&mut sql, &sub_alias, &schema.pk_column);
+        push_from_and_joins_aliased(
             &mut sql,
             &mut params,
             dialect,
             schema,
-            &schema.table,
-            &[],
+            Some(&sub_alias),
+            &resolved_joins,
             None,
             &mut subq_counter,
-            &compiled,
         );
+        if !matches!(simplified, FilterNode::AlwaysTrue) {
+            let compiled = compile_filter(schema, &resolved_joins, false, &simplified);
+            sql.push_str(" WHERE ");
+            render_expr_ctx(
+                &mut sql,
+                &mut params,
+                dialect,
+                schema,
+                &sub_alias,
+                &resolved_joins,
+                None,
+                &mut subq_counter,
+                &compiled,
+            );
+        }
+        sql.push(')');
     }
 
     CompiledQuery {
@@ -2811,6 +3494,7 @@ mod tests {
             target_pk_col: "id".to_string(),
             fk_nullable,
             target_nullable_by_col: target_nullable,
+            extra_on: None,
         }
     }
 
@@ -3245,6 +3929,7 @@ mod tests {
             target_pk_col: "id".to_string(),
             fk_nullable: false,
             target_nullable_by_col: pub_nullable,
+            extra_on: None,
         };
         let joins = vec![j1, j2];
 
@@ -4780,5 +5465,642 @@ mod tests {
             "SELECT (\"nums\".\"a\" %% %s) AS \"m\", (\"nums\".\"a\" ^ \"nums\".\"b\") AS \"p\" FROM \"nums\""
         );
         assert_eq!(pg.params, vec![SqlParam::Int(7)]);
+    }
+
+    #[test]
+    fn filtered_relation_extra_on_clause_and_param_ordering() {
+        let schema = sample_schema();
+        let mut book_nulls = HashMap::new();
+        book_nulls.insert("id".to_string(), false);
+        book_nulls.insert("author_id".to_string(), false);
+        book_nulls.insert("year".to_string(), false);
+        book_nulls.insert("title".to_string(), true);
+
+        let filtered_join = JoinSpec {
+            fk_name: "recent_books".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "books".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "author_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: book_nulls.clone(),
+            extra_on: Some(FilterNode::Atom {
+                col_ref: ColRef::joined("recent_books", "year"),
+                lookup: Lookup::Gte(SqlParam::Int(2024)),
+            }),
+        };
+
+        let select_items = vec![
+            SelectItem::Expr {
+                alias: "sel_val".to_string(),
+                expr: ScalarExpr::BinOp {
+                    op: ArithOp::Add,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+                    right: Box::new(ScalarExpr::Lit(SqlParam::Int(10))),
+                },
+            },
+            SelectItem::Agg(AggSpec {
+                alias: "book_cnt".to_string(),
+                func: AggFunc::Count {
+                    expr: ScalarExpr::Col(ColRef::joined("recent_books", "id")),
+                    distinct: false,
+                },
+                default_val: None,
+                filter: None,
+            }),
+        ];
+        let where_flt = FilterNode::Atom {
+            col_ref: ColRef::base("tag"),
+            lookup: Lookup::Exact(SqlParam::Str("featured".to_string())),
+        };
+        let group_by = vec![GroupByTerm::Expr(ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(99))),
+        })];
+        let having = FilterNode::AggCmp {
+            agg: AggSpec {
+                alias: "book_cnt".to_string(),
+                func: AggFunc::Count {
+                    expr: ScalarExpr::Col(ColRef::joined("recent_books", "id")),
+                    distinct: false,
+                },
+                default_val: None,
+                filter: None,
+            },
+            op: ExprCmpOp::Gte,
+            rhs: Some(SqlParam::Int(2)),
+        };
+        let order_by = vec![OrderTerm {
+            target: OrderTarget::Expr(ScalarExpr::BinOp {
+                op: ArithOp::Add,
+                left: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+                right: Box::new(ScalarExpr::Lit(SqlParam::Int(77))),
+            }),
+            descending: true,
+        }];
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let sel = compile_select(
+                &schema,
+                std::slice::from_ref(&filtered_join),
+                dialect,
+                &select_items,
+                &where_flt,
+                &group_by,
+                &having,
+                &order_by,
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert!(sel.sql.contains(
+                "LEFT OUTER JOIN \"books\" AS \"j1\" ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s))"
+            ));
+            // SELECT (10) -> JOIN ON (2024) -> WHERE ("featured") -> GROUP BY (99) -> HAVING (2) -> ORDER BY (77)
+            assert_eq!(
+                sel.params,
+                vec![
+                    SqlParam::Int(10),
+                    SqlParam::Int(2024),
+                    SqlParam::Str("featured".to_string()),
+                    SqlParam::Int(99),
+                    SqlParam::Int(2),
+                    SqlParam::Int(77),
+                ]
+            );
+        }
+
+        // Strict WHERE on filtered alias promotes LEFT OUTER JOIN to INNER JOIN while preserving extra_on
+        let strict_where = FilterNode::Atom {
+            col_ref: ColRef::joined("recent_books", "id"),
+            lookup: Lookup::IsNull(false),
+        };
+        let promoted = compile_select(
+            &schema,
+            std::slice::from_ref(&filtered_join),
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &strict_where,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(promoted.sql.contains(
+            "INNER JOIN \"books\" AS \"j1\" ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s)) WHERE \"j1\".\"id\" IS NOT NULL"
+        ));
+        assert_eq!(promoted.params, vec![SqlParam::Int(2024)]);
+
+        // COUNT, EXISTS, and AGGREGATE preserve JOIN ON params before WHERE params
+        let cnt = compile_count(
+            &schema,
+            std::slice::from_ref(&filtered_join),
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &where_flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(cnt.sql.contains("ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s)) WHERE \"items\".\"tag\" = %s"));
+        assert_eq!(
+            cnt.params,
+            vec![SqlParam::Int(2024), SqlParam::Str("featured".to_string())]
+        );
+
+        let ex = compile_exists(
+            &schema,
+            std::slice::from_ref(&filtered_join),
+            Dialect::Sqlite,
+            &where_flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(ex.sql.contains("ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s)) WHERE \"items\".\"tag\" = %s"));
+        assert_eq!(
+            ex.params,
+            vec![SqlParam::Int(2024), SqlParam::Str("featured".to_string())]
+        );
+
+        // AlwaysFalse extra_on stays LEFT OUTER with (1 = 0) and does NOT empty-short-circuit base rows
+        let false_join = JoinSpec {
+            fk_name: "empty_books".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "books".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "author_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: book_nulls,
+            extra_on: Some(FilterNode::AlwaysFalse),
+        };
+        let left_false = compile_select(
+            &schema,
+            &[false_join],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(!left_false.empty_result_set);
+        assert!(left_false
+            .sql
+            .contains("LEFT OUTER JOIN \"books\" AS \"j1\" ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (1 = 0))"));
+    }
+
+    #[test]
+    fn compile_joined_update_sql_params_and_empty_short_circuit() {
+        let schema = sample_schema();
+        let mut author = author_join(true);
+        author.extra_on = Some(FilterNode::Atom {
+            col_ref: ColRef::joined("author", "country"),
+            lookup: Lookup::Exact(SqlParam::Str("CA".to_string())),
+        });
+        let filter = FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("author", "name"),
+                lookup: Lookup::Exact(SqlParam::Str("Ada".to_string())),
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("tag"),
+                lookup: Lookup::Exact(SqlParam::Str("draft".to_string())),
+            }),
+        );
+        let assignments = vec![
+            ("tag".to_string(), UpdateValue::Literal(SqlParam::Str("queued".to_string()))),
+            (
+                "base".to_string(),
+                UpdateValue::Expr(ScalarExpr::BinOp {
+                    op: ArithOp::Add,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("base"))),
+                    right: Box::new(ScalarExpr::Lit(SqlParam::Int(3))),
+                }),
+            ),
+        ];
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let upd = compile_update_with_joins(
+                &schema,
+                std::slice::from_ref(&author),
+                dialect,
+                &assignments,
+                &filter,
+                false,
+            );
+            assert!(!upd.empty_result_set);
+            assert_eq!(
+                upd.sql,
+                "UPDATE \"items\" SET \"tag\" = %s, \"base\" = (\"items\".\"base\" + %s) WHERE \"items\".\"id\" IN (SELECT \"u0\".\"id\" FROM \"items\" AS \"u0\" INNER JOIN \"authors\" AS \"u0_j1\" ON (\"u0\".\"author_id\" = \"u0_j1\".\"id\" AND (\"u0_j1\".\"country\" = %s)) WHERE (\"u0_j1\".\"name\" = %s AND \"u0\".\"tag\" = %s))"
+            );
+            assert_eq!(
+                upd.params,
+                vec![
+                    SqlParam::Str("queued".to_string()),
+                    SqlParam::Int(3),
+                    SqlParam::Str("CA".to_string()),
+                    SqlParam::Str("Ada".to_string()),
+                    SqlParam::Str("draft".to_string()),
+                ]
+            );
+        }
+
+        let empty_upd = compile_update_with_joins(
+            &schema,
+            std::slice::from_ref(&author),
+            Dialect::Postgres,
+            &assignments,
+            &FilterNode::Atom {
+                col_ref: ColRef::base("id"),
+                lookup: Lookup::InList(vec![]),
+            },
+            false,
+        );
+        assert!(empty_upd.empty_result_set);
+        assert!(empty_upd.sql.is_empty());
+        assert!(empty_upd.params.is_empty());
+    }
+
+    #[test]
+    fn negated_in_subquery_m2m_agg_filter_negated_having_and_qualify_window() {
+        let mut item_nulls = HashMap::new();
+        item_nulls.insert("id".to_string(), false);
+        item_nulls.insert("code".to_string(), true);
+        item_nulls.insert("deleted_at".to_string(), true);
+        item_nulls.insert("score".to_string(), true);
+        let item_schema = TableSchema {
+            table: "items".to_string(),
+            pk_column: "id".to_string(),
+            default_columns: vec![
+                "id".to_string(),
+                "code".to_string(),
+                "deleted_at".to_string(),
+                "score".to_string(),
+            ],
+            default_ordering: Vec::new(),
+            nullable_by_col: item_nulls,
+        };
+
+        let mut child_nulls = HashMap::new();
+        child_nulls.insert("id".to_string(), false);
+        child_nulls.insert("item_id".to_string(), true);
+        child_nulls.insert("val".to_string(), true);
+        let child_schema = TableSchema {
+            table: "children".to_string(),
+            pk_column: "id".to_string(),
+            default_columns: vec!["id".to_string(), "item_id".to_string(), "val".to_string()],
+            default_ordering: Vec::new(),
+            nullable_by_col: child_nulls,
+        };
+
+        // 1. Negated IN (SELECT nullable_col) on non-nullable PK vs nullable column.
+        let nullable_subq = SubqueryPlan {
+            schema: child_schema.clone(),
+            joins: Vec::new(),
+            select_items: vec![SelectItem::Col(ColRef::base("item_id"))],
+            filter: FilterNode::AlwaysTrue,
+            group_by: Vec::new(),
+            having: FilterNode::AlwaysTrue,
+            order_by: Vec::new(),
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let neg_pk_in = FilterNode::Not(Box::new(FilterNode::InSubquery {
+            col_ref: ColRef::base("id"),
+            subq: Box::new(nullable_subq.clone()),
+        }));
+        let neg_code_in = FilterNode::Not(Box::new(FilterNode::InSubquery {
+            col_ref: ColRef::base("code"),
+            subq: Box::new(nullable_subq),
+        }));
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let r_pk = compile_select(
+                &item_schema,
+                &[],
+                dialect,
+                &[SelectItem::Col(ColRef::base("id"))],
+                &neg_pk_in,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert_eq!(
+                r_pk.sql,
+                "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT (\"items\".\"id\" IN (SELECT \"u0\".\"item_id\" FROM \"children\" AS \"u0\"))"
+            );
+            let r_code = compile_select(
+                &item_schema,
+                &[],
+                dialect,
+                &[SelectItem::Col(ColRef::base("id"))],
+                &neg_code_in,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert_eq!(
+                r_code.sql,
+                "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT ((\"items\".\"code\" IN (SELECT \"u0\".\"item_id\" FROM \"children\" AS \"u0\") AND \"items\".\"code\" IS NOT NULL))"
+            );
+        }
+
+        // 2. M2M aggregate FILTER with ~Q(tags__status='removed'), negated compound HAVING, and GROUP BY/HAVING IN subquery.
+        let mut through_nulls = HashMap::new();
+        through_nulls.insert("item_id".to_string(), false);
+        through_nulls.insert("tag_id".to_string(), false);
+        let mut tag_nulls = HashMap::new();
+        tag_nulls.insert("id".to_string(), false);
+        tag_nulls.insert("deleted_at".to_string(), true);
+        tag_nulls.insert("status".to_string(), true);
+        let m2m_joins = vec![
+            JoinSpec {
+                fk_name: "tags__through".to_string(),
+                parent_join_key: None,
+                fk_col: "id".to_string(),
+                target_table: "item_tags".to_string(),
+                target_alias: "j1".to_string(),
+                target_pk_col: "item_id".to_string(),
+                fk_nullable: true,
+                target_nullable_by_col: through_nulls,
+                extra_on: None,
+            },
+            JoinSpec {
+                fk_name: "tags".to_string(),
+                parent_join_key: Some("tags__through".to_string()),
+                fk_col: "tag_id".to_string(),
+                target_table: "tags".to_string(),
+                target_alias: "j2".to_string(),
+                target_pk_col: "id".to_string(),
+                fk_nullable: true,
+                target_nullable_by_col: tag_nulls,
+                extra_on: None,
+            },
+        ];
+        let raw_total = AggSpec {
+            alias: "raw_total".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::joined("tags__through", "tag_id")),
+                distinct: true,
+            },
+            default_val: None,
+            filter: Some(Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("tags", "deleted_at"),
+                lookup: Lookup::IsNull(true),
+            })),
+        };
+        let raw_kept = AggSpec {
+            alias: "raw_kept".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::joined("tags__through", "tag_id")),
+                distinct: true,
+            },
+            default_val: None,
+            filter: Some(Box::new(FilterNode::And(
+                Box::new(FilterNode::Atom {
+                    col_ref: ColRef::joined("tags", "deleted_at"),
+                    lookup: Lookup::IsNull(true),
+                }),
+                Box::new(FilterNode::Not(Box::new(FilterNode::Atom {
+                    col_ref: ColRef::joined("tags", "status"),
+                    lookup: Lookup::Exact(SqlParam::Str("removed".to_string())),
+                }))),
+            ))),
+        };
+        let compound_having = FilterNode::Not(Box::new(FilterNode::And(
+            Box::new(FilterNode::AggCmp {
+                agg: raw_total.clone(),
+                op: ExprCmpOp::Gt,
+                rhs: Some(SqlParam::Int(0)),
+            }),
+            Box::new(FilterNode::AggCmp {
+                agg: raw_kept.clone(),
+                op: ExprCmpOp::Eq,
+                rhs: Some(SqlParam::Int(0)),
+            }),
+        )));
+        let grouped_subq = SubqueryPlan {
+            schema: item_schema.clone(),
+            joins: m2m_joins,
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::Atom {
+                col_ref: ColRef::base("deleted_at"),
+                lookup: Lookup::IsNull(true),
+            },
+            group_by: vec![GroupByTerm::Col(ColRef::base("id"))],
+            having: compound_having,
+            order_by: Vec::new(),
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let outer_res = compile_select(
+            &item_schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::InSubquery {
+                col_ref: ColRef::base("id"),
+                subq: Box::new(grouped_subq),
+            },
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(outer_res.sql.contains(
+            "FILTER (WHERE (\"u0_j2\".\"deleted_at\" IS NULL AND NOT ((\"u0_j2\".\"status\" = %s AND \"u0_j2\".\"status\" IS NOT NULL))))"
+        ));
+        assert!(outer_res.sql.contains("GROUP BY \"u0\".\"id\" HAVING NOT ("));
+        assert_eq!(
+            outer_res.params,
+            vec![
+                SqlParam::Int(0),
+                SqlParam::Str("removed".to_string()),
+                SqlParam::Int(0),
+            ]
+        );
+
+        // 3. Negated HAVING on nullable Sum omits IS NOT NULL guard (matches Django 6.0.11 3VL).
+        let sum_agg = AggSpec {
+            alias: "s".to_string(),
+            func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+            default_val: None,
+            filter: None,
+        };
+        let neg_sum_having = FilterNode::Not(Box::new(FilterNode::AggCmp {
+            agg: sum_agg.clone(),
+            op: ExprCmpOp::Gt,
+            rhs: Some(SqlParam::Int(10)),
+        }));
+        let res_neg_sum = compile_select(
+            &item_schema,
+            &[],
+            Dialect::Sqlite,
+            &[
+                SelectItem::Col(ColRef::base("code")),
+                SelectItem::Agg(sum_agg),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[GroupByTerm::Col(ColRef::base("code"))],
+            &neg_sum_having,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            res_neg_sum.sql,
+            "SELECT \"items\".\"code\", SUM(\"items\".\"score\") AS \"s\" FROM \"items\" GROUP BY \"items\".\"code\" HAVING NOT (SUM(\"items\".\"score\") > %s)"
+        );
+        assert!(!res_neg_sum.sql.contains("IS NOT NULL"));
+
+        // 4. QUALIFY derived-table wrapping for filtered Window annotation across select, count, exists.
+        let prior_expr = ScalarExpr::Coalesce(vec![
+            ScalarExpr::Col(ColRef::base("score")),
+            ScalarExpr::Lit(SqlParam::Int(0)),
+        ]);
+        let win_expr = ScalarExpr::Window(Box::new(crate::windows::WindowSpec {
+            func: crate::windows::WindowFunc::RowNumber,
+            partition_by: vec![ScalarExpr::Col(ColRef::base("code"))],
+            order_by: vec![
+                crate::windows::WindowOrderTerm {
+                    expr: prior_expr.clone(),
+                    descending: true,
+                    nulls_first: None,
+                },
+                crate::windows::WindowOrderTerm {
+                    expr: ScalarExpr::Col(ColRef::base("id")),
+                    descending: false,
+                    nulls_first: None,
+                },
+            ],
+            frame: None,
+        }));
+        let qualify_flt = FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("rank")),
+            op: ExprCmpOp::Lte,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Int(2))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        };
+        let sel_items = vec![
+            SelectItem::Col(ColRef::base("id")),
+            SelectItem::Expr {
+                alias: "prior".to_string(),
+                expr: prior_expr,
+            },
+            SelectItem::Expr {
+                alias: "rank".to_string(),
+                expr: win_expr.clone(),
+            },
+        ];
+        let q_exprs = vec![("rank".to_string(), win_expr.clone())];
+        let q_sel = compile_qualify_select(
+            &item_schema,
+            &[],
+            Dialect::Postgres,
+            &sel_items,
+            &FilterNode::Atom {
+                col_ref: ColRef::base("deleted_at"),
+                lookup: Lookup::IsNull(true),
+            },
+            &[],
+            &FilterNode::AlwaysTrue,
+            &qualify_flt,
+            &q_exprs,
+            &[
+                OrderTerm {
+                    target: OrderTarget::Expr(win_expr),
+                    descending: false,
+                },
+                OrderTerm {
+                    target: OrderTarget::Col(ColRef::base("id")),
+                    descending: false,
+                },
+            ],
+            false,
+            SliceSpec {
+                start: 0,
+                stop: Some(5),
+            },
+            false,
+        );
+        assert_eq!(
+            q_sel.sql,
+            "SELECT \"qualify\".\"__q0\", \"qualify\".\"__q1\", \"qualify\".\"__q2\" FROM (SELECT \"items\".\"id\" AS \"__q0\", COALESCE(\"items\".\"score\", %s) AS \"__q1\", ROW_NUMBER() OVER (PARTITION BY \"items\".\"code\" ORDER BY COALESCE(\"items\".\"score\", %s) DESC, \"items\".\"id\" ASC) AS \"__q2\" FROM \"items\" WHERE \"items\".\"deleted_at\" IS NULL) \"qualify\" WHERE \"qualify\".\"__q2\" <= %s ORDER BY \"qualify\".\"__q2\" ASC, \"qualify\".\"__q0\" ASC LIMIT 5"
+        );
+        assert_eq!(
+            q_sel.params,
+            vec![SqlParam::Int(0), SqlParam::Int(0), SqlParam::Int(2)]
+        );
+
+        let q_cnt = compile_qualify_count(
+            &item_schema,
+            &[],
+            Dialect::Sqlite,
+            &sel_items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &qualify_flt,
+            &q_exprs,
+            &[],
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(q_cnt.sql.to_lowercase().matches("select").count(), 3);
+        assert!(!q_cnt.sql.to_lowercase().contains("group by"));
+        assert_eq!(q_cnt.params, vec![SqlParam::Int(0), SqlParam::Int(2)]);
+
+        let q_ex = compile_qualify_exists(
+            &item_schema,
+            &[],
+            Dialect::Postgres,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &qualify_flt,
+            &q_exprs,
+            &[],
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(q_ex.sql.ends_with("LIMIT 1"));
     }
 }

@@ -1,3 +1,4 @@
+import _thread
 from collections.abc import Mapping
 from itertools import tee
 import os
@@ -263,6 +264,52 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
 
     def create_cursor(self, name=None):
         return self.connection.cursor()
+
+    def _fast_control_session(self) -> RustSqliteSession | None:
+        if (
+            self.force_debug_cursor
+            or self.queries_logged
+            or self.execute_wrappers
+            or self.needs_rollback
+        ):
+            return None
+        if self._thread_ident != _thread.get_ident():
+            self.validate_thread_sharing()
+        if self.connection is None:
+            self.ensure_connection()
+        return self._stochelo_rust_session
+
+    def _start_transaction_under_autocommit(self):
+        session = self._fast_control_session()
+        if session is not None:
+            with self.wrap_database_errors:
+                session.begin(self.transaction_mode)
+            return
+        super()._start_transaction_under_autocommit()
+
+    def _savepoint(self, sid):
+        session = self._fast_control_session()
+        if session is not None:
+            with self.wrap_database_errors:
+                session.execute_control(self.ops.savepoint_create_sql(sid))
+            return
+        super()._savepoint(sid)
+
+    def _savepoint_rollback(self, sid):
+        session = self._fast_control_session()
+        if session is not None:
+            with self.wrap_database_errors:
+                session.execute_control(self.ops.savepoint_rollback_sql(sid))
+            return
+        super()._savepoint_rollback(sid)
+
+    def _savepoint_commit(self, sid):
+        session = self._fast_control_session()
+        if session is not None:
+            with self.wrap_database_errors:
+                session.execute_control(self.ops.savepoint_commit_sql(sid))
+            return
+        super()._savepoint_commit(sid)
 
     def _close(self):
         try:

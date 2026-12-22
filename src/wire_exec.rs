@@ -26,11 +26,12 @@ pub const COERCE_TIME: u8 = 10;
 pub const COERCE_DECIMAL: u8 = 11;
 pub const COERCE_JSON: u8 = 12;
 pub const COERCE_BYTES: u8 = 13;
+pub const COERCE_DURATION: u8 = 14;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
 const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 #[inline]
 pub fn decimal_quantize_places(coercion: u8) -> Option<u8> {
@@ -83,6 +84,10 @@ pub enum WireParam {
         pg_micros: i64,
         iso: String,
         aware: bool,
+    },
+    Duration {
+        days: i32,
+        micros: i64,
     },
     Json(String),
 }
@@ -806,6 +811,182 @@ fn encode_pg_numeric_vec(s: &str) -> Result<Vec<u8>, WireError> {
     Ok(buf.to_vec())
 }
 
+#[cfg(any(feature = "python", test))]
+pub(crate) fn format_pg_inet(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let family = raw[0];
+    let bits = raw[1];
+    let is_cidr = raw[2];
+    let nb = raw[3];
+    match family {
+        2 => {
+            if nb != 4 || raw.len() != 8 || bits > 32 {
+                return None;
+            }
+            let mut out = String::with_capacity(18);
+            let _ = write!(out, "{}.{}.{}.{}", raw[4], raw[5], raw[6], raw[7]);
+            if is_cidr != 0 || bits < 32 {
+                let _ = write!(out, "/{bits}");
+            }
+            Some(out)
+        }
+        3 => {
+            if nb != 16 || raw.len() != 20 || bits > 128 {
+                return None;
+            }
+            let mut words = [0u16; 8];
+            for i in 0..8 {
+                words[i] = u16::from_be_bytes([raw[4 + i * 2], raw[5 + i * 2]]);
+            }
+            let mut best_base: Option<usize> = None;
+            let mut best_len: usize = 0;
+            let mut cur_base: Option<usize> = None;
+            let mut cur_len: usize = 0;
+            for (i, &w) in words.iter().enumerate() {
+                if w == 0 {
+                    if cur_base.is_none() {
+                        cur_base = Some(i);
+                        cur_len = 1;
+                    } else {
+                        cur_len += 1;
+                    }
+                } else if let Some(cb) = cur_base {
+                    if cur_len > best_len {
+                        best_base = Some(cb);
+                        best_len = cur_len;
+                    }
+                    cur_base = None;
+                    cur_len = 0;
+                }
+            }
+            if let Some(cb) = cur_base
+                && cur_len > best_len
+            {
+                best_base = Some(cb);
+                best_len = cur_len;
+            }
+            if best_len < 2 {
+                best_base = None;
+                best_len = 0;
+            }
+            let mut out = String::with_capacity(43);
+            if best_base == Some(0) && best_len == 6 {
+                let _ = write!(out, "::{}.{}.{}.{}", raw[16], raw[17], raw[18], raw[19]);
+            } else if best_base == Some(0) && best_len == 5 && words[5] == 0xffff {
+                let _ = write!(
+                    out,
+                    "::ffff:{}.{}.{}.{}",
+                    raw[16], raw[17], raw[18], raw[19]
+                );
+            } else {
+                let mut i = 0usize;
+                while i < 8 {
+                    if Some(i) == best_base {
+                        out.push_str("::");
+                        i += best_len;
+                        continue;
+                    }
+                    if i > 0 && Some(i) != best_base.map(|b| b + best_len) {
+                        out.push(':');
+                    }
+                    let _ = write!(out, "{:x}", words[i]);
+                    i += 1;
+                }
+            }
+            if is_cidr != 0 || bits < 128 {
+                let _ = write!(out, "/{bits}");
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_pg_inet(s: &str, is_cidr: bool) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (trimmed, None),
+    };
+    match std::net::IpAddr::from_str(addr_str).ok()? {
+        std::net::IpAddr::V4(v4) => {
+            let bits: u8 = match prefix_opt {
+                Some(p) => {
+                    let b = p.parse::<u8>().ok()?;
+                    if b > 32 {
+                        return None;
+                    }
+                    b
+                }
+                None => 32,
+            };
+            let octets = v4.octets();
+            if is_cidr {
+                let mask: u32 = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                if (u32::from_be_bytes(octets) & !mask) != 0 {
+                    return None;
+                }
+            }
+            let mut out = Vec::with_capacity(8);
+            out.extend_from_slice(&[2, bits, u8::from(is_cidr), 4]);
+            out.extend_from_slice(&octets);
+            Some(out)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let bits: u8 = match prefix_opt {
+                Some(p) => {
+                    let b = p.parse::<u8>().ok()?;
+                    if b > 128 {
+                        return None;
+                    }
+                    b
+                }
+                None => 128,
+            };
+            let octets = v6.octets();
+            if is_cidr {
+                let mask: u128 = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
+                if (u128::from_be_bytes(octets) & !mask) != 0 {
+                    return None;
+                }
+            }
+            let mut out = Vec::with_capacity(20);
+            out.extend_from_slice(&[3, bits, u8::from(is_cidr), 16]);
+            out.extend_from_slice(&octets);
+            Some(out)
+        }
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn pg_interval_to_dsu(days: i32, micros: i64, months: i32) -> Option<(i32, i32, i32)> {
+    let month_days: i64 = if months > 0 {
+        let m = i64::from(months);
+        (m / 12) * 365 + (m % 12) * 30
+    } else if months < 0 {
+        let m = -i64::from(months);
+        -((m / 12) * 365 + (m % 12) * 30)
+    } else {
+        0
+    };
+    let extra_days = micros.div_euclid(MICROS_PER_DAY);
+    let rem_us = micros.rem_euclid(MICROS_PER_DAY);
+    let secs = (rem_us / 1_000_000) as i32;
+    let us = (rem_us % 1_000_000) as i32;
+    let total_days = i64::from(days)
+        .checked_add(month_days)?
+        .checked_add(extra_days)?;
+    if !(-999_999_999..=999_999_999).contains(&total_days) {
+        return None;
+    }
+    Some((total_days as i32, secs, us))
+}
+
 #[cfg(feature = "python")]
 #[derive(Debug)]
 pub(crate) struct PgRawBytes(pub(crate) Vec<u8>);
@@ -859,6 +1040,8 @@ pub(crate) enum PgBoundParam {
     Date(i32),
     Time(i64),
     Timestamp(i64),
+    Interval(i64, i32, i32),
+    Inet(Vec<u8>),
     Json(String),
     Jsonb(String),
 }
@@ -898,6 +1081,16 @@ impl ToSql for PgBoundParam {
             }
             Self::Timestamp(us) => {
                 out.extend_from_slice(&us.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Interval(us, days, months) => {
+                out.extend_from_slice(&us.to_be_bytes());
+                out.extend_from_slice(&days.to_be_bytes());
+                out.extend_from_slice(&months.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Inet(raw) => {
+                out.extend_from_slice(raw);
                 Ok(IsNull::No)
             }
             Self::Json(s) => {
@@ -1016,6 +1209,12 @@ pub(crate) fn bind_pg_params(
                     PgBoundParam::Timestamp(us)
                 }
                 Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(s)?),
+                Type::INET => {
+                    PgBoundParam::Inet(encode_pg_inet(s, false).ok_or(WireError::UnsupportedParam)?)
+                }
+                Type::CIDR => {
+                    PgBoundParam::Inet(encode_pg_inet(s, true).ok_or(WireError::UnsupportedParam)?)
+                }
                 Type::JSON => PgBoundParam::Json(s.clone()),
                 Type::JSONB => PgBoundParam::Jsonb(s.clone()),
                 _ => return Err(WireError::UnsupportedParam),
@@ -1080,6 +1279,10 @@ pub(crate) fn bind_pg_params(
                 }
                 _ => return Err(WireError::UnsupportedParam),
             },
+            WireParam::Duration { days, micros } => match *ty {
+                Type::INTERVAL => PgBoundParam::Interval(*micros, *days, 0),
+                _ => return Err(WireError::UnsupportedParam),
+            },
             WireParam::Json(s) => match *ty {
                 Type::JSONB => PgBoundParam::Jsonb(s.clone()),
                 Type::JSON => PgBoundParam::Json(s.clone()),
@@ -1124,6 +1327,17 @@ impl SqliteToSql for WireParam {
             Self::DateTime { iso, .. } => Ok(SqliteToSqlOutput::Borrowed(
                 SqliteValueRef::Text(iso.as_bytes()),
             )),
+            Self::Duration { days, micros } => {
+                let total_us = i64::from(*days)
+                    .checked_mul(MICROS_PER_DAY)
+                    .and_then(|d| d.checked_add(*micros))
+                    .ok_or_else(|| {
+                        rusqlite::Error::ToSqlConversionFailure("duration overflow".into())
+                    })?;
+                Ok(SqliteToSqlOutput::Owned(rusqlite::types::Value::Integer(
+                    total_us,
+                )))
+            }
             Self::Json(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
                 s.as_bytes(),
             ))),
@@ -1321,24 +1535,26 @@ pub fn close_all_wire_connections() {
 #[cfg(feature = "python")]
 pub mod py_wire {
     use std::ffi::c_char;
+    use std::marker::PhantomData;
 
     use pyo3::exceptions::PyValueError;
     use pyo3::ffi;
     use pyo3::prelude::*;
+    use pyo3::sync::PyOnceLock;
     use pyo3::types::{
-        PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyInt,
-        PyList, PyString, PyTime, PyTimeAccess, PyTuple, PyTzInfo,
+        PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess,
+        PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTimeAccess, PyTuple, PyTzInfo,
     };
 
     use super::{
-        close_all_wire_connections, days_from_civil, decimal_quantize_places,
-        format_uuid_hyphenated, is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time,
-        parse_uuid_bytes, pg_days_to_ymd, pg_micros_to_ymdhmsu, rewrite_django_sql,
-        ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect, WireError,
-        WireParam, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE, COERCE_DATETIME_NAIVE,
-        COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES, COERCE_FLOAT, COERCE_INT,
-        COERCE_JSON, COERCE_NONE, COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY,
-        PG_EPOCH_UNIX_DAYS, WIRE_POOL,
+        close_all_wire_connections, days_from_civil, decimal_quantize_places, format_pg_inet,
+        format_uuid_hex, format_uuid_hyphenated, is_valid_ymd, parse_iso_date, parse_iso_datetime,
+        parse_iso_time, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
+        rewrite_django_sql, ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect,
+        WireError, WireParam, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
+        COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
+        COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_NONE, COERCE_STR,
+        COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, WIRE_POOL,
     };
     use postgres::types::Type as PgType;
     use postgres::Row as PgRow;
@@ -1391,127 +1607,154 @@ pub mod py_wire {
         }
     }
 
+    struct SqliteDecHelpers {
+        decimal_cls: Py<PyAny>,
+        from_float: Py<PyAny>,
+        quant_ctx: Py<PyAny>,
+        quant_exps: Vec<Py<PyAny>>,
+        quantize_attr: Py<PyString>,
+    }
+
+    pub(crate) struct WireCommonKeys {
+        pub(crate) state: Py<PyString>,
+        pub(crate) db: Py<PyString>,
+        pub(crate) adding: Py<PyString>,
+        pub(crate) fields_cache: Py<PyString>,
+        pub(crate) dunder_new: Py<PyString>,
+    }
+
+    static CACHED_COMMON_KEYS: PyOnceLock<WireCommonKeys> = PyOnceLock::new();
+
+    #[inline]
+    pub(crate) fn get_wire_common_keys(py: Python<'_>) -> &'static WireCommonKeys {
+        CACHED_COMMON_KEYS.get_or_init(py, || WireCommonKeys {
+            state: PyString::intern(py, "_state").unbind(),
+            db: PyString::intern(py, "db").unbind(),
+            adding: PyString::intern(py, "adding").unbind(),
+            fields_cache: PyString::intern(py, "fields_cache").unbind(),
+            dunder_new: PyString::intern(py, "__new__").unbind(),
+        })
+    }
+
+    static CACHED_UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_SQLITE_DEC_HELPERS: PyOnceLock<SqliteDecHelpers> = PyOnceLock::new();
+    static CACHED_JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_UTC_TZ: PyOnceLock<Py<PyTzInfo>> = PyOnceLock::new();
+
+    #[inline]
+    fn get_cached_uuid_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_UUID_CLS
+            .get_or_try_init(py, || {
+                py.import("uuid")
+                    .and_then(|m| m.getattr("UUID"))
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_decimal_cls<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_DECIMAL_CLS
+            .get_or_try_init(py, || {
+                py.import("decimal")
+                    .and_then(|m| m.getattr("Decimal"))
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_sqlite_dec_helpers(py: Python<'_>) -> Result<&'static SqliteDecHelpers, WireError> {
+        CACHED_SQLITE_DEC_HELPERS
+            .get_or_try_init(py, || -> PyResult<SqliteDecHelpers> {
+                let dec_mod = py.import("decimal")?;
+                let ctx_cls = dec_mod.getattr("Context")?;
+                let dec_cls = dec_mod.getattr("Decimal")?;
+                let ctx15 = ctx_cls.call1((15,))?;
+                let from_float = ctx15.getattr("create_decimal_from_float")?;
+                let ctx38 = ctx_cls.call1((38,))?;
+                let one = dec_cls.call1((1,))?;
+                let mut exps = Vec::with_capacity((COERCE_DECIMAL_Q_MAX_PLACES as usize) + 1);
+                for dp in 0..=COERCE_DECIMAL_Q_MAX_PLACES {
+                    let q = one.call_method1("scaleb", (-(dp as i32),))?;
+                    exps.push(q.unbind());
+                }
+                let quantize_attr = PyString::intern(py, "quantize").unbind();
+                Ok(SqliteDecHelpers {
+                    decimal_cls: dec_cls.unbind(),
+                    from_float: from_float.unbind(),
+                    quant_ctx: ctx38.unbind(),
+                    quant_exps: exps,
+                    quantize_attr,
+                })
+            })
+            .map_err(|_| WireError::CoercionFailed)
+    }
+
+    #[inline]
+    fn get_cached_json_loads<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_JSON_LOADS
+            .get_or_try_init(py, || {
+                py.import("json")
+                    .and_then(|m| m.getattr("loads"))
+                    .map(|f| f.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    pub(crate) fn get_cached_json_dumps<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_JSON_DUMPS
+            .get_or_try_init(py, || {
+                py.import("json")
+                    .and_then(|m| m.getattr("dumps"))
+                    .map(|f| f.unbind())
+            })
+            .map_err(|_| WireError::UnsupportedParam)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_utc_tz<'py>(py: Python<'py>) -> Result<&'py Bound<'py, PyTzInfo>, WireError> {
+        let obj = CACHED_UTC_TZ
+            .get_or_try_init(py, || PyTzInfo::utc(py).map(|tz| tz.to_owned().unbind()))
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
     pub(crate) struct WirePyCache<'py> {
-        py_true: Bound<'py, PyBool>,
-        py_false: Bound<'py, PyBool>,
-        py_none: Py<PyAny>,
-        uuid_cls: Option<Bound<'py, PyAny>>,
-        decimal_cls: Option<Bound<'py, PyAny>>,
-        sqlite_dec_from_float: Option<Bound<'py, PyAny>>,
-        sqlite_dec_quant_ctx: Option<Bound<'py, PyAny>>,
-        sqlite_quant_exps: Option<Vec<Bound<'py, PyAny>>>,
-        json_loads: Option<Bound<'py, PyAny>>,
-        utc_tz: Option<Bound<'py, PyTzInfo>>,
+        _marker: PhantomData<&'py ()>,
     }
 
     impl<'py> WirePyCache<'py> {
-        pub(crate) fn new(py: Python<'py>) -> PyResult<Self> {
+        #[inline]
+        pub(crate) fn new(_py: Python<'py>) -> PyResult<Self> {
             Ok(Self {
-                py_true: true.into_pyobject(py)?.to_owned(),
-                py_false: false.into_pyobject(py)?.to_owned(),
-                py_none: py.None(),
-                uuid_cls: None,
-                decimal_cls: None,
-                sqlite_dec_from_float: None,
-                sqlite_dec_quant_ctx: None,
-                sqlite_quant_exps: None,
-                json_loads: None,
-                utc_tz: None,
+                _marker: PhantomData,
             })
         }
 
         #[inline]
         pub(crate) fn py_true_ptr(&self) -> *mut ffi::PyObject {
-            self.py_true.as_ptr()
+            unsafe { ffi::Py_True() }
         }
 
         #[inline]
         pub(crate) fn py_false_ptr(&self) -> *mut ffi::PyObject {
-            self.py_false.as_ptr()
+            unsafe { ffi::Py_False() }
         }
 
         #[inline]
         pub(crate) fn py_none_ptr(&self) -> *mut ffi::PyObject {
-            self.py_none.as_ptr()
+            unsafe { ffi::Py_None() }
         }
 
-        fn ensure_uuid_cls(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.uuid_cls.is_none() {
-                let cls = py
-                    .import("uuid")
-                    .and_then(|m| m.getattr("UUID"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.uuid_cls = Some(cls);
-            }
-            Ok(self.uuid_cls.as_ref().expect("initialized"))
-        }
-
-        fn ensure_decimal_cls(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.decimal_cls.is_none() {
-                let cls = py
-                    .import("decimal")
-                    .and_then(|m| m.getattr("Decimal"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.decimal_cls = Some(cls);
-            }
-            Ok(self.decimal_cls.as_ref().expect("initialized"))
-        }
-
-        fn ensure_sqlite_dec_helpers(&mut self, py: Python<'py>) -> Result<(), WireError> {
-            if self.sqlite_dec_from_float.is_none() {
-                let dec_mod = py.import("decimal").map_err(|_| WireError::CoercionFailed)?;
-                let ctx_cls = dec_mod
-                    .getattr("Context")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let dec_cls = dec_mod
-                    .getattr("Decimal")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let ctx15 = ctx_cls
-                    .call1((15,))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let from_float = ctx15
-                    .getattr("create_decimal_from_float")
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let ctx38 = ctx_cls
-                    .call1((38,))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                let one = dec_cls.call1((1,)).map_err(|_| WireError::CoercionFailed)?;
-                let mut exps = Vec::with_capacity((COERCE_DECIMAL_Q_MAX_PLACES as usize) + 1);
-                for dp in 0..=COERCE_DECIMAL_Q_MAX_PLACES {
-                    let q = one
-                        .call_method1("scaleb", (-(dp as i32),))
-                        .map_err(|_| WireError::CoercionFailed)?;
-                    exps.push(q);
-                }
-                self.decimal_cls = Some(dec_cls);
-                self.sqlite_dec_from_float = Some(from_float);
-                self.sqlite_dec_quant_ctx = Some(ctx38);
-                self.sqlite_quant_exps = Some(exps);
-            }
-            Ok(())
-        }
-
-        fn ensure_json_loads(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyAny>, WireError> {
-            if self.json_loads.is_none() {
-                let loads = py
-                    .import("json")
-                    .and_then(|m| m.getattr("loads"))
-                    .map_err(|_| WireError::CoercionFailed)?;
-                self.json_loads = Some(loads);
-            }
-            Ok(self.json_loads.as_ref().expect("initialized"))
-        }
-
-        fn ensure_utc_tz(&mut self, py: Python<'py>) -> Result<&Bound<'py, PyTzInfo>, WireError> {
-            if self.utc_tz.is_none() {
-                let tz = PyTzInfo::utc(py)
-                    .map_err(|_| WireError::CoercionFailed)?
-                    .to_owned();
-                self.utc_tz = Some(tz);
-            }
-            Ok(self.utc_tz.as_ref().expect("initialized"))
-        }
-
+        #[inline]
         fn uuid_from_bytes(
             &mut self,
             py: Python<'py>,
@@ -1519,13 +1762,14 @@ pub mod py_wire {
         ) -> Result<OwnedPyPtr, WireError> {
             let py_bytes = PyBytes::new(py, raw);
             let none = py.None();
-            let uuid_cls = self.ensure_uuid_cls(py)?;
+            let uuid_cls = get_cached_uuid_cls(py)?;
             let obj = uuid_cls
                 .call1((none, py_bytes))
                 .map_err(|_| WireError::CoercionFailed)?;
             Ok(OwnedPyPtr::from_bound(obj))
         }
 
+        #[inline]
         fn decimal_from_str(
             &mut self,
             py: Python<'py>,
@@ -1533,36 +1777,41 @@ pub mod py_wire {
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
             let dec_obj = if let Some(dp) = quant_dp {
-                self.ensure_sqlite_dec_helpers(py)?;
-                let dec_cls = self.decimal_cls.as_ref().expect("initialized");
-                let raw = dec_cls.call1((s,)).map_err(|_| WireError::CoercionFailed)?;
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
-                raw.call_method1("quantize", (exp, py.None(), ctx))
+                let helpers = get_cached_sqlite_dec_helpers(py)?;
+                let raw = helpers
+                    .decimal_cls
+                    .bind(py)
+                    .call1((s,))
+                    .map_err(|_| WireError::CoercionFailed)?;
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
+                raw.call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?
             } else {
-                let dec_cls = self.ensure_decimal_cls(py)?;
+                let dec_cls = get_cached_decimal_cls(py)?;
                 dec_cls.call1((s,)).map_err(|_| WireError::CoercionFailed)?
             };
             Ok(OwnedPyPtr::from_bound(dec_obj))
         }
 
+        #[inline]
         fn decimal_from_int(
             &mut self,
             py: Python<'py>,
             n: i64,
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
-            self.ensure_sqlite_dec_helpers(py)?;
-            let from_float = self.sqlite_dec_from_float.as_ref().expect("initialized");
-            let dec = from_float
+            let helpers = get_cached_sqlite_dec_helpers(py)?;
+            let dec = helpers
+                .from_float
+                .bind(py)
                 .call1((n,))
                 .map_err(|_| WireError::CoercionFailed)?;
             if let Some(dp) = quant_dp {
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
                 let q = dec
-                    .call_method1("quantize", (exp, py.None(), ctx))
+                    .call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?;
                 Ok(OwnedPyPtr::from_bound(q))
             } else {
@@ -1570,22 +1819,24 @@ pub mod py_wire {
             }
         }
 
+        #[inline]
         fn decimal_from_float(
             &mut self,
             py: Python<'py>,
             f: f64,
             quant_dp: Option<u8>,
         ) -> Result<OwnedPyPtr, WireError> {
-            self.ensure_sqlite_dec_helpers(py)?;
-            let from_float = self.sqlite_dec_from_float.as_ref().expect("initialized");
-            let dec = from_float
+            let helpers = get_cached_sqlite_dec_helpers(py)?;
+            let dec = helpers
+                .from_float
+                .bind(py)
                 .call1((f,))
                 .map_err(|_| WireError::CoercionFailed)?;
             if let Some(dp) = quant_dp {
-                let exp = &self.sqlite_quant_exps.as_ref().expect("initialized")[dp as usize];
-                let ctx = self.sqlite_dec_quant_ctx.as_ref().expect("initialized");
+                let exp = helpers.quant_exps[dp as usize].bind(py);
+                let ctx = helpers.quant_ctx.bind(py);
                 let q = dec
-                    .call_method1("quantize", (exp, py.None(), ctx))
+                    .call_method1(helpers.quantize_attr.bind(py), (exp, py.None(), ctx))
                     .map_err(|_| WireError::CoercionFailed)?;
                 Ok(OwnedPyPtr::from_bound(q))
             } else {
@@ -1593,14 +1844,16 @@ pub mod py_wire {
             }
         }
 
+        #[inline]
         fn json_loads_str(&mut self, py: Python<'py>, s: &str) -> Result<OwnedPyPtr, WireError> {
-            let loads = self.ensure_json_loads(py)?;
+            let loads = get_cached_json_loads(py)?;
             let obj = loads
                 .call1((s,))
                 .map_err(|_| WireError::CoercionFailed)?;
             Ok(OwnedPyPtr::from_bound(obj))
         }
 
+        #[inline]
         fn date_from_ymd(
             &mut self,
             py: Python<'py>,
@@ -1612,6 +1865,7 @@ pub mod py_wire {
             Ok(OwnedPyPtr::from_bound(d))
         }
 
+        #[inline]
         fn time_from_hmsu(
             &mut self,
             py: Python<'py>,
@@ -1625,6 +1879,7 @@ pub mod py_wire {
             Ok(OwnedPyPtr::from_bound(t))
         }
 
+        #[inline]
         #[allow(clippy::too_many_arguments)]
         fn datetime_from_parts(
             &mut self,
@@ -1639,14 +1894,28 @@ pub mod py_wire {
             utc: bool,
         ) -> Result<OwnedPyPtr, WireError> {
             let dt = if utc {
-                let tz = self.ensure_utc_tz(py)?.clone();
-                PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, Some(&tz))
+                let tz = get_cached_utc_tz(py)?;
+                PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, Some(tz))
                     .map_err(|_| WireError::CoercionFailed)?
             } else {
                 PyDateTime::new(py, year, month, day, hour, minute, second, microsecond, None)
                     .map_err(|_| WireError::CoercionFailed)?
             };
             Ok(OwnedPyPtr::from_bound(dt))
+        }
+
+        #[inline]
+        fn timedelta_from_parts(
+            &mut self,
+            py: Python<'py>,
+            days: i32,
+            micros: i64,
+            months: i32,
+        ) -> Result<OwnedPyPtr, WireError> {
+            let (d, s, u) =
+                pg_interval_to_dsu(days, micros, months).ok_or(WireError::CoercionFailed)?;
+            let td = PyDelta::new(py, d, s, u, false).map_err(|_| WireError::CoercionFailed)?;
+            Ok(OwnedPyPtr::from_bound(td))
         }
     }
 
@@ -1688,6 +1957,7 @@ pub mod py_wire {
                     .map_err(|_| WireError::CoercionFailed),
                 COERCE_STR => py_str_from_rust(py, &n.to_string()),
                 COERCE_DECIMAL => cache.decimal_from_int(py, n, None),
+                COERCE_DURATION => cache.timedelta_from_parts(py, 0, n, 0),
                 tag if decimal_quantize_places(tag).is_some() => {
                     cache.decimal_from_int(py, n, decimal_quantize_places(tag))
                 }
@@ -2179,6 +2449,42 @@ pub mod py_wire {
                             _ => Err(WireError::UnsupportedColumnType),
                         },
                     },
+                    PgType::INET | PgType::CIDR => match self
+                        .try_get::<_, Option<PgRawBytes>>(idx)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        None => coerce_null_to_py(py, coercion, cache),
+                        Some(raw) => {
+                            let s = format_pg_inet(&raw.0).ok_or(WireError::CoercionFailed)?;
+                            coerce_str_to_py(py, &s, coercion, cache)
+                        }
+                    },
+                    PgType::INTERVAL => match self
+                        .try_get::<_, Option<PgRawBytes>>(idx)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        None => coerce_null_to_py(py, coercion, cache),
+                        Some(raw) if raw.0.len() == 16 => match coercion {
+                            COERCE_DURATION | COERCE_NONE => {
+                                let us = i64::from_be_bytes(
+                                    raw.0[0..8].try_into().map_err(|_| WireError::CoercionFailed)?,
+                                );
+                                let days = i32::from_be_bytes(
+                                    raw.0[8..12]
+                                        .try_into()
+                                        .map_err(|_| WireError::CoercionFailed)?,
+                                );
+                                let months = i32::from_be_bytes(
+                                    raw.0[12..16]
+                                        .try_into()
+                                        .map_err(|_| WireError::CoercionFailed)?,
+                                );
+                                cache.timedelta_from_parts(py, days, us, months)
+                            }
+                            _ => Err(WireError::UnsupportedColumnType),
+                        },
+                        Some(_) => Err(WireError::CoercionFailed),
+                    },
                     _ => Err(WireError::UnsupportedColumnType),
                 }
             }
@@ -2345,6 +2651,11 @@ pub mod py_wire {
                     format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
                 };
                 out.push(WireParam::Time { micros, iso });
+            } else if let Ok(td) = item.cast::<PyDelta>() {
+                let days = td.get_days();
+                let micros = i64::from(td.get_seconds()) * 1_000_000
+                    + i64::from(td.get_microseconds());
+                out.push(WireParam::Duration { days, micros });
             } else {
                 let type_name = item
                     .get_type()
@@ -2379,8 +2690,8 @@ pub mod py_wire {
                                 .and_then(|v| v.extract())
                                 .map_err(|_| WireError::UnsupportedParam)?
                         } else {
-                            py.import("json")
-                                .and_then(|m| m.call_method1("dumps", (inner,)))
+                            get_cached_json_dumps(py)?
+                                .call1((inner,))
                                 .and_then(|v| v.extract())
                                 .map_err(|_| WireError::UnsupportedParam)?
                         };
@@ -2410,11 +2721,220 @@ pub mod py_wire {
                             .map_err(|_| WireError::UnsupportedParam)?;
                         out.push(WireParam::Decimal(s));
                     }
+                    "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
+                        let s: String = item
+                            .str()
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        out.push(WireParam::Str(s));
+                    }
                     _ => return Err(WireError::UnsupportedParam),
                 }
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn bind_sqlite_wire_params_py(
+        stmt: &mut rusqlite::Statement<'_>,
+        params: &Bound<'_, PyTuple>,
+    ) -> Result<(), WireError> {
+        let py = params.py();
+        let len = params.len();
+        stmt.clear_bindings();
+        for idx in 0..len {
+            let bind_idx = idx + 1;
+            let item = params
+                .get_item(idx)
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if item.is_none() {
+                stmt.raw_bind_parameter(bind_idx, rusqlite::types::Null)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if item.is_instance_of::<PyBool>() {
+                let b = item
+                    .extract::<bool>()
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                stmt.raw_bind_parameter(bind_idx, if b { 1i64 } else { 0i64 })
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if item.is_instance_of::<PyInt>() {
+                let n = item
+                    .extract::<i64>()
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                stmt.raw_bind_parameter(bind_idx, n)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if item.is_instance_of::<PyFloat>() {
+                let f = item
+                    .extract::<f64>()
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                if !f.is_finite() {
+                    return Err(WireError::UnsupportedParam);
+                }
+                stmt.raw_bind_parameter(bind_idx, f)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(py_str) = item.cast::<PyString>() {
+                let s = py_str.to_str().map_err(|_| WireError::UnsupportedParam)?;
+                stmt.raw_bind_parameter(bind_idx, s)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(py_bytes) = item.cast::<PyBytes>() {
+                stmt.raw_bind_parameter(bind_idx, py_bytes.as_bytes())
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(py_ba) = item.cast::<PyByteArray>() {
+                let b = unsafe { py_ba.as_bytes() };
+                stmt.raw_bind_parameter(bind_idx, b)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(dt) = item.cast::<PyDateTime>() {
+                let year = dt.get_year();
+                let month = dt.get_month();
+                let day = dt.get_day();
+                let hour = dt.get_hour();
+                let minute = dt.get_minute();
+                let second = dt.get_second();
+                let microsecond = dt.get_microsecond();
+                let tzinfo = item
+                    .getattr("tzinfo")
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let iso = if tzinfo.is_none() {
+                    if !is_valid_ymd(year, month, day) {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    if microsecond == 0 {
+                        format!(
+                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+                        )
+                    } else {
+                        format!(
+                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
+                        )
+                    }
+                } else {
+                    item.call_method1("isoformat", (" ",))
+                        .and_then(|s| s.extract::<String>())
+                        .map_err(|_| WireError::UnsupportedParam)?
+                };
+                stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(d) = item.cast::<PyDate>() {
+                let year = d.get_year();
+                let month = d.get_month();
+                let day = d.get_day();
+                if !is_valid_ymd(year, month, day) {
+                    return Err(WireError::UnsupportedParam);
+                }
+                let iso = format!("{year:04}-{month:02}-{day:02}");
+                stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(t) = item.cast::<PyTime>() {
+                let tzinfo = item
+                    .getattr("tzinfo")
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                if !tzinfo.is_none() {
+                    return Err(WireError::UnsupportedParam);
+                }
+                let hour = t.get_hour();
+                let minute = t.get_minute();
+                let second = t.get_second();
+                let microsecond = t.get_microsecond();
+                let iso = if microsecond == 0 {
+                    format!("{hour:02}:{minute:02}:{second:02}")
+                } else {
+                    format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
+                };
+                stmt.raw_bind_parameter(bind_idx, iso.as_str())
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else if let Ok(td) = item.cast::<PyDelta>() {
+                let days = i64::from(td.get_days());
+                let micros =
+                    i64::from(td.get_seconds()) * 1_000_000 + i64::from(td.get_microseconds());
+                let total_us = days
+                    .checked_mul(MICROS_PER_DAY)
+                    .and_then(|d| d.checked_add(micros))
+                    .ok_or(WireError::UnsupportedParam)?;
+                stmt.raw_bind_parameter(bind_idx, total_us)
+                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            } else {
+                let type_name = item
+                    .get_type()
+                    .name()
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let type_name_str = type_name.to_str().map_err(|_| WireError::UnsupportedParam)?;
+                match type_name_str {
+                    "memoryview" => {
+                        let b = item
+                            .call_method0("tobytes")
+                            .and_then(|v| v.extract::<Vec<u8>>())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        stmt.raw_bind_parameter(bind_idx, b.as_slice())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    "Binary" => {
+                        let inner = item
+                            .getattr("obj")
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        let b = extract_bytes_like(&inner)?;
+                        stmt.raw_bind_parameter(bind_idx, b.as_slice())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    "Jsonb" | "Json" => {
+                        let inner = item
+                            .getattr("obj")
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        let dumps = item
+                            .getattr("dumps")
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        let json_str: String = if !dumps.is_none() {
+                            dumps
+                                .call1((inner,))
+                                .and_then(|v| v.extract())
+                                .map_err(|_| WireError::UnsupportedParam)?
+                        } else {
+                            get_cached_json_dumps(py)?
+                                .call1((inner,))
+                                .and_then(|v| v.extract())
+                                .map_err(|_| WireError::UnsupportedParam)?
+                        };
+                        stmt.raw_bind_parameter(bind_idx, json_str.as_str())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    "UUID" => {
+                        let raw: Vec<u8> = item
+                            .getattr("bytes")
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        let arr: [u8; 16] = raw
+                            .try_into()
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        let hex = format_uuid_hex(&arr);
+                        stmt.raw_bind_parameter(bind_idx, hex.as_str())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    "Decimal" => {
+                        let is_snan: bool = item
+                            .call_method0("is_snan")
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        if is_snan {
+                            return Err(WireError::UnsupportedParam);
+                        }
+                        let s: String = item
+                            .str()
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        stmt.raw_bind_parameter(bind_idx, s.as_str())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
+                        let s: String = item
+                            .str()
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?;
+                        stmt.raw_bind_parameter(bind_idx, s.as_str())
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    }
+                    _ => return Err(WireError::UnsupportedParam),
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2527,13 +3047,14 @@ pub mod py_wire {
         };
 
         let field_count = attnames.len();
-        let key_state = PyString::intern(py, "_state");
-        let key_db = PyString::intern(py, "db");
-        let key_adding = PyString::intern(py, "adding");
+        let keys = get_wire_common_keys(py);
+        let key_state = keys.state.as_ptr();
+        let key_db = keys.db.as_ptr();
+        let key_adding = keys.adding.as_ptr();
         let mut cache = WirePyCache::new(py)?;
 
-        let model_new = model_cls.getattr("__new__")?;
-        let state_new = state_cls.getattr("__new__")?;
+        let model_new = model_cls.getattr(keys.dunder_new.bind(py))?;
+        let state_new = state_cls.getattr(keys.dunder_new.bind(py))?;
 
         let mut attname_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
         unsafe {
@@ -2561,8 +3082,8 @@ pub mod py_wire {
                                 model_cls.as_ptr(),
                                 state_new.as_ptr(),
                                 state_cls.as_ptr(),
-                                key_db.as_ptr(),
-                                key_adding.as_ptr(),
+                                key_db,
+                                key_adding,
                                 db_alias.as_ptr(),
                                 cache.py_false_ptr(),
                             )?;
@@ -2571,7 +3092,7 @@ pub mod py_wire {
                                 row,
                                 inst.as_ptr(),
                                 state.as_ptr(),
-                                key_state.as_ptr(),
+                                key_state,
                                 &attname_ptrs,
                                 col_coercions,
                                 0,
@@ -2611,8 +3132,8 @@ pub mod py_wire {
                             model_cls.as_ptr(),
                             state_new.as_ptr(),
                             state_cls.as_ptr(),
-                            key_db.as_ptr(),
-                            key_adding.as_ptr(),
+                            key_db,
+                            key_adding,
                             db_alias.as_ptr(),
                             cache.py_false_ptr(),
                         )?;
@@ -2621,7 +3142,7 @@ pub mod py_wire {
                             row,
                             inst.as_ptr(),
                             state.as_ptr(),
-                            key_state.as_ptr(),
+                            key_state,
                             &attname_ptrs,
                             col_coercions,
                             0,
@@ -3703,6 +4224,73 @@ mod tests {
         assert_eq!(
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
             Err(WireError::UnsupportedParam)
+        );
+    }
+
+    #[test]
+    fn pg_inet_cidr_and_interval_codec_round_trips() {
+        let inet_cases = [
+            ("0.0.0.0", "0.0.0.0", false),
+            ("192.168.1.1", "192.168.1.1", false),
+            ("192.168.1.1/32", "192.168.1.1", false),
+            ("192.168.1.0/24", "192.168.1.0/24", false),
+            ("::", "::", false),
+            ("::1", "::1", false),
+            ("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1", false),
+            ("2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1", false),
+            ("2001:db8:0:0:1:0:0:0", "2001:db8:0:0:1::", false),
+            ("0:0:1:0:0:0:1:1", "0:0:1::1:1", false),
+            ("::ffff:192.0.2.128", "::ffff:192.0.2.128", false),
+            ("::ffff:0.0.0.0", "::ffff:0.0.0.0", false),
+            ("::192.0.2.128", "::192.0.2.128", false),
+            ("::0.0.0.2", "::2", false),
+            ("2001:db8::1/128", "2001:db8::1", false),
+            ("2001:db8::1/64", "2001:db8::1/64", false),
+            ("192.168.1.1/32", "192.168.1.1/32", true),
+            ("192.168.1.0/24", "192.168.1.0/24", true),
+            ("::1/128", "::1/128", true),
+            ("2001:db8::/32", "2001:db8::/32", true),
+        ];
+        for (inp, expected, is_cidr) in inet_cases {
+            let enc = encode_pg_inet(inp, is_cidr).unwrap_or_else(|| panic!("encode failed: {inp}"));
+            let dec = format_pg_inet(&enc).unwrap_or_else(|| panic!("decode failed: {inp}"));
+            assert_eq!(dec, expected, "mismatch for input {inp} (is_cidr={is_cidr})");
+        }
+        assert_eq!(encode_pg_inet("not-an-ip", false), None);
+        assert_eq!(encode_pg_inet("192.168.1.1/33", false), None);
+        assert_eq!(encode_pg_inet("192.168.1.1/24", true), None);
+        assert_eq!(format_pg_inet(&[2, 32, 0, 4, 1, 2, 3]), None);
+
+        assert_eq!(pg_interval_to_dsu(0, 0, 0), Some((0, 0, 0)));
+        assert_eq!(pg_interval_to_dsu(0, -1, 0), Some((-1, 86_399, 999_999)));
+        assert_eq!(
+            pg_interval_to_dsu(2, 3_661_123_456, 0),
+            Some((2, 3_661, 123_456))
+        );
+        assert_eq!(pg_interval_to_dsu(-2, -3_600_000_000, 0), Some((-3, 82_800, 0)));
+        assert_eq!(pg_interval_to_dsu(0, 0, 1), Some((30, 0, 0)));
+        assert_eq!(pg_interval_to_dsu(0, 0, 12), Some((365, 0, 0)));
+        assert_eq!(pg_interval_to_dsu(0, 0, -1), Some((-30, 0, 0)));
+
+        let bound = bind_pg_params(
+            &[
+                WireParam::Str("192.168.1.1".to_string()),
+                WireParam::Str("2001:db8::/32".to_string()),
+                WireParam::Duration {
+                    days: -3,
+                    micros: 10_000_005,
+                },
+            ],
+            &[Type::INET, Type::CIDR, Type::INTERVAL],
+        )
+        .unwrap();
+        assert_eq!(
+            bound[0],
+            PgBoundParam::Inet(vec![2, 32, 0, 4, 192, 168, 1, 1])
+        );
+        assert_eq!(
+            bound[2],
+            PgBoundParam::Interval(10_000_005, -3, 0)
         );
     }
 }

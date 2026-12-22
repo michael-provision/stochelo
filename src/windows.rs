@@ -375,6 +375,17 @@ pub fn plan_window_flags(
     acc
 }
 
+pub fn qualify_window_flags(
+    qualify: &FilterNode,
+    qualify_exprs: &[(String, ScalarExpr)],
+) -> (bool, bool, bool) {
+    let mut acc = filter_window_flags(qualify);
+    for (_, expr) in qualify_exprs {
+        acc = merge_flags(acc, scalar_window_flags(expr));
+    }
+    acc
+}
+
 pub fn visit_window_mut(
     spec: &mut WindowSpec,
     on_scalar: &mut impl FnMut(&mut ScalarExpr),
