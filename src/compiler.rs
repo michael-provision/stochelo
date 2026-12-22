@@ -161,6 +161,7 @@ pub fn scalar_expr_can_be_null(
             !is_non_null
         }
         ScalarExpr::Neg(inner) => scalar_expr_can_be_null(schema, joins, inner),
+        ScalarExpr::JsonExtract { .. } => true,
     }
 }
 
@@ -971,6 +972,22 @@ pub(crate) fn render_scalar_expr_ctx(
             );
             out.push_str("))");
         }
+        ScalarExpr::JsonExtract {
+            col_ref,
+            path,
+            as_text,
+        } => {
+            crate::coverage_ext::render_json_extract_expr(
+                out,
+                params,
+                dialect,
+                base_qualifier,
+                joins,
+                col_ref,
+                path,
+                *as_text,
+            );
+        }
     }
 }
 
@@ -1022,6 +1039,21 @@ pub(crate) fn render_agg_expr_ctx(
             );
             out.push(')');
         }
+        AggFunc::SumDistinct(expr) => {
+            out.push_str("SUM(DISTINCT ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
         AggFunc::Min(expr) => {
             out.push_str("MIN(");
             render_scalar_expr_ctx(
@@ -1054,6 +1086,21 @@ pub(crate) fn render_agg_expr_ctx(
         }
         AggFunc::Avg(expr) => {
             out.push_str("AVG(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::AvgDistinct(expr) => {
+            out.push_str("AVG(DISTINCT ");
             render_scalar_expr_ctx(
                 out,
                 params,
@@ -6102,5 +6149,402 @@ mod tests {
             false,
         );
         assert!(q_ex.sql.ends_with("LIMIT 1"));
+    }
+
+    #[test]
+    fn pr21_expr_aggregates_clause_param_ordering() {
+        let mut parent_nulls = HashMap::new();
+        parent_nulls.insert("id".to_string(), false);
+        parent_nulls.insert("text".to_string(), true);
+
+        let mut item_nulls = HashMap::new();
+        item_nulls.insert("id".to_string(), false);
+        item_nulls.insert("parent_id".to_string(), true);
+        item_nulls.insert("grp".to_string(), false);
+        item_nulls.insert("text".to_string(), true);
+        item_nulls.insert("subtitle".to_string(), true);
+        item_nulls.insert("meta".to_string(), true);
+        item_nulls.insert("qty".to_string(), false);
+        item_nulls.insert("rate".to_string(), false);
+        item_nulls.insert("active".to_string(), false);
+        let item_schema = TableSchema {
+            table: "items".to_string(),
+            nullable_by_col: item_nulls,
+            default_columns: vec!["id".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+        let parent_join = JoinSpec {
+            fk_name: "parent".to_string(),
+            parent_join_key: None,
+            fk_col: "parent_id".to_string(),
+            target_table: "parents".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: parent_nulls,
+            extra_on: None,
+        };
+
+        let len_sum_expr = ScalarExpr::BinOp {
+            op: ArithOp::Add,
+            left: Box::new(ScalarExpr::BinOp {
+                op: ArithOp::Add,
+                left: Box::new(ScalarExpr::UnaryFunc {
+                    func: ScalarFunc::Length,
+                    arg: Box::new(ScalarExpr::Col(ColRef::base("text"))),
+                }),
+                right: Box::new(ScalarExpr::UnaryFunc {
+                    func: ScalarFunc::Length,
+                    arg: Box::new(ScalarExpr::Col(ColRef::base("subtitle"))),
+                }),
+            }),
+            right: Box::new(ScalarExpr::Coalesce(vec![
+                ScalarExpr::UnaryFunc {
+                    func: ScalarFunc::Length,
+                    arg: Box::new(ScalarExpr::ExtFunc(Box::new(
+                        crate::windows::ExtFuncExpr::Cast {
+                            expr: Box::new(ScalarExpr::Col(ColRef::base("meta"))),
+                            sqlite_type: "text".to_string(),
+                            pg_type: "text".to_string(),
+                        },
+                    ))),
+                },
+                ScalarExpr::Lit(SqlParam::Int(0)),
+            ])),
+        };
+        let sum_agg = AggSpec {
+            alias: "total".to_string(),
+            func: AggFunc::Sum(len_sum_expr),
+            default_val: Some(SqlParam::Int(0)),
+            filter: Some(Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("active"),
+                lookup: Lookup::Exact(SqlParam::Bool(true)),
+            })),
+        };
+        let agg_sq = compile_aggregate(
+            &item_schema,
+            &[],
+            Dialect::Sqlite,
+            std::slice::from_ref(&sum_agg),
+            &FilterNode::Atom {
+                col_ref: ColRef::base("qty"),
+                lookup: Lookup::Gt(SqlParam::Int(1)),
+            },
+            false,
+        );
+        assert_eq!(
+            agg_sq.sql,
+            "SELECT COALESCE(SUM(((LENGTH(\"items\".\"text\") + LENGTH(\"items\".\"subtitle\")) + COALESCE(LENGTH(CAST(\"items\".\"meta\" AS text)), %s))) FILTER (WHERE \"items\".\"active\" = %s), %s) AS \"total\" FROM \"items\" WHERE \"items\".\"qty\" > %s"
+        );
+        assert_eq!(
+            agg_sq.params,
+            vec![
+                SqlParam::Int(0),
+                SqlParam::Bool(true),
+                SqlParam::Int(0),
+                SqlParam::Int(1),
+            ]
+        );
+
+        let agg_pg = compile_aggregate(
+            &item_schema,
+            &[],
+            Dialect::Postgres,
+            &[sum_agg],
+            &FilterNode::Atom {
+                col_ref: ColRef::base("qty"),
+                lookup: Lookup::Gt(SqlParam::Int(1)),
+            },
+            false,
+        );
+        assert!(agg_pg.sql.contains("LENGTH((\"items\".\"meta\")::text)"));
+        assert_eq!(
+            agg_pg.params,
+            vec![
+                SqlParam::Int(0),
+                SqlParam::Bool(true),
+                SqlParam::Int(0),
+                SqlParam::Int(1),
+            ]
+        );
+
+        // Grouped query with correlated Exists inside Max(Cast(...)), Substr(rel__text, 1, 120),
+        // Avg(qty * rate), SumDistinct, and HAVING parameter ordering
+        let inner_subq = SubqueryPlan {
+            schema: item_schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::And(
+                Box::new(FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(ColRef::base("parent_id")),
+                    op: ExprCmpOp::Eq,
+                    rhs: Some(ScalarExpr::OuterCol {
+                        col_ref: ColRef::base("parent_id"),
+                        depth: 1,
+                    }),
+                    guard_lhs_null: true,
+                    guard_rhs_null: true,
+                }),
+                Box::new(FilterNode::Atom {
+                    col_ref: ColRef::base("active"),
+                    lookup: Lookup::Exact(SqlParam::Bool(true)),
+                }),
+            ),
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let flag_agg = AggSpec {
+            alias: "flag".to_string(),
+            func: AggFunc::Max(ScalarExpr::ExtFunc(Box::new(
+                crate::windows::ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Exists(Box::new(inner_subq))),
+                    sqlite_type: "integer".to_string(),
+                    pg_type: "integer".to_string(),
+                },
+            ))),
+            default_val: None,
+            filter: None,
+        };
+        let excerpt_agg = AggSpec {
+            alias: "excerpt".to_string(),
+            func: AggFunc::Max(ScalarExpr::ExtFunc(Box::new(
+                crate::windows::ExtFuncExpr::Substr {
+                    expr: Box::new(ScalarExpr::Col(ColRef::joined("parent", "text"))),
+                    pos: Box::new(ScalarExpr::Lit(SqlParam::Int(1))),
+                    length: Some(Box::new(ScalarExpr::Lit(SqlParam::Int(120)))),
+                },
+            ))),
+            default_val: None,
+            filter: None,
+        };
+        let distinct_sum = AggSpec {
+            alias: "uniq_qty".to_string(),
+            func: AggFunc::SumDistinct(ScalarExpr::BinOp {
+                op: ArithOp::Mul,
+                left: Box::new(ScalarExpr::Col(ColRef::base("qty"))),
+                right: Box::new(ScalarExpr::Lit(SqlParam::Int(2))),
+            }),
+            default_val: None,
+            filter: None,
+        };
+        let grouped_pg = compile_select(
+            &item_schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("grp")),
+                SelectItem::Agg(flag_agg),
+                SelectItem::Agg(excerpt_agg),
+                SelectItem::Agg(distinct_sum.clone()),
+            ],
+            &FilterNode::Atom {
+                col_ref: ColRef::base("qty"),
+                lookup: Lookup::Gte(SqlParam::Int(0)),
+            },
+            &[GroupByTerm::Col(ColRef::base("grp"))],
+            &FilterNode::AggCmp {
+                agg: distinct_sum,
+                op: ExprCmpOp::Gt,
+                rhs: Some(SqlParam::Int(5)),
+            },
+            &[OrderTerm {
+                target: OrderTarget::Col(ColRef::base("grp")),
+                descending: false,
+            }],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(grouped_pg
+            .sql
+            .contains("MAX((EXISTS(SELECT 1 AS \"a\" FROM \"items\" AS \"u0\""));
+        assert!(grouped_pg.sql.contains("MAX(SUBSTRING(\"j1\".\"text\", %s, %s))"));
+        assert!(grouped_pg.sql.contains("SUM(DISTINCT (\"items\".\"qty\" * %s))"));
+        assert!(grouped_pg.sql.contains("GROUP BY \"items\".\"grp\" HAVING SUM(DISTINCT (\"items\".\"qty\" * %s)) > %s"));
+        assert_eq!(
+            grouped_pg.params,
+            vec![
+                SqlParam::Bool(true),
+                SqlParam::Int(1),
+                SqlParam::Int(120),
+                SqlParam::Int(2),
+                SqlParam::Int(0),
+                SqlParam::Int(2),
+                SqlParam::Int(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn pr21_json_extract_and_bool_filter_sqlite_and_pg() {
+        let mut parent_nulls = HashMap::new();
+        parent_nulls.insert("id".to_string(), false);
+        parent_nulls.insert("metadata".to_string(), true);
+
+        let mut item_nulls = HashMap::new();
+        item_nulls.insert("id".to_string(), false);
+        item_nulls.insert("parent_id".to_string(), true);
+        item_nulls.insert("checksum".to_string(), false);
+        item_nulls.insert("amount".to_string(), true);
+        item_nulls.insert("notes".to_string(), true);
+        item_nulls.insert("meta".to_string(), true);
+        let schema = TableSchema {
+            table: "items".to_string(),
+            nullable_by_col: item_nulls,
+            default_columns: vec!["id".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+        let parent_join = JoinSpec {
+            fk_name: "parent".to_string(),
+            parent_join_key: None,
+            fk_col: "parent_id".to_string(),
+            target_table: "parents".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: parent_nulls,
+            extra_on: None,
+        };
+
+        let ktt_joined = ScalarExpr::JsonExtract {
+            col_ref: ColRef::joined("parent", "metadata"),
+            path: vec!["original_hash".to_string()],
+            as_text: true,
+        };
+        let kt_nested = ScalarExpr::JsonExtract {
+            col_ref: ColRef::base("meta"),
+            path: vec!["nested".to_string(), "0".to_string(), "id".to_string()],
+            as_text: false,
+        };
+        let ktt_nested = ScalarExpr::JsonExtract {
+            col_ref: ColRef::base("meta"),
+            path: vec!["nested".to_string(), "key".to_string()],
+            as_text: true,
+        };
+        let q_or = ScalarExpr::CoverageExt(Box::new(
+            crate::coverage_ext::CoverageExtExpr::BoolFilter(Box::new(FilterNode::Or(
+                Box::new(FilterNode::Atom {
+                    col_ref: ColRef::base("amount"),
+                    lookup: Lookup::IsNull(false),
+                }),
+                Box::new(FilterNode::Atom {
+                    col_ref: ColRef::base("notes"),
+                    lookup: Lookup::Gt(SqlParam::Str(String::new())),
+                }),
+            ))),
+        ));
+        let q_neg = ScalarExpr::CoverageExt(Box::new(
+            crate::coverage_ext::CoverageExtExpr::BoolFilter(Box::new(FilterNode::Not(Box::new(
+                FilterNode::Atom {
+                    col_ref: ColRef::base("amount"),
+                    lookup: Lookup::Exact(SqlParam::Int(10)),
+                },
+            )))),
+        ));
+
+        let items = vec![
+            SelectItem::Col(ColRef::base("id")),
+            SelectItem::Expr {
+                alias: "orig".to_string(),
+                expr: ktt_joined.clone(),
+            },
+            SelectItem::Expr {
+                alias: "nested_val".to_string(),
+                expr: kt_nested,
+            },
+            SelectItem::Expr {
+                alias: "nested_txt".to_string(),
+                expr: ktt_nested,
+            },
+            SelectItem::Expr {
+                alias: "has_data".to_string(),
+                expr: q_or,
+            },
+            SelectItem::Expr {
+                alias: "not_ten".to_string(),
+                expr: q_neg,
+            },
+        ];
+        let flt = FilterNode::ExprCmp {
+            lhs: ktt_joined,
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Col(ColRef::base("checksum"))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        };
+
+        let pg = compile_select(
+            &schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Postgres,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg.sql.contains("(\"j1\".\"metadata\" ->> %s) AS \"orig\""));
+        assert!(pg
+            .sql
+            .contains("(\"items\".\"meta\" #> ARRAY[%s, %s, %s]::text[]) AS \"nested_val\""));
+        assert!(pg
+            .sql
+            .contains("(\"items\".\"meta\" #>> ARRAY[%s, %s]::text[]) AS \"nested_txt\""));
+        assert!(pg
+            .sql
+            .contains("((\"items\".\"amount\" IS NOT NULL OR \"items\".\"notes\" > %s)) AS \"has_data\""));
+        assert!(pg
+            .sql
+            .contains("(NOT ((\"items\".\"amount\" = %s AND \"items\".\"amount\" IS NOT NULL))) AS \"not_ten\""));
+        assert!(pg
+            .sql
+            .contains("WHERE (\"j1\".\"metadata\" ->> %s) = \"items\".\"checksum\""));
+        assert_eq!(
+            pg.params,
+            vec![
+                SqlParam::Str("original_hash".to_string()),
+                SqlParam::Str("nested".to_string()),
+                SqlParam::Str("0".to_string()),
+                SqlParam::Str("id".to_string()),
+                SqlParam::Str("nested".to_string()),
+                SqlParam::Str("key".to_string()),
+                SqlParam::Str(String::new()),
+                SqlParam::Int(10),
+                SqlParam::Str("original_hash".to_string()),
+            ]
+        );
+
+        let sq = compile_select(
+            &schema,
+            std::slice::from_ref(&parent_join),
+            Dialect::Sqlite,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq
+            .sql
+            .contains("JSON_TYPE(\"j1\".\"metadata\", %s) IN ('false','null','true')"));
+        assert_eq!(sq.params[0], SqlParam::Str("$.\"original_hash\"".to_string()));
+        assert_eq!(sq.params[3], SqlParam::Str("$.\"nested\"[0].\"id\"".to_string()));
+        assert_eq!(sq.params[6], SqlParam::Str("$.\"nested\".\"key\"".to_string()));
     }
 }

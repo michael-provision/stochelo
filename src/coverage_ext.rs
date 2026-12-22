@@ -309,6 +309,7 @@ pub enum CoverageExtFilter {
         col_ref: ColRef,
         path: Vec<String>,
         op: JsonLookupOp,
+        guard_col_null: bool,
     },
     DecimalAggCmp {
         agg: AggSpec,
@@ -440,7 +441,7 @@ pub fn coverage_ext_expr_can_be_null(
 
 fn scalar_direct_col_join_key(expr: &ScalarExpr) -> Option<&str> {
     match expr {
-        ScalarExpr::Col(c) => c.join_key.as_deref(),
+        ScalarExpr::Col(c) | ScalarExpr::JsonExtract { col_ref: c, .. } => c.join_key.as_deref(),
         ScalarExpr::UnaryFunc { arg, .. } => scalar_direct_col_join_key(arg),
         ScalarExpr::ExtFunc(ext) => match ext.as_ref() {
             crate::windows::ExtFuncExpr::Abs(e)
@@ -504,6 +505,7 @@ pub fn simplify_coverage_ext_filter(flt: CoverageExtFilter) -> FilterNode {
                     sqlite_items,
                     pg_params,
                 },
+            guard_col_null,
         } => {
             if sqlite_items.is_empty() {
                 FilterNode::AlwaysFalse
@@ -515,6 +517,7 @@ pub fn simplify_coverage_ext_filter(flt: CoverageExtFilter) -> FilterNode {
                         sqlite_items,
                         pg_params,
                     },
+                    guard_col_null,
                 }))
             }
         }
@@ -582,7 +585,12 @@ pub fn compile_coverage_ext_filter(
                 base
             }
         }
-        CoverageExtFilter::JsonLookup { col_ref, path, op } => {
+        CoverageExtFilter::JsonLookup {
+            col_ref,
+            path,
+            op,
+            guard_col_null,
+        } => {
             let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::JsonLookup {
                 col_ref: col_ref.clone(),
                 path: path.clone(),
@@ -595,7 +603,7 @@ pub fn compile_coverage_ext_filter(
                     is_datatype_val: true,
                     ..
                 } if json_str == "null" => false,
-                _ => true,
+                _ => *guard_col_null,
             };
             if under_negation
                 && needs_col_not_null
@@ -730,6 +738,53 @@ fn push_pg_json_path_lhs(
         params.push(SqlParam::Str(seg.clone()));
     }
     out.push_str("]::text[])");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_json_extract_expr(
+    out: &mut String,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    base_qualifier: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    col_ref: &ColRef,
+    path: &[String],
+    as_text: bool,
+) {
+    if path.is_empty() {
+        push_col_ref(out, base_qualifier, joins, col_ref);
+        return;
+    }
+    match dialect {
+        Dialect::Sqlite => {
+            let jpath = format_sqlite_json_path(path, false);
+            push_sqlite_json_extract_lhs(out, params, base_qualifier, joins, col_ref, &jpath);
+        }
+        Dialect::Postgres => {
+            if path.len() == 1 {
+                out.push('(');
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str(if as_text { " ->> %s)" } else { " -> %s)" });
+                if let Ok(num) = path[0].parse::<i64>() {
+                    params.push(SqlParam::Int(num));
+                } else {
+                    params.push(SqlParam::Str(path[0].clone()));
+                }
+            } else {
+                out.push('(');
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                out.push_str(if as_text { " #>> ARRAY[" } else { " #> ARRAY[" });
+                for (idx, seg) in path.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("%s");
+                    params.push(SqlParam::Str(seg.clone()));
+                }
+                out.push_str("]::text[])");
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2022,6 +2077,7 @@ mod tests {
                 is_datatype_val: false,
                 pg_param: SqlParam::Str("hi".to_string()),
             },
+            guard_col_null: true,
         }));
         let sq = compile_select(
             &schema,
@@ -2068,6 +2124,7 @@ mod tests {
                     is_datatype_val: true,
                     pg_param: SqlParam::Null,
                 },
+                guard_col_null: true,
             },
         ))));
         let sq_nn = compile_select(
@@ -2113,6 +2170,7 @@ mod tests {
             op: JsonLookupOp::HasKey {
                 key: "b".to_string(),
             },
+            guard_col_null: true,
         }));
         let sq = compile_select(
             &schema,
@@ -2319,6 +2377,7 @@ mod tests {
             op: JsonLookupOp::HasKeys {
                 keys: vec!["a".to_string(), "123".to_string()],
             },
+            guard_col_null: true,
         }));
         let sq = compile_select(
             &schema,
@@ -2378,6 +2437,7 @@ mod tests {
                 op: JsonLookupOp::HasAnyKeys {
                     keys: vec!["k1".to_string(), "k2".to_string()],
                 },
+                guard_col_null: true,
             },
         ))));
         let sq_neg = compile_select(
@@ -2743,6 +2803,7 @@ mod tests {
                     "[0]".to_string(),
                 ],
             },
+            guard_col_null: true,
         }));
         let sq_arr = compile_select(
             &child_schema,
@@ -2808,6 +2869,7 @@ mod tests {
             op: JsonLookupOp::HasKeys {
                 keys: vec!["x".to_string(), "y".to_string()],
             },
+            guard_col_null: true,
         }));
         let pg_pos = compile_select(
             &child_schema,

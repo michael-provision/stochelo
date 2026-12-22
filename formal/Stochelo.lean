@@ -70,3 +70,5 @@ import Stochelo.PgDbapiTypedPrepare
 import Stochelo.PgDbapiTypedPrepareProofs
 import Stochelo.DeferredUpsertsJoinedIterator
 import Stochelo.DeferredUpsertsJoinedIteratorProofs
+import Stochelo.ExprAggJsonKeyQAnn
+import Stochelo.ExprAggJsonKeyQAnnProofs

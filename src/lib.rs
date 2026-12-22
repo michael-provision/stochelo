@@ -169,7 +169,7 @@ mod py_bindings {
 
     fn map_opaque_scalar(expr: &mut ScalarExpr, map_idx: &impl Fn(usize) -> usize) {
         match expr {
-            ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } => {}
+            ScalarExpr::Col(_) | ScalarExpr::OuterCol { .. } | ScalarExpr::JsonExtract { .. } => {}
             ScalarExpr::Lit(p) => map_opaque_param(p, map_idx),
             ScalarExpr::BinOp { left, right, .. } => {
                 map_opaque_scalar(left, map_idx);
@@ -224,9 +224,11 @@ mod py_bindings {
             AggFunc::CountStar => {}
             AggFunc::Count { expr, .. }
             | AggFunc::Sum(expr)
+            | AggFunc::SumDistinct(expr)
             | AggFunc::Min(expr)
             | AggFunc::Max(expr)
-            | AggFunc::Avg(expr) => map_opaque_scalar(expr, map_idx),
+            | AggFunc::Avg(expr)
+            | AggFunc::AvgDistinct(expr) => map_opaque_scalar(expr, map_idx),
         }
         if let Some(p) = &mut agg.default_val {
             map_opaque_param(p, map_idx);
@@ -1096,6 +1098,24 @@ mod py_bindings {
                 opaque_values: cloned.opaque_values,
             }
         }
+
+        #[staticmethod]
+        #[pyo3(signature = (col, path, as_text, join_key=None))]
+        fn json_extract(
+            col: String,
+            path: Vec<String>,
+            as_text: bool,
+            join_key: Option<String>,
+        ) -> Self {
+            Self {
+                expr: ScalarExpr::JsonExtract {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    as_text,
+                },
+                opaque_values: Vec::new(),
+            }
+        }
     }
 
     #[pyclass]
@@ -1142,7 +1162,11 @@ mod py_bindings {
                     let e = expr.ok_or_else(|| PyValueError::new_err("sum requires expr"))?;
                     let cloned = e.clone_with_py(py);
                     opaque_values.extend(cloned.opaque_values);
-                    AggFunc::Sum(cloned.expr)
+                    if distinct {
+                        AggFunc::SumDistinct(cloned.expr)
+                    } else {
+                        AggFunc::Sum(cloned.expr)
+                    }
                 }
                 "min" => {
                     let e = expr.ok_or_else(|| PyValueError::new_err("min requires expr"))?;
@@ -1160,7 +1184,11 @@ mod py_bindings {
                     let e = expr.ok_or_else(|| PyValueError::new_err("avg requires expr"))?;
                     let cloned = e.clone_with_py(py);
                     opaque_values.extend(cloned.opaque_values);
-                    AggFunc::Avg(cloned.expr)
+                    if distinct {
+                        AggFunc::AvgDistinct(cloned.expr)
+                    } else {
+                        AggFunc::Avg(cloned.expr)
+                    }
                 }
                 other => return Err(PyValueError::new_err(format!("unsupported agg: {other}"))),
             };
@@ -1470,7 +1498,7 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, json_str, is_datatype_val, pg_val, join_key=None))]
+        #[pyo3(signature = (col, path, json_str, is_datatype_val, pg_val, join_key=None, guard_col_null=true))]
         fn json_exact(
             col: String,
             path: Vec<String>,
@@ -1478,6 +1506,7 @@ mod py_bindings {
             is_datatype_val: bool,
             pg_val: &Bound<'_, PyAny>,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
             let pg_param = py_to_sql_param(pg_val, &mut opaque_values)?;
@@ -1490,13 +1519,14 @@ mod py_bindings {
                         is_datatype_val,
                         pg_param,
                     },
+                    guard_col_null,
                 })),
                 opaque_values,
             })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, op, sqlite_val, pg_val, join_key=None))]
+        #[pyo3(signature = (col, path, op, sqlite_val, pg_val, join_key=None, guard_col_null=true))]
         fn json_cmp(
             col: String,
             path: Vec<String>,
@@ -1504,6 +1534,7 @@ mod py_bindings {
             sqlite_val: &Bound<'_, PyAny>,
             pg_val: &Bound<'_, PyAny>,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> PyResult<Self> {
             let cmp = parse_cmp_op(op)?;
             let mut opaque_values = Vec::new();
@@ -1518,19 +1549,21 @@ mod py_bindings {
                         sqlite_param,
                         pg_param,
                     },
+                    guard_col_null,
                 })),
                 opaque_values,
             })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, sqlite_items, pg_vals, join_key=None))]
+        #[pyo3(signature = (col, path, sqlite_items, pg_vals, join_key=None, guard_col_null=true))]
         fn json_in_list(
             col: String,
             path: Vec<String>,
             sqlite_items: Vec<(String, bool)>,
             pg_vals: Vec<Bound<'_, PyAny>>,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
             let mut pg_params = Vec::with_capacity(pg_vals.len());
@@ -1545,78 +1578,87 @@ mod py_bindings {
                         sqlite_items,
                         pg_params,
                     },
+                    guard_col_null,
                 })),
                 opaque_values,
             })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, is_null, join_key=None))]
+        #[pyo3(signature = (col, path, is_null, join_key=None, guard_col_null=true))]
         fn json_isnull(
             col: String,
             path: Vec<String>,
             is_null: bool,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> Self {
             Self {
                 node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
                     col_ref: ColRef { join_key, col },
                     path,
                     op: JsonLookupOp::IsNull(is_null),
+                    guard_col_null,
                 })),
                 opaque_values: Vec::new(),
             }
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, key, join_key=None))]
+        #[pyo3(signature = (col, path, key, join_key=None, guard_col_null=true))]
         fn json_has_key(
             col: String,
             path: Vec<String>,
             key: String,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> Self {
             Self {
                 node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
                     col_ref: ColRef { join_key, col },
                     path,
                     op: JsonLookupOp::HasKey { key },
+                    guard_col_null,
                 })),
                 opaque_values: Vec::new(),
             }
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, keys, join_key=None))]
+        #[pyo3(signature = (col, path, keys, join_key=None, guard_col_null=true))]
         fn json_has_keys(
             col: String,
             path: Vec<String>,
             keys: Vec<String>,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> Self {
             Self {
                 node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
                     col_ref: ColRef { join_key, col },
                     path,
                     op: JsonLookupOp::HasKeys { keys },
+                    guard_col_null,
                 })),
                 opaque_values: Vec::new(),
             }
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, path, keys, join_key=None))]
+        #[pyo3(signature = (col, path, keys, join_key=None, guard_col_null=true))]
         fn json_has_any_keys(
             col: String,
             path: Vec<String>,
             keys: Vec<String>,
             join_key: Option<String>,
+            guard_col_null: bool,
         ) -> Self {
             Self {
                 node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
                     col_ref: ColRef { join_key, col },
                     path,
                     op: JsonLookupOp::HasAnyKeys { keys },
+                    guard_col_null,
                 })),
                 opaque_values: Vec::new(),
             }

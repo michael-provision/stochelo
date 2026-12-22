@@ -844,7 +844,7 @@ def _apply_native_annotate(
         return _fallback("has_annotations_or_expressions")
 
     for val in (*args, *kwargs.values()):
-        if not isinstance(val, (BaseExpression, Combinable, FilteredRelation)):
+        if not isinstance(val, (BaseExpression, Combinable, FilteredRelation, Q)):
             return _fallback("has_annotations_or_expressions")
 
     incoming: dict[str, Any] = {}
@@ -1007,8 +1007,14 @@ def _apply_native_annotate(
                     else ("expr", (alias, ann.scalar))
                 )
                 if alias in keys_list:
-                    idx = keys_list.index(alias)
-                    items_list[idx] = new_item
+                    if self._iterable_class is ValuesIterable:
+                        idx = keys_list.index(alias)
+                        items_list[idx] = new_item
+                    elif self._iterable_class is NamedValuesListIterable:
+                        return _fallback("has_annotations_or_expressions")
+                    else:
+                        keys_list.append(alias)
+                        items_list.append(new_item)
                 else:
                     keys_list.append(alias)
                     items_list.append(new_item)
@@ -1200,6 +1206,35 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     annotations: dict[str, AnnotationMeta] = {
         k: v for k, v in all_annotations.items() if v.selected
     }
+    subquery_ann_aliases: set[str] = set()
+    for ann_alias, ann_meta in annotations.items():
+        if (
+            ann_meta.scalar is not None
+            and NativeQueryPlan(schema.native_schema)
+            .with_select_items([("expr", ("_s", ann_meta.scalar.native_expr))])
+            .has_subquery()
+        ):
+            subquery_ann_aliases.add(ann_alias)
+    if subquery_ann_aliases:
+        def _refs_subquery_ann(node: Any) -> bool:
+            if type(node) is F:
+                return node.name in subquery_ann_aliases
+            if type(node) in SUPPORTED_AGG_TYPES:
+                for sub in getattr(node, "source_expressions", ()) or ():
+                    if sub is not None and _refs_subquery_ann(sub):
+                        return True
+                return False
+            src_list = getattr(node, "get_source_expressions", None)
+            if callable(src_list):
+                for sub in src_list():
+                    if sub is not None and _refs_subquery_ann(sub):
+                        return True
+            return False
+
+        if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
+            record_fallback_execution("has_annotations_or_expressions")
+            return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+
     required_joins: dict[str, JoinEdge] = {}
     agg_subquery_dbs: set[str] = set()
     agg_metas: list[AggregateItemMeta] = []
@@ -1816,7 +1851,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = target_qs._native_ops + (("values", eff_fields),)
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
-    clone._fields = keys
+    clone._fields = eff_fields
     clone._iterable_class = ValuesIterable
     clone._native_select_keys = keys
     clone._native_select_refs = col_refs
@@ -1976,7 +2011,7 @@ def _patched_values_list(
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = target_qs._native_ops + (("values", eff_fields),)
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
-    clone._fields = keys
+    clone._fields = keys if (flat and not eff_fields) else eff_fields
     clone._iterable_class = (
         NamedValuesListIterable
         if named
@@ -2063,7 +2098,7 @@ def _resolve_items_converters(
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
-                if scalar_meta.coerce_kind in ("int", "float", "str") or (
+                if scalar_meta.coerce_kind in ("int", "float", "str", "json_key") or (
                     scalar_meta.coerce_kind in RICH_VALUE_KINDS
                 ):
                     coercions.append((idx, scalar_meta.coerce_kind))
@@ -2077,9 +2112,16 @@ def _resolve_items_converters(
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
-                if agg_meta.coerce_kind == "avg_float" or agg_meta.coerce_kind in RICH_VALUE_KINDS:
+                if agg_meta.coerce_kind in (
+                    "avg_float",
+                    "sum_float",
+                    "sum_int",
+                    "float",
+                    "int",
+                    "str",
+                ) or agg_meta.coerce_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, agg_meta.coerce_kind))
-                elif not is_sqlite and agg_meta.coerce_kind in ("count", "sum_int", "sum_float"):
+                elif not is_sqlite and agg_meta.coerce_kind == "count":
                     coercions.append((idx, agg_meta.coerce_kind))
         else:
             bool_mask.append(False)
