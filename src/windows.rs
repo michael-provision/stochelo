@@ -136,6 +136,21 @@ impl WindowSpec {
         });
         (true, has_excl, has_bounded_range)
     }
+
+    pub fn contains_json_object(&self) -> bool {
+        let in_fn = match &self.func {
+            WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => false,
+            WindowFunc::Lag { expr, default, .. } | WindowFunc::Lead { expr, default, .. } => {
+                expr.contains_json_object()
+                    || default.as_ref().is_some_and(|d| d.contains_json_object())
+            }
+            WindowFunc::FirstValue(e) | WindowFunc::LastValue(e) => e.contains_json_object(),
+            WindowFunc::Agg(agg) => agg.contains_json_object(),
+        };
+        in_fn
+            || self.partition_by.iter().any(ScalarExpr::contains_json_object)
+            || self.order_by.iter().any(|t| t.expr.contains_json_object())
+    }
 }
 
 impl ExtFuncExpr {
@@ -229,6 +244,36 @@ impl ExtFuncExpr {
             }
         }
     }
+
+    pub fn contains_json_object(&self) -> bool {
+        match self {
+            Self::Cast { expr, .. }
+            | Self::Abs(expr)
+            | Self::Trim(expr)
+            | Self::LTrim(expr)
+            | Self::RTrim(expr) => expr.contains_json_object(),
+            Self::Greatest(args) | Self::Least(args) => {
+                args.iter().any(ScalarExpr::contains_json_object)
+            }
+            Self::Left { expr, length } | Self::Right { expr, length } => {
+                expr.contains_json_object() || length.contains_json_object()
+            }
+            Self::Substr { expr, pos, length } => {
+                expr.contains_json_object()
+                    || pos.contains_json_object()
+                    || length.as_ref().is_some_and(|l| l.contains_json_object())
+            }
+            Self::Replace {
+                expr,
+                text,
+                replacement,
+            } => {
+                expr.contains_json_object()
+                    || text.contains_json_object()
+                    || replacement.contains_json_object()
+            }
+        }
+    }
 }
 
 fn merge_flags(a: (bool, bool, bool), b: (bool, bool, bool)) -> (bool, bool, bool) {
@@ -307,6 +352,9 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
         ScalarExpr::Neg(inner) => scalar_window_flags(inner),
         ScalarExpr::OuterExpr { expr, .. } => scalar_window_flags(expr),
+        ScalarExpr::JsonObject(pairs) => pairs.iter().fold((false, false, false), |acc, (_, v)| {
+            merge_flags(acc, scalar_window_flags(v))
+        }),
         ScalarExpr::Col(_)
         | ScalarExpr::OuterCol { .. }
         | ScalarExpr::Lit(_)

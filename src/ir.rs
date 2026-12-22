@@ -156,6 +156,29 @@ impl SubqueryPlan {
         }
         depth
     }
+
+    pub fn contains_json_object(&self) -> bool {
+        self.filter.contains_json_object()
+            || self.having.contains_json_object()
+            || self
+                .joins
+                .iter()
+                .any(|j| j.extra_on.as_ref().is_some_and(FilterNode::contains_json_object))
+            || self.select_items.iter().any(|item| match item {
+                SelectItem::Col(_) => false,
+                SelectItem::Expr { expr, .. } => expr.contains_json_object(),
+                SelectItem::Agg(agg) => agg.contains_json_object(),
+            })
+            || self.group_by.iter().any(|t| match t {
+                GroupByTerm::Col(_) => false,
+                GroupByTerm::Expr(e) => e.contains_json_object(),
+            })
+            || self.order_by.iter().any(|t| match &t.target {
+                OrderTarget::Expr(e) => e.contains_json_object(),
+                OrderTarget::Agg(a) => a.contains_json_object(),
+                OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +225,7 @@ pub enum ScalarExpr {
         path: Vec<String>,
         as_text: bool,
     },
+    JsonObject(Vec<(String, ScalarExpr)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +369,11 @@ impl ScalarExpr {
             Self::Agg(agg) => agg.subquery_depth(),
             Self::Neg(inner) => inner.subquery_depth(),
             Self::OuterExpr { expr, .. } => expr.subquery_depth(),
+            Self::JsonObject(pairs) => pairs
+                .iter()
+                .map(|(_, val)| val.subquery_depth())
+                .max()
+                .unwrap_or(0),
             Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) | Self::JsonExtract { .. } => 0,
         }
     }
@@ -370,6 +399,7 @@ impl ScalarExpr {
             }
             Self::ExtFunc(f) => f.contains_agg(),
             Self::CoverageExt(c) => c.contains_agg(),
+            Self::JsonObject(pairs) => pairs.iter().any(|(_, val)| val.contains_agg()),
             Self::Subquery(_)
             | Self::Exists(_)
             | Self::Window(_)
@@ -413,6 +443,11 @@ impl ScalarExpr {
             }
             Self::ExtFunc(ext) => ext.collect_ungrouped_col_refs(out),
             Self::CoverageExt(ext) => ext.collect_ungrouped_col_refs(out),
+            Self::JsonObject(pairs) => {
+                for (_, val) in pairs {
+                    val.collect_ungrouped_col_refs(out);
+                }
+            }
             Self::Agg(_)
             | Self::OuterCol { .. }
             | Self::OuterExpr { .. }
@@ -420,6 +455,37 @@ impl ScalarExpr {
             | Self::Subquery(_)
             | Self::Exists(_)
             | Self::Window(_) => {}
+        }
+    }
+
+    pub fn contains_json_object(&self) -> bool {
+        match self {
+            Self::JsonObject(_) => true,
+            Self::BinOp { left, right, .. } => {
+                left.contains_json_object() || right.contains_json_object()
+            }
+            Self::Coalesce(args) | Self::Concat(args) => {
+                args.iter().any(Self::contains_json_object)
+            }
+            Self::UnaryFunc { arg, .. }
+            | Self::CastNumeric(arg)
+            | Self::Neg(arg)
+            | Self::OuterExpr { expr: arg, .. } => arg.contains_json_object(),
+            Self::NullIf { a, b } => a.contains_json_object() || b.contains_json_object(),
+            Self::Case { branches, default } => {
+                default.contains_json_object()
+                    || branches
+                        .iter()
+                        .any(|(c, r)| c.contains_json_object() || r.contains_json_object())
+            }
+            Self::Subquery(subq) | Self::Exists(subq) => subq.contains_json_object(),
+            Self::Window(w) => w.contains_json_object(),
+            Self::ExtFunc(f) => f.contains_json_object(),
+            Self::CoverageExt(c) => c.contains_json_object(),
+            Self::Agg(agg) => agg.contains_json_object(),
+            Self::Col(_) | Self::OuterCol { .. } | Self::Lit(_) | Self::JsonExtract { .. } => {
+                false
+            }
         }
     }
 }
@@ -441,6 +507,20 @@ impl AggSpec {
 
     pub fn contains_subquery(&self) -> bool {
         self.subquery_depth() > 0
+    }
+
+    pub fn contains_json_object(&self) -> bool {
+        let in_expr = match &self.func {
+            AggFunc::CountStar => false,
+            AggFunc::Count { expr, .. }
+            | AggFunc::Sum(expr)
+            | AggFunc::SumDistinct(expr)
+            | AggFunc::Min(expr)
+            | AggFunc::Max(expr)
+            | AggFunc::Avg(expr)
+            | AggFunc::AvgDistinct(expr) => expr.contains_json_object(),
+        };
+        in_expr || self.filter.as_ref().is_some_and(|f| f.contains_json_object())
     }
 }
 
@@ -481,6 +561,26 @@ impl FilterNode {
             | Self::InSubquery { .. }
             | Self::AlwaysTrue
             | Self::AlwaysFalse => false,
+        }
+    }
+
+    pub fn contains_json_object(&self) -> bool {
+        match self {
+            Self::ExprCmp { lhs, rhs, .. } => {
+                lhs.contains_json_object()
+                    || rhs.as_ref().is_some_and(ScalarExpr::contains_json_object)
+            }
+            Self::AggCmp { agg, .. } => agg.contains_json_object(),
+            Self::Exists(subq) | Self::InSubquery { subq, .. } => subq.contains_json_object(),
+            Self::ExprInSubquery { lhs, subq, .. } => {
+                lhs.contains_json_object() || subq.contains_json_object()
+            }
+            Self::CoverageExt(ext) => ext.contains_json_object(),
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.contains_json_object() || r.contains_json_object()
+            }
+            Self::Not(inner) => inner.contains_json_object(),
+            Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
         }
     }
 

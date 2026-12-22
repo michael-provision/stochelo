@@ -61,6 +61,8 @@ from stochelo.bridge import (
     _group_by_identity_keys,
     _group_by_items_to_rust,
     _lookup_class_is_standard,
+    _mv_edge_entry,
+    _mv_edges_overlap,
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -227,6 +229,7 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_select_refs": None,
     "_native_select_items": (),
     "_native_joins": _EMPTY_DICT,
+    "_native_order_joins": _EMPTY_DICT,
     "_native_filtered_relations": _EMPTY_DICT,
     "_native_multi_valued_joins": _EMPTY_FROZENSET,
     "_native_filter_is_sticky": False,
@@ -452,8 +455,8 @@ def _attach_joins_to_plan(
     plan: NativeQueryPlan,
     existing_joins: dict[str, JoinEdge],
     new_joins: dict[str, JoinEdge],
-    existing_mv: frozenset[str] = frozenset(),
-) -> tuple[NativeQueryPlan, dict[str, JoinEdge], frozenset[str]]:
+    existing_mv: frozenset[Any] = frozenset(),
+) -> tuple[NativeQueryPlan, dict[str, JoinEdge], frozenset[Any]]:
     if not new_joins:
         return plan, existing_joins, existing_mv
     all_present = True
@@ -462,18 +465,20 @@ def _attach_joins_to_plan(
         if jk not in existing_joins:
             all_present = False
             break
-        if edge.is_multi_valued and jk not in existing_mv:
+        if edge.is_multi_valued and _mv_edge_entry(edge) not in existing_mv:
             mv_missing = True
     if all_present and not mv_missing:
         return plan, existing_joins, existing_mv
     merged = existing_joins if all_present else dict(existing_joins)
-    mv_set: set[str] | None = None
+    mv_set: set[Any] | None = None
     next_plan = plan
     for join_key, edge in new_joins.items():
-        if edge.is_multi_valued and join_key not in existing_mv:
-            if mv_set is None:
-                mv_set = set(existing_mv)
-            mv_set.add(join_key)
+        if edge.is_multi_valued:
+            mv_entry = _mv_edge_entry(edge)
+            if mv_entry not in existing_mv:
+                if mv_set is None:
+                    mv_set = set(existing_mv)
+                mv_set.add(mv_entry)
         if join_key not in merged:
             merged[join_key] = edge
             t_schema = edge.target_schema
@@ -522,6 +527,8 @@ def _clone_native_queryset(
     if mask & _MASK_CLONE_MUTABLE:
         if mask & _MASK_JOINS and "_native_joins" in d:
             d["_native_joins"] = d["_native_joins"].copy()
+        if "_native_order_joins" in d and d["_native_order_joins"]:
+            d["_native_order_joins"] = d["_native_order_joins"].copy()
         if mask & _MASK_FILTERED_RELS and "_native_filtered_relations" in d:
             d["_native_filtered_relations"] = d["_native_filtered_relations"].copy()
         if mask & _MASK_ANNOTATIONS and "_native_annotations" in d:
@@ -648,6 +655,18 @@ def _can_execute_plan(
                 return False, "has_annotations_or_expressions", None
             if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
                 return False, "has_annotations_or_expressions", None
+
+    if (
+        plan.has_json_object()
+        or (
+            annotations
+            and any(
+                ann.scalar is not None and ann.scalar.native_expr.has_json_object()
+                for ann in annotations.values()
+            )
+        )
+    ) and not conn.features.has_json_object_function:
+        return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -1417,14 +1436,15 @@ def _filter_or_exclude_inplace_materialized(
             annotations=annotations,
             under_negation=negate,
             existing_multi_valued_joins=existing_mv,
-            allow_antijoin=not sticky_used_mv,
+            allow_antijoin=True,
             subquery_dbs=subquery_dbs,
             filtered_relations=self._native_filtered_relations,
             qualify_out=qualify_out,
             promote_where_to_having_cols=promote_cols,
+            sticky_multi_valued_joins=sticky_used_mv,
         )
-        if reason is None and sticky_used_mv and any(
-            edge.is_multi_valued for edge in required_joins.values()
+        if reason is None and sticky_used_mv and _mv_edges_overlap(
+            tuple(required_joins.values()), sticky_used_mv
         ):
             reason = "has_joins_or_relations"
         if reason is not None:
@@ -1464,7 +1484,9 @@ def _filter_or_exclude_inplace_materialized(
         self._native_multi_valued_joins = merged_mv
         if subquery_dbs:
             self._native_subquery_dbs = self._native_subquery_dbs | frozenset(subquery_dbs)
-        new_mv = frozenset(k for k, edge in required_joins.items() if edge.is_multi_valued)
+        new_mv = frozenset(
+            _mv_edge_entry(edge) for edge in required_joins.values() if edge.is_multi_valued
+        )
         if new_mv:
             self._native_sticky_used_mv = sticky_used_mv | new_mv
             self._native_state_mask |= _MASK_STICKY_MV
@@ -1665,7 +1687,7 @@ def _apply_native_annotate(
                 merged_annotations,
                 expr_joins,
                 allow_other_col=(type(expr) is F),
-                allow_multi_valued=False,
+                allow_multi_valued=True,
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=True,
                 filter_annotations=merged_annotations,
@@ -1754,8 +1776,10 @@ def _apply_native_annotate(
                     if expr_meta.contains_agg:
                         agg_expr_metas.append(expr_meta)
                     else:
-                        if expr_meta.contains_window or expr_meta.is_literal:
+                        if expr_meta.contains_window:
                             return _fallback("has_annotations_or_expressions")
+                        if expr_meta.is_literal:
+                            continue
                         if expr_alias not in seen_expr_aliases:
                             seen_expr_aliases.add(expr_alias)
                             group_terms.append(("expr", (expr_alias, expr_meta)))
@@ -1806,23 +1830,43 @@ def _apply_native_annotate(
             for ann in merged_annotations.values()
         ):
             return _fallback("has_annotations_or_expressions")
-        base_group_cols = list(schema.select_refs)
+        base_col_set = set(schema.select_refs)
+        model_group_terms: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
+        seen_model_group_cols = set(schema.select_refs)
+        seen_model_group_exprs: set[str] = set()
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
-            if ann.scalar is not None and (ann.is_agg or ann.selected):
-                for u_ref in ann.scalar.ungrouped_col_refs:
-                    if u_ref not in base_group_cols:
-                        base_group_cols.append(u_ref)
+            if ann.scalar is not None:
+                if ann.is_agg:
+                    for u_ref in ann.scalar.ungrouped_col_refs:
+                        if u_ref not in seen_model_group_cols:
+                            seen_model_group_cols.add(u_ref)
+                            model_group_terms.append(("col", u_ref))
+                elif ann.selected and not ann.scalar.is_literal:
+                    if ann.scalar.col_ref is not None:
+                        if ann.scalar.col_ref not in seen_model_group_cols:
+                            seen_model_group_cols.add(ann.scalar.col_ref)
+                            model_group_terms.append(("col", ann.scalar.col_ref))
+                    elif (
+                        ann.uses_joins
+                        or any(u_ref not in base_col_set for u_ref in ann.scalar.ungrouped_col_refs)
+                        or _scalar_has_subquery(ann.scalar.native_expr)
+                    ):
+                        if alias not in seen_model_group_exprs:
+                            seen_model_group_exprs.add(alias)
+                            model_group_terms.append(("expr", (alias, ann.scalar)))
             if not ann.selected:
                 continue
             if ann.agg is not None:
                 model_items.append(("agg", ann.agg))
             elif ann.scalar is not None:
                 model_items.append(("expr", (alias, ann.scalar)))
-        next_plan = next_plan.with_group_by(base_group_cols).with_select_items(
-            _to_rust_select_items(tuple(model_items))
-        )
-        next_group_by = tuple(("col", ref) for ref in base_group_cols)
+        if all(k == "col" for k, _ in model_group_terms):
+            next_plan = next_plan.with_group_by([p for _, p in model_group_terms])
+        else:
+            next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(model_group_terms))
+        next_plan = next_plan.with_select_items(_to_rust_select_items(tuple(model_items)))
+        next_group_by = tuple(model_group_terms)
 
     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
     clone = _clone_native_queryset(self, next_plan, next_ops)
@@ -2144,6 +2188,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         clone = _clone_native_queryset(
             self, next_plan, self._native_ops + (("order_by", field_names),)
         )
+        clone._native_order_joins = _EMPTY_DICT
         clone._native_order_explicit = True
         if self._native_has_expr_order:
             clone._native_has_expr_order = False
@@ -2169,6 +2214,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
                 clone = _clone_native_queryset(
                     self, next_plan, self._native_ops + (("order_by", field_names),)
                 )
+                clone._native_order_joins = _EMPTY_DICT
                 clone._native_order_explicit = True
                 if self._native_has_expr_order:
                     clone._native_has_expr_order = False
@@ -2218,21 +2264,16 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         _materialize_django_query(clone, reason or "has_annotations_or_expressions")
         return _ORIG_METHODS["order_by"](clone, *field_names)
 
-    existing_mv: frozenset[str] = self._native_multi_valued_joins
-    plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, self._native_joins, required_joins, existing_mv
-    )
     if has_non_col:
-        next_plan = plan_with_joins.with_order_by_items(order_items)
+        next_plan = plan.with_order_by_items(order_items)
     else:
         col_terms = [(ref[0], ref[1], desc) for _, ref, desc in order_items]
-        next_plan = plan_with_joins.with_order_by(col_terms)
+        next_plan = plan.with_order_by(col_terms)
     next_ops = self._native_ops + (("order_by", field_names),)
     clone = _clone_native_queryset(self, next_plan, next_ops)
-    if merged_joins:
-        clone._native_joins = merged_joins
+    clone._native_order_joins = dict(required_joins) if required_joins else _EMPTY_DICT
+    if required_joins:
         clone._native_state_mask |= _MASK_JOINS
-    clone._native_multi_valued_joins = merged_mv
     clone._native_order_explicit = True
     clone._native_has_expr_order = has_non_col
     if (
@@ -3150,29 +3191,63 @@ def _execute_native_fetch_results(
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
             if plan.has_group_by() and (extra_group_cols or is_deferred_active):
-                if is_deferred_active:
-                    selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
-                    mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
-                    rel_key_set = (
-                        frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                has_expr_gb = any(k == "expr" for k, _ in self._native_group_by)
+                if has_expr_gb:
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                        )
+                        full_group_items: list[tuple[str, Any]] = [
+                            ("col", ref) for ref in selected_base
+                        ]
+                        seen_g_cols = set(selected_base)
+                        for k, p in self._native_group_by:
+                            if k == "expr":
+                                full_group_items.append((k, p))
+                            elif (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in seen_g_cols
+                            ):
+                                seen_g_cols.add(p)
+                                full_group_items.append(("col", p))
+                    else:
+                        full_group_items = list(self._native_group_by)
+                        seen_g_cols = {p for k, p in self._native_group_by if k == "col"}
+                    for g_col in extra_group_cols:
+                        if g_col not in seen_g_cols:
+                            seen_g_cols.add(g_col)
+                            full_group_items.append(("col", g_col))
+                    exec_plan = exec_plan.with_group_by_items(
+                        _group_by_items_to_rust(full_group_items)
                     )
-                    full_group = list(selected_base)
-                    for k, p in self._native_group_by:
-                        if (
-                            k == "col"
-                            and p[0] not in mti_keys
-                            and p[0] not in rel_key_set
-                            and p not in full_group
-                        ):
-                            full_group.append(p)
                 else:
-                    full_group = [
-                        p for k, p in self._native_group_by if k == "col"
-                    ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
-                for g_col in extra_group_cols:
-                    if g_col not in full_group:
-                        full_group.append(g_col)
-                exec_plan = exec_plan.with_group_by(full_group)
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                        )
+                        full_group = list(selected_base)
+                        for k, p in self._native_group_by:
+                            if (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in full_group
+                            ):
+                                full_group.append(p)
+                    else:
+                        full_group = [
+                            p for k, p in self._native_group_by if k == "col"
+                        ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+                    for g_col in extra_group_cols:
+                        if g_col not in full_group:
+                            full_group.append(g_col)
+                    exec_plan = exec_plan.with_group_by(full_group)
         else:
             exec_items = ()
             exec_plan = plan
@@ -3206,12 +3281,13 @@ def _execute_native_fetch_results(
         schema.default_ordering_edges
         and not self._native_order_explicit
         and (limit_one_spec is None or limit_one_spec[0] is None)
-    ):
+    ) or self._native_order_joins:
         exec_plan, joins_by_key = attach_default_ordering_joins(
             exec_plan,
             schema,
             joins_by_key,
-            False,
+            self._native_order_explicit,
+            self._native_order_joins,
         )
 
     if for_update_args is not None:
@@ -3790,14 +3866,17 @@ def _patched_count(self: QuerySet) -> int:
                 exec_plan = exec_plan.with_group_by(full_group_cnt)
     if (
         (plan.is_sliced() or plan.has_distinct_on())
-        and self._native_schema.default_ordering_edges
-        and not self._native_order_explicit
+        and (
+            (self._native_schema.default_ordering_edges and not self._native_order_explicit)
+            or self._native_order_joins
+        )
     ):
         exec_plan, _ = attach_default_ordering_joins(
             exec_plan,
             self._native_schema,
             self._native_joins,
-            False,
+            self._native_order_explicit,
+            self._native_order_joins,
         )
 
     if _shadow._SHADOW_ENABLED:
@@ -3992,16 +4071,20 @@ def _patched_exists(self: QuerySet) -> bool:
                     if k_g == "col" and p_g[0] not in mti_keys_ex and p_g not in full_group_ex:
                         full_group_ex.append(p_g)
                 exec_plan = exec_plan.with_group_by(full_group_ex)
+    order_joins_ex = self._native_order_joins if plan.has_distinct_on() else None
     if (
-        plan.is_sliced()
-        and self._native_schema.default_ordering_edges
-        and not self._native_order_explicit
+        (plan.is_sliced() or plan.has_distinct_on())
+        and (
+            (self._native_schema.default_ordering_edges and not self._native_order_explicit)
+            or order_joins_ex
+        )
     ):
         exec_plan, _ = attach_default_ordering_joins(
             exec_plan,
             self._native_schema,
             self._native_joins,
-            False,
+            self._native_order_explicit,
+            order_joins_ex,
         )
     if for_update is not None and conn.features.has_select_for_update:
         ok_fu, fu_args, fu_reason = _resolve_for_update_exec(
@@ -4578,12 +4661,16 @@ def _patched_in_bulk(
             for_update, conn, ModelIterable, exec_plan, ()
         )
         if ok_fu:
-            if schema.default_ordering_edges and not target_qs._native_order_explicit:
+            if (
+                (schema.default_ordering_edges and not target_qs._native_order_explicit)
+                or target_qs._native_order_joins
+            ):
                 exec_plan, _ = attach_default_ordering_joins(
                     exec_plan,
                     schema,
                     target_qs._native_joins,
-                    False,
+                    target_qs._native_order_explicit,
+                    target_qs._native_order_joins,
                 )
             if fu_args is not None:
                 exec_plan = exec_plan.with_for_update(*fu_args)
@@ -5614,6 +5701,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_select_refs",
         "_native_select_items",
         "_native_joins",
+        "_native_order_joins",
         "_native_filtered_relations",
         "_native_multi_valued_joins",
         "_native_filter_is_sticky",

@@ -84,6 +84,8 @@ import Stochelo.Wave9QueryPlans
 import Stochelo.Wave9QueryPlansProofs
 import Stochelo.Wave9Recovery
 import Stochelo.Wave9RecoveryProofs
+import Stochelo.Wave10ExprJoins
+import Stochelo.Wave10ExprJoinsProofs
 import Stochelo.Wave10RecoveryPrefetch
 import Stochelo.Wave10RecoveryPrefetchProofs
 import Stochelo.Wave10WirePerf

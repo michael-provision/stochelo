@@ -169,6 +169,7 @@ pub enum PgLiteralType {
     Int4,
     Int8,
     Float8,
+    Text,
     Date,
     TimestampTz,
     Timestamp,
@@ -183,6 +184,7 @@ impl PgLiteralType {
             "integer" => Some(Self::Int4),
             "bigint" => Some(Self::Int8),
             "double precision" => Some(Self::Float8),
+            "text" => Some(Self::Text),
             "date" => Some(Self::Date),
             "timestamptz" => Some(Self::TimestampTz),
             "timestamp" => Some(Self::Timestamp),
@@ -198,6 +200,7 @@ impl PgLiteralType {
             Self::Int4 => "integer",
             Self::Int8 => "bigint",
             Self::Float8 => "double precision",
+            Self::Text => "text",
             Self::Date => "date",
             Self::TimestampTz => "timestamptz",
             Self::Timestamp => "timestamp",
@@ -414,6 +417,29 @@ impl CoverageExtExpr {
             Self::BoolFilter(node) => node.collect_ungrouped_col_refs(out),
         }
     }
+
+    pub fn contains_json_object(&self) -> bool {
+        match self {
+            Self::DateExtract { expr, .. }
+            | Self::TruncDate { expr, .. }
+            | Self::TruncTime { expr, .. }
+            | Self::DateTrunc { expr, .. }
+            | Self::Reverse(expr)
+            | Self::Chr(expr)
+            | Self::PgTypeCast { expr, .. } => expr.contains_json_object(),
+            Self::Now => false,
+            Self::Repeat { expr, number } => {
+                expr.contains_json_object() || number.contains_json_object()
+            }
+            Self::StrIndex { expr, substr } => {
+                expr.contains_json_object() || substr.contains_json_object()
+            }
+            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+                left.contains_json_object() || right.contains_json_object()
+            }
+            Self::BoolFilter(node) => node.contains_json_object(),
+        }
+    }
 }
 
 impl CoverageExtFilter {
@@ -452,6 +478,16 @@ impl CoverageExtFilter {
                 }
             }
             Self::DecimalAggCmp { .. } => {}
+        }
+    }
+
+    pub fn contains_json_object(&self) -> bool {
+        match self {
+            Self::ExprInList { lhs, .. }
+            | Self::ExprRange { lhs, .. }
+            | Self::ExprTextLookup { lhs, .. } => lhs.contains_json_object(),
+            Self::DecimalAggCmp { agg, .. } => agg.contains_json_object(),
+            Self::JsonLookup { .. } => false,
         }
     }
 }

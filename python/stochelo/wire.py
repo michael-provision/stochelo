@@ -728,7 +728,9 @@ def _map_expr_coercion(coerce_kind: str | None, value_kind: str, conn: Any) -> i
         return COERCE_UUID
     if coerce_kind == "duration" or (coerce_kind is None and value_kind == "duration"):
         return COERCE_DURATION
-    if coerce_kind in ("json", "json_key") or (coerce_kind is None and value_kind == "json"):
+    if coerce_kind == "json":
+        return COERCE_JSON
+    if coerce_kind == "json_key" or (coerce_kind is None and value_kind == "json"):
         return COERCE_JSON_KEY
     if coerce_kind is None:
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
@@ -767,7 +769,9 @@ def _map_agg_coercion(coerce_kind: str, value_kind: str, conn: Any) -> int | Non
         return COERCE_UUID
     if coerce_kind == "duration":
         return COERCE_DURATION
-    if coerce_kind in ("json", "json_key"):
+    if coerce_kind == "json":
+        return COERCE_JSON
+    if coerce_kind == "json_key":
         return COERCE_JSON_KEY
     if coerce_kind == "none":
         if value_kind not in _PRIMITIVE_VALUE_KINDS:

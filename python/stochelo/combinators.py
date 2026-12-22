@@ -183,21 +183,49 @@ def _is_force_empty_qs(qs: QuerySet) -> bool:
     return isinstance(qs, EmptyQuerySet)
 
 
+def _selected_model_ann_items(qs: QuerySet) -> tuple[tuple[str, ...], tuple[tuple[str, Any], ...]]:
+    anns = getattr(qs, "_native_annotations", None)
+    if not anns:
+        return (), ()
+    aliases: list[str] = []
+    items: list[tuple[str, Any]] = []
+    for alias, ann in anns.items():
+        if not ann.selected:
+            continue
+        aliases.append(alias)
+        if ann.is_agg and ann.agg is not None:
+            items.append(("agg", ann.agg))
+        elif ann.scalar is not None:
+            items.append(("expr", (alias, ann.scalar)))
+    return tuple(aliases), tuple(items)
+
+
 def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | None:
     comb = getattr(qs, "_native_combinator_plan", None)
     if comb is not None:
         return comb
     plan = getattr(qs, "_native_plan", None)
     schema = getattr(qs, "_native_schema", None)
-    if (
-        plan is not None
-        and schema is not None
-        and schema.default_ordering_edges
-        and not getattr(qs, "_native_order_explicit", False)
-        and not plan.has_group_by()
-    ):
-        existing_joins = getattr(qs, "_native_joins", {})
-        next_plan = plan
+    if plan is None or schema is None:
+        return plan
+    next_plan = plan
+    existing_joins = getattr(qs, "_native_joins", {})
+    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    order_joins = getattr(qs, "_native_order_joins", None)
+    if order_explicit and order_joins:
+        for jk, edge in order_joins.items():
+            if jk not in existing_joins:
+                next_plan = next_plan.with_join(
+                    edge.join_key,
+                    edge.left_col,
+                    edge.target_schema.table,
+                    edge.right_col,
+                    edge.nullable,
+                    [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
+                    edge.parent_join_key,
+                    getattr(edge, "extra_on", None),
+                )
+    elif schema.default_ordering_edges and not order_explicit and not plan.has_group_by():
         for edge in schema.default_ordering_edges:
             if edge.join_key not in existing_joins:
                 next_plan = next_plan.with_join(
@@ -210,8 +238,14 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
                     edge.parent_join_key,
                     getattr(edge, "extra_on", None),
                 )
-        return next_plan
-    return plan
+    if qs._iterable_class is ModelIterable:
+        _, ann_items = _selected_model_ann_items(qs)
+        if ann_items:
+            from stochelo.bridge import _select_items_to_rust
+
+            model_items = tuple(("col", ref) for ref in schema.select_refs) + ann_items
+            next_plan = next_plan.with_select_items(_select_items_to_rust(model_items))
+    return next_plan
 
 
 def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
@@ -253,7 +287,17 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
         return False
     anns = getattr(qs, "_native_annotations", None)
     if qs._iterable_class is ModelIterable and anns and any(a.selected for a in anns.values()):
-        return False
+        if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
+            return False
+        joins = getattr(qs, "_native_joins", {})
+        for a in anns.values():
+            if not a.selected:
+                continue
+            if a.is_agg or a.scalar is None or a.scalar.contains_window:
+                return False
+            ok_item, _ = _combinator_item_kind(("expr", (a.alias, a.scalar)), schema, joins)
+            if not ok_item:
+                return False
     if plan.is_distinct():
         if qs._iterable_class is ModelIterable:
             selected_set = set(schema.select_refs)
@@ -363,6 +407,24 @@ def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) ->
                 return False
             if other.model._meta.concrete_model is not p_concrete:
                 return False
+            _, p_ann_items = _selected_model_ann_items(primary)
+            _, o_ann_items = _selected_model_ann_items(other)
+            if len(p_ann_items) != len(o_ann_items):
+                return False
+            if p_ann_items:
+                p_schema = primary._native_schema
+                o_schema = other._native_schema
+                if p_schema is None or o_schema is None:
+                    return False
+                p_joins = getattr(primary, "_native_joins", {})
+                o_joins = getattr(other, "_native_joins", {})
+                for p_it, o_it in zip(p_ann_items, o_ann_items):
+                    p_ok, p_kind = _combinator_item_kind(p_it, p_schema, p_joins)
+                    o_ok, o_kind = _combinator_item_kind(o_it, o_schema, o_joins)
+                    if not p_ok or not o_ok:
+                        return False
+                    if p_kind != o_kind and p_kind != "null" and o_kind != "null":
+                        return False
         else:
             if other._fields is None:
                 return False
@@ -414,12 +476,24 @@ def _init_combinator_queryset(
     qs._native_schema = primary._native_schema
     qs._native_select_keys = primary._native_select_keys
     qs._native_select_refs = primary._native_select_refs
-    qs._native_select_items = primary._native_select_items
+    if primary._iterable_class is ModelIterable and primary._native_schema is not None:
+        _, p_ann_items = _selected_model_ann_items(primary)
+        if p_ann_items:
+            qs._native_select_items = (
+                tuple(("col", ref) for ref in primary._native_schema.select_refs) + p_ann_items
+            )
+            qs._native_annotations = dict(getattr(primary, "_native_annotations", {}))
+        else:
+            qs._native_select_items = primary._native_select_items
+            qs._native_annotations = {}
+    else:
+        qs._native_select_items = primary._native_select_items
+        qs._native_annotations = {}
     qs._native_joins = dict(getattr(primary, "_native_joins", {}))
+    qs._native_order_joins = {}
     qs._native_filtered_relations = dict(getattr(primary, "_native_filtered_relations", {}))
     qs._native_multi_valued_joins = frozenset()
     qs._native_select_related = ()
-    qs._native_annotations = {}
     qs._native_has_agg_annotations = False
     qs._native_has_expr_order = False
     qs._native_has_outer_ref = False
@@ -592,6 +666,9 @@ def _resolve_combinator_order_index(
 ) -> int | None:
     schema: ModelNativeSchema = qs._native_schema
     if qs._fields is None:
+        ann_aliases, _ = _selected_model_ann_items(qs)
+        if raw_name in ann_aliases:
+            return len(schema.columns) + ann_aliases.index(raw_name)
         fk_spec = schema.forward_fks_by_name.get(raw_name)
         if fk_spec is not None:
             t_schema = get_native_schema(fk_spec.target_model)
@@ -940,7 +1017,12 @@ def execute_combinator_fetch(
     from stochelo.wire import try_execute_wire_select
 
     joins_by_key = getattr(qs, "_native_joins", {})
-    wire_items = () if iterable_cls is ModelIterable else qs._native_select_items
+    ann_aliases: tuple[str, ...] = ()
+    if iterable_cls is ModelIterable:
+        ann_aliases, _ = _selected_model_ann_items(qs)
+        wire_items = qs._native_select_items if ann_aliases else ()
+    else:
+        wire_items = qs._native_select_items
     wire_ok, wire_rows = try_execute_wire_select(
         qs,
         conn,
@@ -950,7 +1032,7 @@ def execute_combinator_fetch(
         params,
         wire_items,
         joins_by_key,
-        (),
+        ann_aliases,
         [],
         is_deferred_active=False,
     )
@@ -964,7 +1046,7 @@ def execute_combinator_fetch(
         rows = cursor.fetchall()
 
     is_sqlite = conn.vendor == "sqlite"
-    if iterable_cls is ModelIterable:
+    if iterable_cls is ModelIterable and not ann_aliases:
         bool_mask_t, converters = resolve_colref_converters(
             schema, qs._native_select_refs, joins_by_key, conn
         )
@@ -981,12 +1063,13 @@ def execute_combinator_fetch(
         rows = apply_row_coercions_fn(rows, coercions, is_sqlite)
 
     if iterable_cls is ModelIterable:
+        model_attnames = schema.attnames + ann_aliases if ann_aliases else schema.attnames
         if can_hydrate_model_natively(schema):
             qs._result_cache = hydrate_models(
                 qs.model,
                 ModelState,
                 qs.db,
-                schema.attnames,
+                model_attnames,
                 bool_mask,
                 rows,
             )
@@ -997,6 +1080,7 @@ def execute_combinator_fetch(
                 schema.attnames,
                 bool_mask,
                 rows,
+                ann_aliases=ann_aliases,
             )
     elif iterable_cls is ValuesIterable:
         qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)

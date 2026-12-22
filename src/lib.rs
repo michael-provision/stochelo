@@ -254,6 +254,11 @@ mod py_bindings {
             }
             ScalarExpr::Agg(agg) => map_opaque_agg(agg, map_idx),
             ScalarExpr::Neg(inner) => map_opaque_scalar(inner, map_idx),
+            ScalarExpr::JsonObject(pairs) => {
+                for (_, val) in pairs {
+                    map_opaque_scalar(val, map_idx);
+                }
+            }
         }
     }
 
@@ -635,6 +640,27 @@ mod py_bindings {
                 expr: ScalarExpr::CastNumeric(Box::new(cloned.expr)),
                 opaque_values: cloned.opaque_values,
             }
+        }
+
+        #[staticmethod]
+        fn json_object(py: Python<'_>, pairs: Vec<(String, PyRef<'_, Self>)>) -> Self {
+            let mut opaque_values = Vec::new();
+            let mut parsed = Vec::with_capacity(pairs.len());
+            for (key, val) in pairs {
+                let mut cloned = val.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed.push((key, cloned.expr));
+            }
+            Self {
+                expr: ScalarExpr::JsonObject(parsed),
+                opaque_values,
+            }
+        }
+
+        fn has_json_object(&self) -> bool {
+            self.expr.contains_json_object()
         }
 
         #[staticmethod]
@@ -2005,6 +2031,34 @@ mod py_bindings {
 
         fn has_subquery(&self) -> bool {
             self.subquery_depth() > 0
+        }
+
+        fn has_json_object(&self) -> bool {
+            self.filter.contains_json_object()
+                || self.having.contains_json_object()
+                || self.qualify.contains_json_object()
+                || self
+                    .qualify_exprs
+                    .iter()
+                    .any(|(_, e)| e.contains_json_object())
+                || self
+                    .joins
+                    .iter()
+                    .any(|j| j.extra_on.as_ref().is_some_and(FilterNode::contains_json_object))
+                || self.select_items.iter().any(|item| match item {
+                    SelectItem::Col(_) => false,
+                    SelectItem::Expr { expr, .. } => expr.contains_json_object(),
+                    SelectItem::Agg(agg) => agg.contains_json_object(),
+                })
+                || self.group_by.iter().any(|t| match t {
+                    GroupByTerm::Col(_) => false,
+                    GroupByTerm::Expr(e) => e.contains_json_object(),
+                })
+                || self.effective_ordering().iter().any(|t| match &t.target {
+                    OrderTarget::Expr(e) => e.contains_json_object(),
+                    OrderTarget::Agg(a) => a.contains_json_object(),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+                })
         }
 
         fn window_feature_flags(&self) -> (bool, bool, bool) {

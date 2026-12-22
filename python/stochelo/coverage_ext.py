@@ -1671,13 +1671,26 @@ def _stream_native_iterator(
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(patch_mod._to_rust_select_items(exec_items))
             if extra_group_cols:
-                full_group = [
-                    p for k, p in getattr(qs, "_native_group_by", ()) if k == "col"
-                ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
-                for g_col in extra_group_cols:
-                    if g_col not in full_group:
-                        full_group.append(g_col)
-                exec_plan = exec_plan.with_group_by(full_group)
+                cur_gb = getattr(qs, "_native_group_by", ())
+                has_expr_gb = any(k == "expr" for k, _ in cur_gb)
+                if has_expr_gb:
+                    full_group_items: list[tuple[str, Any]] = list(cur_gb)
+                    seen_g_cols = {p for k, p in cur_gb if k == "col"}
+                    for g_col in extra_group_cols:
+                        if g_col not in seen_g_cols:
+                            seen_g_cols.add(g_col)
+                            full_group_items.append(("col", g_col))
+                    exec_plan = exec_plan.with_group_by_items(
+                        patch_mod._group_by_items_to_rust(full_group_items)
+                    )
+                else:
+                    full_group = [
+                        p for k, p in cur_gb if k == "col"
+                    ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+                    for g_col in extra_group_cols:
+                        if g_col not in full_group:
+                            full_group.append(g_col)
+                    exec_plan = exec_plan.with_group_by(full_group)
         else:
             exec_items = ()
             exec_plan = plan
@@ -1690,6 +1703,7 @@ def _stream_native_iterator(
         schema,
         joins_by_key,
         bool(getattr(qs, "_native_order_explicit", False)),
+        getattr(qs, "_native_order_joins", None),
     )
 
     if for_update_args is not None:
