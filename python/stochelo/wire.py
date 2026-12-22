@@ -10,6 +10,7 @@ from typing import Any, Iterator
 
 from django.conf import settings
 from django.db import models
+from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -55,6 +56,7 @@ COERCE_TIME = 10
 COERCE_DECIMAL = 11
 COERCE_JSON = 12
 COERCE_BYTES = 13
+COERCE_DURATION = 14
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -383,11 +385,28 @@ def _field_wire_coercion(spec: FieldSpec, table: str, conn: Any) -> int | None:
             return None
         return COERCE_BOOL if is_sqlite else COERCE_NONE
 
-    if spec.fast_type_tag in _FAST_PRIMITIVE_TAGS or spec.is_file:
+    if spec.fast_type_tag in _FAST_PRIMITIVE_TAGS or spec.is_file or spec.is_ip:
         col_expr = field.get_col(table)
         if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_NONE
+
+    if spec.is_duration:
+        col_expr = field.get_col(table)
+        if conn.ops.get_db_converters(col_expr):
+            return None
+        field_convs = field.get_db_converters(conn)
+        if is_sqlite:
+            if (
+                len(field_convs) != 1
+                or field_convs[0] != conn.ops.convert_durationfield_value
+                or type(conn.ops).convert_durationfield_value
+                is not BaseDatabaseOperations.convert_durationfield_value
+            ):
+                return None
+        elif field_convs:
+            return None
+        return COERCE_DURATION
 
     if spec.is_uuid:
         if field.get_db_converters(conn):
@@ -455,10 +474,17 @@ def _field_hybrid_wire_coercion(
 
     field = spec.field
     target = field.target_field if spec.is_foreign_key else field
+    is_sqlite = conn.vendor == "sqlite"
     if _is_standard_field(field) and _is_standard_field(target):
+        if is_sqlite and isinstance(target, models.DecimalField):
+            dp = getattr(target, "decimal_places", None)
+            md = getattr(target, "max_digits", None)
+            if isinstance(dp, int) and dp >= 0 and isinstance(md, int) and md > 0:
+                col_expr = field.get_col(table)
+                combined = conn.ops.get_db_converters(col_expr) + field.get_db_converters(conn)
+                return COERCE_NONE, ((col_expr, combined) if combined else None)
         return None
 
-    is_sqlite = conn.vendor == "sqlite"
     col_expr = field.get_col(table)
     field_convs = field.get_db_converters(conn)
     ops_convs = conn.ops.get_db_converters(col_expr)
@@ -480,22 +506,20 @@ def _field_hybrid_wire_coercion(
 
     if isinstance(target, models.DecimalField):
         if not is_sqlite:
-            dec_tag: int | None = COERCE_DECIMAL
-        else:
-            dp = getattr(target, "decimal_places", None)
-            md = getattr(target, "max_digits", None)
-            if (
-                isinstance(dp, int)
-                and 0 <= dp <= COERCE_DECIMAL_Q_MAX_PLACES
-                and isinstance(md, int)
-                and 0 < md <= _SQLITE_DECIMAL_MAX_DIGITS
-            ):
-                dec_tag = COERCE_DECIMAL_Q_BASE + dp
-            else:
-                dec_tag = None
-        if dec_tag is None:
-            return None
-        return dec_tag, ((col_expr, field_convs) if field_convs else None)
+            return COERCE_DECIMAL, ((col_expr, field_convs) if field_convs else None)
+        dp = getattr(target, "decimal_places", None)
+        md = getattr(target, "max_digits", None)
+        if (
+            isinstance(dp, int)
+            and 0 <= dp <= COERCE_DECIMAL_Q_MAX_PLACES
+            and isinstance(md, int)
+            and 0 < md <= _SQLITE_DECIMAL_MAX_DIGITS
+        ):
+            return COERCE_DECIMAL_Q_BASE + dp, ((col_expr, field_convs) if field_convs else None)
+        if isinstance(dp, int) and dp >= 0 and isinstance(md, int) and md > 0:
+            combined = ops_convs + field_convs
+            return COERCE_NONE, ((col_expr, combined) if combined else None)
+        return None
 
     if isinstance(target, models.BooleanField):
         bool_tag = COERCE_BOOL if is_sqlite else COERCE_NONE
@@ -519,8 +543,11 @@ def _field_hybrid_wire_coercion(
         combined = ops_convs + field_convs
         return COERCE_NONE, ((col_expr, combined) if combined else None)
 
-    if isinstance(target, (models.DurationField, models.GenericIPAddressField)):
-        return None
+    if isinstance(target, models.DurationField):
+        combined = ops_convs + field_convs
+        if is_sqlite:
+            return COERCE_NONE, ((col_expr, combined) if combined else None)
+        return COERCE_DURATION, ((col_expr, combined) if combined else None)
 
     combined = ops_convs + field_convs
     return COERCE_NONE, ((col_expr, combined) if combined else None)
@@ -681,7 +708,7 @@ def _resolve_wire_col_coercion(
     if not target_schema.is_mti:
         eligible, model_coercions, _ = _get_model_wire_meta(target_schema, conn)
         if eligible:
-            col_idx = target_schema.columns.index(spec.column)
+            col_idx = target_schema.col_index_by_column[spec.column]
             return model_coercions[col_idx]
     return _field_wire_coercion(spec, target_schema.table, conn)
 
@@ -706,7 +733,7 @@ def _resolve_wire_col_coercion_hybrid(
     if not target_schema.is_mti:
         eligible, model_coercions, _ = _get_model_wire_meta(target_schema, conn)
         if eligible:
-            col_idx = target_schema.columns.index(spec.column)
+            col_idx = target_schema.col_index_by_column[spec.column]
             return model_coercions[col_idx], None
     return _field_hybrid_wire_coercion(spec, target_schema.table, conn)
 
