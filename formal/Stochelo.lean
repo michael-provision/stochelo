@@ -100,3 +100,5 @@ import Stochelo.Wave12FastFilterExt
 import Stochelo.Wave12FastFilterExtProofs
 import Stochelo.Wave12WireAggFastPath
 import Stochelo.Wave12WireAggFastPathProofs
+import Stochelo.Wave12SchemaCloneJson
+import Stochelo.Wave12SchemaCloneJsonProofs

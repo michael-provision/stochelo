@@ -60,7 +60,14 @@ from django.db.models.sql.query import FORBIDDEN_ALIAS_PATTERN
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
-from stochelo._native import FastFilterTypes, NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan
+from stochelo._native import (
+    FastFilterTypes,
+    NativeAgg,
+    NativeExpr,
+    NativeFilter,
+    NativeQueryPlan,
+    is_valid_json_value as _native_is_valid_json_value,
+)
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
 from stochelo.coverage_ext import (
     _synth_field_for_kind,
@@ -123,6 +130,8 @@ RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
 SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
+_SUPPORTED_AGG_TYPE_SET = frozenset(SUPPORTED_AGG_TYPES)
+_NO_ITER_LEAF_EXPR_TYPES = frozenset({F, Value, Col, Star})
 
 _REUSABLE_IN_ITERABLE_TYPES = (list, tuple, set, frozenset, dict, KeysView, ValuesView, range)
 _NON_IN_ITERABLE_TYPES = (
@@ -227,14 +236,23 @@ def materialize_filter_args_kwargs(
 
 def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
     et = type(expr)
+    if et in _NO_ITER_LEAF_EXPR_TYPES:
+        return expr, False
     if et is Q:
         return materialize_q_in_iterables(expr)
-    if et in SUPPORTED_AGG_TYPES:
+    if et in _SUPPORTED_AGG_TYPE_SET:
+        raw_flt = expr.filter
+        src = expr.source_expressions
+        if raw_flt is None:
+            if not src:
+                return expr, False
+            if len(src) == 1 and type(src[0]) in _NO_ITER_LEAF_EXPR_TYPES:
+                return expr, False
         changed = False
         cloned = expr
-        raw_flt = getattr(expr, "filter", None)
         if (
-            isinstance(raw_flt, AggregateFilter)
+            raw_flt is not None
+            and isinstance(raw_flt, AggregateFilter)
             and len(raw_flt.source_expressions) == 1
             and type(raw_flt.source_expressions[0]) is Q
         ):
@@ -245,11 +263,14 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
                 flt_copy.set_source_expressions([mat_q])
                 cloned.filter = flt_copy
                 changed = True
-        src = getattr(cloned, "source_expressions", None)
         if src:
             src_changed = False
             new_src: list[Any] | None = None
             for idx, sub in enumerate(src):
+                if type(sub) in _NO_ITER_LEAF_EXPR_TYPES:
+                    if new_src is not None:
+                        new_src.append(sub)
+                    continue
                 m_sub, c_sub = materialize_expr_in_iterables(sub)
                 if c_sub:
                     if new_src is None:
@@ -260,7 +281,7 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
             if src_changed and new_src is not None:
                 if not changed:
                     cloned = cloned.copy()
-                cloned.set_source_expressions(new_src)
+                cloned.source_expressions = new_src
                 changed = True
         return cloned, changed
     if et is Case:
@@ -428,63 +449,7 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     return tuple(out)
 
 
-def _is_valid_json_key(key: Any) -> bool:
-    if key is None:
-        return True
-    t = type(key)
-    if t is str or t is int or t is bool:
-        return True
-    if t is float:
-        return math.isfinite(key)
-    if isinstance(key, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
-        return False
-    if isinstance(key, (str, int, bool)):
-        return True
-    if isinstance(key, float):
-        return math.isfinite(key)
-    return False
-
-
-def _is_valid_json_value(value: Any, _seen: set[int] | None = None) -> bool:
-    if value is None:
-        return True
-    t = type(value)
-    if t is bool or t is int or t is str:
-        return True
-    if t is float:
-        return math.isfinite(value)
-    if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
-        return False
-    if t is list or t is tuple or isinstance(value, (list, tuple)):
-        if _seen is None:
-            _seen = set()
-        vid = id(value)
-        if vid in _seen:
-            return False
-        _seen.add(vid)
-        try:
-            return all(_is_valid_json_value(v, _seen) for v in value)
-        finally:
-            _seen.remove(vid)
-    if t is dict or isinstance(value, dict):
-        if _seen is None:
-            _seen = set()
-        vid = id(value)
-        if vid in _seen:
-            return False
-        _seen.add(vid)
-        try:
-            return all(
-                _is_valid_json_key(k) and _is_valid_json_value(v, _seen)
-                for k, v in value.items()
-            )
-        finally:
-            _seen.remove(vid)
-    if isinstance(value, (bool, int, str)):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    return False
+_is_valid_json_value = _native_is_valid_json_value
 
 
 @dataclass(frozen=True)

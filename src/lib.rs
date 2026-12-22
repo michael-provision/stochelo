@@ -3,6 +3,7 @@ pub mod compiler;
 pub mod coverage_ext;
 pub mod fast_create;
 pub mod fast_filter;
+pub mod fast_json;
 pub mod hydrate;
 pub mod ir;
 pub mod plan_exec;
@@ -3508,6 +3509,7 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
         crate::writes_ext::register_writes_ext(m)?;
         crate::fast_create::py_fast_create::register_fast_create(m)?;
+        crate::fast_json::register_fast_json(m)?;
         m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;
         m.add_function(wrap_pyfunction!(wire_close_connections, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_models, m)?)?;

@@ -2,6 +2,7 @@ import copy
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
+import keyword
 import math
 import threading
 from typing import Any
@@ -12,7 +13,7 @@ from django.conf import settings
 from django.db import models
 from django.db.backends.utils import format_number as _format_decimal_number
 from django.db.models import lookups as django_lookups
-from django.db.models.base import ModelState
+from django.db.models.base import ModelBase, ModelState
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Value
 from django.db.models.fields import related_lookups
@@ -23,6 +24,7 @@ from django.db.models.fields.related_descriptors import (
 )
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.functions import JSONObject, Now
+from django.db.models.query import ModelIterable
 from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
 from django.db.models.signals import (
     post_delete,
@@ -32,9 +34,18 @@ from django.db.models.signals import (
     pre_init,
     pre_save,
 )
+from django.dispatch.dispatcher import NO_RECEIVERS as _NO_RECEIVERS
 from django.utils import timezone
 
-from stochelo._native import NativeFastCreateMeta, NativeSchema, RustSchemaMeta, compile_insert
+from stochelo._native import (
+    NativeFastCreateMeta,
+    NativeQueryPlan,
+    NativeSchema,
+    RustSchemaMeta,
+    compile_insert,
+    is_valid_const_json as _is_valid_const_json,
+)
+from stochelo.oplog import _OPS_EMPTY
 
 try:
     from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
@@ -282,7 +293,39 @@ class ModelNativeSchema:
     all_fields_without_pk_rich_ok: bool = False
     has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
-    _ordering_deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...] = ()
+    _ordering_deps: tuple[tuple[Any, Any], ...] = ()
+    _base_native_plan: Any = None
+    _base_qs_dict: dict[str, Any] | None = None
+    _join_target_cols: list[tuple[str, bool]] = field(default_factory=list)
+    _local_single_col_proj: dict[
+        str,
+        tuple[
+            tuple[str, ...],
+            tuple[tuple[None, str], ...],
+            tuple[tuple[str, tuple[None, str]], ...],
+            list[tuple[None, str]],
+            bool,
+        ],
+    ] = field(default_factory=dict)
+    _base_single_col_plans: dict[str, Any] = field(default_factory=dict)
+    _attnames_valid_named: bool = False
+    _flat_empty_proj: (
+        tuple[
+            tuple[str, ...],
+            tuple[tuple[str | None, str], ...],
+            tuple[tuple[str, Any], ...],
+            list[tuple[str | None, str]],
+        ]
+        | None
+    ) = None
+    _model_weakref: Any = None
+    _model_dict: Any = None
+    _direct_model_subclass: bool = False
+    _concrete_model: Any = None
+    _concrete_is_auto_created: bool = False
+    _can_fast_direct_create_static: bool = False
+    _can_native_create_static_reason: str | None = None
+    _rel_entry: Any = None
     _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
         default_factory=dict
     )
@@ -306,15 +349,26 @@ def _get_building_schemas() -> dict[type[models.Model], ModelNativeSchema]:
     return building
 
 
+def _snapshot_ordering(cur_ord: Any) -> Any:
+    if not cur_ord:
+        return None
+    t = type(cur_ord)
+    if t is list:
+        return list(cur_ord)
+    if t is tuple:
+        return cur_ord
+    return tuple(cur_ord)
+
+
 def _ordering_deps_valid(
-    deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...],
+    deps: tuple[tuple[Any, Any], ...],
 ) -> bool:
-    for m_ref, snap in deps:
-        m = m_ref()
-        if m is None:
-            return False
-        cur = m._meta.ordering
-        if not ((not cur and not snap) or (cur and tuple(cur) == snap)):
+    for rel_meta, snap in deps:
+        cur = rel_meta.ordering
+        if snap is None:
+            if cur:
+                return False
+        elif cur != snap:
             return False
     return True
 
@@ -361,30 +415,30 @@ def _resolve_default_ordering(
     list[tuple[str | None, str, bool]],
     list[JoinEdge],
     bool,
-    list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]],
+    list[tuple[Any, Any]],
 ]:
     default_ordering: list[tuple[str | None, str, bool]] = []
     edges_by_key: dict[str, JoinEdge] = {}
-    ordering_deps: list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]] = []
+    ordering_deps: list[tuple[Any, Any]] = []
     seen_dep_ids: set[int] = set()
 
     def _record_ord_dep(target_model: type[models.Model], target_schema: ModelNativeSchema) -> None:
-        tid = id(target_model)
+        t_meta = target_model._meta
+        tid = id(t_meta)
         if tid not in seen_dep_ids:
             seen_dep_ids.add(tid)
-            t_ord = target_model._meta.ordering
-            ordering_deps.append((weakref.ref(target_model), tuple(t_ord) if t_ord else ()))
-        for dep_ref, dep_snap in target_schema._ordering_deps:
-            dm = dep_ref()
-            if dm is not None and id(dm) not in seen_dep_ids:
-                seen_dep_ids.add(id(dm))
-                ordering_deps.append((dep_ref, dep_snap))
+            ordering_deps.append((t_meta, _snapshot_ordering(t_meta.ordering)))
+        for dep_meta, dep_snap in target_schema._ordering_deps:
+            dmid = id(dep_meta)
+            if dmid not in seen_dep_ids:
+                seen_dep_ids.add(dmid)
+                ordering_deps.append((dep_meta, dep_snap))
 
     def _fail() -> tuple[
         list[tuple[str | None, str, bool]],
         list[JoinEdge],
         bool,
-        list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]],
+        list[tuple[Any, Any]],
     ]:
         return [], [], True, ordering_deps
 
@@ -620,36 +674,6 @@ def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None
     if ft is models.PositiveBigIntegerField:
         return 0, None
     return None, None
-
-
-def _is_valid_const_json(value: Any, _seen: set[int] | None = None) -> bool:
-    if value is None or type(value) in (bool, int, str):
-        return True
-    if type(value) is float:
-        return math.isfinite(value)
-    if type(value) in (list, tuple):
-        if _seen is None:
-            _seen = set()
-        vid = id(value)
-        if vid in _seen:
-            return False
-        _seen.add(vid)
-        try:
-            return all(_is_valid_const_json(item, _seen) for item in value)
-        finally:
-            _seen.remove(vid)
-    if type(value) is dict:
-        if _seen is None:
-            _seen = set()
-        vid = id(value)
-        if vid in _seen:
-            return False
-        _seen.add(vid)
-        try:
-            return all(type(k) is str and _is_valid_const_json(v, _seen) for k, v in value.items())
-        finally:
-            _seen.remove(vid)
-    return False
 
 
 def _normalize_const_json(value: Any) -> Any:
@@ -977,9 +1001,16 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     )
 
 
-_MODEL_INIT = models.Model.__init__
-_MODEL_FROM_DB_FUNC = getattr(models.Model.from_db, "__func__", None)
-_MODEL_SAVE_BASE = models.Model.save_base
+_DJANGO_MODEL = models.Model
+_MODEL_INIT = _DJANGO_MODEL.__init__
+_MODEL_FROM_DB_FUNC = getattr(_DJANGO_MODEL.from_db, "__func__", None)
+_MODEL_SAVE_BASE = _DJANGO_MODEL.save_base
+_MODEL_BASE = ModelBase
+_MODEL_DICT = _DJANGO_MODEL.__dict__
+_MODEL_FROM_DB_DESC = _MODEL_DICT["from_db"]
+_STD_MANAGER_CLS = models.Manager
+_WEAK_KEY_DICT_CLS = weakref.WeakKeyDictionary
+_CAN_NATIVE_CREATE_OK: tuple[bool, None] = (True, None)
 
 
 def _has_standard_model_methods(model: type[models.Model]) -> bool:
@@ -1439,32 +1470,126 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     schema.default_ordering_edges = tuple(default_ordering_edges)
     schema.has_unsupported_default_ordering = has_unsupported_default_ordering
     schema._ordering_deps = tuple(ordering_deps)
+    local_col_pairs = [(spec.column, spec.nullable) for spec in local_specs]
+    schema._join_target_cols = local_col_pairs
     schema.native_schema = NativeSchema(
         meta.db_table,
-        [(spec.column, spec.nullable) for spec in local_specs],
+        local_col_pairs,
         default_ordering,
         pk_spec.column,
     )
+    concrete_model = meta.concrete_model if meta.proxy else model
+    concrete_opts = concrete_model._meta
+    has_disallowed_db_ret = bool(
+        concrete_opts.db_returning_fields
+        and any(
+            f != concrete_opts.pk and f not in allowed_db_returning_field_objs
+            for f in concrete_opts.db_returning_fields
+        )
+    )
+    schema._model_weakref = weakref.ref(model)
+    schema._model_dict = model.__dict__
+    schema._direct_model_subclass = model.__bases__ == (models.Model,)
+    schema._concrete_model = concrete_model
+    schema._concrete_is_auto_created = bool(concrete_opts.auto_created)
+    schema._can_fast_direct_create_static = (
+        (not has_custom_descriptor) and schema.standard_model_methods and schema.standard_save_methods
+    )
+    if is_mti:
+        schema._can_native_create_static_reason = "model_inheritance_or_proxy"
+    elif not standard_insert_fields or has_disallowed_db_ret:
+        schema._can_native_create_static_reason = "custom_field_presave_or_default"
+    else:
+        schema._can_native_create_static_reason = None
+
+    if not is_mti:
+        base_plan = NativeQueryPlan(schema.native_schema)
+        schema._base_native_plan = base_plan
+        schema._base_qs_dict = {
+            "model": model,
+            "_db": None,
+            "_hints": None,
+            "_query": None,
+            "_result_cache": None,
+            "_sticky_filter": False,
+            "_for_write": False,
+            "_prefetch_related_lookups": (),
+            "_prefetch_done": False,
+            "_known_related_objects": None,
+            "_iterable_class": ModelIterable,
+            "_fields": None,
+            "_defer_next_filter": False,
+            "_deferred_filter": None,
+            "_native_plan": base_plan,
+            "_native_ops": _OPS_EMPTY,
+            "_native_schema": schema,
+            "_native_select_keys": schema.attnames,
+            "_native_select_refs": select_refs,
+            "_native_select_items": default_select_items,
+        }
+        single_proj: dict[
+            str,
+            tuple[
+                tuple[str, ...],
+                tuple[tuple[None, str], ...],
+                tuple[tuple[str, tuple[None, str]], ...],
+                list[tuple[None, str]],
+                bool,
+            ],
+        ] = {}
+        for lkp_name, fspec in by_lookup.items():
+            ref = (None, fspec.column)
+            valid_named = (
+                lkp_name.isidentifier()
+                and not keyword.iskeyword(lkp_name)
+                and not lkp_name.startswith("_")
+            )
+            single_proj[lkp_name] = (
+                (lkp_name,),
+                (ref,),
+                (("col", ref),),
+                [ref],
+                valid_named,
+            )
+        schema._local_single_col_proj = single_proj
+        schema._attnames_valid_named = len(set(schema.attnames)) == len(schema.attnames) and all(
+            k.isidentifier() and not keyword.iskeyword(k) and not k.startswith("_")
+            for k in schema.attnames
+        )
+        if specs:
+            first_ref = select_refs[0]
+            schema._flat_empty_proj = (
+                (specs[0].attname,),
+                (first_ref,),
+                (("col", first_ref),),
+                [first_ref],
+            )
     return schema
 
 
 def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | None:
-    if not isinstance(model, type):
-        return None
-    entry = model.__dict__.get("_stochelo_schema_entry")
-    if entry is not None:
-        cur_ord = model._meta.ordering
-        if (not cur_ord and not entry[1]) or (cur_ord and tuple(cur_ord) == entry[1]):
-            deps = entry[2]
-            if not deps or _ordering_deps_valid(deps):
-                return entry[0]
-    if not issubclass(model, models.Model):
-        return None
-    cur_ord = model._meta.ordering
-    ord_snap = tuple(cur_ord) if cur_ord else ()
+    try:
+        entry = model.__dict__["_stochelo_schema_entry"]  # type: ignore[union-attr]
+    except (AttributeError, KeyError):
+        if not isinstance(model, type) or not issubclass(model, models.Model):
+            return None
+    else:
+        if type(model) is _MODEL_BASE or isinstance(model, type):
+            cur_ord = entry[1].ordering
+            snap = entry[2]
+            if not cur_ord if snap is None else cur_ord == snap:
+                deps = entry[3]
+                if not deps or _ordering_deps_valid(deps):
+                    return entry[0]
+        else:
+            return None
+        if not issubclass(model, models.Model):
+            return None
+    meta = model._meta
+    ord_snap = _snapshot_ordering(meta.ordering)
     schema = _build_model_schema(model)
     ord_deps = schema._ordering_deps if schema is not None else ()
-    setattr(model, "_stochelo_schema_entry", (schema, ord_snap, ord_deps))
+    setattr(model, "_stochelo_schema_entry", (schema, meta, ord_snap, ord_deps))
     return schema
 
 
@@ -1480,11 +1605,13 @@ def _get_relation_maps(
     meta = model._meta
     rel_objs = meta.related_objects
     m2m_fields = meta.many_to_many
-    rel_id = id(rel_objs)
-    m2m_id = id(m2m_fields)
-    cached = model.__dict__.get("_stochelo_rel_entry")
-    if cached is not None and cached[0] == rel_id and cached[1] == m2m_id:
-        return cached[2], cached[3], cached[4], cached[5]
+    cached = schema._rel_entry
+    if cached is not None and cached[0] is rel_objs and cached[1] is m2m_fields:
+        return cached[2]
+    model_cached = model.__dict__.get("_stochelo_rel_entry")
+    if model_cached is not None and model_cached[0] is rel_objs and model_cached[1] is m2m_fields:
+        schema._rel_entry = model_cached
+        return model_cached[2]
 
     by_query_name: dict[str, ReverseRelSpec] = {}
     by_accessor: dict[str, ReverseRelSpec] = {}
@@ -1645,19 +1772,11 @@ def _get_relation_maps(
         m2m_by_accessor[m2m_field.name] = spec
         m2m_by_query_name[m2m_field.name] = spec
 
-    setattr(
-        model,
-        "_stochelo_rel_entry",
-        (
-            rel_id,
-            m2m_id,
-            by_query_name,
-            by_accessor,
-            m2m_by_accessor,
-            m2m_by_query_name,
-        ),
-    )
-    return by_query_name, by_accessor, m2m_by_accessor, m2m_by_query_name
+    maps = (by_query_name, by_accessor, m2m_by_accessor, m2m_by_query_name)
+    rel_entry = (rel_objs, m2m_fields, maps)
+    schema._rel_entry = rel_entry
+    setattr(model, "_stochelo_rel_entry", rel_entry)
+    return maps
 
 
 def get_reverse_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, ReverseRelSpec]:
@@ -1676,87 +1795,130 @@ def get_m2m_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, M2MRelSpe
     return _get_relation_maps(schema)[3]
 
 
+def _signal_has_listeners(sig: Any, model: type[models.Model], model_wref: Any) -> bool:
+    if not sig.receivers:
+        return False
+    if sig.use_caching and not sig._dead_receivers:
+        cache = sig.sender_receivers_cache
+        if type(cache) is _WEAK_KEY_DICT_CLS:
+            if cache.data.get(model_wref) is _NO_RECEIVERS:
+                return False
+        elif cache.get(model) is _NO_RECEIVERS:
+            return False
+    return sig.has_listeners(model)
+
+
 def can_hydrate_model_natively(schema: ModelNativeSchema) -> bool:
     if not schema.standard_model_methods:
         return False
     model = schema.model
-    if (
+    if schema._direct_model_subclass:
+        md = schema._model_dict
+        if (
+            "__init__" in md
+            or "from_db" in md
+            or _DJANGO_MODEL.__init__ is not _MODEL_INIT
+            or _MODEL_DICT["from_db"] is not _MODEL_FROM_DB_DESC
+        ):
+            if (
+                model.__init__ is not _MODEL_INIT
+                or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
+            ):
+                return False
+    elif (
         model.__init__ is not _MODEL_INIT
         or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
     ):
         return False
-    if (pre_init.receivers and pre_init.has_listeners(model)) or (
-        post_init.receivers and post_init.has_listeners(model)
-    ):
+    if pre_init.receivers and _signal_has_listeners(pre_init, model, schema._model_weakref):
+        return False
+    if post_init.receivers and _signal_has_listeners(post_init, model, schema._model_weakref):
         return False
     return True
 
 
 def can_fast_direct_create(schema: ModelNativeSchema) -> bool:
-    if schema.has_custom_descriptor or not (
-        schema.standard_model_methods and schema.standard_save_methods
-    ):
+    if not schema._can_fast_direct_create_static:
         return False
     model = schema.model
-    if (
+    if schema._direct_model_subclass:
+        md = schema._model_dict
+        if (
+            "__init__" in md
+            or "from_db" in md
+            or "save" in md
+            or "save_base" in md
+            or _DJANGO_MODEL.__init__ is not _MODEL_INIT
+            or _MODEL_DICT["from_db"] is not _MODEL_FROM_DB_DESC
+            or _DJANGO_MODEL.save_base is not _MODEL_SAVE_BASE
+        ):
+            if (
+                model.__init__ is not _MODEL_INIT
+                or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
+                or model.save is not _DJANGO_MODEL.save
+                or model.save_base is not _MODEL_SAVE_BASE
+            ):
+                return False
+    elif (
         model.__init__ is not _MODEL_INIT
         or getattr(model.from_db, "__func__", None) is not _MODEL_FROM_DB_FUNC
-        or model.save is not models.Model.save
+        or model.save is not _DJANGO_MODEL.save
         or model.save_base is not _MODEL_SAVE_BASE
     ):
         return False
-    if (pre_init.receivers and pre_init.has_listeners(model)) or (
-        post_init.receivers and post_init.has_listeners(model)
-    ):
+    if pre_init.receivers and _signal_has_listeners(pre_init, model, schema._model_weakref):
         return False
-    concrete = model._meta.concrete_model if model._meta.proxy else model
+    if post_init.receivers and _signal_has_listeners(post_init, model, schema._model_weakref):
+        return False
     if (
-        not concrete._meta.auto_created
+        not schema._concrete_is_auto_created
         and pre_save.receivers
-        and pre_save.has_listeners(model)
+        and _signal_has_listeners(pre_save, model, schema._model_weakref)
     ):
         return False
     return True
 
 
 def can_native_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
-    if schema.is_mti:
-        return False, "model_inheritance_or_proxy"
-    if not schema.standard_insert_fields:
-        return False, "custom_field_presave_or_default"
+    static_reason = schema._can_native_create_static_reason
+    if static_reason is not None:
+        return False, static_reason
     model = schema.model
-    concrete = model._meta.concrete_model if model._meta.proxy else model
-    if not has_standard_save_internals(model) or not is_standard_insert_base_manager(concrete):
+    if schema._direct_model_subclass:
+        md = schema._model_dict
+        if (
+            "save_base" in md
+            or "_save_table" in md
+            or "_do_update" in md
+            or "_do_insert" in md
+        ) and not has_standard_save_internals(model):
+            return False, "custom_save_or_init"
+    elif not has_standard_save_internals(model):
         return False, "custom_save_or_init"
-    opts = concrete._meta
-    if opts.db_returning_fields:
-        allowed = schema.allowed_db_returning_field_objs
-        for f in opts.db_returning_fields:
-            if f != opts.pk and f not in allowed:
-                return False, "custom_field_presave_or_default"
-    return True, None
+    concrete = schema._concrete_model
+    try:
+        mgr = concrete._base_manager
+    except AttributeError:
+        return False, "custom_save_or_init"
+    if type(mgr) is not _STD_MANAGER_CLS and not is_standard_insert_base_manager(concrete):
+        return False, "custom_save_or_init"
+    return _CAN_NATIVE_CREATE_OK
 
 
 def can_native_bulk_create(schema: ModelNativeSchema) -> tuple[bool, str | None]:
-    if schema.is_mti:
-        return False, "model_inheritance_or_proxy"
-    if not schema.standard_insert_fields:
-        return False, "custom_field_presave_or_default"
-    opts = schema.model._meta
-    if opts.db_returning_fields:
-        allowed = schema.allowed_db_returning_field_objs
-        for f in opts.db_returning_fields:
-            if f != opts.pk and f not in allowed:
-                return False, "custom_field_presave_or_default"
-    return True, None
+    static_reason = schema._can_native_create_static_reason
+    if static_reason is not None:
+        return False, static_reason
+    return _CAN_NATIVE_CREATE_OK
 
 
 def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     if schema.is_mti:
         return False, "model_inheritance_or_proxy"
     model = schema.model
-    if (pre_delete.receivers and pre_delete.has_listeners(model)) or (
-        post_delete.receivers and post_delete.has_listeners(model)
+    wref = schema._model_weakref
+    if (pre_delete.receivers and _signal_has_listeners(pre_delete, model, wref)) or (
+        post_delete.receivers and _signal_has_listeners(post_delete, model, wref)
     ):
         return False, "has_signals"
     opts = model._meta
