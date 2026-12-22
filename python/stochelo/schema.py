@@ -7,7 +7,6 @@ import threading
 from typing import Any
 import uuid
 import weakref
-from weakref import WeakKeyDictionary
 
 from django.conf import settings
 from django.db import models
@@ -232,6 +231,7 @@ class ModelNativeSchema:
     select_refs: tuple[tuple[str | None, str], ...] = ()
     local_concrete_fields: tuple[FieldSpec, ...] = ()
     local_fields_by_column: dict[str, FieldSpec] = None  # type: ignore[assignment]
+    col_index_by_column: dict[str, int] = None  # type: ignore[assignment]
     parent_join_key_by_model: dict[type[models.Model], str | None] = None  # type: ignore[assignment]
     default_select_items: tuple[tuple[str, Any], ...] = ()
     auto_now_fields: tuple[FieldSpec, ...] = ()
@@ -261,18 +261,6 @@ class ModelNativeSchema:
     ] = field(default_factory=dict)
 
 
-_SCHEMA_BY_ID: dict[
-    int,
-    tuple[
-        weakref.ref[type[models.Model]],
-        ModelNativeSchema | None,
-        tuple[Any, ...],
-        tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...],
-    ],
-] = {}
-_SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
-    WeakKeyDictionary()
-)
 _BUILDING_TLS = threading.local()
 
 
@@ -533,17 +521,6 @@ def _resolve_default_ordering(
         default_ordering.append((cur_key, leaf_spec.column, descending))
 
     return default_ordering, list(edges_by_key.values()), False, ordering_deps
-_REL_CACHE: WeakKeyDictionary[
-    type[models.Model],
-    tuple[
-        int,
-        int,
-        dict[str, ReverseRelSpec],
-        dict[str, ReverseRelSpec],
-        dict[str, M2MRelSpec],
-        dict[str, M2MRelSpec],
-    ],
-] = WeakKeyDictionary()
 
 
 def _is_standard_field_class(field: models.Field) -> bool:
@@ -1246,6 +1223,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         select_refs=select_refs,
         local_concrete_fields=tuple(local_specs),
         local_fields_by_column=local_by_column,
+        col_index_by_column={spec.column: idx for idx, spec in enumerate(specs)},
         parent_join_key_by_model=parent_join_key_by_model,
         default_select_items=default_select_items,
         auto_now_fields=auto_now_fields,
@@ -1288,30 +1266,22 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
 
 
 def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | None:
-    if model is None:
+    if not isinstance(model, type):
         return None
-    mid = id(model)
-    entry = _SCHEMA_BY_ID.get(mid)
-    if entry is not None and entry[0]() is model:
+    entry = model.__dict__.get("_stochelo_schema_entry")
+    if entry is not None:
         cur_ord = model._meta.ordering
-        if (not cur_ord and not entry[2]) or (cur_ord and tuple(cur_ord) == entry[2]):
-            deps = entry[3]
+        if (not cur_ord and not entry[1]) or (cur_ord and tuple(cur_ord) == entry[1]):
+            deps = entry[2]
             if not deps or _ordering_deps_valid(deps):
-                return entry[1]
-    if not isinstance(model, type) or not issubclass(model, models.Model):
+                return entry[0]
+    if not issubclass(model, models.Model):
         return None
     cur_ord = model._meta.ordering
     ord_snap = tuple(cur_ord) if cur_ord else ()
     schema = _build_model_schema(model)
     ord_deps = schema._ordering_deps if schema is not None else ()
-
-    def _evict(ref: weakref.ref[type[models.Model]], key: int = mid) -> None:
-        cur = _SCHEMA_BY_ID.get(key)
-        if cur is not None and cur[0] is ref:
-            _SCHEMA_BY_ID.pop(key, None)
-
-    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema, ord_snap, ord_deps)
-    _SCHEMA_CACHE[model] = schema
+    setattr(model, "_stochelo_schema_entry", (schema, ord_snap, ord_deps))
     return schema
 
 
@@ -1329,7 +1299,7 @@ def _get_relation_maps(
     m2m_fields = meta.many_to_many
     rel_id = id(rel_objs)
     m2m_id = id(m2m_fields)
-    cached = _REL_CACHE.get(model)
+    cached = model.__dict__.get("_stochelo_rel_entry")
     if cached is not None and cached[0] == rel_id and cached[1] == m2m_id:
         return cached[2], cached[3], cached[4], cached[5]
 
@@ -1486,13 +1456,17 @@ def _get_relation_maps(
         m2m_by_accessor[m2m_field.name] = spec
         m2m_by_query_name[m2m_field.name] = spec
 
-    _REL_CACHE[model] = (
-        rel_id,
-        m2m_id,
-        by_query_name,
-        by_accessor,
-        m2m_by_accessor,
-        m2m_by_query_name,
+    setattr(
+        model,
+        "_stochelo_rel_entry",
+        (
+            rel_id,
+            m2m_id,
+            by_query_name,
+            by_accessor,
+            m2m_by_accessor,
+            m2m_by_query_name,
+        ),
     )
     return by_query_name, by_accessor, m2m_by_accessor, m2m_by_query_name
 
