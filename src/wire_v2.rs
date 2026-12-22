@@ -752,6 +752,94 @@ impl PgStmtCache {
     }
 }
 
+#[cfg(any(feature = "python", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingControlOp {
+    Savepoint(String),
+    Release(String),
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn quote_pg_savepoint_ident(sid: &str) -> String {
+    let mut out = String::with_capacity(sid.len() + 2);
+    out.push('"');
+    for ch in sid.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn format_pending_control_op(op: &PendingControlOp) -> String {
+    match op {
+        PendingControlOp::Savepoint(sid) => {
+            format!("SAVEPOINT {}", quote_pg_savepoint_ident(sid))
+        }
+        PendingControlOp::Release(sid) => {
+            format!("RELEASE SAVEPOINT {}", quote_pg_savepoint_ident(sid))
+        }
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn build_pg_control_batch(
+    needs_begin: bool,
+    begin_sql: &str,
+    pending: &[PendingControlOp],
+) -> Option<String> {
+    if !needs_begin && pending.is_empty() {
+        return None;
+    }
+    let mut sql = String::new();
+    if needs_begin {
+        sql.push_str(begin_sql);
+    }
+    for op in pending {
+        if !sql.is_empty() {
+            sql.push_str("; ");
+        }
+        sql.push_str(&format_pending_control_op(op));
+    }
+    Some(sql)
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn try_elide_pending_savepoint_commit(
+    pending: &mut Vec<PendingControlOp>,
+    sid: &str,
+) -> bool {
+    if matches!(pending.last(), Some(PendingControlOp::Savepoint(s)) if s == sid) {
+        pending.pop();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn try_local_savepoint_rollback(
+    pending: &mut Vec<PendingControlOp>,
+    sid: &str,
+) -> bool {
+    if let Some(pos) = pending
+        .iter()
+        .rposition(|op| matches!(op, PendingControlOp::Savepoint(s) if s == sid))
+    {
+        let has_later_release = pending[pos + 1..]
+            .iter()
+            .any(|op| matches!(op, PendingControlOp::Release(_)));
+        if !has_later_release {
+            pending.truncate(pos + 1);
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(feature = "python")]
 struct PgSessionCore {
     runtime: TokioRuntime,
@@ -760,6 +848,10 @@ struct PgSessionCore {
     stmts: PgStmtCache,
     autocommit: bool,
     in_tx: bool,
+    tx_aborted: bool,
+    pending_savepoint_ops: Vec<PendingControlOp>,
+    known_savepoints: Vec<String>,
+    savepoints_tracked: bool,
     server_version: i32,
     timezone_name: String,
     begin_sql: String,
@@ -803,6 +895,10 @@ impl PgSessionCore {
             stmts: PgStmtCache::default(),
             autocommit: false,
             in_tx: false,
+            tx_aborted: false,
+            pending_savepoint_ops: Vec::new(),
+            known_savepoints: Vec::new(),
+            savepoints_tracked: true,
             server_version,
             timezone_name,
             begin_sql,
@@ -817,16 +913,27 @@ impl PgSessionCore {
         sql: &str,
         mode: PgSqlMode,
         param_oids: &[u32],
-        begin_sql: Option<&str>,
+        control_batch: Option<&str>,
+        batch_starts_tx: bool,
         in_tx: &mut bool,
+        tx_aborted: &mut bool,
         allow_untyped_retry: bool,
     ) -> Result<&'a PgStmtEntry, Result<(usize, usize), postgres::Error>> {
         if stmts.get(sql, mode, param_oids).is_some() {
-            if let Some(bsql) = begin_sql {
-                runtime
-                    .block_on(client.batch_execute(bsql))
-                    .map_err(Err)?;
-                *in_tx = true;
+            if let Some(csql) = control_batch {
+                match runtime.block_on(client.batch_execute(csql)) {
+                    Ok(()) => {
+                        if batch_starts_tx {
+                            *in_tx = true;
+                        }
+                    }
+                    Err(e) => {
+                        if *in_tx && e.as_db_error().is_some() {
+                            *tx_aborted = true;
+                        }
+                        return Err(Err(e));
+                    }
+                }
             }
             return Ok(stmts.get(sql, mode, param_oids).expect("present"));
         }
@@ -846,23 +953,50 @@ impl PgSessionCore {
             PgSqlMode::RawNoParam => Vec::new(),
             PgSqlMode::Django | PgSqlMode::Native => build_pg_prepare_types(param_oids),
         };
-        let stmt = if let Some(bsql) = begin_sql {
+        let stmt = if let Some(csql) = control_batch {
             let (b_res, p_res) = if prep_types.is_empty() {
                 runtime.block_on(pipeline_ordered(
-                    client.batch_execute(bsql),
+                    client.batch_execute(csql),
                     client.prepare(pg_sql),
                 ))
             } else {
                 runtime.block_on(pipeline_ordered(
-                    client.batch_execute(bsql),
+                    client.batch_execute(csql),
                     client.prepare_typed(pg_sql, &prep_types),
                 ))
             };
-            b_res.map_err(Err)?;
-            *in_tx = true;
-            p_res.map_err(Err)?
+            match b_res {
+                Ok(()) => {
+                    if batch_starts_tx {
+                        *in_tx = true;
+                    }
+                }
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(Err(e));
+                }
+            }
+            match p_res {
+                Ok(s) => s,
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(Err(e));
+                }
+            }
         } else if prep_types.is_empty() {
-            runtime.block_on(client.prepare(pg_sql)).map_err(Err)?
+            match runtime.block_on(client.prepare(pg_sql)) {
+                Ok(s) => s,
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(Err(e));
+                }
+            }
         } else {
             match runtime.block_on(client.prepare_typed(pg_sql, &prep_types)) {
                 Ok(s) => s,
@@ -871,7 +1005,12 @@ impl PgSessionCore {
                         .block_on(client.prepare(pg_sql))
                         .map_err(|_| Err(e))?
                 }
-                Err(e) => return Err(Err(e)),
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(Err(e));
+                }
             }
         };
         Ok(stmts.insert(sql, mode, param_oids, stmt, expected_params))
@@ -882,14 +1021,18 @@ impl PgSessionCore {
         client: &AsyncPgClient,
         stmt: &AsyncPgStatement,
         params: &[WireParam],
-        pipeline_begin_sql: Option<&str>,
+        needs_begin: bool,
+        begin_sql: &str,
+        pending_savepoint_ops: &mut Vec<PendingControlOp>,
     ) -> Result<(Option<Result<(), postgres::Error>>, Result<Vec<PgRow>, postgres::Error>), WireError>
     {
         if params.is_empty() {
-            return Ok(match pipeline_begin_sql {
-                Some(begin_sql) => {
+            let ctrl_batch = build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
+            pending_savepoint_ops.clear();
+            return Ok(match ctrl_batch.as_deref() {
+                Some(ctrl_sql) => {
                     let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                        client.batch_execute(begin_sql),
+                        client.batch_execute(ctrl_sql),
                         client.query(stmt, &[]),
                     ));
                     (Some(b_res), q_res)
@@ -898,6 +1041,8 @@ impl PgSessionCore {
             });
         }
         let bound = bind_pg_params(params, stmt.params())?;
+        let ctrl_batch = build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
+        pending_savepoint_ops.clear();
         if bound.len() <= PG_STACK_PARAM_CAP {
             let mut refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP] =
                 [&bound[0]; PG_STACK_PARAM_CAP];
@@ -905,10 +1050,10 @@ impl PgSessionCore {
                 *dst = src;
             }
             let slice = &refs[..bound.len()];
-            return Ok(match pipeline_begin_sql {
-                Some(begin_sql) => {
+            return Ok(match ctrl_batch.as_deref() {
+                Some(ctrl_sql) => {
                     let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                        client.batch_execute(begin_sql),
+                        client.batch_execute(ctrl_sql),
                         client.query(stmt, slice),
                     ));
                     (Some(b_res), q_res)
@@ -918,10 +1063,10 @@ impl PgSessionCore {
         }
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        Ok(match pipeline_begin_sql {
-            Some(begin_sql) => {
+        Ok(match ctrl_batch.as_deref() {
+            Some(ctrl_sql) => {
                 let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                    client.batch_execute(begin_sql),
+                    client.batch_execute(ctrl_sql),
                     client.query(stmt, &param_refs),
                 ));
                 (Some(b_res), q_res)
@@ -951,30 +1096,54 @@ impl PgSessionCore {
             if entry.expected_params != params.len() {
                 return Err(WireError::ParamCountMismatch);
             }
-            let client = self.client.as_ref().ok_or_else(|| {
+            let stmt_clone = entry.stmt.clone();
+            let Self {
+                runtime,
+                client,
+                begin_sql,
+                in_tx,
+                tx_aborted,
+                pending_savepoint_ops,
+                ..
+            } = self;
+            let client = client.as_ref().ok_or_else(|| {
                 WireError::ConnectionFailed("PostgreSQL session is closed".to_string())
             })?;
-            let begin_opt = if needs_begin {
-                Some(self.begin_sql.as_str())
-            } else {
-                None
-            };
-            let (begin_res, query_res) =
-                Self::query_stmt_wire(&self.runtime, client, &entry.stmt, params, begin_opt)?;
-            if let Some(b_res) = begin_res {
+            let (ctrl_res, query_res) = Self::query_stmt_wire(
+                runtime,
+                client,
+                &stmt_clone,
+                params,
+                needs_begin,
+                begin_sql,
+                pending_savepoint_ops,
+            )?;
+            if let Some(b_res) = ctrl_res {
                 match b_res {
                     Ok(()) => {
-                        self.in_tx = true;
+                        if needs_begin {
+                            *in_tx = true;
+                        }
                     }
-                    Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+                    Err(e) => {
+                        if *in_tx && e.as_db_error().is_some() {
+                            *tx_aborted = true;
+                        }
+                        return Err(WireError::QueryFailed(e.to_string()));
+                    }
                 }
             }
             match query_res {
                 Ok(rows) => return Ok(rows),
-                Err(_) if !self.in_tx => {
+                Err(_) if !*in_tx => {
                     self.stmts.clear();
                 }
-                Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(WireError::QueryFailed(e.to_string()));
+                }
             }
         }
         let autocommit = self.autocommit;
@@ -983,6 +1152,8 @@ impl PgSessionCore {
             client,
             stmts,
             in_tx,
+            tx_aborted,
+            pending_savepoint_ops,
             begin_sql,
             ..
         } = self;
@@ -991,11 +1162,10 @@ impl PgSessionCore {
             .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
         let max_attempts = if *in_tx { 1 } else { 2 };
         for attempt in 0..max_attempts {
-            let begin_opt = if !autocommit && !*in_tx {
-                Some(begin_sql.as_str())
-            } else {
-                None
-            };
+            let cur_needs_begin = !autocommit && !*in_tx;
+            let ctrl_batch =
+                build_pg_control_batch(cur_needs_begin, begin_sql, pending_savepoint_ops);
+            pending_savepoint_ops.clear();
             let entry = match Self::prepare_and_cache(
                 runtime,
                 client,
@@ -1003,8 +1173,10 @@ impl PgSessionCore {
                 sql,
                 mode,
                 oids_slice,
-                begin_opt,
+                ctrl_batch.as_deref(),
+                cur_needs_begin,
                 in_tx,
+                tx_aborted,
                 true,
             ) {
                 Ok(e) => e,
@@ -1015,14 +1187,27 @@ impl PgSessionCore {
                 }
                 Err(Err(e)) => return Err(WireError::QueryFailed(e.to_string())),
             };
-            let (_, query_res) =
-                Self::query_stmt_wire(runtime, client, &entry.stmt, params, None)?;
+            let stmt_clone = entry.stmt.clone();
+            let (_, query_res) = Self::query_stmt_wire(
+                runtime,
+                client,
+                &stmt_clone,
+                params,
+                false,
+                begin_sql,
+                pending_savepoint_ops,
+            )?;
             match query_res {
                 Ok(rows) => return Ok(rows),
                 Err(_) if attempt == 0 && !*in_tx => {
                     stmts.clear();
                 }
-                Err(e) => return Err(WireError::QueryFailed(e.to_string())),
+                Err(e) => {
+                    if *in_tx && e.as_db_error().is_some() {
+                        *tx_aborted = true;
+                    }
+                    return Err(WireError::QueryFailed(e.to_string()));
+                }
             }
         }
         Err(WireError::QueryFailed("postgres query failed".to_string()))
@@ -1427,16 +1612,18 @@ mod py_wire_v2 {
     use rusqlite::{ErrorCode as SqliteErrorCode, Row as SqliteRow};
 
     use super::{
-        close_all_async_pg_pools, contains_ascii_ignore_case, days_from_civil,
-        decode_pg_binary_array_1d, encode_pg_inet, first_sql_keyword, format_pg_db_error_message,
-        format_pg_inet, has_multiple_sql_statements, infer_wire_param_oids_inline,
-        invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
-        is_rollback_to_savepoint, is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time,
-        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
-        pg_micros_to_ymdhmsu, pipeline_ordered, push_pg_array_text_str, run_async_pg_query,
-        scalar_oid_to_array_oid, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit,
-        ParamOids, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes, PgSessionCore,
-        PgSqlMode, SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
+        build_pg_control_batch, close_all_async_pg_pools, contains_ascii_ignore_case,
+        days_from_civil, decode_pg_binary_array_1d, encode_pg_inet, first_sql_keyword,
+        format_pg_db_error_message, format_pg_inet, has_multiple_sql_statements,
+        infer_wire_param_oids_inline, invalidates_sqlite_stmt_cache,
+        is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_rollback_to_savepoint, is_valid_ymd,
+        parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes, pg_days_to_ymd,
+        pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu, pipeline_ordered,
+        push_pg_array_text_str, quote_pg_savepoint_ident, run_async_pg_query,
+        scalar_oid_to_array_oid, try_elide_pending_savepoint_commit, try_local_savepoint_rollback,
+        widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, ParamOids,
+        PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
+        PgSessionCore, PgSqlMode, SimpleQueryMessage, SqliteSessionCore, MICROS_PER_DAY,
     };
     use crate::ir::Dialect;
     use crate::plan_exec::py_plan_exec::{
@@ -4790,12 +4977,33 @@ mod py_wire_v2 {
         }
 
         #[setter]
-        fn set_autocommit(&self, val: bool) -> PyResult<()> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            guard.autocommit = val;
+        fn set_autocommit(&self, py: Python<'_>, val: bool) -> PyResult<()> {
+            let needs_flush = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                if guard.in_tx && !guard.pending_savepoint_ops.is_empty() {
+                    true
+                } else {
+                    if val && !guard.in_tx {
+                        guard.pending_savepoint_ops.clear();
+                        guard.known_savepoints.clear();
+                        guard.savepoints_tracked = true;
+                        guard.tx_aborted = false;
+                    }
+                    guard.autocommit = val;
+                    false
+                }
+            };
+            if needs_flush {
+                self.flush_pending_control(py)?;
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                guard.autocommit = val;
+            }
             Ok(())
         }
 
@@ -4806,6 +5014,15 @@ mod py_wire_v2 {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
             Ok(guard.in_tx)
+        }
+
+        #[getter]
+        fn pending_savepoint_count(&self) -> PyResult<usize> {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+            Ok(guard.pending_savepoint_ops.len())
         }
 
         #[getter]
@@ -4846,8 +5063,12 @@ mod py_wire_v2 {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 guard.stmts.clear();
+                guard.pending_savepoint_ops.clear();
+                guard.known_savepoints.clear();
+                guard.savepoints_tracked = true;
                 guard.client = None;
                 guard.in_tx = false;
+                guard.tx_aborted = false;
                 if let Some(handle) = guard.conn_handle.take() {
                     let _ = guard.runtime.block_on(async move {
                         let _ = tokio::time::timeout(
@@ -4866,15 +5087,71 @@ mod py_wire_v2 {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 if guard.in_tx {
+                    let batch = if !guard.tx_aborted && !guard.pending_savepoint_ops.is_empty() {
+                        let mut s = build_pg_control_batch(
+                            false,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        )
+                        .unwrap_or_default();
+                        s.push_str("; COMMIT");
+                        s
+                    } else {
+                        "COMMIT".to_string()
+                    };
+                    guard.pending_savepoint_ops.clear();
                     let PgSessionCore {
                         runtime, client, ..
                     } = &*guard;
-                    if let Some(client) = client.as_ref() {
-                        runtime
-                            .block_on(client.batch_execute("COMMIT"))
-                            .map_err(PgExecErr::Pg)?;
-                    }
+                    let res = if let Some(client) = client.as_ref() {
+                        runtime.block_on(client.batch_execute(&batch))
+                    } else {
+                        Ok(())
+                    };
                     guard.in_tx = false;
+                    guard.tx_aborted = false;
+                    guard.known_savepoints.clear();
+                    guard.savepoints_tracked = true;
+                    res.map_err(PgExecErr::Pg)?;
+                } else if !guard.pending_savepoint_ops.is_empty() {
+                    let has_release = guard
+                        .pending_savepoint_ops
+                        .iter()
+                        .any(|op| matches!(op, PendingControlOp::Release(_)));
+                    if has_release {
+                        let mut s = build_pg_control_batch(
+                            !guard.autocommit,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        )
+                        .unwrap_or_default();
+                        if !s.is_empty() {
+                            s.push_str("; ");
+                        }
+                        s.push_str("COMMIT");
+                        guard.pending_savepoint_ops.clear();
+                        guard.known_savepoints.clear();
+                        guard.savepoints_tracked = true;
+                        let PgSessionCore {
+                            runtime, client, ..
+                        } = &*guard;
+                        let res = if let Some(client) = client.as_ref() {
+                            runtime.block_on(client.batch_execute(&s))
+                        } else {
+                            Ok(())
+                        };
+                        guard.in_tx = false;
+                        guard.tx_aborted = false;
+                        res.map_err(PgExecErr::Pg)?;
+                    } else {
+                        guard.pending_savepoint_ops.clear();
+                        guard.known_savepoints.clear();
+                        guard.savepoints_tracked = true;
+                        guard.tx_aborted = false;
+                    }
+                } else {
+                    guard.known_savepoints.clear();
+                    guard.savepoints_tracked = true;
                 }
                 Ok(())
             })
@@ -4884,6 +5161,9 @@ mod py_wire_v2 {
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                guard.pending_savepoint_ops.clear();
+                guard.known_savepoints.clear();
+                guard.savepoints_tracked = true;
                 if guard.in_tx {
                     let PgSessionCore {
                         runtime, client, ..
@@ -4895,37 +5175,308 @@ mod py_wire_v2 {
                     }
                     guard.in_tx = false;
                 }
+                guard.tx_aborted = false;
                 Ok(())
             })
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+        fn queue_savepoint(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            let immediate = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                if !guard.tx_aborted && (guard.in_tx || !guard.autocommit) {
+                    if guard.savepoints_tracked {
+                        guard.known_savepoints.push(sid.to_owned());
+                    }
+                    guard
+                        .pending_savepoint_ops
+                        .push(PendingControlOp::Savepoint(sid.to_owned()));
+                    false
+                } else {
+                    true
+                }
+            };
+            if immediate {
+                let sql = format!("SAVEPOINT {}", quote_pg_savepoint_ident(sid));
+                self.execute_control(py, &sql)?;
+            }
+            Ok(())
+        }
+
+        fn queue_savepoint_commit(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            let immediate = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                if !guard.tx_aborted
+                    && (guard.in_tx || !guard.autocommit)
+                    && guard.savepoints_tracked
+                {
+                    if let Some(pos) = guard.known_savepoints.iter().rposition(|s| s == sid) {
+                        guard.known_savepoints.truncate(pos);
+                        if !try_elide_pending_savepoint_commit(&mut guard.pending_savepoint_ops, sid) {
+                            guard
+                                .pending_savepoint_ops
+                                .push(PendingControlOp::Release(sid.to_owned()));
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            };
+            if immediate {
+                let sql = format!("RELEASE SAVEPOINT {}", quote_pg_savepoint_ident(sid));
+                self.execute_control(py, &sql)?;
+            }
+            Ok(())
+        }
+
+        fn exec_savepoint_rollback(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                if !guard.tx_aborted
+                    && (guard.in_tx || !guard.autocommit)
+                    && try_local_savepoint_rollback(&mut guard.pending_savepoint_ops, sid)
+                {
+                    if guard.savepoints_tracked {
+                        if let Some(pos) = guard.known_savepoints.iter().rposition(|s| s == sid) {
+                            guard.known_savepoints.truncate(pos + 1);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            let rb_sql = format!("ROLLBACK TO SAVEPOINT {}", quote_pg_savepoint_ident(sid));
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                let needs_begin = !guard.autocommit && !guard.in_tx;
+                if !guard.tx_aborted
+                    && (guard.in_tx || !guard.autocommit)
+                    && try_local_savepoint_rollback(&mut guard.pending_savepoint_ops, sid)
+                {
+                    if guard.savepoints_tracked {
+                        if let Some(pos) = guard.known_savepoints.iter().rposition(|s| s == sid) {
+                            guard.known_savepoints.truncate(pos + 1);
+                        }
+                    }
+                    return Ok(());
+                }
+                let tx_was_aborted = guard.tx_aborted;
+                let needs_begin = !tx_was_aborted && !guard.autocommit && !guard.in_tx;
+                let ctrl = if tx_was_aborted {
+                    None
+                } else {
+                    build_pg_control_batch(
+                        needs_begin,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    )
+                };
+                guard.pending_savepoint_ops.clear();
                 let PgSessionCore {
                     runtime,
                     client,
-                    begin_sql,
                     in_tx,
+                    tx_aborted,
+                    known_savepoints,
+                    savepoints_tracked,
                     ..
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                if needs_begin {
+                if let Some(ctrl_sql) = ctrl {
+                    let (b_res, rb_res) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(&ctrl_sql),
+                        client.batch_execute(&rb_sql),
+                    ));
+                    match b_res {
+                        Ok(()) => {
+                            if needs_begin {
+                                *in_tx = true;
+                            }
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    }
+                    match rb_res {
+                        Ok(()) => {
+                            *tx_aborted = false;
+                            if *savepoints_tracked {
+                                if let Some(pos) = known_savepoints.iter().rposition(|s| s == sid) {
+                                    known_savepoints.truncate(pos + 1);
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            Err(PgExecErr::Pg(e))
+                        }
+                    }
+                } else {
+                    match runtime.block_on(client.batch_execute(&rb_sql)) {
+                        Ok(()) => {
+                            *tx_aborted = false;
+                            if *savepoints_tracked {
+                                if let Some(pos) = known_savepoints.iter().rposition(|s| s == sid) {
+                                    known_savepoints.truncate(pos + 1);
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            Err(PgExecErr::Pg(e))
+                        }
+                    }
+                }
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn flush_pending_control(&self, py: Python<'_>) -> PyResult<()> {
+            {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+                if guard.pending_savepoint_ops.is_empty() {
+                    return Ok(());
+                }
+            }
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if guard.pending_savepoint_ops.is_empty() {
+                    return Ok(());
+                }
+                let needs_begin = !guard.autocommit && !guard.in_tx;
+                let Some(ctrl_sql) = build_pg_control_batch(
+                    needs_begin,
+                    &guard.begin_sql,
+                    &guard.pending_savepoint_ops,
+                ) else {
+                    return Ok(());
+                };
+                guard.pending_savepoint_ops.clear();
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    in_tx,
+                    tx_aborted,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                    Ok(()) => {
+                        if needs_begin {
+                            *in_tx = true;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if *in_tx && e.as_db_error().is_some() {
+                            *tx_aborted = true;
+                        }
+                        Err(PgExecErr::Pg(e))
+                    }
+                }
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+            let is_rb_sp = is_rollback_to_savepoint(sql);
+            let touches_sp = contains_ascii_ignore_case(sql, "savepoint");
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if touches_sp {
+                    guard.savepoints_tracked = false;
+                    guard.known_savepoints.clear();
+                }
+                let tx_was_aborted = guard.tx_aborted;
+                let needs_begin = !(is_rb_sp && tx_was_aborted) && !guard.autocommit && !guard.in_tx;
+                let ctrl = if is_rb_sp && tx_was_aborted {
+                    None
+                } else {
+                    build_pg_control_batch(
+                        needs_begin,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    )
+                };
+                guard.pending_savepoint_ops.clear();
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    in_tx,
+                    tx_aborted,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                if let Some(ctrl_sql) = ctrl {
                     let (b_res, c_res) = runtime.block_on(pipeline_ordered(
-                        client.batch_execute(begin_sql),
+                        client.batch_execute(&ctrl_sql),
                         client.batch_execute(sql),
                     ));
-                    b_res.map_err(PgExecErr::Pg)?;
-                    *in_tx = true;
-                    c_res.map_err(PgExecErr::Pg)?;
+                    match b_res {
+                        Ok(()) => {
+                            if needs_begin {
+                                *in_tx = true;
+                            }
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    }
+                    match c_res {
+                        Ok(()) => {
+                            if is_rb_sp {
+                                *tx_aborted = false;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            Err(PgExecErr::Pg(e))
+                        }
+                    }
                 } else {
-                    runtime
-                        .block_on(client.batch_execute(sql))
-                        .map_err(PgExecErr::Pg)?;
+                    match runtime.block_on(client.batch_execute(sql)) {
+                        Ok(()) => {
+                            if is_rb_sp {
+                                *tx_aborted = false;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            }
+                            Err(PgExecErr::Pg(e))
+                        }
+                    }
                 }
-                Ok(())
             })
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
@@ -4963,15 +5514,50 @@ mod py_wire_v2 {
             if is_commit || is_rollback || is_begin {
                 py.detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let ctrl = if is_rollback {
+                        None
+                    } else if is_commit && !guard.tx_aborted {
+                        build_pg_control_batch(
+                            false,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        )
+                    } else if is_begin && !guard.tx_aborted {
+                        build_pg_control_batch(
+                            false,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        )
+                    } else {
+                        None
+                    };
+                    guard.pending_savepoint_ops.clear();
                     let PgSessionCore {
                         runtime, client, ..
                     } = &*guard;
-                    if let Some(client) = client.as_ref() {
-                        runtime
-                            .block_on(client.batch_execute(sql))
-                            .map_err(PgExecErr::Pg)?;
+                    let res = if let Some(client) = client.as_ref() {
+                        if let Some(ctrl_sql) = ctrl {
+                            let (b_res, c_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(&ctrl_sql),
+                                client.batch_execute(sql),
+                            ));
+                            b_res.and(c_res)
+                        } else {
+                            runtime.block_on(client.batch_execute(sql))
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    if is_commit || is_rollback {
+                        guard.in_tx = false;
+                        guard.tx_aborted = false;
+                        guard.known_savepoints.clear();
+                        guard.savepoints_tracked = true;
+                    } else if res.is_ok() {
+                        guard.in_tx = true;
+                        guard.tx_aborted = false;
                     }
-                    guard.in_tx = is_begin;
+                    res.map_err(PgExecErr::Pg)?;
                     Ok(())
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -4992,6 +5578,7 @@ mod py_wire_v2 {
                 && contains_ascii_ignore_case(sql, "TIME ZONE");
 
             let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
+            let multi_touches_sp = is_multi_stmt && contains_ascii_ignore_case(sql, "savepoint");
             if no_params
                 && (is_multi_stmt
                     || kw.eq_ignore_ascii_case("SAVEPOINT")
@@ -5026,28 +5613,59 @@ mod py_wire_v2 {
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                         let needs_begin = !guard.autocommit && !guard.in_tx;
+                        let ctrl = build_pg_control_batch(
+                            needs_begin,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        );
+                        guard.pending_savepoint_ops.clear();
                         let PgSessionCore {
                             runtime,
                             client,
                             stmts,
                             timezone_name,
-                            begin_sql,
                             in_tx,
+                            tx_aborted,
                             ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        let msgs = if needs_begin {
+                        let msgs = if let Some(ctrl_sql) = ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(begin_sql),
+                                client.batch_execute(&ctrl_sql),
                                 client.simple_query(sql),
                             ));
-                            b_res.map_err(PgExecErr::Pg)?;
-                            *in_tx = true;
-                            q_res.map_err(PgExecErr::Pg)?
+                            match b_res {
+                                Ok(()) => {
+                                    if needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            match q_res {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         } else {
-                            runtime
-                                .block_on(client.simple_query(sql))
-                                .map_err(PgExecErr::Pg)?
+                            match runtime.block_on(client.simple_query(sql)) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         };
                         if clear_stmts {
                             stmts.clear();
@@ -5129,6 +5747,10 @@ mod py_wire_v2 {
                 let outcome = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        if multi_touches_sp {
+                            guard.savepoints_tracked = false;
+                            guard.known_savepoints.clear();
+                        }
                         let autocommit = guard.autocommit;
                         let PgSessionCore {
                             runtime,
@@ -5137,6 +5759,8 @@ mod py_wire_v2 {
                             timezone_name,
                             begin_sql,
                             in_tx,
+                            tx_aborted,
+                            pending_savepoint_ops,
                             ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -5148,11 +5772,12 @@ mod py_wire_v2 {
                             let entry = if cached_hit {
                                 stmts.get(sql, PgSqlMode::RawNoParam, &[]).expect("present")
                             } else {
-                                let begin_opt = if needs_begin {
-                                    Some(begin_sql.as_str())
-                                } else {
-                                    None
-                                };
+                                let ctrl = build_pg_control_batch(
+                                    needs_begin,
+                                    begin_sql,
+                                    pending_savepoint_ops,
+                                );
+                                pending_savepoint_ops.clear();
                                 match PgSessionCore::prepare_and_cache(
                                     runtime,
                                     client,
@@ -5160,8 +5785,10 @@ mod py_wire_v2 {
                                     sql,
                                     PgSqlMode::RawNoParam,
                                     &[],
-                                    begin_opt,
+                                    ctrl.as_deref(),
+                                    needs_begin,
                                     in_tx,
+                                    tx_aborted,
                                     false,
                                 ) {
                                     Ok(e) => e,
@@ -5177,15 +5804,32 @@ mod py_wire_v2 {
                             };
                             let stmt = entry.stmt.clone();
                             let col_meta = Arc::clone(&entry.col_meta);
-                            let pipeline_begin = cached_hit && needs_begin;
+                            let exec_needs_begin = !autocommit && !*in_tx;
+                            let exec_ctrl = build_pg_control_batch(
+                                exec_needs_begin,
+                                begin_sql,
+                                pending_savepoint_ops,
+                            );
+                            pending_savepoint_ops.clear();
                             if col_meta.is_empty() {
-                                let exec_res = if pipeline_begin {
+                                let exec_res = if let Some(ctrl_sql) = exec_ctrl {
                                     let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                                        client.batch_execute(begin_sql),
+                                        client.batch_execute(&ctrl_sql),
                                         client.execute(&stmt, &[]),
                                     ));
-                                    b_res.map_err(PgExecErr::Pg)?;
-                                    *in_tx = true;
+                                    match b_res {
+                                        Ok(()) => {
+                                            if exec_needs_begin {
+                                                *in_tx = true;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    }
                                     e_res
                                 } else {
                                     runtime.block_on(client.execute(&stmt, &[]))
@@ -5207,16 +5851,32 @@ mod py_wire_v2 {
                                     Err(_) if attempt == 0 && !*in_tx => {
                                         stmts.clear();
                                     }
-                                    Err(e) => return Err(PgExecErr::Pg(e)),
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
                                 }
                             } else {
-                                let query_res = if pipeline_begin {
+                                let query_res = if let Some(ctrl_sql) = exec_ctrl {
                                     let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                        client.batch_execute(begin_sql),
+                                        client.batch_execute(&ctrl_sql),
                                         client.query(&stmt, &[]),
                                     ));
-                                    b_res.map_err(PgExecErr::Pg)?;
-                                    *in_tx = true;
+                                    match b_res {
+                                        Ok(()) => {
+                                            if exec_needs_begin {
+                                                *in_tx = true;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    }
                                     q_res
                                 } else {
                                     runtime.block_on(client.query(&stmt, &[]))
@@ -5228,7 +5888,12 @@ mod py_wire_v2 {
                                     Err(_) if attempt == 0 && !*in_tx => {
                                         stmts.clear();
                                     }
-                                    Err(e) => return Err(PgExecErr::Pg(e)),
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
                                 }
                             }
                         }
@@ -5271,14 +5936,18 @@ mod py_wire_v2 {
                             stmts,
                             begin_sql,
                             in_tx,
+                            tx_aborted,
+                            pending_savepoint_ops,
                             ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        let begin_opt = if !autocommit && !*in_tx {
-                            Some(begin_sql.as_str())
-                        } else {
-                            None
-                        };
+                        let cur_needs_begin = !autocommit && !*in_tx;
+                        let ctrl = build_pg_control_batch(
+                            cur_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
                         let entry = match PgSessionCore::prepare_and_cache(
                             runtime,
                             client,
@@ -5286,19 +5955,23 @@ mod py_wire_v2 {
                             sql,
                             PgSqlMode::Django,
                             oids_slice,
-                            begin_opt,
+                            ctrl.as_deref(),
+                            cur_needs_begin,
                             in_tx,
+                            tx_aborted,
                             false,
                         ) {
                             Ok(e) => e,
                             Err(Ok((exp, got))) => return Err(PgExecErr::ParamCount(exp, got)),
                             Err(Err(_)) if !*in_tx => {
                                 stmts.clear();
-                                let retry_begin = if !autocommit && !*in_tx {
-                                    Some(begin_sql.as_str())
-                                } else {
-                                    None
-                                };
+                                let retry_begin = !autocommit && !*in_tx;
+                                let retry_ctrl = build_pg_control_batch(
+                                    retry_begin,
+                                    begin_sql,
+                                    pending_savepoint_ops,
+                                );
+                                pending_savepoint_ops.clear();
                                 PgSessionCore::prepare_and_cache(
                                     runtime,
                                     client,
@@ -5306,8 +5979,10 @@ mod py_wire_v2 {
                                     sql,
                                     PgSqlMode::Django,
                                     oids_slice,
+                                    retry_ctrl.as_deref(),
                                     retry_begin,
                                     in_tx,
+                                    tx_aborted,
                                     false,
                                 )
                                 .map_err(|err| match err {
@@ -5348,6 +6023,8 @@ mod py_wire_v2 {
                         stmts,
                         begin_sql,
                         in_tx,
+                        tx_aborted,
+                        pending_savepoint_ops,
                         timezone_name,
                         ..
                     } = &mut *guard;
@@ -5375,14 +6052,28 @@ mod py_wire_v2 {
                     let max_attempts = if *in_tx { 1 } else { 2 };
                     for attempt in 0..max_attempts {
                         let needs_begin = !autocommit && !*in_tx;
+                        let ctrl =
+                            build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
+                        pending_savepoint_ops.clear();
                         if cur_col_meta.is_empty() {
-                            let exec_res = if needs_begin {
+                            let exec_res = if let Some(ctrl_sql) = ctrl {
                                 let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                                    client.batch_execute(begin_sql),
+                                    client.batch_execute(&ctrl_sql),
                                     client.execute(&cur_stmt, param_slice),
                                 ));
-                                b_res.map_err(PgExecErr::Pg)?;
-                                *in_tx = true;
+                                match b_res {
+                                    Ok(()) => {
+                                        if needs_begin {
+                                            *in_tx = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
                                 e_res
                             } else {
                                 runtime.block_on(client.execute(&cur_stmt, param_slice))
@@ -5410,23 +6101,41 @@ mod py_wire_v2 {
                                         PgSqlMode::Django,
                                         oids_slice,
                                         None,
+                                        false,
                                         in_tx,
+                                        tx_aborted,
                                         false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
                                     cur_col_meta = Arc::clone(&entry.col_meta);
                                 }
-                                Err(e) => return Err(PgExecErr::Pg(e)),
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
                             }
                         } else {
-                            let query_res = if needs_begin {
+                            let query_res = if let Some(ctrl_sql) = ctrl {
                                 let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                    client.batch_execute(begin_sql),
+                                    client.batch_execute(&ctrl_sql),
                                     client.query(&cur_stmt, param_slice),
                                 ));
-                                b_res.map_err(PgExecErr::Pg)?;
-                                *in_tx = true;
+                                match b_res {
+                                    Ok(()) => {
+                                        if needs_begin {
+                                            *in_tx = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
                                 q_res
                             } else {
                                 runtime.block_on(client.query(&cur_stmt, param_slice))
@@ -5445,14 +6154,21 @@ mod py_wire_v2 {
                                         PgSqlMode::Django,
                                         oids_slice,
                                         None,
+                                        false,
                                         in_tx,
+                                        tx_aborted,
                                         false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
                                     cur_col_meta = Arc::clone(&entry.col_meta);
                                 }
-                                Err(e) => return Err(PgExecErr::Pg(e)),
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
                             }
                         }
                     }
@@ -5521,14 +6237,18 @@ mod py_wire_v2 {
                         stmts,
                         begin_sql,
                         in_tx,
+                        tx_aborted,
+                        pending_savepoint_ops,
                         ..
                     } = &mut *guard;
                     let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                    let begin_opt = if !autocommit && !*in_tx {
-                        Some(begin_sql.as_str())
-                    } else {
-                        None
-                    };
+                    let cur_needs_begin = !autocommit && !*in_tx;
+                    let ctrl = build_pg_control_batch(
+                        cur_needs_begin,
+                        begin_sql,
+                        pending_savepoint_ops,
+                    );
+                    pending_savepoint_ops.clear();
                     let entry = PgSessionCore::prepare_and_cache(
                         runtime,
                         client,
@@ -5536,8 +6256,10 @@ mod py_wire_v2 {
                         sql,
                         PgSqlMode::Django,
                         &param_oids,
-                        begin_opt,
+                        ctrl.as_deref(),
+                        cur_needs_begin,
                         in_tx,
+                        tx_aborted,
                         false,
                     )
                     .map_err(|err| match err {
@@ -5570,12 +6292,17 @@ mod py_wire_v2 {
                     client,
                     begin_sql,
                     in_tx,
+                    tx_aborted,
+                    pending_savepoint_ops,
                     ..
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
                 let mut total: i64 = 0;
                 for bound_params in &all_rows_bound {
                     let needs_begin = !autocommit && !*in_tx;
+                    let ctrl =
+                        build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
+                    pending_savepoint_ops.clear();
                     let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
                     let heap_refs: Vec<&(dyn ToSql + Sync)>;
                     let param_slice: &[&(dyn ToSql + Sync)] = if bound_params.is_empty() {
@@ -5593,18 +6320,43 @@ mod py_wire_v2 {
                             .collect();
                         &heap_refs
                     };
-                    let affected = if needs_begin {
+                    let affected = if let Some(ctrl_sql) = ctrl {
                         let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                            client.batch_execute(begin_sql),
+                            client.batch_execute(&ctrl_sql),
                             client.execute(&stmt, param_slice),
                         ));
-                        b_res.map_err(PgExecErr::Pg)?;
-                        *in_tx = true;
-                        e_res.map_err(PgExecErr::Pg)?
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        match e_res {
+                            Ok(n) => n,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
                     } else {
-                        runtime
-                            .block_on(client.execute(&stmt, param_slice))
-                            .map_err(PgExecErr::Pg)?
+                        match runtime.block_on(client.execute(&stmt, param_slice)) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
                     };
                     total += affected as i64;
                 }
@@ -5863,28 +6615,29 @@ mod py_wire_v2 {
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     let autocommit = guard.autocommit;
-                    let needs_begin = !autocommit && !guard.in_tx;
                     let PgSessionCore {
                         runtime,
                         client,
                         stmts,
                         begin_sql,
                         in_tx,
+                        tx_aborted,
+                        pending_savepoint_ops,
                         ..
                     } = &mut *guard;
                     let Some(client) = client.as_ref() else {
                         return Ok(WriteOutcome::Fallback);
                     };
-                    let mut pipeline_begin = false;
                     let entry = if stmts.get(sql, PgSqlMode::Django, oids_slice).is_some() {
-                        pipeline_begin = needs_begin;
                         stmts.get(sql, PgSqlMode::Django, oids_slice).expect("present")
                     } else {
-                        let begin_opt = if needs_begin {
-                            Some(begin_sql.as_str())
-                        } else {
-                            None
-                        };
+                        let cur_needs_begin = !autocommit && !*in_tx;
+                        let ctrl = build_pg_control_batch(
+                            cur_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
                         match PgSessionCore::prepare_and_cache(
                             runtime,
                             client,
@@ -5892,19 +6645,23 @@ mod py_wire_v2 {
                             sql,
                             PgSqlMode::Django,
                             oids_slice,
-                            begin_opt,
+                            ctrl.as_deref(),
+                            cur_needs_begin,
                             in_tx,
+                            tx_aborted,
                             true,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteOutcome::Fallback),
                             Err(Err(_)) if !*in_tx => {
                                 stmts.clear();
-                                let retry_begin = if !autocommit && !*in_tx {
-                                    Some(begin_sql.as_str())
-                                } else {
-                                    None
-                                };
+                                let retry_begin = !autocommit && !*in_tx;
+                                let retry_ctrl = build_pg_control_batch(
+                                    retry_begin,
+                                    begin_sql,
+                                    pending_savepoint_ops,
+                                );
+                                pending_savepoint_ops.clear();
                                 match PgSessionCore::prepare_and_cache(
                                     runtime,
                                     client,
@@ -5912,8 +6669,10 @@ mod py_wire_v2 {
                                     sql,
                                     PgSqlMode::Django,
                                     oids_slice,
+                                    retry_ctrl.as_deref(),
                                     retry_begin,
                                     in_tx,
+                                    tx_aborted,
                                     true,
                                 ) {
                                     Ok(e) => e,
@@ -5929,40 +6688,104 @@ mod py_wire_v2 {
                     }
                     let stmt_ref = &entry.stmt;
                     if wire_params.is_empty() {
+                        let exec_needs_begin = !autocommit && !*in_tx;
+                        let exec_ctrl = build_pg_control_batch(
+                            exec_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
                         if returning_single {
-                            let rows = if pipeline_begin {
+                            let rows = if let Some(ctrl_sql) = exec_ctrl {
                                 let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                    client.batch_execute(begin_sql),
+                                    client.batch_execute(&ctrl_sql),
                                     client.query(stmt_ref, &[]),
                                 ));
-                                b_res.map_err(PgExecErr::Pg)?;
-                                *in_tx = true;
-                                q_res.map_err(PgExecErr::Pg)?
+                                match b_res {
+                                    Ok(()) => {
+                                        if exec_needs_begin {
+                                            *in_tx = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
+                                match q_res {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
                             } else {
-                                runtime
-                                    .block_on(client.query(stmt_ref, &[]))
-                                    .map_err(PgExecErr::Pg)?
+                                match runtime.block_on(client.query(stmt_ref, &[])) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
                             };
                             return Ok(WriteOutcome::Returning(rows));
                         }
-                        let affected = if pipeline_begin {
+                        let affected = if let Some(ctrl_sql) = exec_ctrl {
                             let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(begin_sql),
+                                client.batch_execute(&ctrl_sql),
                                 client.execute(stmt_ref, &[]),
                             ));
-                            b_res.map_err(PgExecErr::Pg)?;
-                            *in_tx = true;
-                            e_res.map_err(PgExecErr::Pg)?
+                            match b_res {
+                                Ok(()) => {
+                                    if exec_needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            match e_res {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         } else {
-                            runtime
-                                .block_on(client.execute(stmt_ref, &[]))
-                                .map_err(PgExecErr::Pg)?
+                            match runtime.block_on(client.execute(stmt_ref, &[])) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         };
                         return Ok(WriteOutcome::Affected(affected));
                     }
                     let Ok(bound) = bind_pg_params(&wire_params, stmt_ref.params()) else {
                         return Ok(WriteOutcome::Fallback);
                     };
+                    let exec_needs_begin = !autocommit && !*in_tx;
+                    let exec_ctrl = build_pg_control_batch(
+                        exec_needs_begin,
+                        begin_sql,
+                        pending_savepoint_ops,
+                    );
+                    pending_savepoint_ops.clear();
                     let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
                     let heap_refs: Vec<&(dyn ToSql + Sync)>;
                     let param_slice: &[&(dyn ToSql + Sync)] =
@@ -5977,33 +6800,83 @@ mod py_wire_v2 {
                             &heap_refs
                         };
                     if returning_single {
-                        let rows = if pipeline_begin {
+                        let rows = if let Some(ctrl_sql) = exec_ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(begin_sql),
+                                client.batch_execute(&ctrl_sql),
                                 client.query(stmt_ref, param_slice),
                             ));
-                            b_res.map_err(PgExecErr::Pg)?;
-                            *in_tx = true;
-                            q_res.map_err(PgExecErr::Pg)?
+                            match b_res {
+                                Ok(()) => {
+                                    if exec_needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            match q_res {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         } else {
-                            runtime
-                                .block_on(client.query(stmt_ref, param_slice))
-                                .map_err(PgExecErr::Pg)?
+                            match runtime.block_on(client.query(stmt_ref, param_slice)) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         };
                         Ok(WriteOutcome::Returning(rows))
                     } else {
-                        let affected = if pipeline_begin {
+                        let affected = if let Some(ctrl_sql) = exec_ctrl {
                             let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(begin_sql),
+                                client.batch_execute(&ctrl_sql),
                                 client.execute(stmt_ref, param_slice),
                             ));
-                            b_res.map_err(PgExecErr::Pg)?;
-                            *in_tx = true;
-                            e_res.map_err(PgExecErr::Pg)?
+                            match b_res {
+                                Ok(()) => {
+                                    if exec_needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            match e_res {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         } else {
-                            runtime
-                                .block_on(client.execute(stmt_ref, param_slice))
-                                .map_err(PgExecErr::Pg)?
+                            match runtime.block_on(client.execute(stmt_ref, param_slice)) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         };
                         Ok(WriteOutcome::Affected(affected))
                     }
@@ -6043,28 +6916,29 @@ mod py_wire_v2 {
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     let autocommit = guard.autocommit;
-                    let needs_begin = !autocommit && !guard.in_tx;
                     let PgSessionCore {
                         runtime,
                         client,
                         stmts,
                         begin_sql,
                         in_tx,
+                        tx_aborted,
+                        pending_savepoint_ops,
                         ..
                     } = &mut *guard;
                     let Some(client) = client.as_ref() else {
                         return Ok(WriteRetOutcome::Fallback);
                     };
-                    let mut pipeline_begin = false;
                     let entry = if stmts.get(sql, PgSqlMode::Django, oids_slice).is_some() {
-                        pipeline_begin = needs_begin;
                         stmts.get(sql, PgSqlMode::Django, oids_slice).expect("present")
                     } else {
-                        let begin_opt = if needs_begin {
-                            Some(begin_sql.as_str())
-                        } else {
-                            None
-                        };
+                        let cur_needs_begin = !autocommit && !*in_tx;
+                        let ctrl = build_pg_control_batch(
+                            cur_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
                         match PgSessionCore::prepare_and_cache(
                             runtime,
                             client,
@@ -6072,19 +6946,23 @@ mod py_wire_v2 {
                             sql,
                             PgSqlMode::Django,
                             oids_slice,
-                            begin_opt,
+                            ctrl.as_deref(),
+                            cur_needs_begin,
                             in_tx,
+                            tx_aborted,
                             true,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
                             Err(Err(_)) if !*in_tx => {
                                 stmts.clear();
-                                let retry_begin = if !autocommit && !*in_tx {
-                                    Some(begin_sql.as_str())
-                                } else {
-                                    None
-                                };
+                                let retry_begin = !autocommit && !*in_tx;
+                                let retry_ctrl = build_pg_control_batch(
+                                    retry_begin,
+                                    begin_sql,
+                                    pending_savepoint_ops,
+                                );
+                                pending_savepoint_ops.clear();
                                 match PgSessionCore::prepare_and_cache(
                                     runtime,
                                     client,
@@ -6092,8 +6970,10 @@ mod py_wire_v2 {
                                     sql,
                                     PgSqlMode::Django,
                                     oids_slice,
+                                    retry_ctrl.as_deref(),
                                     retry_begin,
                                     in_tx,
+                                    tx_aborted,
                                     true,
                                 ) {
                                     Ok(e) => e,
@@ -6109,24 +6989,63 @@ mod py_wire_v2 {
                     }
                     let stmt_ref = &entry.stmt;
                     if wire_params.is_empty() {
-                        let rows = if pipeline_begin {
+                        let exec_needs_begin = !autocommit && !*in_tx;
+                        let exec_ctrl = build_pg_control_batch(
+                            exec_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
+                        let rows = if let Some(ctrl_sql) = exec_ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(begin_sql),
+                                client.batch_execute(&ctrl_sql),
                                 client.query(stmt_ref, &[]),
                             ));
-                            b_res.map_err(PgExecErr::Pg)?;
-                            *in_tx = true;
-                            q_res.map_err(PgExecErr::Pg)?
+                            match b_res {
+                                Ok(()) => {
+                                    if exec_needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            match q_res {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         } else {
-                            runtime
-                                .block_on(client.query(stmt_ref, &[]))
-                                .map_err(PgExecErr::Pg)?
+                            match runtime.block_on(client.query(stmt_ref, &[])) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
                         };
                         return Ok(WriteRetOutcome::Rows(rows));
                     }
                     let Ok(bound) = bind_pg_params(&wire_params, stmt_ref.params()) else {
                         return Ok(WriteRetOutcome::Fallback);
                     };
+                    let exec_needs_begin = !autocommit && !*in_tx;
+                    let exec_ctrl = build_pg_control_batch(
+                        exec_needs_begin,
+                        begin_sql,
+                        pending_savepoint_ops,
+                    );
+                    pending_savepoint_ops.clear();
                     let mut stack_refs: [&(dyn ToSql + Sync); super::PG_STACK_PARAM_CAP];
                     let heap_refs: Vec<&(dyn ToSql + Sync)>;
                     let param_slice: &[&(dyn ToSql + Sync)] =
@@ -6140,18 +7059,43 @@ mod py_wire_v2 {
                             heap_refs = bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
                             &heap_refs
                         };
-                    let rows = if pipeline_begin {
+                    let rows = if let Some(ctrl_sql) = exec_ctrl {
                         let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                            client.batch_execute(begin_sql),
+                            client.batch_execute(&ctrl_sql),
                             client.query(stmt_ref, param_slice),
                         ));
-                        b_res.map_err(PgExecErr::Pg)?;
-                        *in_tx = true;
-                        q_res.map_err(PgExecErr::Pg)?
+                        match b_res {
+                            Ok(()) => {
+                                if exec_needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        match q_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
                     } else {
-                        runtime
-                            .block_on(client.query(stmt_ref, param_slice))
-                            .map_err(PgExecErr::Pg)?
+                        match runtime.block_on(client.query(stmt_ref, param_slice)) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
                     };
                     Ok(WriteRetOutcome::Rows(rows))
                 })
@@ -7096,5 +8040,50 @@ mod tests {
                 assert!(matches!(inline_oids, ParamOids::Heap(_)));
             }
         }
+    }
+
+    #[test]
+    fn pg_savepoint_pipeline_queue_rules() {
+        assert_eq!(quote_pg_savepoint_ident("s1"), "\"s1\"");
+        assert_eq!(quote_pg_savepoint_ident("s\"1"), "\"s\"\"1\"");
+
+        assert_eq!(build_pg_control_batch(false, "BEGIN", &[]), None);
+        assert_eq!(
+            build_pg_control_batch(true, "BEGIN", &[]),
+            Some("BEGIN".to_string())
+        );
+
+        let mut pending = vec![PendingControlOp::Savepoint("s1".to_string())];
+        assert_eq!(
+            build_pg_control_batch(true, "BEGIN", &pending),
+            Some("BEGIN; SAVEPOINT \"s1\"".to_string())
+        );
+        assert!(try_elide_pending_savepoint_commit(&mut pending, "s1"));
+        assert!(pending.is_empty());
+
+        pending.push(PendingControlOp::Release("s0".to_string()));
+        pending.push(PendingControlOp::Savepoint("s1".to_string()));
+        pending.push(PendingControlOp::Savepoint("s2".to_string()));
+        assert!(try_local_savepoint_rollback(&mut pending, "s1"));
+        assert_eq!(
+            pending,
+            vec![
+                PendingControlOp::Release("s0".to_string()),
+                PendingControlOp::Savepoint("s1".to_string()),
+            ]
+        );
+        assert!(try_elide_pending_savepoint_commit(&mut pending, "s1"));
+        assert_eq!(pending, vec![PendingControlOp::Release("s0".to_string())]);
+        assert!(!try_elide_pending_savepoint_commit(&mut pending, "s1"));
+
+        let mut out_of_order = vec![
+            PendingControlOp::Savepoint("s1".to_string()),
+            PendingControlOp::Release("s0".to_string()),
+        ];
+        assert!(!try_local_savepoint_rollback(&mut out_of_order, "s1"));
+        assert_eq!(
+            build_pg_control_batch(false, "BEGIN", &out_of_order),
+            Some("SAVEPOINT \"s1\"; RELEASE SAVEPOINT \"s0\"".to_string())
+        );
     }
 }

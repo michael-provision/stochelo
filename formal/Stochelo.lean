@@ -94,3 +94,5 @@ import Stochelo.Wave11DirectPlanExec
 import Stochelo.Wave11DirectPlanExecProofs
 import Stochelo.Wave11RustFilterBuilder
 import Stochelo.Wave11RustFilterBuilderProofs
+import Stochelo.Wave11WireWritesPipeline
+import Stochelo.Wave11WireWritesPipelineProofs

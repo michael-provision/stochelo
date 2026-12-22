@@ -13,6 +13,7 @@ import zoneinfo
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.base import (
     DatabaseWrapper as DjangoPgDatabaseWrapper,
 )
@@ -25,11 +26,23 @@ from django.db.backends.postgresql.schema import (
 )
 from django.db.backends.utils import CursorDebugWrapper as BaseCursorDebugWrapper
 from django.utils.asyncio import async_unsafe
+from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustPgSession
 
 _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
 _ZONEINFO_CACHE: dict[str, zoneinfo.ZoneInfo | None] = {"UTC": None, "Etc/UTC": None}
+_BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
+_OBJ_GETATTR = object.__getattribute__
+
+
+def _is_debug_or_logged(conn: Any) -> bool:
+    if conn.force_debug_cursor:
+        return True
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    if wrapped is not _EMPTY_SETTING and type(conn).queries_logged is _BASE_QUERIES_LOGGED_PROP:
+        return bool(wrapped.DEBUG)
+    return bool(conn.queries_logged)
 
 
 def _resolve_session_zoneinfo(tz_name: str | None) -> zoneinfo.ZoneInfo | None:
@@ -415,27 +428,34 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
 
     @async_unsafe
     def create_cursor(self, name=None):
+        if (
+            self._stochelo_rust_session is not None
+            and (self.execute_wrappers or _is_debug_or_logged(self))
+        ):
+            with self.wrap_database_errors:
+                self._stochelo_rust_session.flush_pending_control()
         return _RustPgDbapiCursor(self.connection, self)
 
     def _fast_control_session(self) -> RustPgSession | None:
         if (
-            self.force_debug_cursor
-            or self.queries_logged
+            _is_debug_or_logged(self)
             or self.execute_wrappers
-            or self.needs_rollback
+            or self.closed_in_transaction
         ):
             return None
         if self._thread_ident != _thread.get_ident():
             self.validate_thread_sharing()
         if self.connection is None:
             self.ensure_connection()
+        if self.needs_rollback:
+            return None
         return self._stochelo_rust_session
 
     def _savepoint(self, sid):
         session = self._fast_control_session()
         if session is not None:
             with self.wrap_database_errors:
-                session.execute_control(self.ops.savepoint_create_sql(sid))
+                session.queue_savepoint(sid)
             return
         super()._savepoint(sid)
 
@@ -443,7 +463,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         session = self._fast_control_session()
         if session is not None:
             with self.wrap_database_errors:
-                session.execute_control(self.ops.savepoint_rollback_sql(sid))
+                session.exec_savepoint_rollback(sid)
             return
         super()._savepoint_rollback(sid)
 
@@ -451,7 +471,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         session = self._fast_control_session()
         if session is not None:
             with self.wrap_database_errors:
-                session.execute_control(self.ops.savepoint_commit_sql(sid))
+                session.queue_savepoint_commit(sid)
             return
         super()._savepoint_commit(sid)
 
@@ -469,4 +489,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         return self._stochelo_rust_session.ping()
 
     def make_debug_cursor(self, cursor):
+        if self._stochelo_rust_session is not None:
+            with self.wrap_database_errors:
+                self._stochelo_rust_session.flush_pending_control()
         return BaseCursorDebugWrapper(cursor, self)

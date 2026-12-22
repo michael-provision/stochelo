@@ -10,11 +10,17 @@ import weakref
 
 from django.conf import settings
 from django.db import models
+from django.db.backends.utils import format_number as _format_decimal_number
 from django.db.models import lookups as django_lookups
+from django.db.models.base import ModelState
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
-from django.db.models.expressions import BaseExpression, Combinable, Value
+from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Value
 from django.db.models.fields import related_lookups
-from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
+from django.db.models.fields.related_descriptors import (
+    ForeignKeyDeferredAttribute,
+    ForwardManyToOneDescriptor,
+    ForwardOneToOneDescriptor,
+)
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.functions import JSONObject, Now
 from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
@@ -28,7 +34,7 @@ from django.db.models.signals import (
 )
 from django.utils import timezone
 
-from stochelo._native import NativeSchema, RustSchemaMeta, compile_insert
+from stochelo._native import NativeFastCreateMeta, NativeSchema, RustSchemaMeta, compile_insert
 
 try:
     from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
@@ -2008,4 +2014,296 @@ def get_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
         return meta
     meta = _build_rust_schema_meta(schema)
     schema.__dict__["_rust_schema_meta"] = meta
+    return meta
+
+
+_FAST_CREATE_UNSET = object()
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+
+def _fast_create_kind_tag(spec: FieldSpec) -> int:
+    if spec.is_fast_int:
+        return 1
+    if spec.is_fast_str:
+        return 2
+    if spec.is_boolean and spec.fast_type_tag == 3:
+        return 3
+    if spec.is_fast_float:
+        return 4
+    if spec.is_uuid:
+        return 5
+    if spec.is_date:
+        return 6
+    if spec.is_datetime:
+        return 7
+    if spec.is_time:
+        return 8
+    if spec.is_decimal:
+        return 9
+    if spec.is_json:
+        return 10
+    if spec.is_binary:
+        return 11
+    if spec.is_duration:
+        return 12
+    if spec.is_ip:
+        return 13
+    return 0
+
+
+def _static_default_matches_kind(kind_tag: int, val: Any, json_custom_enc: bool) -> bool:
+    if val is None:
+        return True
+    if kind_tag == 1:
+        return isinstance(val, int) and not isinstance(val, bool) and _I64_MIN <= int(val) <= _I64_MAX
+    if kind_tag == 2:
+        return isinstance(val, str)
+    if kind_tag == 3:
+        return type(val) is bool
+    if kind_tag == 4:
+        return (type(val) is float and math.isfinite(val)) or (
+            type(val) is int and math.isfinite(float(val))
+        )
+    if kind_tag == 5:
+        return isinstance(val, uuid.UUID)
+    if kind_tag == 6:
+        return type(val) is datetime.date
+    if kind_tag == 7:
+        return type(val) is datetime.datetime
+    if kind_tag == 8:
+        return type(val) is datetime.time and val.tzinfo is None
+    if kind_tag == 9:
+        return isinstance(val, Decimal) and val.is_finite()
+    if kind_tag == 10:
+        return json_custom_enc or _is_valid_const_json(val)
+    if kind_tag == 11:
+        return isinstance(val, (bytes, bytearray, memoryview))
+    if kind_tag == 12:
+        return type(val) is datetime.timedelta
+    if kind_tag == 13:
+        return type(val) is str
+    return False
+
+
+def _make_deepcopy_callable(template: Any) -> Any:
+    def _clone() -> Any:
+        return copy.deepcopy(template)
+
+    return _clone
+
+
+def _build_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta | None:
+    if (
+        schema.is_mti
+        or not schema.standard_model_methods
+        or not schema.standard_insert_fields
+        or schema.has_custom_descriptor
+        or schema.file_fields
+    ):
+        return None
+
+    model = schema.model
+    opts = model._meta
+    if any(getattr(f, "is_relation", False) for f in opts.private_fields):
+        return None
+
+    fields = schema.concrete_fields
+    n = len(fields)
+    pk_idx = schema.pk_index
+    if len(schema.insert_fields_with_pk) != n:
+        return None
+    if schema.pk_is_auto:
+        if (
+            len(schema.insert_fields_without_pk) != n - 1
+            or tuple(s.attname for s in schema.insert_fields_without_pk)
+            != schema.attnames[:pk_idx] + schema.attnames[pk_idx + 1 :]
+        ):
+            return None
+    if tuple(s.attname for s in schema.insert_fields_with_pk) != schema.attnames:
+        return None
+
+    for spec in fields:
+        att_desc = getattr(model, spec.attname, None)
+        if (
+            att_desc is not None
+            and type(att_desc) not in (DeferredAttribute, ForeignKeyDeferredAttribute)
+            and hasattr(att_desc, "__set__")
+        ):
+            return None
+        if spec.is_foreign_key:
+            fk_desc = getattr(model, spec.name, None)
+            if type(fk_desc) not in (ForwardManyToOneDescriptor, ForwardOneToOneDescriptor):
+                return None
+        elif spec.name != spec.attname:
+            name_desc = getattr(model, spec.name, None)
+            if name_desc is not None and hasattr(name_desc, "__set__"):
+                return None
+
+    has_any_db_default = False
+    field_entries: list[tuple[Any, ...]] = []
+    kwarg_entries: list[tuple[str, int, bool]] = []
+    seen_kw: set[str] = set()
+
+    for idx, spec in enumerate(fields):
+        kind_tag = _fast_create_kind_tag(spec)
+        if kind_tag == 0:
+            return None
+
+        field_obj = spec.field
+        target_field = field_obj.target_field if spec.is_foreign_key else field_obj
+        if getattr(field_obj, "db_default", models.NOT_PROVIDED) is not models.NOT_PROVIDED:
+            has_any_db_default = True
+
+        fk_rel_model = None
+        fk_target_pk_att = None
+        fk_target_att = None
+        fk_rev_cache = None
+        if spec.is_foreign_key:
+            fk_spec = schema.forward_fks_by_name.get(spec.name)
+            if fk_spec is None:
+                return None
+            fk_rel_model = fk_spec.target_model
+            rel_pk = getattr(fk_rel_model._meta, "pk", None)
+            if rel_pk is None:
+                return None
+            fk_target_pk_att = rel_pk.attname
+            fk_target_att = fk_spec.target_attname
+            fk_rev_cache = fk_spec.reverse_cache_name
+
+        json_custom_enc = bool(spec.is_json and getattr(target_field, "encoder", None) is not None)
+        needs_prep_field = kind_tag in (7, 9, 10, 11, 13)
+        db_prep_field = target_field if needs_prep_field else None
+
+        def_obj: Any = None
+        if spec.auto_now or spec.auto_now_add:
+            if spec.is_datetime:
+                def_tag = 3
+            elif spec.is_date:
+                def_tag = 4
+            elif spec.is_time:
+                def_tag = 5
+            else:
+                def_tag = 7
+        elif spec.has_now_db_default:
+            def_tag = 6
+        elif spec.has_const_db_default:
+            if spec.const_db_default_mutable:
+                def_tag = 2
+                def_obj = _make_deepcopy_callable(spec.const_db_default)
+            elif spec.const_db_default is None:
+                def_tag = 0
+            elif _static_default_matches_kind(kind_tag, spec.const_db_default, json_custom_enc):
+                def_tag = 1
+                def_obj = spec.const_db_default
+            else:
+                def_tag = 7
+        elif field_obj.default is not models.NOT_PROVIDED:
+            raw_d = field_obj.default
+            if callable(raw_d):
+                if spec.is_foreign_key:
+                    def_tag = 7
+                else:
+                    def_tag = 2
+                    def_obj = raw_d
+            elif raw_d is None:
+                def_tag = 0
+            elif isinstance(raw_d, (models.Model, BaseExpression, Combinable, DatabaseDefault)):
+                def_tag = 7
+            elif _static_default_matches_kind(kind_tag, raw_d, json_custom_enc):
+                def_tag = 1
+                def_obj = raw_d
+            else:
+                def_tag = 7
+        else:
+            raw_d = field_obj.get_default()
+            if raw_d is None:
+                def_tag = 0
+            elif isinstance(raw_d, DatabaseDefault):
+                def_tag = 7
+            elif _static_default_matches_kind(kind_tag, raw_d, json_custom_enc):
+                def_tag = 1
+                def_obj = raw_d
+            else:
+                def_tag = 7
+
+        default_sqlite_db: Any = None
+        if def_tag == 1 and def_obj is not None:
+            if kind_tag == 1 and type(def_obj) is int:
+                default_sqlite_db = def_obj
+            elif kind_tag == 2 and type(def_obj) is str:
+                default_sqlite_db = def_obj
+            elif kind_tag == 3 and type(def_obj) is bool:
+                default_sqlite_db = def_obj
+            elif kind_tag == 4 and type(def_obj) is float:
+                default_sqlite_db = def_obj
+            elif kind_tag == 5 and isinstance(def_obj, uuid.UUID):
+                default_sqlite_db = f"{def_obj.int:032x}"
+            elif kind_tag == 6 and type(def_obj) is datetime.date:
+                default_sqlite_db = def_obj.isoformat()
+            elif kind_tag == 8 and type(def_obj) is datetime.time and def_obj.tzinfo is None:
+                default_sqlite_db = def_obj.isoformat()
+            elif kind_tag == 9 and isinstance(def_obj, Decimal):
+                default_sqlite_db = _format_decimal_number(
+                    def_obj, getattr(target_field, "max_digits", None), getattr(target_field, "decimal_places", None)
+                )
+            elif kind_tag == 12 and type(def_obj) is datetime.timedelta:
+                default_sqlite_db = (
+                    def_obj.days * 86_400_000_000
+                    + def_obj.seconds * 1_000_000
+                    + def_obj.microseconds
+                )
+
+        field_entries.append(
+            (
+                spec.attname,
+                spec.name,
+                kind_tag,
+                spec.nullable,
+                idx == pk_idx,
+                fk_rel_model,
+                fk_target_pk_att,
+                fk_target_att,
+                fk_rev_cache,
+                def_tag,
+                def_obj,
+                db_prep_field,
+                json_custom_enc,
+                default_sqlite_db,
+            )
+        )
+
+        if spec.attname not in seen_kw:
+            seen_kw.add(spec.attname)
+            kwarg_entries.append((spec.attname, idx, False))
+        if spec.is_foreign_key:
+            if spec.name not in seen_kw:
+                seen_kw.add(spec.name)
+                kwarg_entries.append((spec.name, idx, True))
+        elif spec.name != spec.attname and spec.name not in seen_kw:
+            seen_kw.add(spec.name)
+            kwarg_entries.append((spec.name, idx, False))
+
+    if "pk" not in seen_kw:
+        kwarg_entries.append(("pk", pk_idx, False))
+
+    pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
+    return NativeFastCreateMeta(
+        model,
+        ModelState,
+        pk_idx,
+        schema.pk_is_auto,
+        pk_has_default,
+        has_any_db_default,
+        field_entries,
+        kwarg_entries,
+    )
+
+
+def get_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta | None:
+    cached = schema.__dict__.get("_fast_create_meta", _FAST_CREATE_UNSET)
+    if cached is not _FAST_CREATE_UNSET:
+        return cached
+    meta = _build_fast_create_meta(schema)
+    schema.__dict__["_fast_create_meta"] = meta
     return meta

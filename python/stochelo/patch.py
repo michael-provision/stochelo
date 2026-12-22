@@ -158,6 +158,7 @@ from stochelo.upserts import (
     native_update_or_create,
     prepare_bulk_create_now_group,
     suppress_nested_fallback_telemetry,
+    try_fast_create_instance_and_params,
 )
 from stochelo.async_wire import (
     patched_acount_impl,
@@ -174,6 +175,7 @@ from stochelo.oplog import (
     _push_op,
 )
 from stochelo.wire import (
+    LazyCursor,
     is_debug_or_logged,
     try_execute_wire_aggregate,
     try_execute_wire_count,
@@ -184,6 +186,7 @@ from stochelo.wire import (
     try_execute_wire_plan_select,
     try_execute_wire_select,
     try_execute_wire_write,
+    try_execute_wire_write_returning,
 )
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
@@ -4897,7 +4900,18 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 "The following fields do not exist in this model: %s"
                 % ", ".join(reverse_one_to_one_fields)
             )
-        obj = cls(**kwargs)
+        obj = None
+        if can_hydrate_model_natively(schema):
+            fast_inst = try_fast_create_instance_and_params(
+                schema, kwargs, db_alias, conn, extract_params=False, adding=True
+            )
+            if fast_inst is not None:
+                obj, _, _, rev_o2o_entries = fast_inst
+                if rev_o2o_entries:
+                    for rel_obj, rev_name in rev_o2o_entries:
+                        rel_obj._state.fields_cache[rev_name] = obj
+        if obj is None:
+            obj = cls(**kwargs)
         if has_custom_save:
             obj.save(force_insert=True, using=db_alias)
         else:
@@ -4910,6 +4924,54 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 orig_save=_ORIG_MODEL_METHODS.get("save", models.Model.save),
             )
         return obj
+
+    fast_res = try_fast_create_instance_and_params(
+        schema, kwargs, db_alias, conn, extract_params=True, adding=False
+    )
+    if fast_res is not None:
+        instance, db_params, include_pk, reverse_o2o = fast_res
+        assert db_params is not None
+        returning_pk = (not include_pk) and schema.pk_is_auto
+        sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
+        try:
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, sql_str, db_params, returning_single=returning_pk
+            )
+            if wire_ok and wire_res is not None:
+                if returning_pk:
+                    _, ret_val = wire_res
+                    if ret_val is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    instance.__dict__[schema.pk_spec.attname] = ret_val
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_str, resolve_db_params(db_params, conn))
+                    if returning_pk:
+                        row = cursor.fetchone()
+                        if row is None:
+                            raise RuntimeError(
+                                "INSERT RETURNING did not return generated primary key"
+                            )
+                        instance.__dict__[schema.pk_spec.attname] = row[0]
+        except Exception as exc:
+            if conn.in_atomic_block:
+                conn.needs_rollback = True
+                conn.rollback_exc = exc
+            raise
+        if reverse_o2o:
+            for rel_obj, rev_name in reverse_o2o:
+                rel_obj._state.fields_cache[rev_name] = instance
+        record_native_execution()
+        if post_save.receivers and not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
+            post_save.send(
+                sender=cls,
+                instance=instance,
+                created=True,
+                update_fields=None,
+                raw=False,
+                using=db_alias,
+            )
+        return instance
 
     (
         ok_payload,
@@ -5288,23 +5350,26 @@ def _patched_bulk_create(
                 if columnar_with
                 else None
             )
-            with conn.cursor() as cursor:
+            with LazyCursor(conn) as lazy_cur:
                 for start in range(0, len(objs_with_pk), step_with_pk):
                     end = min(start + step_with_pk, len(objs_with_pk))
                     chunk_len = end - start
                     if columnar_with and unnest_sql is not None:
+                        exec_sql = unnest_sql
                         chunk_params = (
                             params_with_pk
                             if (start == 0 and end == len(objs_with_pk))
                             else tuple(col_arr[start:end] for col_arr in params_with_pk)
                         )
-                        cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_insert(
+                        exec_sql = compile_insert(
                             schema.table, cols, chunk_len, None, ignore_conflicts
                         )
                         chunk_params = params_with_pk[start * col_count : end * col_count]
-                        cursor.execute(sql_str, chunk_params)
+                    wire_ok, _ = try_execute_wire_write(conn, exec_sql, chunk_params)
+                    if not wire_ok:
+                        cur = lazy_cur.get()
+                        cur.execute(exec_sql, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
 
         if objs_without_pk and now_plan_without is not None:
@@ -5337,25 +5402,38 @@ def _patched_bulk_create(
                 else None
             )
             returned_rows: list[Any] = []
-            with conn.cursor() as cursor:
+            ret_pk_specs = (schema.pk_spec,)
+            with LazyCursor(conn) as lazy_cur:
                 for start in range(0, len(objs_without_pk), step_without_pk):
                     end = min(start + step_without_pk, len(objs_without_pk))
                     chunk_len = end - start
                     if columnar_without and unnest_sql is not None:
+                        exec_sql = unnest_sql
                         chunk_params = (
                             params_without_pk
                             if (start == 0 and end == len(objs_without_pk))
                             else tuple(col_arr[start:end] for col_arr in params_without_pk)
                         )
-                        cursor.execute(unnest_sql, chunk_params)
                     else:
-                        sql_str = compile_insert(
+                        exec_sql = compile_insert(
                             schema.table, cols, chunk_len, ret_col, ignore_conflicts
                         )
                         chunk_params = params_without_pk[start * col_count : end * col_count]
-                        cursor.execute(sql_str, chunk_params)
                     if not ignore_conflicts:
-                        returned_rows.extend(cursor.fetchall())
+                        wire_ok, wire_rows = try_execute_wire_write_returning(
+                            conn, schema, ret_pk_specs, exec_sql, chunk_params
+                        )
+                        if wire_ok and wire_rows is not None:
+                            returned_rows.extend(wire_rows)
+                            continue
+                        cur = lazy_cur.get()
+                        cur.execute(exec_sql, chunk_params)
+                        returned_rows.extend(cur.fetchall())
+                    else:
+                        wire_ok, _ = try_execute_wire_write(conn, exec_sql, chunk_params)
+                        if not wire_ok:
+                            cur = lazy_cur.get()
+                            cur.execute(exec_sql, chunk_params)
             if not ignore_conflicts:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
 

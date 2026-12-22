@@ -5,6 +5,8 @@ import os
 from sqlite3 import dbapi2 as Database
 from typing import Any
 
+from django.conf import settings
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.sqlite3._functions import register as register_functions
 from django.db.backends.sqlite3.base import (
     FORMAT_QMARK_REGEX,
@@ -12,8 +14,23 @@ from django.db.backends.sqlite3.base import (
 )
 from django.utils.asyncio import async_unsafe
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
+from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustSqliteSession
+
+_BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
+_OBJ_GETATTR = object.__getattribute__
+_SQLITE_CONVERT_QUERY_CACHE: dict[str, str] = {}
+_SQLITE_CONVERT_QUERY_CACHE_MAX = 512
+
+
+def _is_debug_or_logged(conn: Any) -> bool:
+    if conn.force_debug_cursor:
+        return True
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    if wrapped is not _EMPTY_SETTING and type(conn).queries_logged is _BASE_QUERIES_LOGGED_PROP:
+        return bool(wrapped.DEBUG)
+    return bool(conn.queries_logged)
 
 
 def _convert_bool(val: Any) -> Any:
@@ -88,7 +105,14 @@ class _RustSqliteDbapiCursor:
 
     def convert_query(self, query: str, *, param_names: list[str] | None = None) -> str:
         if param_names is None:
-            return FORMAT_QMARK_REGEX.sub("?", query).replace("%%", "%")
+            cached = _SQLITE_CONVERT_QUERY_CACHE.get(query)
+            if cached is not None:
+                return cached
+            converted = FORMAT_QMARK_REGEX.sub("?", query).replace("%%", "%")
+            if len(_SQLITE_CONVERT_QUERY_CACHE) >= _SQLITE_CONVERT_QUERY_CACHE_MAX:
+                _SQLITE_CONVERT_QUERY_CACHE.clear()
+            _SQLITE_CONVERT_QUERY_CACHE[query] = converted
+            return converted
         return query % {name: f":{name}" for name in param_names}
 
     def execute(self, query: str, params: Any = None) -> "_RustSqliteDbapiCursor":
@@ -267,16 +291,17 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
 
     def _fast_control_session(self) -> RustSqliteSession | None:
         if (
-            self.force_debug_cursor
-            or self.queries_logged
+            _is_debug_or_logged(self)
             or self.execute_wrappers
-            or self.needs_rollback
+            or self.closed_in_transaction
         ):
             return None
         if self._thread_ident != _thread.get_ident():
             self.validate_thread_sharing()
         if self.connection is None:
             self.ensure_connection()
+        if self.needs_rollback:
+            return None
         return self._stochelo_rust_session
 
     def _start_transaction_under_autocommit(self):
