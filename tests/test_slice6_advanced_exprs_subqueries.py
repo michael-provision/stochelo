@@ -432,7 +432,7 @@ def test_in_subquery_positive_and_not_in_nullability_safety():
     assert snap.fallback_executions == 0
 
     # Negated NOT IN over NULLABLE subquery column (`member_id` has an Orphan NULL row!):
-    # Lean Theorem 10 proves naive NOT IN is unsound -> MUST route to Django fallback!
+    # Runs natively with exact Django 6.0.11 3VL SQL semantics (returns empty list when NULL present).
     stock_excl_nullable = list(
         S6Member.objects.exclude(id__in=S6Entry.objects.values("member_id"))
         .order_by("id")
@@ -445,9 +445,10 @@ def test_in_subquery_positive_and_not_in_nullability_safety():
             .order_by("id")
             .values_list("name", flat=True)
         )
-        snap_fb = stochelo.get_telemetry()
+        snap_nat = stochelo.get_telemetry()
     assert nat_excl_nullable == stock_excl_nullable
-    assert snap_fb.fallback_executions == 1
+    assert snap_nat.native_executions == 1
+    assert snap_nat.fallback_executions == 0
 
 
 def test_update_with_case_when_and_functions():

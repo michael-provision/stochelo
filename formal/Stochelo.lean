@@ -62,5 +62,7 @@ import Stochelo.NestedJsonRichWritesCache
 import Stochelo.NestedJsonRichWritesCacheProofs
 import Stochelo.CascadePkFilteredUpserts
 import Stochelo.CascadePkFilteredUpsertsProofs
+import Stochelo.IterInNegSubqHaving
+import Stochelo.IterInNegSubqHavingProofs
 import Stochelo.WireDecimalIpParity
 import Stochelo.WireDecimalIpParityProofs

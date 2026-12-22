@@ -122,6 +122,7 @@ jobs:
             tests/test_pr14_filtered_rel_joined_update_combinators.py \
             tests/test_pr15_nested_json_rich_writes_wire_cache.py \
             tests/test_pr16_cascade_pk_filtered_upserts.py \
+            tests/test_pr17_in_iterables_neg_subq_having.py \
             tests/test_pr18_wire_decimal_ip_perf.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
@@ -226,6 +227,7 @@ jobs:
             tests/test_pr14_filtered_rel_joined_update_combinators.py \
             tests/test_pr15_nested_json_rich_writes_wire_cache.py \
             tests/test_pr16_cascade_pk_filtered_upserts.py \
+            tests/test_pr17_in_iterables_neg_subq_having.py \
             tests/test_pr18_wire_decimal_ip_perf.py \
             tests/test_upstream_django_bugs.py
           do

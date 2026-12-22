@@ -459,7 +459,7 @@ def test_window_functions_full_parity_and_frames():
 def test_window_sound_fallbacks_and_errors():
     _seed_metrics()
     with stochelo.patch_django():
-        # Filter on window annotation falls back to Django QUALIFY
+        # Filter on window annotation compiles natively via derived-table QUALIFY wrapping
         stochelo.reset_telemetry()
         filtered = list(
             S10Metric.objects.annotate(
@@ -470,7 +470,8 @@ def test_window_sound_fallbacks_and_errors():
             .values_list("dept", "rank_key")
         )
         assert filtered == [("eng", 30), ("ops", 15), ("ops", 15)]
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # Window in update() raises FieldError via fallback
         with pytest.raises(FieldError):
