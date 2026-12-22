@@ -732,7 +732,9 @@ def test_prefetch_falls_back_safely_when_only_defers_fk_or_custom_iterable():
         )
     )
     assert [t.name for t in res[0].t_list] == ["t1"]
-    assert stochelo.get_telemetry().fallback_executions >= 1
+    assert res[0].t_list[0].workspace_id == ws.id
+    assert "notes" in res[0].t_list[0].get_deferred_fields()
+    assert stochelo.get_telemetry().fallback_executions == 0
 
     stochelo.reset_telemetry()
     res2 = list(

@@ -28,6 +28,7 @@ pub const COERCE_JSON: u8 = 12;
 pub const COERCE_BYTES: u8 = 13;
 pub const COERCE_DURATION: u8 = 14;
 pub const COERCE_JSON_KEY: u8 = 15;
+pub const COERCE_ARRAY: u8 = 16;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
@@ -92,11 +93,12 @@ pub enum WireParam {
     },
     Json(String),
     Jsonb(String),
+    Array(Vec<WireParam>),
 }
 
 pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
     match p {
-        WireParam::Null | WireParam::Str(_) => 0,
+        WireParam::Null | WireParam::Str(_) | WireParam::Array(_) => 0,
         WireParam::Bool(_) => Type::BOOL.oid(),
         WireParam::Int(n) => {
             if i16::try_from(*n).is_ok() {
@@ -1082,6 +1084,152 @@ impl<'a> FromSql<'a> for PgAnyPresent {
     }
 }
 
+pub(crate) fn encode_pg_binary_array_1d(
+    elem_oid: u32,
+    elems: &[Option<Vec<u8>>],
+    out: &mut BytesMut,
+) -> Result<(), Box<dyn StdError + Sync + Send>> {
+    let has_null: i32 = if elems.iter().any(Option::is_none) {
+        1
+    } else {
+        0
+    };
+    if elems.is_empty() {
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&elem_oid.to_be_bytes());
+    } else {
+        let dim_len = i32::try_from(elems.len()).map_err(|_| "array too large")?;
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.extend_from_slice(&has_null.to_be_bytes());
+        out.extend_from_slice(&elem_oid.to_be_bytes());
+        out.extend_from_slice(&dim_len.to_be_bytes());
+        out.extend_from_slice(&1i32.to_be_bytes());
+        for el in elems {
+            match el {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(raw) => {
+                    let el_len = i32::try_from(raw.len()).map_err(|_| "array element too large")?;
+                    out.extend_from_slice(&el_len.to_be_bytes());
+                    out.extend_from_slice(raw);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&[u8]>>)> {
+    if raw.len() < 12 {
+        return None;
+    }
+    let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let elem_oid = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ndim == 0 {
+        return if raw.len() == 12 {
+            Some((elem_oid, Vec::new()))
+        } else {
+            None
+        };
+    }
+    if ndim != 1 || raw.len() < 20 {
+        return None;
+    }
+    let dim_len = i32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    if dim_len < 0 {
+        return None;
+    }
+    let count = dim_len as usize;
+    let mut elems = Vec::with_capacity(count);
+    let mut pos = 20usize;
+    for _ in 0..count {
+        if pos + 4 > raw.len() {
+            return None;
+        }
+        let el_len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if el_len == -1 {
+            elems.push(None);
+        } else if el_len >= 0 {
+            let n = el_len as usize;
+            if pos + n > raw.len() {
+                return None;
+            }
+            elems.push(Some(&raw[pos..pos + n]));
+            pos += n;
+        } else {
+            return None;
+        }
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some((elem_oid, elems))
+}
+
+pub(crate) fn push_pg_array_text_str(out: &mut String, s: &str) {
+    let needs_quote = s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '{' | '}' | ',' | '"' | '\\'));
+    if !needs_quote {
+        out.push_str(s);
+        return;
+    }
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, WireError> {
+    let mut out = String::with_capacity(2 + items.len() * 8);
+    out.push('{');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match item {
+            WireParam::Null => out.push_str("NULL"),
+            WireParam::Bool(b) => out.push_str(if *b { "t" } else { "f" }),
+            WireParam::Int(v) => {
+                let _ = write!(out, "{v}");
+            }
+            WireParam::Float(v) => {
+                if v.is_nan() {
+                    out.push_str("\"NaN\"");
+                } else if v.is_infinite() {
+                    if v.is_sign_positive() {
+                        out.push_str("\"Infinity\"");
+                    } else {
+                        out.push_str("\"-Infinity\"");
+                    }
+                } else {
+                    let _ = write!(out, "{v}");
+                }
+            }
+            WireParam::Str(s) => push_pg_array_text_str(&mut out, s),
+            WireParam::Uuid(raw) => push_pg_array_text_str(&mut out, &format_uuid_hyphenated(raw)),
+            WireParam::Decimal(s) => push_pg_array_text_str(&mut out, s),
+            WireParam::Date { iso, .. }
+            | WireParam::Time { iso, .. }
+            | WireParam::DateTime { iso, .. } => push_pg_array_text_str(&mut out, iso),
+            WireParam::Json(s) | WireParam::Jsonb(s) => push_pg_array_text_str(&mut out, s),
+            WireParam::Bytes(_) | WireParam::Duration { .. } | WireParam::Array(_) => {
+                return Err(WireError::UnsupportedParam);
+            }
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum PgBoundParam {
     Null,
@@ -1103,6 +1251,10 @@ pub(crate) enum PgBoundParam {
     Inet(Vec<u8>),
     Json(String),
     Jsonb(String),
+    Array {
+        elem_oid: u32,
+        elems: Vec<Option<Vec<u8>>>,
+    },
 }
 
 impl ToSql for PgBoundParam {
@@ -1161,6 +1313,10 @@ impl ToSql for PgBoundParam {
                 out.extend_from_slice(s.as_bytes());
                 Ok(IsNull::No)
             }
+            Self::Array { elem_oid, elems } => {
+                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
+                Ok(IsNull::No)
+            }
         }
     }
 
@@ -1172,6 +1328,256 @@ impl ToSql for PgBoundParam {
     to_sql_checked!();
 }
 
+fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError> {
+    let item = match p {
+        WireParam::Null => PgBoundParam::Null,
+        WireParam::Bool(b) => match *ty {
+            Type::BOOL => PgBoundParam::Bool(*b),
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Int(n) => match *ty {
+            Type::INT2 => {
+                PgBoundParam::Int2(i16::try_from(*n).map_err(|_| WireError::UnsupportedParam)?)
+            }
+            Type::INT4 => {
+                PgBoundParam::Int4(i32::try_from(*n).map_err(|_| WireError::UnsupportedParam)?)
+            }
+            Type::INT8 => PgBoundParam::Int8(*n),
+            Type::OID => {
+                PgBoundParam::Oid(u32::try_from(*n).map_err(|_| WireError::UnsupportedParam)?)
+            }
+            Type::FLOAT4 => PgBoundParam::Float4(*n as f32),
+            Type::FLOAT8 => PgBoundParam::Float8(*n as f64),
+            Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(&n.to_string())?),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(n.to_string())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Float(f) => match *ty {
+            Type::FLOAT4 => PgBoundParam::Float4(*f as f32),
+            Type::FLOAT8 => PgBoundParam::Float8(*f),
+            Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(&f.to_string())?),
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Str(s) => match *ty {
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(s.clone())
+            }
+            Type::UUID => {
+                let raw = parse_uuid_bytes(s).ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Uuid(raw)
+            }
+            Type::DATE => {
+                let (y, m, d) = parse_iso_date(s).ok_or(WireError::UnsupportedParam)?;
+                let pg_days = i32::try_from(days_from_civil(y, m, d) - PG_EPOCH_UNIX_DAYS)
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                PgBoundParam::Date(pg_days)
+            }
+            Type::TIME => {
+                let (h, m, sec, us) = parse_iso_time(s).ok_or(WireError::UnsupportedParam)?;
+                let total_us =
+                    (i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec)) * 1_000_000
+                        + i64::from(us);
+                PgBoundParam::Time(total_us)
+            }
+            Type::TIMESTAMP => {
+                let dt = parse_iso_datetime(s).ok_or(WireError::UnsupportedParam)?;
+                if dt.offset_secs.is_some() {
+                    return Err(WireError::UnsupportedParam);
+                }
+                let us = ymdhmsu_to_pg_micros(
+                    dt.year,
+                    dt.month,
+                    dt.day,
+                    dt.hour,
+                    dt.minute,
+                    dt.second,
+                    dt.microsecond,
+                    0,
+                )
+                .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Timestamp(us)
+            }
+            Type::TIMESTAMPTZ => {
+                let dt = parse_iso_datetime(s).ok_or(WireError::UnsupportedParam)?;
+                let off = dt.offset_secs.ok_or(WireError::UnsupportedParam)?;
+                let us = ymdhmsu_to_pg_micros(
+                    dt.year,
+                    dt.month,
+                    dt.day,
+                    dt.hour,
+                    dt.minute,
+                    dt.second,
+                    dt.microsecond,
+                    i64::from(off) * 1_000_000,
+                )
+                .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Timestamp(us)
+            }
+            Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(s)?),
+            Type::INET => {
+                PgBoundParam::Inet(encode_pg_inet(s, false).ok_or(WireError::UnsupportedParam)?)
+            }
+            Type::CIDR => {
+                PgBoundParam::Inet(encode_pg_inet(s, true).ok_or(WireError::UnsupportedParam)?)
+            }
+            Type::JSON => PgBoundParam::Json(s.clone()),
+            Type::JSONB => PgBoundParam::Jsonb(s.clone()),
+            Type::INT2 => PgBoundParam::Int2(
+                s.trim()
+                    .parse::<i16>()
+                    .map_err(|_| WireError::UnsupportedParam)?,
+            ),
+            Type::INT4 => PgBoundParam::Int4(
+                s.trim()
+                    .parse::<i32>()
+                    .map_err(|_| WireError::UnsupportedParam)?,
+            ),
+            Type::INT8 => PgBoundParam::Int8(
+                s.trim()
+                    .parse::<i64>()
+                    .map_err(|_| WireError::UnsupportedParam)?,
+            ),
+            Type::OID => PgBoundParam::Oid(
+                s.trim()
+                    .parse::<u32>()
+                    .map_err(|_| WireError::UnsupportedParam)?,
+            ),
+            Type::FLOAT4 => {
+                let f = s
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Float4(f)
+            }
+            Type::FLOAT8 => {
+                let f = s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Float8(f)
+            }
+            Type::BOOL => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" | "yes" | "y" | "on" => PgBoundParam::Bool(true),
+                "false" | "f" | "0" | "no" | "n" | "off" => PgBoundParam::Bool(false),
+                _ => return Err(WireError::UnsupportedParam),
+            },
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Bytes(b) => match *ty {
+            Type::BYTEA => PgBoundParam::Bytes(b.clone()),
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Uuid(raw) => match *ty {
+            Type::UUID => PgBoundParam::Uuid(*raw),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(format_uuid_hyphenated(raw))
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Decimal(s) => match *ty {
+            Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(s)?),
+            Type::FLOAT4 => {
+                let f = s
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Float4(f)
+            }
+            Type::FLOAT8 => {
+                let f = s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(WireError::UnsupportedParam)?;
+                PgBoundParam::Float8(f)
+            }
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(s.clone())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Date { pg_days, iso } => match *ty {
+            Type::DATE => PgBoundParam::Date(*pg_days),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(iso.clone())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Time { micros, iso } => match *ty {
+            Type::TIME => PgBoundParam::Time(*micros),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(iso.clone())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::DateTime {
+            pg_micros,
+            iso,
+            aware,
+        } => match *ty {
+            Type::TIMESTAMP if !*aware => PgBoundParam::Timestamp(*pg_micros),
+            Type::TIMESTAMPTZ => PgBoundParam::Timestamp(*pg_micros),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(iso.clone())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Duration { days, micros } => match *ty {
+            Type::INTERVAL => PgBoundParam::Interval(*micros, *days, 0),
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Json(s) | WireParam::Jsonb(s) => match *ty {
+            Type::JSONB => PgBoundParam::Jsonb(s.clone()),
+            Type::JSON => PgBoundParam::Json(s.clone()),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+                PgBoundParam::Text(s.clone())
+            }
+            _ => return Err(WireError::UnsupportedParam),
+        },
+        WireParam::Array(items) => {
+            if matches!(
+                *ty,
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN
+            ) {
+                return Ok(PgBoundParam::Text(format_pg_array_text_literal_wire(items)?));
+            }
+            let Kind::Array(elem_ty) = ty.kind() else {
+                return Err(WireError::UnsupportedParam);
+            };
+            let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
+            for el in items {
+                match el {
+                    WireParam::Null => elems.push(None),
+                    WireParam::Array(_) => return Err(WireError::UnsupportedParam),
+                    other => {
+                        let bound_el = bind_pg_param_one(other, elem_ty)?;
+                        let mut buf = BytesMut::new();
+                        match bound_el
+                            .to_sql(elem_ty, &mut buf)
+                            .map_err(|_| WireError::UnsupportedParam)?
+                        {
+                            IsNull::Yes => elems.push(None),
+                            IsNull::No => elems.push(Some(buf.to_vec())),
+                        }
+                    }
+                }
+            }
+            PgBoundParam::Array {
+                elem_oid: elem_ty.oid(),
+                elems,
+            }
+        }
+    };
+    Ok(item)
+}
+
 pub(crate) fn bind_pg_params(
     params: &[WireParam],
     expected_types: &[Type],
@@ -1181,220 +1587,7 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        let item = match p {
-            WireParam::Null => PgBoundParam::Null,
-            WireParam::Bool(b) => match *ty {
-                Type::BOOL => PgBoundParam::Bool(*b),
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Int(n) => match *ty {
-                Type::INT2 => PgBoundParam::Int2(
-                    i16::try_from(*n).map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::INT4 => PgBoundParam::Int4(
-                    i32::try_from(*n).map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::INT8 => PgBoundParam::Int8(*n),
-                Type::OID => PgBoundParam::Oid(
-                    u32::try_from(*n).map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::FLOAT4 => PgBoundParam::Float4(*n as f32),
-                Type::FLOAT8 => PgBoundParam::Float8(*n as f64),
-                Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(&n.to_string())?),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(n.to_string())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Float(f) => match *ty {
-                Type::FLOAT4 => PgBoundParam::Float4(*f as f32),
-                Type::FLOAT8 => PgBoundParam::Float8(*f),
-                Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(&f.to_string())?),
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Str(s) => match *ty {
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(s.clone())
-                }
-                Type::UUID => {
-                    let raw = parse_uuid_bytes(s).ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Uuid(raw)
-                }
-                Type::DATE => {
-                    let (y, m, d) = parse_iso_date(s).ok_or(WireError::UnsupportedParam)?;
-                    let pg_days = i32::try_from(days_from_civil(y, m, d) - PG_EPOCH_UNIX_DAYS)
-                        .map_err(|_| WireError::UnsupportedParam)?;
-                    PgBoundParam::Date(pg_days)
-                }
-                Type::TIME => {
-                    let (h, m, sec, us) = parse_iso_time(s).ok_or(WireError::UnsupportedParam)?;
-                    let total_us =
-                        (i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec)) * 1_000_000
-                            + i64::from(us);
-                    PgBoundParam::Time(total_us)
-                }
-                Type::TIMESTAMP => {
-                    let dt = parse_iso_datetime(s).ok_or(WireError::UnsupportedParam)?;
-                    if dt.offset_secs.is_some() {
-                        return Err(WireError::UnsupportedParam);
-                    }
-                    let us = ymdhmsu_to_pg_micros(
-                        dt.year,
-                        dt.month,
-                        dt.day,
-                        dt.hour,
-                        dt.minute,
-                        dt.second,
-                        dt.microsecond,
-                        0,
-                    )
-                    .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Timestamp(us)
-                }
-                Type::TIMESTAMPTZ => {
-                    let dt = parse_iso_datetime(s).ok_or(WireError::UnsupportedParam)?;
-                    let off = dt.offset_secs.ok_or(WireError::UnsupportedParam)?;
-                    let us = ymdhmsu_to_pg_micros(
-                        dt.year,
-                        dt.month,
-                        dt.day,
-                        dt.hour,
-                        dt.minute,
-                        dt.second,
-                        dt.microsecond,
-                        i64::from(off) * 1_000_000,
-                    )
-                    .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Timestamp(us)
-                }
-                Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(s)?),
-                Type::INET => {
-                    PgBoundParam::Inet(encode_pg_inet(s, false).ok_or(WireError::UnsupportedParam)?)
-                }
-                Type::CIDR => {
-                    PgBoundParam::Inet(encode_pg_inet(s, true).ok_or(WireError::UnsupportedParam)?)
-                }
-                Type::JSON => PgBoundParam::Json(s.clone()),
-                Type::JSONB => PgBoundParam::Jsonb(s.clone()),
-                Type::INT2 => PgBoundParam::Int2(
-                    s.trim()
-                        .parse::<i16>()
-                        .map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::INT4 => PgBoundParam::Int4(
-                    s.trim()
-                        .parse::<i32>()
-                        .map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::INT8 => PgBoundParam::Int8(
-                    s.trim()
-                        .parse::<i64>()
-                        .map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::OID => PgBoundParam::Oid(
-                    s.trim()
-                        .parse::<u32>()
-                        .map_err(|_| WireError::UnsupportedParam)?,
-                ),
-                Type::FLOAT4 => {
-                    let f = s
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Float4(f)
-                }
-                Type::FLOAT8 => {
-                    let f = s
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Float8(f)
-                }
-                Type::BOOL => match s.trim().to_ascii_lowercase().as_str() {
-                    "true" | "t" | "1" | "yes" | "y" | "on" => PgBoundParam::Bool(true),
-                    "false" | "f" | "0" | "no" | "n" | "off" => PgBoundParam::Bool(false),
-                    _ => return Err(WireError::UnsupportedParam),
-                },
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Bytes(b) => match *ty {
-                Type::BYTEA => PgBoundParam::Bytes(b.clone()),
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Uuid(raw) => match *ty {
-                Type::UUID => PgBoundParam::Uuid(*raw),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(format_uuid_hyphenated(raw))
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Decimal(s) => match *ty {
-                Type::NUMERIC => PgBoundParam::Numeric(encode_pg_numeric_vec(s)?),
-                Type::FLOAT4 => {
-                    let f = s
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Float4(f)
-                }
-                Type::FLOAT8 => {
-                    let f = s
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or(WireError::UnsupportedParam)?;
-                    PgBoundParam::Float8(f)
-                }
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(s.clone())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Date { pg_days, iso } => match *ty {
-                Type::DATE => PgBoundParam::Date(*pg_days),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(iso.clone())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Time { micros, iso } => match *ty {
-                Type::TIME => PgBoundParam::Time(*micros),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(iso.clone())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::DateTime {
-                pg_micros,
-                iso,
-                aware,
-            } => match *ty {
-                Type::TIMESTAMP if !*aware => PgBoundParam::Timestamp(*pg_micros),
-                Type::TIMESTAMPTZ => PgBoundParam::Timestamp(*pg_micros),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(iso.clone())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Duration { days, micros } => match *ty {
-                Type::INTERVAL => PgBoundParam::Interval(*micros, *days, 0),
-                _ => return Err(WireError::UnsupportedParam),
-            },
-            WireParam::Json(s) | WireParam::Jsonb(s) => match *ty {
-                Type::JSONB => PgBoundParam::Jsonb(s.clone()),
-                Type::JSON => PgBoundParam::Json(s.clone()),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                    PgBoundParam::Text(s.clone())
-                }
-                _ => return Err(WireError::UnsupportedParam),
-            },
-        };
-        bound.push(item);
+        bound.push(bind_pg_param_one(p, ty)?);
     }
     Ok(bound)
 }
@@ -1443,6 +1636,9 @@ impl SqliteToSql for WireParam {
             Self::Json(s) | Self::Jsonb(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
                 s.as_bytes(),
             ))),
+            Self::Array(_) => Err(rusqlite::Error::ToSqlConversionFailure(
+                "array parameters are not supported on SQLite".into(),
+            )),
         }
     }
 }
@@ -1675,15 +1871,17 @@ pub mod py_wire {
     use pyo3::sync::PyOnceLock;
     use pyo3::types::{
         PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess,
-        PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTimeAccess, PyTuple, PyTzInfo,
+        PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTime, PyTimeAccess, PyTuple,
+        PyTzInfo,
     };
 
     use super::{
-        close_all_wire_connections, days_from_civil, decimal_quantize_places, format_pg_inet,
-        format_uuid_hex, format_uuid_hyphenated, is_valid_ymd, parse_iso_date, parse_iso_datetime,
-        parse_iso_time, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
-        rewrite_django_sql, ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect,
-        WireError, WireParam, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
+        close_all_wire_connections, days_from_civil, decimal_quantize_places,
+        decode_pg_binary_array_1d, format_pg_inet, format_uuid_hex, format_uuid_hyphenated,
+        is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes,
+        pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu, rewrite_django_sql,
+        ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect, WireError,
+        WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
         COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY, COERCE_NONE,
         COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, WIRE_POOL,
@@ -2674,6 +2872,133 @@ pub mod py_wire {
                         },
                         Some(_) => Err(WireError::CoercionFailed),
                     },
+                    PgType::INT2_ARRAY
+                    | PgType::INT4_ARRAY
+                    | PgType::INT8_ARRAY
+                    | PgType::TEXT_ARRAY
+                    | PgType::VARCHAR_ARRAY
+                    | PgType::BPCHAR_ARRAY
+                    | PgType::NAME_ARRAY
+                    | PgType::BOOL_ARRAY
+                    | PgType::FLOAT4_ARRAY
+                    | PgType::FLOAT8_ARRAY
+                    | PgType::UUID_ARRAY => {
+                        if coercion != COERCE_ARRAY {
+                            return Err(WireError::UnsupportedColumnType);
+                        }
+                        match self
+                            .try_get::<_, Option<PgRawBytes>>(idx)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                        {
+                            None => coerce_null_to_py(py, coercion, cache),
+                            Some(raw) => {
+                                let (_, elems) = decode_pg_binary_array_1d(&raw.0)
+                                    .ok_or(WireError::UnsupportedColumnType)?;
+                                let mut items = Vec::with_capacity(elems.len());
+                                for el in elems {
+                                    let py_el = match el {
+                                        None => OwnedPyPtr::incref(cache.py_none_ptr()),
+                                        Some(bytes) => match *col.type_() {
+                                            PgType::INT2_ARRAY => {
+                                                let arr: [u8; 2] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let n = i16::from_be_bytes(arr);
+                                                OwnedPyPtr::from_new(
+                                                    py,
+                                                    ffi::PyLong_FromLongLong(i64::from(n)),
+                                                )
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                            }
+                                            PgType::INT4_ARRAY => {
+                                                let arr: [u8; 4] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let n = i32::from_be_bytes(arr);
+                                                OwnedPyPtr::from_new(
+                                                    py,
+                                                    ffi::PyLong_FromLongLong(i64::from(n)),
+                                                )
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                            }
+                                            PgType::INT8_ARRAY => {
+                                                let arr: [u8; 8] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let n = i64::from_be_bytes(arr);
+                                                OwnedPyPtr::from_new(
+                                                    py,
+                                                    ffi::PyLong_FromLongLong(n),
+                                                )
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                            }
+                                            PgType::TEXT_ARRAY
+                                            | PgType::VARCHAR_ARRAY
+                                            | PgType::BPCHAR_ARRAY
+                                            | PgType::NAME_ARRAY => {
+                                                let s = std::str::from_utf8(bytes)
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                py_str_from_rust(py, s)?
+                                            }
+                                            PgType::BOOL_ARRAY => {
+                                                if bytes.len() != 1 {
+                                                    return Err(WireError::CoercionFailed);
+                                                }
+                                                OwnedPyPtr::incref(if bytes[0] != 0 {
+                                                    cache.py_true_ptr()
+                                                } else {
+                                                    cache.py_false_ptr()
+                                                })
+                                            }
+                                            PgType::FLOAT4_ARRAY => {
+                                                let arr: [u8; 4] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let f = f32::from_be_bytes(arr);
+                                                OwnedPyPtr::from_new(
+                                                    py,
+                                                    ffi::PyFloat_FromDouble(f64::from(f)),
+                                                )
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                            }
+                                            PgType::FLOAT8_ARRAY => {
+                                                let arr: [u8; 8] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let f = f64::from_be_bytes(arr);
+                                                OwnedPyPtr::from_new(
+                                                    py,
+                                                    ffi::PyFloat_FromDouble(f),
+                                                )
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                            }
+                                            PgType::UUID_ARRAY => {
+                                                let arr: [u8; 16] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                cache.uuid_from_bytes(py, &arr)?
+                                            }
+                                            _ => return Err(WireError::UnsupportedColumnType),
+                                        },
+                                    };
+                                    items.push(py_el);
+                                }
+                                let list = OwnedPyPtr::from_new(
+                                    py,
+                                    ffi::PyList_New(items.len() as isize),
+                                )
+                                .map_err(|_| WireError::CoercionFailed)?;
+                                for (i, item) in items.into_iter().enumerate() {
+                                    ffi::PyList_SET_ITEM(
+                                        list.as_ptr(),
+                                        i as isize,
+                                        item.into_raw(),
+                                    );
+                                }
+                                Ok(list)
+                            }
+                        }
+                    }
                     _ => Err(WireError::UnsupportedColumnType),
                 }
             }
@@ -2699,6 +3024,243 @@ pub mod py_wire {
         Err(WireError::UnsupportedParam)
     }
 
+    fn extract_wire_param_item(
+        py: Python<'_>,
+        item: &Bound<'_, PyAny>,
+        allow_array: bool,
+    ) -> Result<WireParam, WireError> {
+        if item.is_none() {
+            Ok(WireParam::Null)
+        } else if item.is_instance_of::<PyBool>() {
+            let b = item
+                .extract::<bool>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            Ok(WireParam::Bool(b))
+        } else if item.is_instance_of::<PyInt>() {
+            if let Ok(n) = item.extract::<i64>() {
+                Ok(WireParam::Int(n))
+            } else {
+                let s: String = item
+                    .str()
+                    .and_then(|v| v.extract())
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                Ok(WireParam::Decimal(s))
+            }
+        } else if item.is_instance_of::<PyFloat>() {
+            let f = item
+                .extract::<f64>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if !f.is_finite() {
+                return Err(WireError::UnsupportedParam);
+            }
+            Ok(WireParam::Float(f))
+        } else if item.is_instance_of::<PyString>() {
+            let s = item
+                .extract::<String>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            Ok(WireParam::Str(s))
+        } else if item.is_instance_of::<PyBytes>() || item.is_instance_of::<PyByteArray>() {
+            let b = item
+                .extract::<Vec<u8>>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            Ok(WireParam::Bytes(b))
+        } else if allow_array
+            && (item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>())
+        {
+            let seq = item
+                .cast::<PySequence>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let len = seq.len().map_err(|_| WireError::UnsupportedParam)?;
+            let mut elems = Vec::with_capacity(len);
+            for i in 0..len {
+                let el = seq.get_item(i).map_err(|_| WireError::UnsupportedParam)?;
+                elems.push(extract_wire_param_item(py, &el, false)?);
+            }
+            Ok(WireParam::Array(elems))
+        } else if let Ok(dt) = item.cast::<PyDateTime>() {
+            let year = dt.get_year();
+            let month = dt.get_month();
+            let day = dt.get_day();
+            let hour = dt.get_hour();
+            let minute = dt.get_minute();
+            let second = dt.get_second();
+            let microsecond = dt.get_microsecond();
+            let tzinfo = item
+                .getattr("tzinfo")
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let (aware, offset_us, iso) = if tzinfo.is_none() {
+                let iso = if microsecond == 0 {
+                    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+                } else {
+                    format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
+                    )
+                };
+                (false, 0i64, iso)
+            } else {
+                let offset = item
+                    .call_method0("utcoffset")
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                if offset.is_none() {
+                    let iso = item
+                        .call_method1("isoformat", (" ",))
+                        .and_then(|s| s.extract::<String>())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    (false, 0i64, iso)
+                } else {
+                    let days: i64 = offset
+                        .getattr("days")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let secs: i64 = offset
+                        .getattr("seconds")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let usecs: i64 = offset
+                        .getattr("microseconds")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let off_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
+                    let iso = item
+                        .call_method1("isoformat", (" ",))
+                        .and_then(|s| s.extract::<String>())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    (true, off_us, iso)
+                }
+            };
+            let pg_micros = ymdhmsu_to_pg_micros(
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                microsecond,
+                offset_us,
+            )
+            .ok_or(WireError::UnsupportedParam)?;
+            Ok(WireParam::DateTime {
+                pg_micros,
+                iso,
+                aware,
+            })
+        } else if let Ok(d) = item.cast::<PyDate>() {
+            let year = d.get_year();
+            let month = d.get_month();
+            let day = d.get_day();
+            if !is_valid_ymd(year, month, day) {
+                return Err(WireError::UnsupportedParam);
+            }
+            let pg_days = i32::try_from(days_from_civil(year, month, day) - PG_EPOCH_UNIX_DAYS)
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let iso = format!("{year:04}-{month:02}-{day:02}");
+            Ok(WireParam::Date { pg_days, iso })
+        } else if let Ok(t) = item.cast::<PyTime>() {
+            let tzinfo = item
+                .getattr("tzinfo")
+                .map_err(|_| WireError::UnsupportedParam)?;
+            if !tzinfo.is_none() {
+                return Err(WireError::UnsupportedParam);
+            }
+            let hour = t.get_hour();
+            let minute = t.get_minute();
+            let second = t.get_second();
+            let microsecond = t.get_microsecond();
+            let micros =
+                (i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)) * 1_000_000
+                    + i64::from(microsecond);
+            let iso = if microsecond == 0 {
+                format!("{hour:02}:{minute:02}:{second:02}")
+            } else {
+                format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
+            };
+            Ok(WireParam::Time { micros, iso })
+        } else if let Ok(td) = item.cast::<PyDelta>() {
+            let days = td.get_days();
+            let micros =
+                i64::from(td.get_seconds()) * 1_000_000 + i64::from(td.get_microseconds());
+            Ok(WireParam::Duration { days, micros })
+        } else {
+            let type_name = item
+                .get_type()
+                .name()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let type_name_str = type_name.to_str().map_err(|_| WireError::UnsupportedParam)?;
+            match type_name_str {
+                "memoryview" => {
+                    let b = item
+                        .call_method0("tobytes")
+                        .and_then(|v| v.extract::<Vec<u8>>())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    Ok(WireParam::Bytes(b))
+                }
+                "Binary" => {
+                    let inner = item
+                        .getattr("obj")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let b = extract_bytes_like(&inner)?;
+                    Ok(WireParam::Bytes(b))
+                }
+                "Jsonb" | "Json" => {
+                    let inner = item
+                        .getattr("obj")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let dumps = item
+                        .getattr("dumps")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let json_str: String = if !dumps.is_none() {
+                        dumps
+                            .call1((inner,))
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?
+                    } else {
+                        get_cached_json_dumps(py)?
+                            .call1((inner,))
+                            .and_then(|v| v.extract())
+                            .map_err(|_| WireError::UnsupportedParam)?
+                    };
+                    if type_name_str == "Jsonb" {
+                        Ok(WireParam::Jsonb(json_str))
+                    } else {
+                        Ok(WireParam::Json(json_str))
+                    }
+                }
+                "UUID" => {
+                    let raw: Vec<u8> = item
+                        .getattr("bytes")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let arr: [u8; 16] = raw
+                        .try_into()
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    Ok(WireParam::Uuid(arr))
+                }
+                "Decimal" => {
+                    let is_snan: bool = item
+                        .call_method0("is_snan")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    if is_snan {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    let s: String = item
+                        .str()
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    Ok(WireParam::Decimal(s))
+                }
+                "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
+                    let s: String = item
+                        .str()
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    Ok(WireParam::Str(s))
+                }
+                _ => Err(WireError::UnsupportedParam),
+            }
+        }
+    }
+
     pub(crate) fn extract_wire_params(
         params: &Bound<'_, PyTuple>,
     ) -> Result<Vec<WireParam>, WireError> {
@@ -2709,226 +3271,7 @@ pub mod py_wire {
             let item = params
                 .get_item(idx)
                 .map_err(|_| WireError::UnsupportedParam)?;
-            if item.is_none() {
-                out.push(WireParam::Null);
-            } else if item.is_instance_of::<PyBool>() {
-                let b = item
-                    .extract::<bool>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                out.push(WireParam::Bool(b));
-            } else if item.is_instance_of::<PyInt>() {
-                if let Ok(n) = item.extract::<i64>() {
-                    out.push(WireParam::Int(n));
-                } else {
-                    let s: String = item
-                        .str()
-                        .and_then(|v| v.extract())
-                        .map_err(|_| WireError::UnsupportedParam)?;
-                    out.push(WireParam::Decimal(s));
-                }
-            } else if item.is_instance_of::<PyFloat>() {
-                let f = item
-                    .extract::<f64>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                if !f.is_finite() {
-                    return Err(WireError::UnsupportedParam);
-                }
-                out.push(WireParam::Float(f));
-            } else if item.is_instance_of::<PyString>() {
-                let s = item
-                    .extract::<String>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                out.push(WireParam::Str(s));
-            } else if item.is_instance_of::<PyBytes>() || item.is_instance_of::<PyByteArray>() {
-                let b = item
-                    .extract::<Vec<u8>>()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                out.push(WireParam::Bytes(b));
-            } else if let Ok(dt) = item.cast::<PyDateTime>() {
-                let year = dt.get_year();
-                let month = dt.get_month();
-                let day = dt.get_day();
-                let hour = dt.get_hour();
-                let minute = dt.get_minute();
-                let second = dt.get_second();
-                let microsecond = dt.get_microsecond();
-                let tzinfo = item
-                    .getattr("tzinfo")
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                let (aware, offset_us, iso) = if tzinfo.is_none() {
-                    let iso = if microsecond == 0 {
-                        format!(
-                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-                        )
-                    } else {
-                        format!(
-                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
-                        )
-                    };
-                    (false, 0i64, iso)
-                } else {
-                    let offset = item
-                        .call_method0("utcoffset")
-                        .map_err(|_| WireError::UnsupportedParam)?;
-                    if offset.is_none() {
-                        let iso = item
-                            .call_method1("isoformat", (" ",))
-                            .and_then(|s| s.extract::<String>())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        (false, 0i64, iso)
-                    } else {
-                        let days: i64 = offset
-                            .getattr("days")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let secs: i64 = offset
-                            .getattr("seconds")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let usecs: i64 = offset
-                            .getattr("microseconds")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let off_us = ((days * 86_400) + secs) * 1_000_000 + usecs;
-                        let iso = item
-                            .call_method1("isoformat", (" ",))
-                            .and_then(|s| s.extract::<String>())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        (true, off_us, iso)
-                    }
-                };
-                let pg_micros = ymdhmsu_to_pg_micros(
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    second,
-                    microsecond,
-                    offset_us,
-                )
-                .ok_or(WireError::UnsupportedParam)?;
-                out.push(WireParam::DateTime {
-                    pg_micros,
-                    iso,
-                    aware,
-                });
-            } else if let Ok(d) = item.cast::<PyDate>() {
-                let year = d.get_year();
-                let month = d.get_month();
-                let day = d.get_day();
-                if !is_valid_ymd(year, month, day) {
-                    return Err(WireError::UnsupportedParam);
-                }
-                let pg_days = i32::try_from(days_from_civil(year, month, day) - PG_EPOCH_UNIX_DAYS)
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                let iso = format!("{year:04}-{month:02}-{day:02}");
-                out.push(WireParam::Date { pg_days, iso });
-            } else if let Ok(t) = item.cast::<PyTime>() {
-                let tzinfo = item
-                    .getattr("tzinfo")
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                if !tzinfo.is_none() {
-                    return Err(WireError::UnsupportedParam);
-                }
-                let hour = t.get_hour();
-                let minute = t.get_minute();
-                let second = t.get_second();
-                let microsecond = t.get_microsecond();
-                let micros =
-                    (i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
-                        * 1_000_000
-                        + i64::from(microsecond);
-                let iso = if microsecond == 0 {
-                    format!("{hour:02}:{minute:02}:{second:02}")
-                } else {
-                    format!("{hour:02}:{minute:02}:{second:02}.{microsecond:06}")
-                };
-                out.push(WireParam::Time { micros, iso });
-            } else if let Ok(td) = item.cast::<PyDelta>() {
-                let days = td.get_days();
-                let micros = i64::from(td.get_seconds()) * 1_000_000
-                    + i64::from(td.get_microseconds());
-                out.push(WireParam::Duration { days, micros });
-            } else {
-                let type_name = item
-                    .get_type()
-                    .name()
-                    .map_err(|_| WireError::UnsupportedParam)?;
-                let type_name_str = type_name.to_str().map_err(|_| WireError::UnsupportedParam)?;
-                match type_name_str {
-                    "memoryview" => {
-                        let b = item
-                            .call_method0("tobytes")
-                            .and_then(|v| v.extract::<Vec<u8>>())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        out.push(WireParam::Bytes(b));
-                    }
-                    "Binary" => {
-                        let inner = item
-                            .getattr("obj")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let b = extract_bytes_like(&inner)?;
-                        out.push(WireParam::Bytes(b));
-                    }
-                    "Jsonb" | "Json" => {
-                        let inner = item
-                            .getattr("obj")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let dumps = item
-                            .getattr("dumps")
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let json_str: String = if !dumps.is_none() {
-                            dumps
-                                .call1((inner,))
-                                .and_then(|v| v.extract())
-                                .map_err(|_| WireError::UnsupportedParam)?
-                        } else {
-                            get_cached_json_dumps(py)?
-                                .call1((inner,))
-                                .and_then(|v| v.extract())
-                                .map_err(|_| WireError::UnsupportedParam)?
-                        };
-                        if type_name_str == "Jsonb" {
-                            out.push(WireParam::Jsonb(json_str));
-                        } else {
-                            out.push(WireParam::Json(json_str));
-                        }
-                    }
-                    "UUID" => {
-                        let raw: Vec<u8> = item
-                            .getattr("bytes")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        let arr: [u8; 16] = raw
-                            .try_into()
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        out.push(WireParam::Uuid(arr));
-                    }
-                    "Decimal" => {
-                        let is_snan: bool = item
-                            .call_method0("is_snan")
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        if is_snan {
-                            return Err(WireError::UnsupportedParam);
-                        }
-                        let s: String = item
-                            .str()
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        out.push(WireParam::Decimal(s));
-                    }
-                    "IPv4Address" | "IPv6Address" | "IPv4Interface" | "IPv6Interface" => {
-                        let s: String = item
-                            .str()
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?;
-                        out.push(WireParam::Str(s));
-                    }
-                    _ => return Err(WireError::UnsupportedParam),
-                }
-            }
+            out.push(extract_wire_param_item(py, &item, true)?);
         }
         Ok(out)
     }
@@ -4562,5 +4905,130 @@ mod tests {
         assert_eq!(mixed.len(), 2);
         assert_eq!(mixed[0].oid(), 0);
         assert_eq!(mixed[1].oid(), Type::UUID.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::Array(vec![])), 0);
+        assert_eq!(
+            infer_wire_param_oid(&WireParam::Array(vec![WireParam::Int(1)])),
+            0
+        );
+    }
+
+    #[test]
+    fn pg_1d_array_binary_codec_and_param_binding() {
+        let mut empty_buf = BytesMut::new();
+        encode_pg_binary_array_1d(Type::INT4.oid(), &[], &mut empty_buf).unwrap();
+        assert_eq!(empty_buf.len(), 12);
+        assert_eq!(
+            decode_pg_binary_array_1d(&empty_buf),
+            Some((Type::INT4.oid(), vec![]))
+        );
+
+        let elems = vec![Some(b"alpha".to_vec()), None, Some(b"".to_vec())];
+        let mut buf = BytesMut::new();
+        encode_pg_binary_array_1d(Type::TEXT.oid(), &elems, &mut buf).unwrap();
+        let (oid, decoded) = decode_pg_binary_array_1d(&buf).unwrap();
+        assert_eq!(oid, Type::TEXT.oid());
+        assert_eq!(
+            decoded,
+            vec![Some(b"alpha".as_slice()), None, Some(b"".as_slice())]
+        );
+
+        // Reject ndim > 1 and truncated buffers
+        let mut multidim = buf.to_vec();
+        multidim[3] = 2;
+        assert_eq!(decode_pg_binary_array_1d(&multidim), None);
+        assert_eq!(decode_pg_binary_array_1d(&buf[..buf.len() - 1]), None);
+
+        let u = parse_uuid_bytes("11111111-2222-3333-4444-555555555555").unwrap();
+        let params = vec![
+            WireParam::Array(vec![WireParam::Int(7), WireParam::Null]),
+            WireParam::Array(vec![WireParam::Int(100_000), WireParam::Null]),
+            WireParam::Array(vec![WireParam::Int(1_i64 << 40)]),
+            WireParam::Array(vec![WireParam::Str("hi".to_string()), WireParam::Null]),
+            WireParam::Array(vec![WireParam::Str("vc".to_string())]),
+            WireParam::Array(vec![WireParam::Str("bp".to_string())]),
+            WireParam::Array(vec![
+                WireParam::Bool(true),
+                WireParam::Null,
+                WireParam::Bool(false),
+            ]),
+            WireParam::Array(vec![WireParam::Float(1.5), WireParam::Null]),
+            WireParam::Array(vec![WireParam::Float(2.5)]),
+            WireParam::Array(vec![WireParam::Uuid(u), WireParam::Null]),
+            WireParam::Array(vec![]),
+        ];
+        let types = vec![
+            Type::INT2_ARRAY,
+            Type::INT4_ARRAY,
+            Type::INT8_ARRAY,
+            Type::TEXT_ARRAY,
+            Type::VARCHAR_ARRAY,
+            Type::BPCHAR_ARRAY,
+            Type::BOOL_ARRAY,
+            Type::FLOAT4_ARRAY,
+            Type::FLOAT8_ARRAY,
+            Type::UUID_ARRAY,
+            Type::INT4_ARRAY,
+        ];
+        let bound = bind_pg_params(&params, &types).unwrap();
+        assert_eq!(bound.len(), 11);
+        for (b, ty) in bound.iter().zip(types.iter()) {
+            let mut wire = BytesMut::new();
+            let is_null = b.to_sql(ty, &mut wire).unwrap();
+            assert!(matches!(is_null, IsNull::No));
+            let (elem_oid, dec) = decode_pg_binary_array_1d(&wire).unwrap();
+            if let Kind::Array(expected_elem) = ty.kind() {
+                assert_eq!(elem_oid, expected_elem.oid());
+            } else {
+                panic!("expected array type");
+            }
+            if matches!(b, PgBoundParam::Array { elems, .. } if elems.is_empty()) {
+                assert!(dec.is_empty());
+            } else {
+                assert!(!dec.is_empty());
+            }
+        }
+
+        // Text-resolved array parameters (e.g. CAST(CASE ... AS varchar[])) serialize as PG array literals
+        let text_arr = bind_pg_params(
+            &[
+                WireParam::Array(vec![
+                    WireParam::Str("plain".to_string()),
+                    WireParam::Null,
+                    WireParam::Str("NULL".to_string()),
+                    WireParam::Str("".to_string()),
+                    WireParam::Str("a\"b\\c,d".to_string()),
+                ]),
+                WireParam::Array(vec![]),
+            ],
+            &[Type::TEXT, Type::TEXT],
+        )
+        .unwrap();
+        assert_eq!(
+            text_arr,
+            vec![
+                PgBoundParam::Text("{plain,NULL,\"NULL\",\"\",\"a\\\"b\\\\c,d\"}".to_string()),
+                PgBoundParam::Text("{}".to_string()),
+            ]
+        );
+
+        // Reject nested arrays, non-array non-text target columns, and int2 overflow inside array
+        assert_eq!(
+            bind_pg_params(
+                &[WireParam::Array(vec![WireParam::Array(vec![])])],
+                &[Type::INT4_ARRAY]
+            ),
+            Err(WireError::UnsupportedParam)
+        );
+        assert_eq!(
+            bind_pg_params(&[WireParam::Array(vec![WireParam::Int(1)])], &[Type::INT4]),
+            Err(WireError::UnsupportedParam)
+        );
+        assert_eq!(
+            bind_pg_params(
+                &[WireParam::Array(vec![WireParam::Int(100_000)])],
+                &[Type::INT2_ARRAY]
+            ),
+            Err(WireError::UnsupportedParam)
+        );
     }
 }

@@ -72,3 +72,5 @@ import Stochelo.DeferredUpsertsJoinedIterator
 import Stochelo.DeferredUpsertsJoinedIteratorProofs
 import Stochelo.ExprAggJsonKeyQAnn
 import Stochelo.ExprAggJsonKeyQAnnProofs
+import Stochelo.Wave8ArrayPrefetch
+import Stochelo.Wave8ArrayPrefetchProofs
