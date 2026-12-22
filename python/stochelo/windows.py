@@ -214,9 +214,13 @@ def _build_window_expr(
             def_expr = def_meta.native_expr
         func_kind = "lag" if src_type is Lag else "lead"
         coerce_kind = (
-            res_kind
-            if res_kind in bridge.RICH_VALUE_KINDS
-            else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+            "json_key"
+            if res_kind == "json"
+            else (
+                res_kind
+                if res_kind in bridge.RICH_VALUE_KINDS
+                else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+            )
         )
         nullable = True
     elif src_type in (FirstValue, LastValue):
@@ -250,9 +254,13 @@ def _build_window_expr(
         res_kind = val_meta.value_kind
         func_kind = "first_value" if src_type is FirstValue else "last_value"
         coerce_kind = (
-            res_kind
-            if res_kind in bridge.RICH_VALUE_KINDS
-            else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+            "json_key"
+            if res_kind == "json"
+            else (
+                res_kind
+                if res_kind in bridge.RICH_VALUE_KINDS
+                else ("bool" if res_kind == "bool" else ("float" if res_kind == "float" else None))
+            )
         )
         nullable = True
     elif src_type in _WINDOW_AGG_TYPES:
@@ -287,6 +295,8 @@ def _build_window_expr(
             coerce_kind = "float"
         elif agg_meta.coerce_kind == "bool_sqlite":
             coerce_kind = "bool"
+        elif res_kind == "json":
+            coerce_kind = "json_key"
         elif res_kind in bridge.RICH_VALUE_KINDS:
             coerce_kind = res_kind
         else:
@@ -545,9 +555,13 @@ def build_slice10_scalar_expr(
         res_nullable = any(p.nullable for p in parsed)
         ctor = NativeExpr.greatest if expr_type is Greatest else NativeExpr.least
         out_coerce = explicit_kind or (
-            res_kind
-            if res_kind in bridge.RICH_VALUE_KINDS
-            else (res_kind if (has_agg and res_kind in bridge.NUMERIC_KINDS) else None)
+            "json_key"
+            if res_kind == "json"
+            else (
+                res_kind
+                if res_kind in bridge.RICH_VALUE_KINDS
+                else (res_kind if (has_agg and res_kind in bridge.NUMERIC_KINDS) else None)
+            )
         )
         return (
             bridge.ScalarExprMeta(

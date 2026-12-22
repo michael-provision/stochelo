@@ -27,6 +27,7 @@ pub const COERCE_DECIMAL: u8 = 11;
 pub const COERCE_JSON: u8 = 12;
 pub const COERCE_BYTES: u8 = 13;
 pub const COERCE_DURATION: u8 = 14;
+pub const COERCE_JSON_KEY: u8 = 15;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
@@ -1684,8 +1685,8 @@ pub mod py_wire {
         rewrite_django_sql, ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect,
         WireError, WireParam, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
-        COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_NONE, COERCE_STR,
-        COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, WIRE_POOL,
+        COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY, COERCE_NONE,
+        COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, WIRE_POOL,
     };
     use postgres::types::Type as PgType;
     use postgres::Row as PgRow;
@@ -1771,6 +1772,7 @@ pub mod py_wire {
     static CACHED_DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_SQLITE_DEC_HELPERS: PyOnceLock<SqliteDecHelpers> = PyOnceLock::new();
     static CACHED_JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_JSON_DECODE_ERROR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_UTC_TZ: PyOnceLock<Py<PyTzInfo>> = PyOnceLock::new();
 
@@ -1837,6 +1839,20 @@ pub mod py_wire {
                 py.import("json")
                     .and_then(|m| m.getattr("loads"))
                     .map(|f| f.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    #[inline]
+    fn get_cached_json_decode_error<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_JSON_DECODE_ERROR
+            .get_or_try_init(py, || {
+                py.import("json")
+                    .and_then(|m| m.getattr("JSONDecodeError"))
+                    .map(|c| c.unbind())
             })
             .map_err(|_| WireError::CoercionFailed)?;
         Ok(obj.bind(py))
@@ -1991,6 +2007,26 @@ pub mod py_wire {
         }
 
         #[inline]
+        fn json_loads_str_or_raw(
+            &mut self,
+            py: Python<'py>,
+            s: &str,
+        ) -> Result<OwnedPyPtr, WireError> {
+            let loads = get_cached_json_loads(py)?;
+            match loads.call1((s,)) {
+                Ok(obj) => Ok(OwnedPyPtr::from_bound(obj)),
+                Err(err) => {
+                    let decode_err_cls = get_cached_json_decode_error(py)?;
+                    if err.is_instance(py, decode_err_cls) {
+                        unsafe { py_str_from_rust(py, s) }
+                    } else {
+                        Err(WireError::CoercionFailed)
+                    }
+                }
+            }
+        }
+
+        #[inline]
         fn date_from_ymd(
             &mut self,
             py: Python<'py>,
@@ -2081,7 +2117,7 @@ pub mod py_wire {
     ) -> Result<OwnedPyPtr, WireError> {
         unsafe {
             match coercion {
-                COERCE_NONE | COERCE_INT | COERCE_COUNT => {
+                COERCE_NONE | COERCE_INT | COERCE_COUNT | COERCE_JSON_KEY => {
                     OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
                         .map_err(|_| WireError::CoercionFailed)
                 }
@@ -2112,8 +2148,10 @@ pub mod py_wire {
     ) -> Result<OwnedPyPtr, WireError> {
         unsafe {
             match coercion {
-                COERCE_NONE | COERCE_FLOAT => OwnedPyPtr::from_new(py, ffi::PyFloat_FromDouble(f))
-                    .map_err(|_| WireError::CoercionFailed),
+                COERCE_NONE | COERCE_FLOAT | COERCE_JSON_KEY => {
+                    OwnedPyPtr::from_new(py, ffi::PyFloat_FromDouble(f))
+                        .map_err(|_| WireError::CoercionFailed)
+                }
                 COERCE_BOOL => Ok(OwnedPyPtr::incref(if f != 0.0 {
                     cache.py_true_ptr()
                 } else {
@@ -2218,6 +2256,7 @@ pub mod py_wire {
                     cache.decimal_from_str(py, s, decimal_quantize_places(tag))
                 }
                 COERCE_JSON => cache.json_loads_str(py, s),
+                COERCE_JSON_KEY => cache.json_loads_str_or_raw(py, s),
                 _ => Err(WireError::CoercionFailed),
             }
         }
@@ -2232,7 +2271,7 @@ pub mod py_wire {
     ) -> Result<OwnedPyPtr, WireError> {
         unsafe {
             match coercion {
-                COERCE_NONE | COERCE_BOOL => Ok(OwnedPyPtr::incref(if b {
+                COERCE_NONE | COERCE_BOOL | COERCE_JSON_KEY => Ok(OwnedPyPtr::incref(if b {
                     cache.py_true_ptr()
                 } else {
                     cache.py_false_ptr()
@@ -2561,7 +2600,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) => match coercion {
-                            COERCE_JSON => {
+                            COERCE_JSON | COERCE_JSON_KEY => {
                                 let s = std::str::from_utf8(&raw.0)
                                     .map_err(|_| WireError::CoercionFailed)?;
                                 cache.json_loads_str(py, s)
@@ -2575,7 +2614,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) => match coercion {
-                            COERCE_JSON => {
+                            COERCE_JSON | COERCE_JSON_KEY => {
                                 let payload = raw
                                     .0
                                     .strip_prefix(&[1u8])

@@ -57,6 +57,7 @@ COERCE_DECIMAL = 11
 COERCE_JSON = 12
 COERCE_BYTES = 13
 COERCE_DURATION = 14
+COERCE_JSON_KEY = 15
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -648,6 +649,8 @@ def _map_expr_coercion(coerce_kind: str | None, value_kind: str, conn: Any) -> i
         return COERCE_UUID
     if coerce_kind == "duration" or (coerce_kind is None and value_kind == "duration"):
         return COERCE_DURATION
+    if coerce_kind in ("json", "json_key") or (coerce_kind is None and value_kind == "json"):
+        return COERCE_JSON_KEY
     if coerce_kind is None:
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None
@@ -685,6 +688,8 @@ def _map_agg_coercion(coerce_kind: str, value_kind: str, conn: Any) -> int | Non
         return COERCE_UUID
     if coerce_kind == "duration":
         return COERCE_DURATION
+    if coerce_kind in ("json", "json_key"):
+        return COERCE_JSON_KEY
     if coerce_kind == "none":
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None

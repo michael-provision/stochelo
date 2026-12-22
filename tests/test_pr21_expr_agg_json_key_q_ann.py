@@ -19,6 +19,7 @@ from django.db import DatabaseError, connections, models
 from django.db.models import (
     Avg,
     BooleanField,
+    Case,
     Count,
     DecimalField,
     Exists,
@@ -30,12 +31,15 @@ from django.db.models import (
     Min,
     OuterRef,
     Q,
+    Subquery,
     Sum,
     TextField,
+    When,
+    Window,
 )
 from django.db.models.expressions import Col
 from django.db.models.fields.json import KT, KeyTextTransform, KeyTransform
-from django.db.models.functions import Cast, Coalesce, Length, Lower, Substr
+from django.db.models.functions import Cast, Coalesce, FirstValue, Length, Lower, NullIf, Substr
 import pytest
 
 import stochelo
@@ -746,6 +750,125 @@ def _run_json_key_suite(
         stock_alias,
         native_alias,
     )
+
+    # 8. Subquery / Coalesce / Case / NullIf / Window propagating JSON key coercion
+    _assert_equiv(
+        lambda a: list(
+            Pr21Entry.objects.using(a)
+            .values(
+                "title",
+                sig=Subquery(
+                    Pr21Document.objects.using(a)
+                    .filter(pk=OuterRef("doc_id"))
+                    .values("meta__original_hash")[:1]
+                ),
+                nested_obj=Subquery(
+                    Pr21Document.objects.using(a)
+                    .filter(pk=OuterRef("doc_id"))
+                    .values("meta__nested")[:1]
+                ),
+                k_val=F("meta__k"),
+            )
+            .order_by("id")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_equiv(
+        lambda a: list(
+            Pr21Entry.objects.using(a)
+            .annotate(
+                coal_obj=Coalesce(F("meta__obj"), F("meta__other")),
+                case_obj=Case(
+                    When(active=True, then=F("meta__obj")),
+                    default=F("meta__other"),
+                ),
+                nullif_other=NullIf(F("meta__other"), F("meta__obj__a")),
+                first_obj=Window(
+                    FirstValue(F("meta__obj")),
+                    partition_by=[F("group")],
+                    order_by=F("id").asc(),
+                ),
+            )
+            .order_by("id")
+            .values("title", "coal_obj", "case_obj", "nullif_other", "first_obj")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    if is_pg:
+        # Stock Django's JSONField.from_db_value only skips json.loads for non-str on direct
+        # KeyTransform (not Subquery/Coalesce/Case/Window), so numeric JSON keys via wrappers
+        # only work on PostgreSQL where jsonb is returned as JSON text.
+        _assert_equiv(
+            lambda a: list(
+                Pr21Entry.objects.using(a)
+                .values(
+                    "title",
+                    nested_id=Subquery(
+                        Pr21Document.objects.using(a)
+                        .filter(pk=OuterRef("doc_id"))
+                        .values("meta__nested__id")[:1]
+                    ),
+                    nested_flag=Subquery(
+                        Pr21Document.objects.using(a)
+                        .filter(pk=OuterRef("doc_id"))
+                        .values("meta__nested__flag")[:1]
+                    ),
+                )
+                .order_by("id")
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_equiv(
+            lambda a: list(
+                Pr21Entry.objects.using(a)
+                .annotate(
+                    coal_k=Coalesce(F("meta__k"), F("meta__other")),
+                    case_k=Case(
+                        When(active=True, then=F("meta__k")),
+                        default=F("meta__other"),
+                    ),
+                    nullif_k=NullIf(F("meta__k"), F("meta__other")),
+                    first_k=Window(
+                        FirstValue(F("meta__k")),
+                        partition_by=[F("group")],
+                        order_by=F("id").asc(),
+                    ),
+                )
+                .order_by("id")
+                .values("title", "coal_k", "case_k", "nullif_k", "first_k")
+            ),
+            stock_alias,
+            native_alias,
+        )
+
+    if native_alias is not None:
+        stochelo.reset_wire_telemetry()
+        stochelo.install()
+        try:
+            with stochelo.direct_driver():
+                rows = list(
+                    Pr21Entry.objects.using(native_alias)
+                    .values(
+                        "title",
+                        sig=Subquery(
+                            Pr21Document.objects.using(native_alias)
+                            .filter(pk=OuterRef("doc_id"))
+                            .values("meta__original_hash")[:1]
+                        ),
+                        k_val=F("meta__k"),
+                        obj_val=F("meta__obj"),
+                    )
+                    .order_by("id")
+                )
+            wt = stochelo.get_wire_telemetry()
+            assert rows[0]["sig"] == "hash_alpha"
+            assert wt.direct_wire_executions >= 1
+            assert wt.direct_wire_fallbacks == 0
+        finally:
+            stochelo.uninstall()
 
 
 def _run_q_annotation_and_shadowing_suite(

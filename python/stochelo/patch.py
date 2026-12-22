@@ -1302,6 +1302,8 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 eff_coerce = "int"
             elif scalar_meta.value_kind == "bool":
                 eff_coerce = "bool_sqlite"
+            elif scalar_meta.value_kind == "json":
+                eff_coerce = "json_key"
             elif scalar_meta.value_kind in RICH_VALUE_KINDS:
                 eff_coerce = scalar_meta.value_kind
             else:
@@ -2098,10 +2100,12 @@ def _resolve_items_converters(
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
-                if scalar_meta.coerce_kind in ("int", "float", "str", "json_key") or (
+                if scalar_meta.coerce_kind in ("int", "float", "str", "json", "json_key") or (
                     scalar_meta.coerce_kind in RICH_VALUE_KINDS
                 ):
                     coercions.append((idx, scalar_meta.coerce_kind))
+                elif scalar_meta.coerce_kind is None and scalar_meta.value_kind == "json":
+                    coercions.append((idx, "json_key"))
                 elif scalar_meta.coerce_kind is None and scalar_meta.value_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, scalar_meta.value_kind))
                 elif not is_sqlite and scalar_meta.value_kind == "float":
