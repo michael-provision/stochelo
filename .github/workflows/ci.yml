@@ -50,7 +50,7 @@ jobs:
           path: formal/.lake/build/bin/stochelo_oracle
 
   rust-and-sqlite:
-    name: Rust Core, SQLite & Official Django ORM (45 Suites)
+    name: Rust Core, SQLite & Official Django ORM (46 Suites)
     runs-on: ubuntu-latest
     needs: [lean-proofs]
     steps:
@@ -119,6 +119,7 @@ jobs:
             tests/test_pr11_joined_ordering_expr_groupby_m2m_values.py \
             tests/test_pr12_hotpath_perf_pg_gil.py \
             tests/test_pr13_transforms_json_keys_exprs.py \
+            tests/test_pr14_filtered_rel_joined_update_combinators.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -131,7 +132,7 @@ jobs:
           git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
           git -C vendor/django sparse-checkout set tests django
 
-      - name: Run 45 official Django 6.0.11 ORM suites (SQLite)
+      - name: Run 46 official Django 6.0.11 ORM suites (SQLite)
         run: |
           .venv/bin/python tests/run_django_official_tests.py \
             select_related select_related_onetoone select_related_regress \
@@ -144,7 +145,7 @@ jobs:
             many_to_one_null one_to_one reverse_lookup defer defer_regress \
             select_for_update distinct_on_fields model_fields many_to_many \
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
-            proxy_models proxy_model_inheritance
+            proxy_models proxy_model_inheritance filtered_relation
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -219,6 +220,7 @@ jobs:
             tests/test_pr11_joined_ordering_expr_groupby_m2m_values.py \
             tests/test_pr12_hotpath_perf_pg_gil.py \
             tests/test_pr13_transforms_json_keys_exprs.py \
+            tests/test_pr14_filtered_rel_joined_update_combinators.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
@@ -231,7 +233,14 @@ jobs:
           git -C vendor/django sparse-checkout set tests django
 
       - name: Run official Django 6.0.11 ORM suites on live PostgreSQL 18
-        run: .venv/bin/python tests/run_django_official_tests_postgres.py
+        run: |
+          .venv/bin/python tests/run_django_official_tests_postgres.py \
+            basic lookup ordering null_queries or_lookups \
+            select_related select_related_onetoone prefetch_related \
+            bulk_create update delete aggregation expressions \
+            expressions_case expressions_window defer select_for_update \
+            distinct_on_fields many_to_many proxy_models transactions \
+            filtered_relation
 
   wheels:
     name: Build Wheels (${{ matrix.target }})

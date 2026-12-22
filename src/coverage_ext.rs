@@ -2262,6 +2262,7 @@ mod tests {
             target_pk_col: "id".to_string(),
             fk_nullable: false,
             target_nullable_by_col: parent_nulls,
+            extra_on: None,
         };
         let mut child_nulls = HashMap::new();
         child_nulls.insert("place_ptr_id".to_string(), false);
