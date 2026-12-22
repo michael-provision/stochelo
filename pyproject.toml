@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "stochelo"
-version = "0.1.5"
+version = "0.1.6"
 description = "A faster, drop-in Rust engine for the Django ORM."
 readme = "README.md"
 requires-python = ">=3.12"
