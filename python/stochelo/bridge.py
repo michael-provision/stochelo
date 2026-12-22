@@ -411,6 +411,19 @@ class DeferredDbPrep:
     for_save: bool = False
 
 
+_CACHED_ENSURE_NATIVE_PLAN: Any = None
+
+
+def _bridge_flush_deferred_filter(qs: Any) -> Any:
+    global _CACHED_ENSURE_NATIVE_PLAN
+    fn = _CACHED_ENSURE_NATIVE_PLAN
+    if fn is None:
+        from stochelo.patch import _ensure_native_plan as fn
+
+        _CACHED_ENSURE_NATIVE_PLAN = fn
+    return fn(qs)
+
+
 _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     DeferredDbPrep,
     Q,
@@ -424,6 +437,7 @@ _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     datetime.datetime,
     datetime.date,
     Decimal,
+    _bridge_flush_deferred_filter,
 )
 
 

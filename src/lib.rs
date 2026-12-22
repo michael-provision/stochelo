@@ -1,6 +1,7 @@
 pub mod combinators;
 pub mod compiler;
 pub mod coverage_ext;
+pub mod fast_agg;
 pub mod fast_create;
 pub mod fast_filter;
 pub mod fast_json;
@@ -14,7 +15,9 @@ pub mod wire_v2;
 pub mod writes_ext;
 
 #[cfg(feature = "python")]
-pub(crate) use py_bindings::{rebase_opaque_subquery, NativeFilter, NativeQueryPlan};
+pub(crate) use py_bindings::{
+    rebase_opaque_subquery, NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan,
+};
 
 #[cfg(feature = "python")]
 pub(crate) mod py_bindings {
@@ -442,6 +445,13 @@ pub(crate) mod py_bindings {
     }
 
     impl NativeExpr {
+        pub(crate) fn from_parts(expr: ScalarExpr, opaque_values: Vec<Py<PyAny>>) -> Self {
+            Self {
+                expr,
+                opaque_values,
+            }
+        }
+
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
                 expr: self.expr.clone(),
@@ -1212,6 +1222,13 @@ pub(crate) mod py_bindings {
     }
 
     impl NativeAgg {
+        pub(crate) fn from_parts(spec: AggSpec, opaque_values: Vec<Py<PyAny>>) -> Self {
+            Self {
+                spec,
+                opaque_values,
+            }
+        }
+
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
                 spec: self.spec.clone(),
@@ -1926,6 +1943,16 @@ pub(crate) mod py_bindings {
         #[inline]
         pub(crate) fn plan_joins(&self) -> &[JoinSpec] {
             &self.joins
+        }
+
+        pub(crate) fn clone_with_extra_joins(
+            &self,
+            py: Python<'_>,
+            extra_joins: Vec<JoinSpec>,
+        ) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.joins.extend(extra_joins);
+            next
         }
 
         #[inline]
@@ -2738,7 +2765,7 @@ pub(crate) mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-        #[pyo3(signature = (rust_schema, args, kwargs, negate, types, annotations=None, existing_mv=None))]
+        #[pyo3(signature = (rust_schema, args, kwargs, negate, types, annotations=None, existing_mv=None, sticky_mv=None))]
         fn apply_filter_fast<'py>(
             &self,
             py: Python<'py>,
@@ -2749,6 +2776,7 @@ pub(crate) mod py_bindings {
             types: &crate::fast_filter::py_fast_filter::FastFilterTypes,
             annotations: Option<&Bound<'py, PyDict>>,
             existing_mv: Option<&Bound<'py, PyAny>>,
+            sticky_mv: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<
             Option<(
                 Option<Self>,
@@ -2772,6 +2800,7 @@ pub(crate) mod py_bindings {
                 types,
                 annotations,
                 existing_mv,
+                sticky_mv,
             )?
             else {
                 return Ok(None);
@@ -3508,6 +3537,7 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(finalize_bulk_insert_objs, m)?)?;
         m.add_function(wrap_pyfunction!(evaluate_route, m)?)?;
         crate::writes_ext::register_writes_ext(m)?;
+        crate::fast_agg::py_fast_agg::register_fast_agg(m)?;
         crate::fast_create::py_fast_create::register_fast_create(m)?;
         crate::fast_json::register_fast_json(m)?;
         m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;

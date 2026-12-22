@@ -2243,7 +2243,7 @@ def try_execute_wire_aggregate(
     conn: Any,
     sql_str: str,
     params: tuple[Any, ...],
-    agg_metas: list[Any],
+    agg_metas: Any,
 ) -> tuple[bool, dict[str, Any] | None]:
     if not _DIRECT_DRIVER_ENABLED:
         return False, None
@@ -2267,20 +2267,36 @@ def try_execute_wire_aggregate(
         _WIRE_TELEMETRY.record_fallback("sqlite_custom_udf")
         return False, None
 
-    aliases: list[str] = []
-    coercions: list[int] = []
-    empty_defaults: list[Any] = []
     agg_tz_key: tuple[Any, ...] | None = None
-    for meta in agg_metas:
-        if meta.coerce_kind == "datetime" and agg_tz_key is None:
-            agg_tz_key = _wire_tz_cache_key(conn)
-        tag = _map_agg_coercion(meta.coerce_kind, meta.value_kind, conn, agg_tz_key)
-        if tag is None:
-            _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return False, None
-        aliases.append(meta.alias)
-        coercions.append(tag)
-        empty_defaults.append(meta.empty_default)
+    if type(agg_metas) is tuple:
+        aliases_tup, coerce_value_pairs, empty_defaults_tup = agg_metas
+        coercions_ba = bytearray(len(aliases_tup))
+        for idx, (ck, vk) in enumerate(coerce_value_pairs):
+            if ck == "datetime" and agg_tz_key is None:
+                agg_tz_key = _wire_tz_cache_key(conn)
+            tag = _map_agg_coercion(ck, vk, conn, agg_tz_key)
+            if tag is None:
+                _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return False, None
+            coercions_ba[idx] = tag
+        coercions_b = bytes(coercions_ba)
+    else:
+        aliases_l: list[str] = []
+        coercions_l: list[int] = []
+        empty_defaults_l: list[Any] = []
+        for meta in agg_metas:
+            if meta.coerce_kind == "datetime" and agg_tz_key is None:
+                agg_tz_key = _wire_tz_cache_key(conn)
+            tag = _map_agg_coercion(meta.coerce_kind, meta.value_kind, conn, agg_tz_key)
+            if tag is None:
+                _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return False, None
+            aliases_l.append(meta.alias)
+            coercions_l.append(tag)
+            empty_defaults_l.append(meta.empty_default)
+        aliases_tup = tuple(aliases_l)
+        coercions_b = bytes(coercions_l)
+        empty_defaults_tup = tuple(empty_defaults_l)
 
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
@@ -2291,9 +2307,9 @@ def try_execute_wire_aggregate(
         result = unified_session.exec_aggregate(
             sql_str,
             resolved_params,
-            tuple(aliases),
-            bytes(coercions),
-            tuple(empty_defaults),
+            aliases_tup,
+            coercions_b,
+            empty_defaults_tup,
         )
     else:
         result = wire_exec_aggregate(
@@ -2301,9 +2317,9 @@ def try_execute_wire_aggregate(
             target,
             sql_str,
             resolved_params,
-            tuple(aliases),
-            bytes(coercions),
-            tuple(empty_defaults),
+            aliases_tup,
+            coercions_b,
+            empty_defaults_tup,
         )
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -3231,7 +3247,7 @@ def try_execute_wire_plan_aggregate(
     conn: Any,
     exec_plan: Any,
     rust_items: list[tuple[str, Any]],
-    agg_metas: list[Any],
+    agg_metas: Any,
     elide_empty: bool = True,
 ) -> tuple[bool, dict[str, Any] | None]:
     if not _DIRECT_DRIVER_ENABLED:
@@ -3240,28 +3256,43 @@ def try_execute_wire_plan_aggregate(
     if unified_session is None:
         return False, None
 
-    aliases: list[str] = []
-    coercions: list[int] = []
-    empty_defaults: list[Any] = []
     tz_key: tuple[Any, ...] | None = None
-    for meta in agg_metas:
-        ck = meta.coerce_kind
-        if ck == "datetime" and tz_key is None:
-            tz_key = _wire_tz_cache_key(conn)
-        tag = _map_agg_coercion(ck, meta.value_kind, conn, tz_key)
-        if tag is None:
-            return False, None
-        aliases.append(meta.alias)
-        coercions.append(tag)
-        empty_defaults.append(meta.empty_default)
+    if type(agg_metas) is tuple:
+        aliases_tup, coerce_value_pairs, empty_defaults_tup = agg_metas
+        coercions_ba = bytearray(len(aliases_tup))
+        for idx, (ck, vk) in enumerate(coerce_value_pairs):
+            if ck == "datetime" and tz_key is None:
+                tz_key = _wire_tz_cache_key(conn)
+            tag = _map_agg_coercion(ck, vk, conn, tz_key)
+            if tag is None:
+                return False, None
+            coercions_ba[idx] = tag
+        coercions_b = bytes(coercions_ba)
+    else:
+        aliases_l: list[str] = []
+        coercions_l: list[int] = []
+        empty_defaults_l: list[Any] = []
+        for meta in agg_metas:
+            ck = meta.coerce_kind
+            if ck == "datetime" and tz_key is None:
+                tz_key = _wire_tz_cache_key(conn)
+            tag = _map_agg_coercion(ck, meta.value_kind, conn, tz_key)
+            if tag is None:
+                return False, None
+            aliases_l.append(meta.alias)
+            coercions_l.append(tag)
+            empty_defaults_l.append(meta.empty_default)
+        aliases_tup = tuple(aliases_l)
+        coercions_b = bytes(coercions_l)
+        empty_defaults_tup = tuple(empty_defaults_l)
 
     if conn.vendor == "sqlite":
         result = unified_session.exec_plan_aggregate(
             exec_plan,
             rust_items,
-            tuple(aliases),
-            bytes(coercions),
-            tuple(empty_defaults),
+            aliases_tup,
+            coercions_b,
+            empty_defaults_tup,
             elide_empty,
             _sqlite_tz_is_utc(conn, tz_key),
         )
@@ -3269,9 +3300,9 @@ def try_execute_wire_plan_aggregate(
         result = unified_session.exec_plan_aggregate(
             exec_plan,
             rust_items,
-            tuple(aliases),
-            bytes(coercions),
-            tuple(empty_defaults),
+            aliases_tup,
+            coercions_b,
+            empty_defaults_tup,
             elide_empty,
         )
     if result is None:
