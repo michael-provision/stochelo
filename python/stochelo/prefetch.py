@@ -948,6 +948,7 @@ def _prefetch_reverse_fk(
                 target_schema,
                 getattr(source_qs, "_native_joins", {}) if source_qs is not None else {},
                 bool(order_explicit),
+                getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:
@@ -1259,9 +1260,22 @@ def _prefetch_m2m(
                 if m2m_key_ref not in seen_grp:
                     base_group.append(m2m_key_ref)
                 exec_plan = exec_plan.with_group_by(base_group)
+                src_ord_joins = (
+                    getattr(source_qs, "_native_order_joins", None)
+                    if source_qs is not None
+                    else None
+                )
+                if order_explicit and src_ord_joins:
+                    exec_plan, joins_by_key = attach_default_ordering_joins(
+                        exec_plan, target_schema, joins_by_key, True, src_ord_joins
+                    )
             else:
                 exec_plan, joins_by_key = attach_default_ordering_joins(
-                    exec_plan, target_schema, joins_by_key, bool(order_explicit)
+                    exec_plan,
+                    target_schema,
+                    joins_by_key,
+                    bool(order_explicit),
+                    getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
                 )
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:
@@ -1373,6 +1387,7 @@ def _prefetch_m2m(
                 target_schema,
                 joins_by_key,
                 bool(order_explicit),
+                getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:

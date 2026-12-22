@@ -163,6 +163,7 @@ pub fn scalar_expr_can_be_null(
         }
         ScalarExpr::Neg(inner) => scalar_expr_can_be_null(schema, joins, inner),
         ScalarExpr::JsonExtract { .. } => true,
+        ScalarExpr::JsonObject(_) => false,
     }
 }
 
@@ -1029,6 +1030,70 @@ pub(crate) fn render_scalar_expr_ctx(
                 *as_text,
             );
         }
+        ScalarExpr::JsonObject(pairs) => match dialect {
+            Dialect::Sqlite => {
+                out.push_str("JSON_OBJECT(");
+                for (idx, (key, val)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("%s, ");
+                    params.push(SqlParam::Str(key.clone()));
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        val,
+                    );
+                }
+                out.push(')');
+            }
+            Dialect::Postgres => {
+                out.push_str("JSONB_BUILD_OBJECT(");
+                for (idx, (key, val)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("(%s)::text, ");
+                    params.push(SqlParam::Str(key.clone()));
+                    match val {
+                        ScalarExpr::Lit(SqlParam::Str(s)) => {
+                            out.push_str("(%s)::text");
+                            params.push(SqlParam::Str(s.clone()));
+                        }
+                        ScalarExpr::Lit(SqlParam::Int(n)) => {
+                            out.push_str("(%s)::bigint");
+                            params.push(SqlParam::Int(*n));
+                        }
+                        ScalarExpr::Lit(SqlParam::Float(f)) => {
+                            out.push_str("(%s)::double precision");
+                            params.push(SqlParam::Float(*f));
+                        }
+                        ScalarExpr::Lit(SqlParam::Bool(b)) => {
+                            out.push_str("(%s)::boolean");
+                            params.push(SqlParam::Bool(*b));
+                        }
+                        _ => render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            val,
+                        ),
+                    }
+                }
+                out.push(')');
+            }
+        },
     }
 }
 
@@ -1791,6 +1856,13 @@ fn push_order_by_ctx(
                     })
                 }) {
                     out.push_str(&(pos + 1).to_string());
+                } else if dialect == Dialect::Postgres
+                    && matches!(expr, ScalarExpr::Lit(SqlParam::Str(_)))
+                {
+                    if let ScalarExpr::Lit(SqlParam::Str(s)) = expr {
+                        out.push_str("(%s)::text");
+                        params.push(SqlParam::Str(s.clone()));
+                    }
                 } else {
                     render_scalar_expr_ctx(
                         out,
@@ -2326,6 +2398,12 @@ fn rewrite_qualify_scalar(
         ScalarExpr::Neg(inner) => {
             ScalarExpr::Neg(Box::new(rewrite_qualify_scalar(inner, alias_map)))
         }
+        ScalarExpr::JsonObject(pairs) => ScalarExpr::JsonObject(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.clone(), rewrite_qualify_scalar(v, alias_map)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -7362,5 +7440,109 @@ mod tests {
             dist_ex.sql,
             "SELECT DISTINCT \"items\".\"tag\", 1 AS \"a\" FROM \"items\" LIMIT 1 OFFSET 2"
         );
+    }
+
+    #[test]
+    fn test_wave10_json_object_sqlite_and_postgres() {
+        let mut nullable = HashMap::new();
+        nullable.insert("id".to_string(), false);
+        nullable.insert("name".to_string(), false);
+        nullable.insert("amount".to_string(), true);
+        let schema = TableSchema {
+            table: "items".to_string(),
+            nullable_by_col: nullable,
+            default_columns: vec!["id".to_string(), "name".to_string(), "amount".to_string()],
+            default_ordering: Vec::new(),
+            pk_column: "id".to_string(),
+        };
+
+        let empty_obj = ScalarExpr::JsonObject(Vec::new());
+        assert!(!scalar_expr_can_be_null(&schema, &[], &empty_obj));
+        assert!(!empty_obj.contains_agg());
+        assert_eq!(empty_obj.subquery_depth(), 0);
+
+        let nested_obj = ScalarExpr::JsonObject(vec![
+            ("a".to_string(), ScalarExpr::Col(ColRef::base("name"))),
+            (
+                "b".to_string(),
+                ScalarExpr::ExtFunc(Box::new(crate::windows::ExtFuncExpr::Cast {
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("amount"))),
+                    sqlite_type: "text".to_string(),
+                    pg_type: "text".to_string(),
+                })),
+            ),
+            ("c".to_string(), ScalarExpr::Lit(SqlParam::Str("hi".to_string()))),
+            ("d".to_string(), ScalarExpr::Lit(SqlParam::Null)),
+            (
+                "nested".to_string(),
+                ScalarExpr::JsonObject(vec![("k".to_string(), ScalarExpr::Lit(SqlParam::Int(7)))]),
+            ),
+        ]);
+        let mut ungrouped = Vec::new();
+        nested_obj.collect_ungrouped_col_refs(&mut ungrouped);
+        assert_eq!(ungrouped, vec![ColRef::base("name"), ColRef::base("amount")]);
+
+        let items = vec![
+            SelectItem::Expr {
+                alias: "empty".to_string(),
+                expr: empty_obj,
+            },
+            SelectItem::Expr {
+                alias: "obj".to_string(),
+                expr: nested_obj,
+            },
+        ];
+
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sq.sql,
+            "SELECT JSON_OBJECT() AS \"empty\", JSON_OBJECT(%s, \"items\".\"name\", %s, CAST(\"items\".\"amount\" AS text), %s, %s, %s, NULL, %s, JSON_OBJECT(%s, %s)) AS \"obj\" FROM \"items\""
+        );
+        assert_eq!(
+            sq.params,
+            vec![
+                SqlParam::Str("a".to_string()),
+                SqlParam::Str("b".to_string()),
+                SqlParam::Str("c".to_string()),
+                SqlParam::Str("hi".to_string()),
+                SqlParam::Str("d".to_string()),
+                SqlParam::Str("nested".to_string()),
+                SqlParam::Str("k".to_string()),
+                SqlParam::Int(7),
+            ]
+        );
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            pg.sql,
+            "SELECT JSONB_BUILD_OBJECT() AS \"empty\", JSONB_BUILD_OBJECT((%s)::text, \"items\".\"name\", (%s)::text, (\"items\".\"amount\")::text, (%s)::text, (%s)::text, (%s)::text, NULL, (%s)::text, JSONB_BUILD_OBJECT((%s)::text, (%s)::bigint)) AS \"obj\" FROM \"items\""
+        );
+        assert_eq!(pg.params, sq.params);
     }
 }
