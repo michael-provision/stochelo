@@ -47,8 +47,11 @@ from stochelo.bridge import (
     AggMeta,
     AggregateItemMeta,
     AnnotationMeta,
+    _group_by_identity_keys,
+    _group_by_items_to_rust,
     apply_row_coercions,
     apply_row_converters,
+    attach_default_ordering_joins,
     build_native_agg,
     build_native_distinct_fields,
     build_native_filter,
@@ -874,7 +877,7 @@ def _apply_native_annotate(
 
     new_select_keys = self._native_select_keys
     new_select_items = self._native_select_items
-    next_group_by: tuple[tuple[str | None, str], ...] = getattr(self, "_native_group_by", ())
+    next_group_by: tuple[tuple[str, Any], ...] = getattr(self, "_native_group_by", ())
 
     if self._fields is not None:
         keys_list = list(self._native_select_keys)
@@ -895,24 +898,45 @@ def _apply_native_annotate(
                     items_list.append(new_item)
 
         if next_has_agg:
-            group_cols: list[tuple[str | None, str]] = []
+            group_terms: list[tuple[str, Any]] = []
+            seen_cols: set[tuple[str | None, str]] = set()
+            seen_expr_aliases: set[str] = set()
+            agg_expr_metas: list[Any] = []
             for kind, payload in items_list:
                 if kind == "col":
-                    if payload not in group_cols:
-                        group_cols.append(payload)
+                    if payload not in seen_cols:
+                        seen_cols.add(payload)
+                        group_terms.append(("col", payload))
                 elif kind == "expr":
-                    _, expr_meta = payload
-                    if not expr_meta.contains_agg:
-                        return _fallback("has_annotations_or_expressions")
-                    for u_ref in expr_meta.ungrouped_col_refs:
-                        if u_ref not in group_cols:
-                            group_cols.append(u_ref)
-            if not group_cols:
+                    expr_alias, expr_meta = payload
+                    if expr_meta.contains_agg:
+                        agg_expr_metas.append(expr_meta)
+                    else:
+                        if expr_meta.contains_window or expr_meta.is_literal:
+                            return _fallback("has_annotations_or_expressions")
+                        if expr_alias not in seen_expr_aliases:
+                            seen_expr_aliases.add(expr_alias)
+                            group_terms.append(("expr", (expr_alias, expr_meta)))
+            for expr_meta in agg_expr_metas:
+                for u_ref in expr_meta.ungrouped_col_refs:
+                    if u_ref not in seen_cols:
+                        if seen_expr_aliases:
+                            return _fallback("has_annotations_or_expressions")
+                        seen_cols.add(u_ref)
+                        group_terms.append(("col", u_ref))
+            if not group_terms:
                 return _fallback("has_annotations_or_expressions")
-            if was_agg and not select and set(group_cols) != set(next_group_by):
+            if (
+                was_agg
+                and not select
+                and _group_by_identity_keys(group_terms) != _group_by_identity_keys(next_group_by)
+            ):
                 return _fallback("has_annotations_or_expressions")
-            next_plan = next_plan.with_group_by(group_cols)
-            next_group_by = tuple(group_cols)
+            if all(k == "col" for k, _ in group_terms):
+                next_plan = next_plan.with_group_by([p for _, p in group_terms])
+            else:
+                next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(group_terms))
+            next_group_by = tuple(group_terms)
 
         new_select_keys = tuple(keys_list)
         new_select_items = tuple(items_list)
@@ -941,7 +965,7 @@ def _apply_native_annotate(
         next_plan = next_plan.with_group_by(base_group_cols).with_select_items(
             _to_rust_select_items(tuple(model_items))
         )
-        next_group_by = tuple(base_group_cols)
+        next_group_by = tuple(("col", ref) for ref in base_group_cols)
 
     next_ops = self._native_ops + ((orig_name, (args, kwargs)),)
     clone = _clone_native_queryset(self, next_plan, next_ops)
@@ -1216,12 +1240,25 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
             if kind == "agg" or (kind == "expr" and payload[1].contains_agg)
         )
     order_subquery_dbs: set[str] = set()
+    allowed_grp_exprs: frozenset[str] | None = None
+    if plan.has_group_by():
+        cur_gb = getattr(self, "_native_group_by", ())
+        grp_col_set = {p for k, p in cur_gb if k == "col"}
+        if not all(ref in grp_col_set for ref in self._native_schema.select_refs):
+            selected_expr_aliases = {
+                p[0]
+                for k, p in getattr(self, "_native_select_items", ())
+                if k == "expr" and not p[1].contains_agg
+            }
+            grp_expr_aliases = {p[0] for k, p in cur_gb if k == "expr"}
+            allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
     order_items, required_joins, reason, has_non_col = build_native_order_by(
         self._native_schema,
         field_names,
         annotations,
         selected_agg_aliases,
         subquery_dbs=order_subquery_dbs,
+        allowed_grouped_expr_aliases=allowed_grp_exprs,
     )
     if reason is not None or order_items is None:
         if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
@@ -2085,6 +2122,13 @@ def _execute_native_fetch(
         exec_items = self._native_select_items
         exec_plan = plan
 
+    exec_plan, joins_by_key = attach_default_ordering_joins(
+        exec_plan,
+        schema,
+        joins_by_key,
+        bool(getattr(self, "_native_order_explicit", False)),
+    )
+
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
@@ -2368,8 +2412,15 @@ def _patched_fetch_all(self: QuerySet) -> None:
         ):
             ok = False
             reason = "has_custom_init_or_signals"
-        elif ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
-            selected_set = set(self._native_select_refs)
+        if ok and plan_check.is_distinct() and not plan_check.has_distinct_on():
+            if iterable_cls is ModelIterable:
+                assert base_specs is not None and rel_specs_by_key is not None
+                selected_set = {(s.parent_join_key, s.column) for s in base_specs}
+                for jk in select_related_keys:
+                    for t_spec in rel_specs_by_key[jk]:
+                        selected_set.add((jk, t_spec.column))
+            else:
+                selected_set = set(self._native_select_refs)
             if any(ref not in selected_set for ref in plan_check.effective_order_refs()):
                 ok = False
                 reason = "distinct_on_fields"
@@ -2555,9 +2606,25 @@ def _patched_count(self: QuerySet) -> int:
     elif plan.is_distinct() and (
         any(v.selected for v in getattr(self, "_native_annotations", {}).values())
         or getattr(self, "_native_has_expr_order", False)
+        or (
+            plan.is_sliced()
+            and any(
+                ref not in set(self._native_select_refs)
+                for ref in plan.effective_order_refs()
+            )
+        )
     ):
         record_fallback_execution("distinct_on_fields")
         return _ORIG_METHODS["count"](self)
+
+    exec_plan = plan
+    if plan.is_sliced() or plan.has_distinct_on():
+        exec_plan, _ = attach_default_ordering_joins(
+            plan,
+            self._native_schema,
+            getattr(self, "_native_joins", {}),
+            bool(getattr(self, "_native_order_explicit", False)),
+        )
 
     if _shadow._SHADOW_ENABLED:
         action = _shadow.decide_shadow_action()
@@ -2576,7 +2643,7 @@ def _patched_count(self: QuerySet) -> int:
             with _shadow.enter_shadow_context():
                 t0 = time.perf_counter_ns()
                 try:
-                    native_res = _execute_native_count(plan, conn)
+                    native_res = _execute_native_count(exec_plan, conn)
                 except Exception as exc:
                     native_err = exc
                 native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -2601,7 +2668,7 @@ def _patched_count(self: QuerySet) -> int:
             )
             return chosen
 
-    return _execute_native_count(plan, conn)
+    return _execute_native_count(exec_plan, conn)
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
@@ -2700,6 +2767,13 @@ def _patched_exists(self: QuerySet) -> bool:
 
     for_update = getattr(self, "_native_for_update", None)
     exec_plan = plan
+    if plan.is_sliced():
+        exec_plan, _ = attach_default_ordering_joins(
+            exec_plan,
+            self._native_schema,
+            getattr(self, "_native_joins", {}),
+            bool(getattr(self, "_native_order_explicit", False)),
+        )
     if for_update is not None and conn.features.has_select_for_update:
         ok_fu, fu_args, fu_reason = _resolve_for_update_exec(
             for_update,
@@ -2952,6 +3026,11 @@ def _patched_in_bulk(
         and not self._prefetch_related_lookups
         and not is_deferred_active
         and not plan.has_group_by()
+        and not (
+            plan.is_distinct()
+            and not plan.has_distinct_on()
+            and any(ref not in set(schema.select_refs) for ref in plan.effective_order_refs())
+        )
     )
 
     if id_tuple is not None:
@@ -2982,6 +3061,12 @@ def _patched_in_bulk(
             for_update, conn, ModelIterable, exec_plan, ()
         )
         if ok_fu:
+            exec_plan, _ = attach_default_ordering_joins(
+                exec_plan,
+                schema,
+                getattr(target_qs, "_native_joins", {}),
+                bool(getattr(target_qs, "_native_order_explicit", False)),
+            )
             if fu_args is not None:
                 exec_plan = exec_plan.with_for_update(*fu_args)
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)

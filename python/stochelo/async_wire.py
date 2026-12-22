@@ -25,6 +25,7 @@ from stochelo._native import (
     async_wire_exec_values,
     async_wire_exec_values_list,
 )
+from stochelo.bridge import attach_default_ordering_joins
 from stochelo.schema import JoinEdge, ModelNativeSchema, can_hydrate_model_natively
 from stochelo.telemetry import record_native_execution
 from stochelo.wire import (
@@ -214,6 +215,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("mti_model")
         return False, None
 
+    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    if schema.has_unsupported_default_ordering and not order_explicit and not plan.has_group_by():
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
+        return False, None
+
     if qs._prefetch_related_lookups:
         _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
         return False, None
@@ -246,6 +252,21 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
     annotations = getattr(qs, "_native_annotations", {})
     selected_annotations = {k: v for k, v in annotations.items() if v.selected}
+
+    if plan.is_distinct() and not plan.has_distinct_on():
+        if selected_annotations or getattr(qs, "_native_has_expr_order", False):
+            _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
+            return False, None
+        if iterable_cls is ModelIterable:
+            selected_set = set(schema.select_refs)
+            for jk in select_related_keys:
+                for t_spec in joins_by_key[jk].target_schema.concrete_fields:
+                    selected_set.add((jk, t_spec.column))
+        else:
+            selected_set = set(qs._native_select_refs)
+        if any(ref not in selected_set for ref in plan.effective_order_refs()):
+            _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
+            return False, None
 
     rel_offsets: list[tuple[str, JoinEdge, int, int | None]] = []
     ann_aliases: tuple[str, ...] = ()
@@ -299,6 +320,9 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         exec_items = qs._native_select_items
         exec_plan = plan
 
+    exec_plan, joins_by_key = attach_default_ordering_joins(
+        exec_plan, schema, joins_by_key, order_explicit
+    )
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -446,8 +470,19 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
 
     _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
-    if plan is None:
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    if plan is None or schema is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
+        return False, 0
+
+    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    if (
+        (plan.is_sliced() or plan.has_distinct_on())
+        and schema.has_unsupported_default_ordering
+        and not order_explicit
+        and not plan.has_group_by()
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, 0
 
     if plan.has_distinct_on() and (
@@ -459,6 +494,13 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     if plan.is_distinct() and (
         any(v.selected for v in getattr(qs, "_native_annotations", {}).values())
         or getattr(qs, "_native_has_expr_order", False)
+        or (
+            plan.is_sliced()
+            and any(
+                ref not in set(qs._native_select_refs)
+                for ref in plan.effective_order_refs()
+            )
+        )
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, 0
@@ -468,7 +510,13 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
 
-    is_empty, sql_str, params = plan.compile_count("postgresql")
+    exec_plan = plan
+    if plan.is_sliced() or plan.has_distinct_on():
+        exec_plan, _ = attach_default_ordering_joins(
+            plan, schema, getattr(qs, "_native_joins", {}), order_explicit
+        )
+
+    is_empty, sql_str, params = exec_plan.compile_count("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -509,8 +557,19 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
     _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
-    if plan is None:
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    if plan is None or schema is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
+        return False, False
+
+    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    if (
+        plan.is_sliced()
+        and schema.has_unsupported_default_ordering
+        and not order_explicit
+        and not plan.has_group_by()
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, False
 
     if getattr(qs, "_native_for_update", None) is not None:
@@ -534,7 +593,13 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
 
-    is_empty, sql_str, params = plan.compile_exists("postgresql")
+    exec_plan = plan
+    if plan.is_sliced():
+        exec_plan, _ = attach_default_ordering_joins(
+            plan, schema, getattr(qs, "_native_joins", {}), order_explicit
+        )
+
+    is_empty, sql_str, params = exec_plan.compile_exists("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()

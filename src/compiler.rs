@@ -1,6 +1,6 @@
 use crate::ir::{
     resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode,
-    JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
+    GroupByTerm, JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
     SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
 };
 
@@ -479,8 +479,18 @@ fn render_subquery_body(
 
     push_group_by_with_order_cols(
         out,
+        params,
+        dialect,
+        &subq.schema,
         &sub_alias,
         &resolved_joins,
+        Some(outer_ctx),
+        subq_counter,
+        if exists_mode {
+            None
+        } else {
+            Some(&subq.select_items)
+        },
         &subq.group_by,
         if !exists_mode || subq.slice.is_sliced() {
             &subq.order_by
@@ -1525,34 +1535,87 @@ pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: Slice
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_group_by_with_order_cols(
     out: &mut String,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    schema: &TableSchema,
     base_qualifier: &str,
     joins: &[(JoinSpec, JoinKind)],
-    group_by: &[ColRef],
+    outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
+    select_items: Option<&[SelectItem]>,
+    group_by: &[GroupByTerm],
     order_by: &[OrderTerm],
 ) {
     if group_by.is_empty() {
         return;
     }
     out.push_str(" GROUP BY ");
-    let mut emitted: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
-    for cref in group_by {
-        if !emitted.contains(&cref) {
-            if !emitted.is_empty() {
-                out.push_str(", ");
+    let mut emitted_cols: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
+    let mut emitted_exprs: Vec<&ScalarExpr> = Vec::new();
+    let mut emitted_ordinals: Vec<usize> = Vec::new();
+    let mut emitted_count = 0usize;
+    for term in group_by {
+        match term {
+            GroupByTerm::Col(cref) => {
+                if !emitted_cols.contains(&cref) {
+                    if emitted_count > 0 {
+                        out.push_str(", ");
+                    }
+                    push_col_ref(out, base_qualifier, joins, cref);
+                    emitted_cols.push(cref);
+                    emitted_count += 1;
+                }
             }
-            push_col_ref(out, base_qualifier, joins, cref);
-            emitted.push(cref);
+            GroupByTerm::Expr(expr) => {
+                if let Some(pos) = select_items.and_then(|items| {
+                    items.iter().position(|si| match si {
+                        SelectItem::Expr { expr: sel_expr, .. } => sel_expr == expr,
+                        _ => false,
+                    })
+                }) {
+                    if !emitted_ordinals.contains(&pos) {
+                        if emitted_count > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&(pos + 1).to_string());
+                        emitted_ordinals.push(pos);
+                        emitted_exprs.push(expr);
+                        emitted_count += 1;
+                    }
+                } else if !emitted_exprs.contains(&expr) {
+                    if emitted_count > 0 {
+                        out.push_str(", ");
+                    }
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        expr,
+                    );
+                    emitted_exprs.push(expr);
+                    emitted_count += 1;
+                }
+            }
         }
     }
     for term in order_by {
         if let OrderTarget::Col(cref) = &term.target
-            && !emitted.contains(&cref)
+            && !emitted_cols.contains(&cref)
         {
-            out.push_str(", ");
+            if emitted_count > 0 {
+                out.push_str(", ");
+            }
             push_col_ref(out, base_qualifier, joins, cref);
-            emitted.push(cref);
+            emitted_cols.push(cref);
+            emitted_count += 1;
         }
     }
 }
@@ -1698,7 +1761,7 @@ pub fn compile_select(
     dialect: Dialect,
     select_items: &[SelectItem],
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -1731,7 +1794,7 @@ pub fn compile_select_with_options(
     dialect: Dialect,
     select_items: &[SelectItem],
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -1828,7 +1891,19 @@ pub fn compile_select_with_options(
         );
     }
 
-    push_group_by_with_order_cols(&mut sql, &schema.table, &resolved_joins, group_by, order_by);
+    push_group_by_with_order_cols(
+        &mut sql,
+        &mut params,
+        dialect,
+        schema,
+        &schema.table,
+        &resolved_joins,
+        None,
+        &mut subq_counter,
+        Some(select_items),
+        group_by,
+        order_by,
+    );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having = compile_filter(schema, &resolved_joins, false, &simplified_having);
@@ -1846,14 +1921,17 @@ pub fn compile_select_with_options(
         );
     }
 
-    push_order_by(
+    push_order_by_ctx(
         &mut sql,
         &mut params,
         dialect,
         schema,
+        &schema.table,
         &resolved_joins,
+        None,
         &mut subq_counter,
         order_by,
+        Some(select_items),
         reversed,
     );
     push_limit_offset(&mut sql, dialect, slice);
@@ -1957,8 +2035,18 @@ pub fn compile_subquery_for_combinator(
 
     push_group_by_with_order_cols(
         &mut sql,
+        &mut params,
+        dialect,
+        &subq.schema,
         &subq.schema.table,
         &resolved_joins,
+        None,
+        &mut subq_counter,
+        if exists_mode {
+            None
+        } else {
+            Some(&subq.select_items)
+        },
         &subq.group_by,
         if !exists_mode || subq.slice.is_sliced() {
             &subq.order_by
@@ -2010,14 +2098,21 @@ pub fn compile_subquery_for_combinator(
                 _ => term.clone(),
             })
             .collect();
-        push_order_by(
+        push_order_by_ctx(
             &mut sql,
             &mut params,
             dialect,
             &subq.schema,
+            &subq.schema.table,
             &resolved_joins,
+            None,
             &mut subq_counter,
             &remapped,
+            if exists_mode {
+                None
+            } else {
+                Some(&subq.select_items)
+            },
             subq.reversed,
         );
     }
@@ -2150,7 +2245,7 @@ pub fn compile_count(
     dialect: Dialect,
     select_items: &[SelectItem],
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -2182,7 +2277,7 @@ pub fn compile_count_with_options(
     dialect: Dialect,
     select_items: &[SelectItem],
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -2218,7 +2313,13 @@ pub fn compile_count_with_options(
         {
             &dummy_select[..]
         } else if !distinct && distinct_on.is_empty() && !group_by.is_empty() && !slice.is_sliced() {
-            pruned_items = vec![SelectItem::Col(group_by[0].clone())];
+            pruned_items = vec![match &group_by[0] {
+                GroupByTerm::Col(c) => SelectItem::Col(c.clone()),
+                GroupByTerm::Expr(e) => SelectItem::Expr {
+                    alias: "__g0".to_string(),
+                    expr: e.clone(),
+                },
+            }];
             &pruned_items
         } else {
             select_items
@@ -2287,7 +2388,7 @@ pub fn compile_exists(
     joins: &[JoinSpec],
     dialect: Dialect,
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -2316,7 +2417,7 @@ pub fn compile_exists_with_options(
     joins: &[JoinSpec],
     dialect: Dialect,
     filter: &FilterNode,
-    group_by: &[ColRef],
+    group_by: &[GroupByTerm],
     having: &FilterNode,
     order_by: &[OrderTerm],
     reversed: bool,
@@ -2387,8 +2488,14 @@ pub fn compile_exists_with_options(
 
     push_group_by_with_order_cols(
         &mut sql,
+        &mut params,
+        dialect,
+        schema,
         &schema.table,
         &resolved_joins,
+        None,
+        &mut subq_counter,
+        None,
         group_by,
         if slice.is_sliced() { order_by } else { &[] },
     );
@@ -3073,7 +3180,7 @@ mod tests {
                 SelectItem::Agg(agg_sum),
             ],
             &FilterNode::AlwaysTrue,
-            &[ColRef::base("tag")],
+            &[GroupByTerm::Col(ColRef::base("tag"))],
             &having,
             &[OrderTerm {
                 target: OrderTarget::Alias("n".to_string()),
@@ -3464,7 +3571,7 @@ mod tests {
             Dialect::Sqlite,
             &[SelectItem::Col(ColRef::base("tag"))],
             &FilterNode::AlwaysTrue,
-            &[ColRef::base("tag")],
+            &[GroupByTerm::Col(ColRef::base("tag"))],
             &FilterNode::AlwaysTrue,
             &[OrderTerm {
                 target: OrderTarget::Agg(agg_order),
@@ -3885,7 +3992,7 @@ mod tests {
                 SelectItem::Agg(count_distinct),
             ],
             &FilterNode::AlwaysTrue,
-            &[ColRef::base("tag")],
+            &[GroupByTerm::Col(ColRef::base("tag"))],
             &having_not_zero,
             &[OrderTerm {
                 target: OrderTarget::Alias("completed".to_string()),
@@ -3933,7 +4040,7 @@ mod tests {
                 },
             ],
             &FilterNode::AlwaysTrue,
-            &[ColRef::base("tag")],
+            &[GroupByTerm::Col(ColRef::base("tag"))],
             &having_not_unary,
             &[],
             false,
@@ -4293,5 +4400,277 @@ mod tests {
         assert!(r_agg.sql.contains(
             "COUNT(DISTINCT \"items\".\"id\") FILTER (WHERE NOT ((\"items\".\"score\" IS NOT NULL AND (SELECT \"u0\".\"score\" FROM \"items\" AS \"u0\" WHERE \"u0\".\"author_id\" = \"items\".\"id\" LIMIT 1) = %s)))"
         ));
+    }
+
+    #[test]
+    fn group_by_expr_ordinal_and_unselected_and_mixed_compilation() {
+        let schema = sample_schema();
+        let bucket_expr = ScalarExpr::Case {
+            branches: vec![(
+                FilterNode::Atom {
+                    col_ref: ColRef::base("author_id"),
+                    lookup: Lookup::IsNull(false),
+                },
+                ScalarExpr::Concat(vec![
+                    ScalarExpr::Lit(SqlParam::Str("a:".to_string())),
+                    ScalarExpr::Col(ColRef::base("name")),
+                ]),
+            )],
+            default: Box::new(ScalarExpr::Concat(vec![
+                ScalarExpr::Lit(SqlParam::Str("u:".to_string())),
+                ScalarExpr::Col(ColRef::base("tag")),
+            ])),
+        };
+        let agg_cnt = AggSpec {
+            alias: "cnt".to_string(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Col(ColRef::base("id")),
+                distinct: false,
+            },
+            default_val: None,
+            filter: None,
+        };
+        let having_gt = FilterNode::AggCmp {
+            agg: agg_cnt.clone(),
+            op: ExprCmpOp::Gt,
+            rhs: Some(SqlParam::Int(1)),
+        };
+
+        // 1. Selected expression in GROUP BY and ORDER BY emits positional ordinal 1 with zero duplicate params.
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let res = compile_select(
+                &schema,
+                &[],
+                dialect,
+                &[
+                    SelectItem::Expr {
+                        alias: "bucket".to_string(),
+                        expr: bucket_expr.clone(),
+                    },
+                    SelectItem::Agg(agg_cnt.clone()),
+                ],
+                &FilterNode::Atom {
+                    col_ref: ColRef::base("score"),
+                    lookup: Lookup::Gt(SqlParam::Int(10)),
+                },
+                &[GroupByTerm::Expr(bucket_expr.clone())],
+                &having_gt,
+                &[OrderTerm {
+                    target: OrderTarget::Expr(bucket_expr.clone()),
+                    descending: false,
+                }],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert!(res.sql.contains("GROUP BY 1 HAVING COUNT(\"items\".\"id\") > %s ORDER BY 1 ASC"));
+            // 4 Concat empty-string params + 2 prefix params in SELECT, 1 WHERE param, 1 HAVING param = 8 total.
+            assert_eq!(res.params.len(), 8);
+            assert_eq!(res.params[0], SqlParam::Str("a:".to_string()));
+            assert_eq!(res.params[6], SqlParam::Int(10));
+            assert_eq!(res.params[7], SqlParam::Int(1));
+        }
+
+        // 2. Unselected GroupByTerm::Expr renders directly in GROUP BY with strict clause parameter order.
+        let unselected = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Agg(agg_cnt.clone())],
+            &FilterNode::Atom {
+                col_ref: ColRef::base("score"),
+                lookup: Lookup::Gt(SqlParam::Int(5)),
+            },
+            &[GroupByTerm::Expr(bucket_expr.clone())],
+            &having_gt,
+            &[OrderTerm {
+                target: OrderTarget::Alias("cnt".to_string()),
+                descending: true,
+            }],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(unselected.sql.contains("WHERE \"items\".\"score\" > %s GROUP BY CASE WHEN"));
+        assert!(unselected.sql.ends_with("HAVING COUNT(\"items\".\"id\") > %s ORDER BY \"cnt\" DESC"));
+        assert_eq!(unselected.params.len(), 8);
+        assert_eq!(unselected.params[0], SqlParam::Int(5));
+        assert_eq!(unselected.params[1], SqlParam::Str("a:".to_string()));
+        assert_eq!(unselected.params[7], SqlParam::Int(1));
+
+        // 3. Mixed GroupByTerm::Col + GroupByTerm::Expr + HAVING + ORDER BY.
+        let mixed = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("tag")),
+                SelectItem::Expr {
+                    alias: "bucket".to_string(),
+                    expr: bucket_expr.clone(),
+                },
+                SelectItem::Agg(agg_cnt.clone()),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[
+                GroupByTerm::Col(ColRef::base("tag")),
+                GroupByTerm::Expr(bucket_expr.clone()),
+            ],
+            &having_gt,
+            &[
+                OrderTerm {
+                    target: OrderTarget::Col(ColRef::base("tag")),
+                    descending: false,
+                },
+                OrderTerm {
+                    target: OrderTarget::Expr(bucket_expr.clone()),
+                    descending: true,
+                },
+            ],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(mixed
+            .sql
+            .ends_with("GROUP BY \"items\".\"tag\", 2 HAVING COUNT(\"items\".\"id\") > %s ORDER BY \"items\".\"tag\" ASC, 2 DESC"));
+        assert_eq!(mixed.params.len(), 7);
+
+        // 4. compile_count and compile_exists on GroupByTerm::Expr.
+        let cnt = compile_count(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[
+                SelectItem::Expr {
+                    alias: "bucket".to_string(),
+                    expr: bucket_expr.clone(),
+                },
+                SelectItem::Agg(agg_cnt),
+            ],
+            &FilterNode::AlwaysTrue,
+            &[GroupByTerm::Expr(bucket_expr.clone())],
+            &having_gt,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(cnt.sql.starts_with("SELECT COUNT(*) FROM (SELECT CASE WHEN "));
+        assert!(cnt.sql.contains(" AS \"__g0\" FROM \"items\" GROUP BY 1 HAVING "));
+        assert_eq!(cnt.params.len(), 7);
+
+        let ex = compile_exists(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &FilterNode::AlwaysTrue,
+            &[GroupByTerm::Expr(bucket_expr)],
+            &having_gt,
+            &[],
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(ex.sql.starts_with("SELECT 1 AS \"a\" FROM \"items\" GROUP BY CASE WHEN "));
+        assert!(ex.sql.ends_with("LIMIT 1"));
+        assert_eq!(ex.params.len(), 7);
+    }
+
+    #[test]
+    fn joined_default_ordering_inner_left_reverse_and_overrides() {
+        let mut schema = sample_schema();
+        schema.default_ordering = vec![
+            OrderTerm {
+                target: OrderTarget::Col(ColRef::joined("author", "name")),
+                descending: false,
+            },
+            OrderTerm {
+                target: OrderTarget::Col(ColRef::base("id")),
+                descending: true,
+            },
+        ];
+
+        // Non-nullable FK ordering uses INNER JOIN.
+        let inner_join = author_join(false);
+        let sel_inner = compile_select(
+            &schema,
+            &[inner_join.clone()],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &schema.default_ordering,
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sel_inner.sql,
+            "SELECT \"items\".\"id\" FROM \"items\" INNER JOIN \"authors\" AS \"j1\" ON (\"items\".\"author_id\" = \"j1\".\"id\") ORDER BY \"j1\".\"name\" ASC, \"items\".\"id\" DESC"
+        );
+
+        // Nullable FK ordering uses LEFT OUTER JOIN and preserves NULL-FK rows.
+        let left_join = author_join(true);
+        let sel_left_rev = compile_select(
+            &schema,
+            &[left_join],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &schema.default_ordering,
+            true,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sel_left_rev.sql,
+            "SELECT \"items\".\"id\" FROM \"items\" LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"items\".\"author_id\" = \"j1\".\"id\") ORDER BY \"j1\".\"name\" DESC, \"items\".\"id\" ASC"
+        );
+
+        // Explicit empty order_by or GROUP BY suppresses default ordering and requires no ordering join.
+        let sel_cleared = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(sel_cleared.sql, "SELECT \"items\".\"id\" FROM \"items\"");
+
+        let sel_grouped = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("tag"))],
+            &FilterNode::AlwaysTrue,
+            &[GroupByTerm::Col(ColRef::base("tag"))],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert_eq!(
+            sel_grouped.sql,
+            "SELECT \"items\".\"tag\" FROM \"items\" GROUP BY \"items\".\"tag\""
+        );
     }
 }

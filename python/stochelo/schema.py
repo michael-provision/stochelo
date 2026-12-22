@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
 import math
+import threading
 from typing import Any
 import uuid
 import weakref
@@ -220,6 +221,8 @@ class ModelNativeSchema:
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
     all_fields_without_pk_rich_ok: bool = False
+    default_ordering_edges: tuple[JoinEdge, ...] = ()
+    _ordering_deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...] = ()
     _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
         default_factory=dict
     )
@@ -229,11 +232,277 @@ class ModelNativeSchema:
 
 
 _SCHEMA_BY_ID: dict[
-    int, tuple[weakref.ref[type[models.Model]], ModelNativeSchema | None, tuple[Any, ...]]
+    int,
+    tuple[
+        weakref.ref[type[models.Model]],
+        ModelNativeSchema | None,
+        tuple[Any, ...],
+        tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...],
+    ],
 ] = {}
 _SCHEMA_CACHE: WeakKeyDictionary[type[models.Model], ModelNativeSchema | None] = (
     WeakKeyDictionary()
 )
+_BUILDING_TLS = threading.local()
+
+
+def _get_building_schemas() -> dict[type[models.Model], ModelNativeSchema]:
+    building = getattr(_BUILDING_TLS, "schemas", None)
+    if building is None:
+        building = {}
+        _BUILDING_TLS.schemas = building
+    return building
+
+
+def _ordering_deps_valid(
+    deps: tuple[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]], ...],
+) -> bool:
+    for m_ref, snap in deps:
+        m = m_ref()
+        if m is None:
+            return False
+        cur = m._meta.ordering
+        if not ((not cur and not snap) or (cur and tuple(cur) == snap)):
+            return False
+    return True
+
+
+def _chain_target_ordering(
+    prefix_key: str,
+    fk_edge: JoinEdge,
+    target_schema: ModelNativeSchema,
+    descending: bool,
+    edges_by_key: dict[str, JoinEdge],
+    out_ordering: list[tuple[str | None, str, bool]],
+) -> None:
+    if fk_edge.join_key not in edges_by_key:
+        edges_by_key[fk_edge.join_key] = fk_edge
+    for sub_edge in target_schema.default_ordering_edges:
+        chained_jk = f"{prefix_key}__{sub_edge.join_key}"
+        chained_parent = (
+            prefix_key
+            if sub_edge.parent_join_key is None
+            else f"{prefix_key}__{sub_edge.parent_join_key}"
+        )
+        if chained_jk not in edges_by_key:
+            edges_by_key[chained_jk] = JoinEdge(
+                join_key=chained_jk,
+                parent_join_key=chained_parent,
+                left_col=sub_edge.left_col,
+                target_schema=sub_edge.target_schema,
+                right_col=sub_edge.right_col,
+                nullable=sub_edge.nullable,
+                is_multi_valued=False,
+                cache_name=sub_edge.cache_name,
+                reverse_cache_name=sub_edge.reverse_cache_name,
+            )
+    for t_jk, t_col, t_desc in target_schema.default_ordering:
+        eff_jk = prefix_key if t_jk is None else f"{prefix_key}__{t_jk}"
+        out_ordering.append((eff_jk, t_col, t_desc ^ descending))
+
+
+def _resolve_default_ordering(
+    base_schema: ModelNativeSchema,
+    meta: Any,
+    building: dict[type[models.Model], ModelNativeSchema],
+) -> tuple[
+    list[tuple[str | None, str, bool]],
+    list[JoinEdge],
+    bool,
+    list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]],
+]:
+    default_ordering: list[tuple[str | None, str, bool]] = []
+    edges_by_key: dict[str, JoinEdge] = {}
+    ordering_deps: list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]] = []
+    seen_dep_ids: set[int] = set()
+
+    def _record_ord_dep(target_model: type[models.Model], target_schema: ModelNativeSchema) -> None:
+        tid = id(target_model)
+        if tid not in seen_dep_ids:
+            seen_dep_ids.add(tid)
+            t_ord = target_model._meta.ordering
+            ordering_deps.append((weakref.ref(target_model), tuple(t_ord) if t_ord else ()))
+        for dep_ref, dep_snap in target_schema._ordering_deps:
+            dm = dep_ref()
+            if dm is not None and id(dm) not in seen_dep_ids:
+                seen_dep_ids.add(id(dm))
+                ordering_deps.append((dep_ref, dep_snap))
+
+    def _fail() -> tuple[
+        list[tuple[str | None, str, bool]],
+        list[JoinEdge],
+        bool,
+        list[tuple[weakref.ref[type[models.Model]], tuple[Any, ...]]],
+    ]:
+        return [], [], True, ordering_deps
+
+    for item in meta.ordering or ():
+        if not isinstance(item, str) or not item or item == "?":
+            return _fail()
+        descending = item.startswith("-")
+        raw_name = item[1:] if descending else item
+        if raw_name.startswith("+"):
+            raw_name = raw_name[1:]
+        if not raw_name:
+            return _fail()
+
+        if "__" not in raw_name:
+            fk_spec = base_schema.forward_fks_by_name.get(raw_name)
+            if fk_spec is not None:
+                if fk_spec.target_model in building:
+                    return _fail()
+                target_schema = get_native_schema(fk_spec.target_model)
+                if target_schema is None or target_schema.is_mti:
+                    return _fail()
+                _record_ord_dep(fk_spec.target_model, target_schema)
+                if target_schema.has_unsupported_default_ordering:
+                    return _fail()
+                if not target_schema.default_ordering:
+                    default_ordering.append((fk_spec.parent_join_key, fk_spec.fk_col, descending))
+                elif (
+                    len(target_schema.default_ordering) == 1
+                    and target_schema.default_ordering[0][0] is None
+                    and target_schema.default_ordering[0][1] == fk_spec.target_join_col
+                ):
+                    default_ordering.append(
+                        (
+                            fk_spec.parent_join_key,
+                            fk_spec.fk_col,
+                            target_schema.default_ordering[0][2] ^ descending,
+                        )
+                    )
+                else:
+                    fk_edge = JoinEdge(
+                        join_key=fk_spec.fk_name,
+                        parent_join_key=fk_spec.parent_join_key,
+                        left_col=fk_spec.fk_col,
+                        target_schema=target_schema,
+                        right_col=fk_spec.target_join_col,
+                        nullable=fk_spec.nullable,
+                        is_multi_valued=False,
+                        cache_name=fk_spec.fk_name,
+                        reverse_cache_name=fk_spec.reverse_cache_name,
+                    )
+                    _chain_target_ordering(
+                        fk_spec.fk_name,
+                        fk_edge,
+                        target_schema,
+                        descending,
+                        edges_by_key,
+                        default_ordering,
+                    )
+                continue
+
+            order_spec = base_schema.fields_by_lookup_name.get(raw_name)
+            if order_spec is None:
+                return _fail()
+            default_ordering.append((order_spec.parent_join_key, order_spec.column, descending))
+            continue
+
+        parts = raw_name.split("__")
+        if any(not p for p in parts):
+            return _fail()
+
+        cur_schema = base_schema
+        cur_key: str | None = None
+        hop_edges: list[JoinEdge] = []
+        for seg in parts[:-1]:
+            fk = cur_schema.forward_fks_by_name.get(seg)
+            if fk is None:
+                return _fail()
+            target_schema = building.get(fk.target_model)
+            if target_schema is None:
+                target_schema = get_native_schema(fk.target_model)
+            if target_schema is None or target_schema.is_mti:
+                return _fail()
+            next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            edge_parent_key = fk.parent_join_key if cur_key is None else cur_key
+            hop_edges.append(
+                JoinEdge(
+                    join_key=next_key,
+                    parent_join_key=edge_parent_key,
+                    left_col=fk.fk_col,
+                    target_schema=target_schema,
+                    right_col=fk.target_join_col,
+                    nullable=fk.nullable,
+                    is_multi_valued=False,
+                    cache_name=fk.fk_name,
+                    reverse_cache_name=fk.reverse_cache_name,
+                )
+            )
+            cur_schema = target_schema
+            cur_key = next_key
+
+        assert cur_key is not None and hop_edges
+        leaf = parts[-1]
+        leaf_fk = cur_schema.forward_fks_by_name.get(leaf)
+        if leaf_fk is not None:
+            if leaf_fk.target_model in building:
+                return _fail()
+            leaf_target = get_native_schema(leaf_fk.target_model)
+            if leaf_target is None or leaf_target.is_mti:
+                return _fail()
+            _record_ord_dep(leaf_fk.target_model, leaf_target)
+            if leaf_target.has_unsupported_default_ordering:
+                return _fail()
+            for edge in hop_edges:
+                if edge.join_key not in edges_by_key:
+                    edges_by_key[edge.join_key] = edge
+            if not leaf_target.default_ordering:
+                default_ordering.append((cur_key, leaf_fk.fk_col, descending))
+            elif (
+                len(leaf_target.default_ordering) == 1
+                and leaf_target.default_ordering[0][0] is None
+                and leaf_target.default_ordering[0][1] == leaf_fk.target_join_col
+            ):
+                default_ordering.append(
+                    (
+                        cur_key,
+                        leaf_fk.fk_col,
+                        leaf_target.default_ordering[0][2] ^ descending,
+                    )
+                )
+            else:
+                leaf_key = f"{cur_key}__{leaf_fk.fk_name}"
+                leaf_edge = JoinEdge(
+                    join_key=leaf_key,
+                    parent_join_key=cur_key,
+                    left_col=leaf_fk.fk_col,
+                    target_schema=leaf_target,
+                    right_col=leaf_fk.target_join_col,
+                    nullable=leaf_fk.nullable,
+                    is_multi_valued=False,
+                    cache_name=leaf_fk.fk_name,
+                    reverse_cache_name=leaf_fk.reverse_cache_name,
+                )
+                _chain_target_ordering(
+                    leaf_key,
+                    leaf_edge,
+                    leaf_target,
+                    descending,
+                    edges_by_key,
+                    default_ordering,
+                )
+            continue
+
+        leaf_spec = cur_schema.fields_by_lookup_name.get(leaf)
+        if leaf_spec is None:
+            return _fail()
+        if leaf_spec.column == hop_edges[-1].right_col:
+            for edge in hop_edges[:-1]:
+                if edge.join_key not in edges_by_key:
+                    edges_by_key[edge.join_key] = edge
+            default_ordering.append(
+                (hop_edges[-1].parent_join_key, hop_edges[-1].left_col, descending)
+            )
+            continue
+
+        for edge in hop_edges:
+            if edge.join_key not in edges_by_key:
+                edges_by_key[edge.join_key] = edge
+        default_ordering.append((cur_key, leaf_spec.column, descending))
+
+    return default_ordering, list(edges_by_key.values()), False, ordering_deps
 _REL_CACHE: WeakKeyDictionary[
     type[models.Model],
     tuple[
@@ -830,24 +1099,6 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
     by_lookup["pk"] = pk_spec
 
-    default_ordering: list[tuple[str | None, str, bool]] = []
-    has_unsupported_default_ordering = False
-    for item in meta.ordering or ():
-        if not isinstance(item, str) or item == "?" or "__" in item:
-            has_unsupported_default_ordering = True
-            default_ordering = []
-            break
-        descending = item.startswith("-")
-        raw_name = item[1:] if descending else item
-        if raw_name.startswith("+"):
-            raw_name = raw_name[1:]
-        order_spec = by_lookup.get(raw_name)
-        if order_spec is None or (order_spec.is_foreign_key and raw_name == order_spec.name):
-            has_unsupported_default_ordering = True
-            default_ordering = []
-            break
-        default_ordering.append((order_spec.parent_join_key, order_spec.column, descending))
-
     pk_is_auto = isinstance(pk, models.AutoField)
     standard_insert_fields = (not is_mti) and meta.order_with_respect_to is None and all(
         _field_supports_native_insert(spec.field) for spec in specs
@@ -912,13 +1163,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         spec.fast_type_tag != 0 or spec.is_rich or spec.is_custom_presave_ok
         for spec in insert_fields_without_pk
     )
-    native_schema = NativeSchema(
-        meta.db_table,
-        [(spec.column, spec.nullable) for spec in local_specs],
-        default_ordering,
-        pk_spec.column,
-    )
-    return ModelNativeSchema(
+    schema = ModelNativeSchema(
         model=model,
         table=meta.db_table,
         pk_column=pk_spec.column,
@@ -933,8 +1178,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         bool_mask=tuple(spec.is_boolean for spec in specs),
         fields_by_lookup_name=by_lookup,
         fields_by_column=by_column,
-        default_ordering=tuple(default_ordering),
-        has_unsupported_default_ordering=has_unsupported_default_ordering,
+        default_ordering=(),
+        has_unsupported_default_ordering=False,
         standard_model_methods=_has_standard_model_methods(model),
         standard_save_methods=_has_standard_save_methods(model),
         standard_insert_fields=standard_insert_fields,
@@ -948,7 +1193,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         insert_type_tags_with_pk=tuple(spec.fast_type_tag for spec in insert_fields_with_pk),
         insert_sql_without_pk=insert_sql_without_pk,
         insert_sql_with_pk=insert_sql_with_pk,
-        native_schema=native_schema,
+        native_schema=None,  # type: ignore[arg-type]
         is_mti=is_mti,
         parent_joins=parent_joins,
         select_refs=select_refs,
@@ -969,6 +1214,29 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
         all_fields_without_pk_rich_ok=all_fields_without_pk_rich_ok,
     )
+    building = _get_building_schemas()
+    building[model] = schema
+    try:
+        (
+            default_ordering,
+            default_ordering_edges,
+            has_unsupported_default_ordering,
+            ordering_deps,
+        ) = _resolve_default_ordering(schema, meta, building)
+    finally:
+        building.pop(model, None)
+
+    schema.default_ordering = tuple(default_ordering)
+    schema.default_ordering_edges = tuple(default_ordering_edges)
+    schema.has_unsupported_default_ordering = has_unsupported_default_ordering
+    schema._ordering_deps = tuple(ordering_deps)
+    schema.native_schema = NativeSchema(
+        meta.db_table,
+        [(spec.column, spec.nullable) for spec in local_specs],
+        default_ordering,
+        pk_spec.column,
+    )
+    return schema
 
 
 def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | None:
@@ -979,19 +1247,22 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     if entry is not None and entry[0]() is model:
         cur_ord = model._meta.ordering
         if (not cur_ord and not entry[2]) or (cur_ord and tuple(cur_ord) == entry[2]):
-            return entry[1]
+            deps = entry[3]
+            if not deps or _ordering_deps_valid(deps):
+                return entry[1]
     if not isinstance(model, type) or not issubclass(model, models.Model):
         return None
     cur_ord = model._meta.ordering
     ord_snap = tuple(cur_ord) if cur_ord else ()
     schema = _build_model_schema(model)
+    ord_deps = schema._ordering_deps if schema is not None else ()
 
     def _evict(ref: weakref.ref[type[models.Model]], key: int = mid) -> None:
         cur = _SCHEMA_BY_ID.get(key)
         if cur is not None and cur[0] is ref:
             _SCHEMA_BY_ID.pop(key, None)
 
-    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema, ord_snap)
+    _SCHEMA_BY_ID[mid] = (weakref.ref(model, _evict), schema, ord_snap, ord_deps)
     _SCHEMA_CACHE[model] = schema
     return schema
 
