@@ -11,6 +11,7 @@ from typing import Any, Iterator
 import uuid
 from weakref import WeakSet, ref as _weakref_ref
 
+from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections, models, router, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import F, Q, lookups as django_lookups, query as django_query, sql
@@ -98,6 +99,7 @@ from stochelo.bridge import (
     prepare_create_payload,
     prepare_internal_update_assignments,
     prepare_related_fields_for_bulk,
+    retire_overlapping_mv_joins,
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
@@ -1713,6 +1715,7 @@ def _filter_or_exclude_inplace_materialized(
             qualify_out=qualify_out,
             promote_where_to_having_cols=promote_cols,
             sticky_multi_valued_joins=sticky_used_mv,
+            allow_split_mv=not sticky_used_mv,
         )
         if reason is None and sticky_used_mv and _mv_edges_overlap(
             tuple(required_joins.values()), sticky_used_mv
@@ -1732,8 +1735,71 @@ def _filter_or_exclude_inplace_materialized(
         if is_empty or (where_filter is None and having_filter is None and not qualify_out):
             return
 
+        base_plan = plan
+        base_joins = self._native_joins
+        base_mv = existing_mv
+        next_annotations = annotations
+        next_select_items = self._native_select_items
+        next_select_refs = self._native_select_refs
+        next_group_by = self._native_group_by
+        did_split_mv = False
+        if existing_mv and required_joins and not sticky_used_mv:
+            retire_res = retire_overlapping_mv_joins(
+                base_plan,
+                base_joins,
+                base_mv,
+                required_joins,
+                annotations,
+                next_select_items,
+                next_select_refs,
+                next_group_by,
+            )
+            if retire_res is None:
+                _materialize_django_query(self, "has_joins_or_relations")
+                _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+                return
+            (
+                did_split_mv,
+                base_plan,
+                base_joins,
+                base_mv,
+                next_annotations,
+                next_select_items,
+                next_select_refs,
+                next_group_by,
+                ann_changed,
+            ) = retire_res
+            if did_split_mv and ann_changed:
+                qualify_out = [] if can_qualify else None
+                subquery_dbs = set()
+                promote_cols = None
+                if self._native_has_agg_annotations and next_group_by:
+                    promote_cols = frozenset(p for k, p in next_group_by if k == "col")
+                where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
+                    schema,
+                    args,
+                    kwargs,
+                    annotations=next_annotations,
+                    under_negation=negate,
+                    existing_multi_valued_joins=base_mv,
+                    allow_antijoin=True,
+                    subquery_dbs=subquery_dbs,
+                    filtered_relations=self._native_filtered_relations,
+                    qualify_out=qualify_out,
+                    promote_where_to_having_cols=promote_cols,
+                    sticky_multi_valued_joins=sticky_used_mv,
+                    allow_split_mv=True,
+                )
+                if reason is not None or any(
+                    edge.is_multi_valued and jk in base_joins
+                    for jk, edge in required_joins.items()
+                ):
+                    _materialize_django_query(self, reason or "has_joins_or_relations")
+                    _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+                    return
+
         plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-            plan, self._native_joins, required_joins, existing_mv
+            base_plan, base_joins, required_joins, base_mv
         )
         next_plan = plan_with_joins
         if where_filter is not None:
@@ -1749,6 +1815,15 @@ def _filter_or_exclude_inplace_materialized(
         op_kind = "filter_sticky" if sticky_used_mv else "filter"
         self._native_plan = next_plan
         self._native_ops = _push_op(self._native_ops, op_kind, (negate, args, kwargs))
+        if did_split_mv:
+            if next_annotations is not annotations:
+                self._native_annotations = next_annotations
+            if next_select_items is not self._native_select_items:
+                self._native_select_items = next_select_items
+            if next_select_refs is not self._native_select_refs:
+                self._native_select_refs = next_select_refs
+            if next_group_by is not self._native_group_by:
+                self._native_group_by = next_group_by
         if merged_joins:
             self._native_joins = merged_joins
             self._native_state_mask |= _MASK_JOINS
@@ -3577,28 +3652,72 @@ def _resolve_for_update_exec(
     iterable_cls: Any,
     plan: NativeQueryPlan,
     select_related_keys: tuple[str, ...],
+    *,
+    schema: ModelNativeSchema | None = None,
+    select_items: tuple[tuple[str, Any], ...] = (),
+    for_exists: bool = False,
 ) -> tuple[bool, tuple[bool, bool, bool, list[str | None]] | None, str | None]:
     if for_update is None or not conn.features.has_select_for_update:
         return True, None, None
-    if conn.get_autocommit():
+    if conn.get_autocommit() and conn.features.supports_transactions:
         raise TransactionManagementError(
             "select_for_update cannot be used outside of a transaction."
         )
-    if plan.has_group_by() or plan.is_distinct():
+    if conn.features.for_update_after_from:
+        return False, None, "has_annotations_or_expressions"
+    if (plan.is_sliced() or for_exists) and not conn.features.supports_select_for_update_with_limit:
+        raise NotSupportedError(
+            "LIMIT/OFFSET is not supported with select_for_update on this database backend."
+        )
+    if plan.has_group_by() or plan.is_distinct() or plan.has_distinct_on():
         return False, None, "has_annotations_or_expressions"
     nowait, skip_locked, of, no_key = for_update
+    if nowait and not conn.features.has_select_for_update_nowait:
+        raise NotSupportedError("NOWAIT is not supported on this database backend.")
+    if skip_locked and not conn.features.has_select_for_update_skip_locked:
+        raise NotSupportedError("SKIP LOCKED is not supported on this database backend.")
+    if of and not conn.features.has_select_for_update_of:
+        raise NotSupportedError("FOR UPDATE OF is not supported on this database backend.")
+    if no_key and not conn.features.has_select_for_no_key_update:
+        raise NotSupportedError("FOR NO KEY UPDATE is not supported on this database backend.")
     of_join_keys: list[str | None] = []
     if of:
-        if iterable_cls is not ModelIterable:
+        if for_exists:
+            return True, (nowait, skip_locked, no_key, of_join_keys), None
+        if iterable_cls is ModelIterable:
+            sr_set = set(select_related_keys)
+            for name in of:
+                if name == "self":
+                    of_join_keys.append(None)
+                elif name in sr_set:
+                    of_join_keys.append(name)
+                else:
+                    return False, None, "has_joins_or_relations"
+        elif iterable_cls in (
+            ValuesIterable,
+            ValuesListIterable,
+            FlatValuesListIterable,
+            NamedValuesListIterable,
+        ):
+            if schema is None or schema.is_mti:
+                return False, None, "has_annotations_or_expressions"
+            has_any_col = any(kind == "col" for kind, _ in select_items)
+            if has_any_col:
+                invalid_names = [name for name in of if name != "self"]
+                if invalid_names:
+                    raise FieldError(
+                        "Invalid field name(s) given in select_for_update(of=(...)): %s. "
+                        "Only relational fields followed in the query are allowed. "
+                        "Choices are: self."
+                        % ", ".join(invalid_names)
+                    )
+                has_self_col = any(
+                    kind == "col" and payload[0] is None for kind, payload in select_items
+                )
+                if has_self_col:
+                    of_join_keys.extend(None for _ in of)
+        else:
             return False, None, "has_annotations_or_expressions"
-        sr_set = set(select_related_keys)
-        for name in of:
-            if name == "self":
-                of_join_keys.append(None)
-            elif name in sr_set:
-                of_join_keys.append(name)
-            else:
-                return False, None, "has_joins_or_relations"
     return True, (nowait, skip_locked, no_key, of_join_keys), None
 
 
@@ -4098,7 +4217,13 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
         if ok:
             ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
-                for_update, conn, iterable_cls, plan_check, select_related_keys
+                for_update,
+                conn,
+                iterable_cls,
+                plan_check,
+                select_related_keys,
+                schema=schema,
+                select_items=self._native_select_items,
             )
             if not ok_fu:
                 ok = False
@@ -4620,6 +4745,7 @@ def _patched_exists(self: QuerySet) -> bool:
             self._iterable_class,
             plan,
             self._native_select_related,
+            for_exists=True,
         )
         if not ok_fu:
             record_fallback_execution(fu_reason or "has_annotations_or_expressions")
@@ -4984,7 +5110,13 @@ def _try_direct_first_or_last(
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
 
     ok_fu, for_update_args, _ = _resolve_for_update_exec(
-        self._native_for_update, conn, iterable_cls, plan, select_related_keys
+        self._native_for_update,
+        conn,
+        iterable_cls,
+        plan,
+        select_related_keys,
+        schema=schema,
+        select_items=self._native_select_items,
     )
     if not ok_fu:
         return False, None

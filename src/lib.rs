@@ -50,10 +50,11 @@ pub(crate) mod py_bindings {
         hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
-        AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode,
-        GroupByTerm, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc,
-        SelectForUpdateSpec, SelectItem, SliceSpec, SqlParam, SubqueryPlan, TableSchema,
-        UpdateValue,
+        rename_col_ref, rename_join_keys_in_agg, rename_join_keys_in_filter,
+        rename_join_keys_in_join_spec, rename_join_keys_in_scalar, AggFunc, AggSpec, ArithOp,
+        ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode, GroupByTerm, JoinSpec, Lookup,
+        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem,
+        SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
     use crate::windows::{
@@ -1203,6 +1204,14 @@ pub(crate) mod py_bindings {
                 opaque_values: Vec::new(),
             }
         }
+
+        fn rename_join_keys(&self, py: Python<'_>, remap: HashMap<String, String>) -> Self {
+            let mut next = self.clone_with_py(py);
+            if !remap.is_empty() {
+                rename_join_keys_in_scalar(&mut next.expr, &remap, 0);
+            }
+            next
+        }
     }
 
     #[pyclass]
@@ -1305,6 +1314,14 @@ pub(crate) mod py_bindings {
                 },
                 opaque_values,
             })
+        }
+
+        fn rename_join_keys(&self, py: Python<'_>, remap: HashMap<String, String>) -> Self {
+            let mut next = self.clone_with_py(py);
+            if !remap.is_empty() {
+                rename_join_keys_in_agg(&mut next.spec, &remap, 0);
+            }
+            next
         }
     }
 
@@ -2310,6 +2327,55 @@ pub(crate) mod py_bindings {
                     DistinctOnTarget::Col(_) => None,
                 })
                 .collect()
+        }
+
+        fn distinct_on_join_keys(&self) -> Vec<String> {
+            self.distinct_on
+                .iter()
+                .filter_map(|t| match t {
+                    DistinctOnTarget::Col(col_ref) => col_ref.join_key.clone(),
+                    DistinctOnTarget::Alias(_) => None,
+                })
+                .collect()
+        }
+
+        fn rename_join_keys(&self, py: Python<'_>, remap: HashMap<String, String>) -> Self {
+            let mut next = self.clone_with_py(py);
+            if remap.is_empty() {
+                return next;
+            }
+            for join in &mut next.joins {
+                rename_join_keys_in_join_spec(join, &remap);
+            }
+            rename_join_keys_in_filter(&mut next.filter, &remap, 0);
+            rename_join_keys_in_filter(&mut next.having, &remap, 0);
+            rename_join_keys_in_filter(&mut next.qualify, &remap, 0);
+            for (_, expr) in &mut next.qualify_exprs {
+                rename_join_keys_in_scalar(expr, &remap, 0);
+            }
+            for item in &mut next.select_items {
+                match item {
+                    SelectItem::Col(col_ref) => rename_col_ref(col_ref, &remap),
+                    SelectItem::Expr { expr, .. } => rename_join_keys_in_scalar(expr, &remap, 0),
+                    SelectItem::Agg(agg) => rename_join_keys_in_agg(agg, &remap, 0),
+                }
+            }
+            for term in &mut next.group_by {
+                match term {
+                    GroupByTerm::Col(col_ref) => rename_col_ref(col_ref, &remap),
+                    GroupByTerm::Expr(expr) => rename_join_keys_in_scalar(expr, &remap, 0),
+                }
+            }
+            if let Some(fu) = &mut next.for_update {
+                for of_key in &mut fu.of_join_keys {
+                    if let Some(jk) = of_key
+                        && let Some(new_jk) = remap.get(jk.as_str())
+                    {
+                        *jk = new_jk.clone();
+                    }
+                }
+            }
+            next
         }
 
         fn is_ordered(&self) -> bool {

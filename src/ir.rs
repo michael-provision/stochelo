@@ -868,9 +868,370 @@ impl TableSchema {
     }
 }
 
+pub fn rename_col_ref(col_ref: &mut ColRef, remap: &HashMap<String, String>) {
+    if let Some(jk) = &mut col_ref.join_key
+        && let Some(new_jk) = remap.get(jk.as_str())
+    {
+        *jk = new_jk.clone();
+    }
+}
+
+pub fn rename_join_keys_in_join_spec(spec: &mut JoinSpec, remap: &HashMap<String, String>) {
+    if let Some(new_fk) = remap.get(&spec.fk_name) {
+        spec.fk_name = new_fk.clone();
+    }
+    if let Some(parent_jk) = &mut spec.parent_join_key
+        && let Some(new_parent) = remap.get(parent_jk.as_str())
+    {
+        *parent_jk = new_parent.clone();
+    }
+    if let Some(extra_on) = &mut spec.extra_on {
+        rename_join_keys_in_filter(extra_on, remap, 0);
+    }
+}
+
+pub fn rename_join_keys_in_subquery(
+    subq: &mut SubqueryPlan,
+    remap: &HashMap<String, String>,
+    subq_depth: usize,
+) {
+    for join in &mut subq.joins {
+        if let Some(extra_on) = &mut join.extra_on {
+            rename_join_keys_in_filter(extra_on, remap, subq_depth);
+        }
+    }
+    for item in &mut subq.select_items {
+        match item {
+            SelectItem::Col(_) => {}
+            SelectItem::Expr { expr, .. } => {
+                rename_join_keys_in_scalar(expr, remap, subq_depth);
+            }
+            SelectItem::Agg(agg) => {
+                rename_join_keys_in_agg(agg, remap, subq_depth);
+            }
+        }
+    }
+    rename_join_keys_in_filter(&mut subq.filter, remap, subq_depth);
+    for term in &mut subq.group_by {
+        if let GroupByTerm::Expr(expr) = term {
+            rename_join_keys_in_scalar(expr, remap, subq_depth);
+        }
+    }
+    rename_join_keys_in_filter(&mut subq.having, remap, subq_depth);
+    for term in &mut subq.order_by {
+        match &mut term.target {
+            OrderTarget::Expr(expr) => rename_join_keys_in_scalar(expr, remap, subq_depth),
+            OrderTarget::Agg(agg) => rename_join_keys_in_agg(agg, remap, subq_depth),
+            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+        }
+    }
+}
+
+pub fn rename_join_keys_in_scalar(
+    expr: &mut ScalarExpr,
+    remap: &HashMap<String, String>,
+    subq_depth: usize,
+) {
+    match expr {
+        ScalarExpr::Col(col_ref) | ScalarExpr::JsonExtract { col_ref, .. } => {
+            if subq_depth == 0 {
+                rename_col_ref(col_ref, remap);
+            }
+        }
+        ScalarExpr::OuterCol { col_ref, depth } => {
+            if subq_depth > 0 && *depth == subq_depth {
+                rename_col_ref(col_ref, remap);
+            }
+        }
+        ScalarExpr::OuterExpr { expr: inner, depth } => {
+            if subq_depth > 0 && *depth == subq_depth {
+                rename_join_keys_in_scalar(inner, remap, 0);
+            }
+        }
+        ScalarExpr::Lit(_) => {}
+        ScalarExpr::BinOp { left, right, .. } => {
+            rename_join_keys_in_scalar(left, remap, subq_depth);
+            rename_join_keys_in_scalar(right, remap, subq_depth);
+        }
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+            for arg in args {
+                rename_join_keys_in_scalar(arg, remap, subq_depth);
+            }
+        }
+        ScalarExpr::UnaryFunc { arg, .. }
+        | ScalarExpr::CastNumeric(arg)
+        | ScalarExpr::Neg(arg) => {
+            rename_join_keys_in_scalar(arg, remap, subq_depth);
+        }
+        ScalarExpr::NullIf { a, b } => {
+            rename_join_keys_in_scalar(a, remap, subq_depth);
+            rename_join_keys_in_scalar(b, remap, subq_depth);
+        }
+        ScalarExpr::Case { branches, default } => {
+            for (cond, res) in branches {
+                rename_join_keys_in_filter(cond, remap, subq_depth);
+                rename_join_keys_in_scalar(res, remap, subq_depth);
+            }
+            rename_join_keys_in_scalar(default, remap, subq_depth);
+        }
+        ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
+            rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
+        }
+        ScalarExpr::Window(spec) => {
+            crate::windows::visit_window_mut(
+                spec,
+                &mut |e| rename_join_keys_in_scalar(e, remap, subq_depth),
+                &mut |a| rename_join_keys_in_agg(a, remap, subq_depth),
+            );
+        }
+        ScalarExpr::ExtFunc(func) => {
+            crate::windows::visit_ext_func_mut(func, &mut |e| {
+                rename_join_keys_in_scalar(e, remap, subq_depth)
+            });
+        }
+        ScalarExpr::CoverageExt(ext) => {
+            crate::coverage_ext::visit_coverage_ext_expr_mut(
+                ext,
+                &mut |e| rename_join_keys_in_scalar(e, remap, subq_depth),
+                &mut |f| rename_join_keys_in_filter(f, remap, subq_depth),
+            );
+        }
+        ScalarExpr::Agg(agg) => {
+            rename_join_keys_in_agg(agg, remap, subq_depth);
+        }
+        ScalarExpr::JsonObject(pairs) => {
+            for (_, val) in pairs {
+                rename_join_keys_in_scalar(val, remap, subq_depth);
+            }
+        }
+    }
+}
+
+pub fn rename_join_keys_in_agg(
+    agg: &mut AggSpec,
+    remap: &HashMap<String, String>,
+    subq_depth: usize,
+) {
+    match &mut agg.func {
+        AggFunc::CountStar => {}
+        AggFunc::Count { expr, .. }
+        | AggFunc::Sum(expr)
+        | AggFunc::SumDistinct(expr)
+        | AggFunc::Min(expr)
+        | AggFunc::Max(expr)
+        | AggFunc::Avg(expr)
+        | AggFunc::AvgDistinct(expr) => {
+            rename_join_keys_in_scalar(expr, remap, subq_depth);
+        }
+    }
+    if let Some(flt) = &mut agg.filter {
+        rename_join_keys_in_filter(flt, remap, subq_depth);
+    }
+}
+
+pub fn rename_join_keys_in_filter(
+    node: &mut FilterNode,
+    remap: &HashMap<String, String>,
+    subq_depth: usize,
+) {
+    match node {
+        FilterNode::Atom { col_ref, .. } => {
+            if subq_depth == 0 {
+                rename_col_ref(col_ref, remap);
+            }
+        }
+        FilterNode::ExprCmp { lhs, rhs, .. } => {
+            rename_join_keys_in_scalar(lhs, remap, subq_depth);
+            if let Some(r) = rhs {
+                rename_join_keys_in_scalar(r, remap, subq_depth);
+            }
+        }
+        FilterNode::AggCmp { agg, .. } => {
+            rename_join_keys_in_agg(agg, remap, subq_depth);
+        }
+        FilterNode::Exists(subq) => {
+            rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
+        }
+        FilterNode::InSubquery { col_ref, subq } => {
+            if subq_depth == 0 {
+                rename_col_ref(col_ref, remap);
+            }
+            rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
+        }
+        FilterNode::ExprInSubquery { lhs, subq, .. } => {
+            rename_join_keys_in_scalar(lhs, remap, subq_depth);
+            rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
+        }
+        FilterNode::CoverageExt(ext) => {
+            if subq_depth == 0
+                && let crate::coverage_ext::CoverageExtFilter::JsonLookup { col_ref, .. } =
+                    ext.as_mut()
+            {
+                rename_col_ref(col_ref, remap);
+            }
+            crate::coverage_ext::visit_coverage_ext_filter_mut(
+                ext,
+                &mut |e| rename_join_keys_in_scalar(e, remap, subq_depth),
+                &mut |a| rename_join_keys_in_agg(a, remap, subq_depth),
+                &mut |_| {},
+            );
+        }
+        FilterNode::And(left, right) | FilterNode::Or(left, right) => {
+            rename_join_keys_in_filter(left, remap, subq_depth);
+            rename_join_keys_in_filter(right, remap, subq_depth);
+        }
+        FilterNode::Not(inner) => {
+            rename_join_keys_in_filter(inner, remap, subq_depth);
+        }
+        FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_join_keys_updates_specs_filters_subqueries_and_preserves_inner_cols() {
+        let mut remap = HashMap::new();
+        remap.insert("items".to_string(), "items#1".to_string());
+        remap.insert("items__category".to_string(), "items__category#1".to_string());
+
+        let mut j_items = JoinSpec {
+            fk_name: "items".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "author_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let mut j_cat = JoinSpec {
+            fk_name: "items__category".to_string(),
+            parent_join_key: Some("items".to_string()),
+            fk_col: "category_id".to_string(),
+            target_table: "categories".to_string(),
+            target_alias: "j2".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        rename_join_keys_in_join_spec(&mut j_items, &remap);
+        rename_join_keys_in_join_spec(&mut j_cat, &remap);
+        assert_eq!(j_items.fk_name, "items#1");
+        assert_eq!(j_items.target_alias, "j1");
+        assert_eq!(j_cat.fk_name, "items__category#1");
+        assert_eq!(j_cat.parent_join_key.as_deref(), Some("items#1"));
+
+        let inner_schema = TableSchema {
+            table: "notes".to_string(),
+            nullable_by_col: HashMap::new(),
+            default_columns: vec!["id".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+        let subq = SubqueryPlan {
+            schema: inner_schema,
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::ExprCmp {
+                lhs: ScalarExpr::Col(ColRef::joined("items", "id")),
+                op: ExprCmpOp::Eq,
+                rhs: Some(ScalarExpr::OuterCol {
+                    col_ref: ColRef::joined("items", "id"),
+                    depth: 1,
+                }),
+                guard_lhs_null: false,
+                guard_rhs_null: false,
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+
+        let mut flt = FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items__category", "code"),
+                lookup: Lookup::Exact(SqlParam::Str("c1".to_string())),
+            }),
+            Box::new(FilterNode::Exists(Box::new(subq))),
+        );
+        rename_join_keys_in_filter(&mut flt, &remap, 0);
+
+        match flt {
+            FilterNode::And(left, right) => {
+                match *left {
+                    FilterNode::Atom { col_ref, .. } => {
+                        assert_eq!(col_ref.join_key.as_deref(), Some("items__category#1"));
+                    }
+                    other => panic!("expected atom, got {other:?}"),
+                }
+                match *right {
+                    FilterNode::Exists(sq) => match sq.filter {
+                        FilterNode::ExprCmp { lhs, rhs, .. } => {
+                            assert_eq!(lhs, ScalarExpr::Col(ColRef::joined("items", "id")));
+                            assert_eq!(
+                                rhs,
+                                Some(ScalarExpr::OuterCol {
+                                    col_ref: ColRef::joined("items#1", "id"),
+                                    depth: 1,
+                                })
+                            );
+                        }
+                        other => panic!("expected expr_cmp, got {other:?}"),
+                    },
+                    other => panic!("expected exists, got {other:?}"),
+                }
+            }
+            other => panic!("expected and, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_join_kinds_promotes_split_mv_aliases_independently() {
+        let j1 = JoinSpec {
+            fk_name: "items#1".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "owner_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let j2 = JoinSpec {
+            fk_name: "items".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j2".to_string(),
+            target_pk_col: "owner_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let flt = FilterNode::And(
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items#1", "name"),
+                lookup: Lookup::Exact(SqlParam::Str("a".to_string())),
+            }),
+            Box::new(FilterNode::Atom {
+                col_ref: ColRef::joined("items", "score"),
+                lookup: Lookup::IsNull(true),
+            }),
+        );
+        let resolved = resolve_join_kinds(&[j1, j2], &flt);
+        assert_eq!(resolved[0].1, JoinKind::Inner);
+        assert_eq!(resolved[1].1, JoinKind::LeftOuter);
+    }
 
     #[test]
     fn needs_simplify_false_implies_simplify_is_identity() {

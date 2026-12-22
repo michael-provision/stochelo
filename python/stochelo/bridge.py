@@ -126,7 +126,7 @@ TEXT_LOOKUPS = frozenset(
 
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
-RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid"})
+RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
 SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
@@ -401,6 +401,7 @@ _SYNTH_DATE_FIELD = models.DateField()
 _SYNTH_DATETIME_FIELD = models.DateTimeField()
 _SYNTH_TIME_FIELD = models.TimeField()
 _SYNTH_UUID_FIELD = models.UUIDField()
+_SYNTH_DURATION_FIELD = models.DurationField()
 
 
 @dataclass(frozen=True)
@@ -561,6 +562,8 @@ def _output_field_value_kind(field: Any) -> str | None:
         return "time"
     if ft is models.UUIDField:
         return "uuid"
+    if ft is models.DurationField:
+        return "duration"
     if (
         ft is models.JSONField
         and getattr(field, "decoder", None) is None
@@ -695,6 +698,8 @@ def _field_value_kind(spec: FieldSpec) -> str:
         return "time"
     if spec.is_uuid:
         return "uuid"
+    if spec.is_duration:
+        return "duration"
     return "other"
 
 
@@ -714,7 +719,7 @@ def _kinds_comparable(left_kind: str, right_kind: str) -> bool:
     return left_kind == right_kind
 
 
-def _prep_kind_value(kind: str, value: Any) -> tuple[bool, Any]:
+def _prep_kind_value(kind: str, value: Any, *, allow_str: bool = True) -> tuple[bool, Any]:
     if isinstance(value, (BaseExpression, Combinable, QuerySet)):
         return False, None
     if kind == "int":
@@ -755,24 +760,77 @@ def _prep_kind_value(kind: str, value: Any) -> tuple[bool, Any]:
             return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, value, "exact")
         if type(value) is int and I64_MIN <= value <= I64_MAX:
             return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(value), "exact")
+        if allow_str and type(value) is float and math.isfinite(value):
+            return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(str(value)), "exact")
+        if allow_str and isinstance(value, str):
+            try:
+                dec_v = Decimal(value)
+            except (InvalidOperation, ValueError, TypeError):
+                return False, None
+            if dec_v.is_finite():
+                return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, dec_v, "exact")
         return False, None
     if kind == "date":
         if type(value) is datetime.date:
             return True, DeferredDbPrep(_SYNTH_DATE_FIELD, value, "exact")
+        if allow_str and isinstance(value, str):
+            try:
+                parsed_d = parse_date(value)
+            except ValueError:
+                return False, None
+            if parsed_d is not None:
+                return True, DeferredDbPrep(_SYNTH_DATE_FIELD, parsed_d, "exact")
         return False, None
     if kind == "datetime":
         if type(value) is datetime.datetime:
             if settings.USE_TZ and timezone.is_naive(value):
                 return False, None
+            if not settings.USE_TZ and timezone.is_aware(value):
+                return False, None
             return True, DeferredDbPrep(_SYNTH_DATETIME_FIELD, value, "exact")
+        if allow_str and isinstance(value, str):
+            try:
+                parsed_dt = parse_datetime(value)
+            except ValueError:
+                return False, None
+            if parsed_dt is None and not settings.USE_TZ:
+                try:
+                    parsed_d = parse_date(value)
+                except ValueError:
+                    return False, None
+                if parsed_d is not None:
+                    parsed_dt = datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
+            if parsed_dt is not None:
+                if settings.USE_TZ and timezone.is_naive(parsed_dt):
+                    return False, None
+                if not settings.USE_TZ and timezone.is_aware(parsed_dt):
+                    return False, None
+                return True, DeferredDbPrep(_SYNTH_DATETIME_FIELD, parsed_dt, "exact")
         return False, None
     if kind == "time":
         if type(value) is datetime.time and value.tzinfo is None:
             return True, DeferredDbPrep(_SYNTH_TIME_FIELD, value, "exact")
+        if allow_str and isinstance(value, str):
+            try:
+                parsed_t = parse_time(value)
+            except ValueError:
+                return False, None
+            if parsed_t is not None and parsed_t.tzinfo is None:
+                return True, DeferredDbPrep(_SYNTH_TIME_FIELD, parsed_t, "exact")
         return False, None
     if kind == "uuid":
         if isinstance(value, uuid.UUID):
             return True, DeferredDbPrep(_SYNTH_UUID_FIELD, value, "exact")
+        if allow_str and isinstance(value, str):
+            try:
+                parsed_uuid = uuid.UUID(hex=value)
+            except (ValueError, AttributeError):
+                return False, None
+            return True, DeferredDbPrep(_SYNTH_UUID_FIELD, parsed_uuid, "exact")
+        return False, None
+    if kind == "duration":
+        if isinstance(value, datetime.timedelta):
+            return True, DeferredDbPrep(_SYNTH_DURATION_FIELD, value, "exact")
         return False, None
     return False, None
 
@@ -832,6 +890,12 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
             return val
         if isinstance(val, str):
             return uuid.UUID(val)
+        return val
+    if coerce_kind == "duration":
+        if isinstance(val, datetime.timedelta):
+            return val
+        if isinstance(val, int):
+            return datetime.timedelta(microseconds=val)
         return val
     if coerce_kind in ("json", "json_key"):
         if not isinstance(val, str):
@@ -1498,6 +1562,275 @@ def _mv_edge_entry(edge: JoinEdge) -> tuple[str, str | None, str, str, str]:
     )
 
 
+def _rename_scalar_meta(
+    sm: ScalarExprMeta,
+    remap: dict[str, str],
+) -> ScalarExprMeta:
+    new_col_ref = (
+        (remap.get(sm.col_ref[0], sm.col_ref[0]) if sm.col_ref[0] is not None else None, sm.col_ref[1])
+        if sm.col_ref is not None
+        else None
+    )
+    new_ungrouped = tuple(
+        (remap.get(jk, jk) if jk is not None else None, col)
+        for jk, col in sm.ungrouped_col_refs
+    )
+    new_json_key = None
+    if sm.json_key is not None:
+        j_spec, j_ref, j_path, j_as_text = sm.json_key
+        new_j_ref = (remap.get(j_ref[0], j_ref[0]) if j_ref[0] is not None else None, j_ref[1])
+        new_json_key = (j_spec, new_j_ref, j_path, j_as_text)
+    return ScalarExprMeta(
+        native_expr=sm.native_expr.rename_join_keys(remap),
+        value_kind=sm.value_kind,
+        is_col=sm.is_col,
+        nullable=sm.nullable,
+        col_ref=new_col_ref,
+        coerce_kind=sm.coerce_kind,
+        contains_window=sm.contains_window,
+        has_frame_exclusion=sm.has_frame_exclusion,
+        has_bounded_value_range=sm.has_bounded_value_range,
+        is_literal=sm.is_literal,
+        contains_agg=sm.contains_agg,
+        ungrouped_col_refs=new_ungrouped,
+        col_target_nullable=sm.col_target_nullable,
+        json_key=new_json_key,
+    )
+
+
+def _rename_agg_meta(
+    am: AggMeta,
+    remap: dict[str, str],
+) -> AggMeta:
+    return AggMeta(
+        alias=am.alias,
+        native_agg=am.native_agg.rename_join_keys(remap),
+        coerce_kind=am.coerce_kind,
+        empty_default=am.empty_default,
+        nullable=am.nullable,
+        value_kind=am.value_kind,
+    )
+
+
+def retire_overlapping_mv_joins(
+    plan: NativeQueryPlan,
+    existing_joins: dict[str, JoinEdge],
+    existing_mv: frozenset[Any],
+    required_joins: dict[str, JoinEdge],
+    annotations: dict[str, AnnotationMeta],
+    select_items: tuple[tuple[str, Any], ...] = (),
+    select_refs: tuple[tuple[str | None, str], ...] = (),
+    group_by: tuple[tuple[str, Any], ...] = (),
+) -> tuple[
+    bool,
+    NativeQueryPlan,
+    dict[str, JoinEdge],
+    frozenset[Any],
+    dict[str, AnnotationMeta],
+    tuple[tuple[str, Any], ...],
+    tuple[tuple[str | None, str], ...],
+    tuple[tuple[str, Any], ...],
+    bool,
+] | None:
+    """Retire existing multi-valued join subtrees that overlap `required_joins`
+    to unique suffixed join keys (`<key>#1`, `<key>#2`, ...) so the new filter
+    takes the canonical join keys (matching Django's `reuse_aliases[-1]`)."""
+    if not existing_mv or not required_joins:
+        return (
+            False,
+            plan,
+            existing_joins,
+            existing_mv,
+            annotations,
+            select_items,
+            select_refs,
+            group_by,
+            False,
+        )
+
+    roots_to_retire: set[str] = set()
+    for jk, edge in required_joins.items():
+        if not edge.is_multi_valued:
+            continue
+        if not _mv_edges_overlap((edge,), existing_mv):
+            continue
+        if jk not in existing_joins:
+            return None
+        if isinstance(edge, FilteredJoinEdge) or getattr(edge, "extra_on", None) is not None:
+            return None
+        roots_to_retire.add(jk)
+
+    if not roots_to_retire:
+        return (
+            False,
+            plan,
+            existing_joins,
+            existing_mv,
+            annotations,
+            select_items,
+            select_refs,
+            group_by,
+            False,
+        )
+
+    to_retire: set[str] = set(roots_to_retire)
+    changed = True
+    while changed:
+        changed = False
+        for ejk, edge in existing_joins.items():
+            if ejk not in to_retire and edge.parent_join_key in to_retire:
+                to_retire.add(ejk)
+                changed = True
+
+    for ejk in to_retire:
+        edge = existing_joins[ejk]
+        if isinstance(edge, FilteredJoinEdge) or getattr(edge, "extra_on", None) is not None:
+            return None
+
+    if plan.has_distinct_on():
+        for d_jk in plan.distinct_on_join_keys():
+            if d_jk in to_retire and d_jk not in required_joins:
+                return None
+
+    used_keys = set(existing_joins)
+    remap: dict[str, str] = {}
+    for old_k in sorted(to_retire):
+        n = 1
+        while (cand := f"{old_k}#{n}") in used_keys:
+            n += 1
+        used_keys.add(cand)
+        remap[old_k] = cand
+
+    renamed_joins: dict[str, JoinEdge] = {}
+    for ejk, edge in existing_joins.items():
+        if ejk in remap:
+            new_k = remap[ejk]
+            new_p = (
+                remap.get(edge.parent_join_key, edge.parent_join_key)
+                if edge.parent_join_key is not None
+                else None
+            )
+            renamed_joins[new_k] = JoinEdge(
+                join_key=new_k,
+                parent_join_key=new_p,
+                left_col=edge.left_col,
+                target_schema=edge.target_schema,
+                right_col=edge.right_col,
+                nullable=edge.nullable,
+                is_multi_valued=edge.is_multi_valued,
+                cache_name=edge.cache_name,
+                reverse_cache_name=edge.reverse_cache_name,
+            )
+        else:
+            renamed_joins[ejk] = edge
+
+    kept_mv = {
+        entry
+        for entry in existing_mv
+        if not (isinstance(entry, tuple) and entry[0] in remap)
+    }
+    for new_k in remap.values():
+        r_edge = renamed_joins[new_k]
+        if r_edge.is_multi_valued:
+            kept_mv.add(_mv_edge_entry(r_edge))
+    renamed_mv = frozenset(kept_mv)
+
+    renamed_plan = plan.rename_join_keys(remap)
+
+    annotations_changed = False
+    if annotations:
+        renamed_annotations: dict[str, AnnotationMeta] = {}
+        for alias, ann in annotations.items():
+            if ann.uses_joins:
+                annotations_changed = True
+                renamed_annotations[alias] = AnnotationMeta(
+                    alias=ann.alias,
+                    is_agg=ann.is_agg,
+                    scalar=(
+                        _rename_scalar_meta(ann.scalar, remap)
+                        if ann.scalar is not None
+                        else None
+                    ),
+                    agg=(
+                        _rename_agg_meta(ann.agg, remap)
+                        if ann.agg is not None
+                        else None
+                    ),
+                    selected=ann.selected,
+                    uses_joins=ann.uses_joins,
+                )
+            else:
+                renamed_annotations[alias] = ann
+    else:
+        renamed_annotations = annotations
+
+    if select_items:
+        new_sel_items: list[tuple[str, Any]] = []
+        for kind, payload in select_items:
+            if kind == "col":
+                jk, col = payload
+                new_jk = remap.get(jk, jk) if jk is not None else None
+                new_sel_items.append(("col", (new_jk, col)))
+            elif kind == "expr":
+                e_alias, sm = payload
+                r_ann = renamed_annotations.get(e_alias)
+                if r_ann is not None and r_ann.scalar is not None:
+                    new_sel_items.append(("expr", (e_alias, r_ann.scalar)))
+                else:
+                    new_sel_items.append(("expr", (e_alias, _rename_scalar_meta(sm, remap))))
+            elif kind == "agg":
+                r_ann = renamed_annotations.get(payload.alias)
+                if r_ann is not None and r_ann.agg is not None:
+                    new_sel_items.append(("agg", r_ann.agg))
+                else:
+                    new_sel_items.append(("agg", _rename_agg_meta(payload, remap)))
+            else:
+                new_sel_items.append((kind, payload))
+        renamed_select_items = tuple(new_sel_items)
+    else:
+        renamed_select_items = select_items
+
+    if select_refs:
+        renamed_select_refs = tuple(
+            (remap.get(jk, jk) if jk is not None else None, col)
+            for jk, col in select_refs
+        )
+    else:
+        renamed_select_refs = select_refs
+
+    if group_by:
+        new_gb: list[tuple[str, Any]] = []
+        for kind, payload in group_by:
+            if kind == "col":
+                jk, col = payload
+                new_jk = remap.get(jk, jk) if jk is not None else None
+                new_gb.append(("col", (new_jk, col)))
+            elif kind == "expr":
+                e_alias, sm = payload
+                r_ann = renamed_annotations.get(e_alias)
+                if r_ann is not None and r_ann.scalar is not None:
+                    new_gb.append(("expr", (e_alias, r_ann.scalar)))
+                else:
+                    new_gb.append(("expr", (e_alias, _rename_scalar_meta(sm, remap))))
+            else:
+                new_gb.append((kind, payload))
+        renamed_group_by = tuple(new_gb)
+    else:
+        renamed_group_by = group_by
+
+    return (
+        True,
+        renamed_plan,
+        renamed_joins,
+        renamed_mv,
+        renamed_annotations,
+        renamed_select_items,
+        renamed_select_refs,
+        renamed_group_by,
+        annotations_changed,
+    )
+
+
 def _attach_joins_local(
     plan: NativeQueryPlan,
     existing_joins: dict[str, JoinEdge],
@@ -1728,6 +2061,7 @@ def _replay_inner_ops_with_outer(
                 subquery_dbs=subquery_dbs,
                 filtered_relations=filtered_relations,
                 sticky_multi_valued_joins=cur_sticky_mv,
+                allow_split_mv=not cur_sticky_mv,
             )
             if reason is None and cur_sticky_mv and _mv_edges_overlap(
                 tuple(req_joins.values()), cur_sticky_mv
@@ -1736,6 +2070,51 @@ def _replay_inner_ops_with_outer(
             if reason is not None:
                 return None, None, {}, {}, False, False, False, reason
             if not is_empty:
+                if mv_joins and req_joins and not cur_sticky_mv:
+                    retire_res = retire_overlapping_mv_joins(
+                        plan,
+                        joins,
+                        mv_joins,
+                        req_joins,
+                        annotations,
+                        select_items,
+                        (),
+                        group_by_items,
+                    )
+                    if retire_res is None:
+                        return None, None, {}, {}, False, False, False, "has_joins_or_relations"
+                    (
+                        did_split,
+                        plan,
+                        joins,
+                        mv_joins,
+                        annotations,
+                        select_items,
+                        _,
+                        group_by_items,
+                        ann_changed,
+                    ) = retire_res
+                    if did_split and ann_changed:
+                        wf, hf, req_joins, reason, is_empty = build_native_filter(
+                            inner_schema,
+                            f_args,
+                            f_kwargs,
+                            annotations=annotations,
+                            under_negation=negate,
+                            existing_multi_valued_joins=mv_joins,
+                            outer_ctx=outer_ctx,
+                            subquery_dbs=subquery_dbs,
+                            filtered_relations=filtered_relations,
+                            sticky_multi_valued_joins=cur_sticky_mv,
+                            allow_split_mv=True,
+                        )
+                        if reason is not None:
+                            return None, None, {}, {}, False, False, False, reason
+                        if any(
+                            edge.is_multi_valued and jk in joins
+                            for jk, edge in req_joins.items()
+                        ):
+                            return None, None, {}, {}, False, False, False, "has_joins_or_relations"
                 plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)
                 if wf is not None:
                     plan = plan.with_filter(wf, negate)
@@ -3434,6 +3813,22 @@ def build_native_scalar_expr(
                 ),
                 None,
             )
+        if type(val) is datetime.timedelta:
+            if explicit_kind is not None and explicit_kind != "duration":
+                return None, "has_annotations_or_expressions"
+            return (
+                ScalarExprMeta(
+                    native_expr=NativeExpr.lit(
+                        DeferredDbPrep(explicit_out or _SYNTH_DURATION_FIELD, val, "lit")
+                    ),
+                    value_kind="duration",
+                    is_col=False,
+                    nullable=False,
+                    coerce_kind="duration",
+                    is_literal=True,
+                ),
+                None,
+            )
         return None, "has_annotations_or_expressions"
 
     if expr_type is CombinedExpression:
@@ -4612,7 +5007,7 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
         empty_def = def_val if has_default else None
         if has_default:
-            ok_def, prepped_def = _prep_kind_value(out_kind, def_val)
+            ok_def, prepped_def = _prep_kind_value(out_kind, def_val, allow_str=False)
             if not ok_def:
                 return None, "has_annotations_or_expressions"
             if out_kind == "int" and type(def_val) is not int:
@@ -5289,6 +5684,7 @@ def _build_atom_filter(
     for_join_on: bool = False,
     qualify_refs: dict[str, NativeExpr] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
+    allow_split_mv: bool = False,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, None, "has_unsupported_lookup"
@@ -5486,7 +5882,16 @@ def _build_atom_filter(
                 )
                 return wf, None, None, aj_reason
             if not _check_multi_valued_allowed(edges, under_negation, existing_multi_valued_joins):
-                return None, None, None, "has_joins_or_relations"
+                if (
+                    not allow_split_mv
+                    or under_negation
+                    or _mv_edges_overlap(edges, sticky_multi_valued_joins)
+                    or any(
+                        isinstance(e, FilteredJoinEdge) or getattr(e, "extra_on", None) is not None
+                        for e in edges
+                    )
+                ):
+                    return None, None, None, "has_joins_or_relations"
         wf, atom_reason = build_fn(edges[-1].join_key)
         if atom_reason is not None:
             return None, None, None, atom_reason
@@ -5830,6 +6235,7 @@ def _build_q_filter(
     force_having_on_mixed: bool = False,
     subquery_seen: list[bool] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
+    allow_split_mv: bool = False,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, None, "has_annotations_or_expressions", False
@@ -5869,6 +6275,7 @@ def _build_q_filter(
                 force_having_on_mixed=must_couple,
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
+                allow_split_mv=allow_split_mv,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -5929,6 +6336,7 @@ def _build_q_filter(
                 for_join_on=for_join_on,
                 qualify_refs=qualify_refs,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
+                allow_split_mv=allow_split_mv,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -6018,6 +6426,7 @@ def build_native_filter(
     merge_having_into_where: bool = False,
     promote_where_to_having_cols: frozenset[tuple[str | None, str]] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
+    allow_split_mv: bool = False,
 ) -> tuple[
     NativeFilter | None,
     NativeFilter | None,
@@ -6046,6 +6455,7 @@ def build_native_filter(
                 merge_having_into_where=merge_having_into_where,
                 promote_where_to_having_cols=promote_where_to_having_cols,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
+                allow_split_mv=allow_split_mv,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -6079,6 +6489,7 @@ def build_native_filter(
                 force_having_on_mixed=under_negation,
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
+                allow_split_mv=allow_split_mv,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -6141,6 +6552,7 @@ def build_native_filter(
             for_join_on=for_join_on,
             qualify_refs=qualify_refs,
             sticky_multi_valued_joins=sticky_multi_valued_joins,
+            allow_split_mv=allow_split_mv,
         )
         if reason is not None:
             return None, None, {}, reason, False
