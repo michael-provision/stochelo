@@ -6,6 +6,7 @@ import os
 import uuid
 import weakref
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.apps.registry import Apps
 from django.conf import settings
@@ -387,7 +388,7 @@ def _clear_tables(alias: str) -> None:
 def _pg_base_cfg(engine: str) -> dict:
     cfg = {
         "ENGINE": engine,
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": os.environ.get("PGHOST", "localhost"),
         "PORT": os.environ.get("PGPORT", "5432"),
     }

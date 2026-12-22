@@ -3,6 +3,7 @@ from decimal import Decimal
 import os
 import uuid
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
 
@@ -465,7 +466,7 @@ def sqlite_unified_db():
 def _pg_base_cfg(engine: str) -> dict:
     cfg = {
         "ENGINE": engine,
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "HOST": os.environ.get("PGHOST", "localhost"),
         "PORT": os.environ.get("PGPORT", "5432"),
     }

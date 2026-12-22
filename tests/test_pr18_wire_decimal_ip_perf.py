@@ -4,6 +4,7 @@ import gc
 import os
 import weakref
 
+from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.apps.registry import Apps
 from django.conf import settings
@@ -195,7 +196,7 @@ def _unregister_alias(alias: str) -> None:
 def _pg_cfg(engine: str) -> dict:
     return {
         "ENGINE": engine,
-        "NAME": os.environ.get("PGDATABASE", "postgres"),
+        "NAME": POSTGRES_TEST_DATABASE,
         "USER": os.environ.get("PGUSER", ""),
         "PASSWORD": os.environ.get("PGPASSWORD", ""),
         "HOST": os.environ.get("PGHOST", "localhost"),
