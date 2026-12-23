@@ -44,6 +44,7 @@ from django.db.models.query import (
     create_namedtuple_class,
 )
 from django.db.models.query_utils import FilteredRelation
+from django.db.models.sql.query import EXPLAIN_OPTIONS_PATTERN
 from django.utils.functional import empty as _EMPTY_SETTING
 from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
@@ -132,10 +133,12 @@ from stochelo.combinators import (
     combine_querysets,
     execute_combinator_count,
     execute_combinator_exists,
+    execute_combinator_explain,
     execute_combinator_fetch,
     execute_combinator_first,
     execute_combinator_get,
     execute_combinator_last,
+    format_explain_rows,
     materialize_combinator_query,
 )
 from stochelo.query_proxy import (
@@ -5853,6 +5856,306 @@ def _patched_contains(self: QuerySet, obj: Any) -> bool:
     return self.filter(pk=obj.pk).exists()
 
 
+def _execute_native_explain(
+    self: QuerySet,
+    conn: Any,
+    base_specs: tuple[Any, ...] | None,
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None,
+    selected_annotations: dict[str, AnnotationMeta],
+    select_related_keys: tuple[str, ...],
+    joins_by_key: dict[str, JoinEdge],
+    deferred: tuple[frozenset[str], bool],
+    explain_format: str | None,
+    options: dict[str, Any],
+) -> str:
+    plan: NativeQueryPlan = self._native_plan
+    schema = self._native_schema
+    iterable_cls = self._iterable_class
+    is_deferred_active = bool(deferred[0])
+
+    if iterable_cls is ModelIterable:
+        assert base_specs is not None and rel_specs_by_key is not None
+        has_mti_sr_target = bool(
+            select_related_keys
+            and any(joins_by_key[jk].target_schema.is_mti for jk in select_related_keys)
+        )
+        if (
+            select_related_keys
+            and not has_mti_sr_target
+            and not selected_annotations
+            and not is_deferred_active
+            and not plan.has_group_by()
+        ):
+            sr_col_refs: list[tuple[str | None, str]] = list(schema.select_refs)
+            for join_key in select_related_keys:
+                for t_spec in rel_specs_by_key[join_key]:
+                    sr_col_refs.append((join_key, t_spec.column))
+            exec_plan = plan.with_select_columns(sr_col_refs)
+        elif selected_annotations or select_related_keys or is_deferred_active:
+            model_items: list[tuple[str, Any]] = [
+                ("col", (spec.parent_join_key, spec.column)) for spec in base_specs
+            ]
+            for alias, ann in selected_annotations.items():
+                if ann.is_agg and ann.agg is not None:
+                    model_items.append(("agg", ann.agg))
+                else:
+                    model_items.append(("expr", (alias, ann.scalar)))
+            extra_group_cols: list[tuple[str | None, str]] = []
+            for join_key in select_related_keys:
+                for t_spec in rel_specs_by_key[join_key]:
+                    eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                    model_items.append(("col", (eff_col_jk, t_spec.column)))
+                    if plan.has_group_by():
+                        extra_group_cols.append((eff_col_jk, t_spec.column))
+            exec_plan = plan.with_select_items(_to_rust_select_items(tuple(model_items)))
+            if plan.has_group_by() and (extra_group_cols or is_deferred_active):
+                has_expr_gb = any(k == "expr" for k, _ in self._native_group_by)
+                if has_expr_gb:
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(
+                                jk
+                                for jk in joins_by_key
+                                if jk in rel_specs_by_key
+                                or (
+                                    joins_by_key[jk].is_mti_parent
+                                    and logical_parent_join_key(jk, joins_by_key) in rel_specs_by_key
+                                )
+                            )
+                            if rel_specs_by_key
+                            else frozenset()
+                        )
+                        full_group_items: list[tuple[str, Any]] = [
+                            ("col", ref) for ref in selected_base
+                        ]
+                        seen_g_cols = set(selected_base)
+                        for k, p in self._native_group_by:
+                            if k == "expr":
+                                full_group_items.append((k, p))
+                            elif (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in seen_g_cols
+                            ):
+                                seen_g_cols.add(p)
+                                full_group_items.append(("col", p))
+                    else:
+                        full_group_items = list(self._native_group_by)
+                        seen_g_cols = {p for k, p in self._native_group_by if k == "col"}
+                    for g_col in extra_group_cols:
+                        if g_col not in seen_g_cols:
+                            seen_g_cols.add(g_col)
+                            full_group_items.append(("col", g_col))
+                    exec_plan = exec_plan.with_group_by_items(
+                        _group_by_items_to_rust(full_group_items)
+                    )
+                else:
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(
+                                jk
+                                for jk in joins_by_key
+                                if jk in rel_specs_by_key
+                                or (
+                                    joins_by_key[jk].is_mti_parent
+                                    and logical_parent_join_key(jk, joins_by_key) in rel_specs_by_key
+                                )
+                            )
+                            if rel_specs_by_key
+                            else frozenset()
+                        )
+                        full_group = list(selected_base)
+                        for k, p in self._native_group_by:
+                            if (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in full_group
+                            ):
+                                full_group.append(p)
+                    else:
+                        full_group = [
+                            p for k, p in self._native_group_by if k == "col"
+                        ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+                    for g_col in extra_group_cols:
+                        if g_col not in full_group:
+                            full_group.append(g_col)
+                    exec_plan = exec_plan.with_group_by(full_group)
+        else:
+            exec_plan = plan
+    else:
+        exec_items = self._native_select_items
+        exec_plan = plan
+        if joins_by_key and not exec_plan.has_qualify() and is_debug_or_logged(conn):
+            select_keys = self._native_select_keys
+            if (
+                select_keys
+                and len(select_keys) == len(exec_items)
+                and any(kind == "col" and payload[0] is not None for kind, payload in exec_items)
+            ):
+                debug_rust_items: list[tuple[str, Any]] = []
+                for idx, (kind, payload) in enumerate(exec_items):
+                    if kind == "col" and payload[0] is not None:
+                        jk, col = payload
+                        debug_rust_items.append(
+                            ("expr", (select_keys[idx], NativeExpr.col(col, jk)))
+                        )
+                    elif kind == "col":
+                        debug_rust_items.append(("col", payload))
+                    elif kind == "expr":
+                        alias, scalar_meta = payload
+                        debug_rust_items.append(("expr", (alias, scalar_meta.native_expr)))
+                    elif kind == "agg":
+                        debug_rust_items.append(("agg", payload.native_agg))
+                exec_plan = exec_plan.with_select_items(debug_rust_items)
+
+    if (schema.default_ordering_edges and not self._native_order_explicit) or self._native_order_joins:
+        exec_plan, joins_by_key = attach_default_ordering_joins(
+            exec_plan,
+            schema,
+            joins_by_key,
+            self._native_order_explicit,
+            self._native_order_joins,
+        )
+
+    if for_update_args is not None:
+        fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
+        exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
+
+    is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return ""
+
+    prefix = conn.ops.explain_query_prefix(explain_format, **options)
+    explain_sql = f"{prefix} {sql_str}"
+
+    with conn.cursor() as cursor:
+        cursor.execute(explain_sql, resolve_db_params(params, conn))
+        rows = cursor.fetchall()
+
+    record_native_execution(empty_short_circuit=False)
+    return format_explain_rows(rows, explain_format)
+
+
+def _patched_explain(self: QuerySet, *, format: str | None = None, **options: Any) -> str:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["explain"](self, format=format, **options)
+
+    for option_name in options:
+        if not EXPLAIN_OPTIONS_PATTERN.fullmatch(option_name) or "--" in option_name:
+            raise ValueError(f"Invalid option name: {option_name!r}.")
+
+    if _ensure_native_combinator_plan(self) is not None:
+        if _shadow._SHADOW_ENABLED and _shadow.decide_shadow_action() == "stock_only":
+            stock_qs = self._clone()
+            with _shadow.force_stock_context():
+                if stock_qs._query is None:
+                    _materialize_django_query(stock_qs, "shadow_check")
+                return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
+        return execute_combinator_explain(self, _ORIG_METHODS["explain"], format, options)
+
+    db_alias = _resolve_qs_db(self)
+    ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
+    select_related_keys: tuple[str, ...] = self._native_select_related
+    joins_by_key: dict[str, JoinEdge] = self._native_joins
+    annotations: dict[str, AnnotationMeta] = self._native_annotations
+    selected_annotations = (
+        {k: v for k, v in annotations.items() if v.selected} if annotations else _EMPTY_DICT
+    )
+    deferred: tuple[frozenset[str], bool] = self._native_deferred
+    for_update = self._native_for_update
+
+    base_specs: tuple[Any, ...] | None = None
+    rel_specs_by_key: dict[str, tuple[Any, ...]] | None = None
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None = None
+
+    if ok:
+        plan_check: NativeQueryPlan = self._native_plan
+        iterable_cls = self._iterable_class
+        schema: ModelNativeSchema = self._native_schema
+        if plan_check.has_distinct_on():
+            if plan_check.is_known_empty():
+                record_native_execution(empty_short_circuit=True)
+                return ""
+            if not conn.features.can_distinct_on_fields:
+                raise NotSupportedError(
+                    "DISTINCT ON fields is not supported by this database backend"
+                )
+            if plan_check.has_group_by() or self._native_has_agg_annotations:
+                raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+        ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
+            for_update,
+            conn,
+            iterable_cls,
+            plan_check,
+            select_related_keys,
+            schema=schema,
+            select_items=self._native_select_items,
+            joins_by_key=joins_by_key,
+        )
+        if not ok_fu:
+            ok = False
+            reason = fu_reason
+        if ok and iterable_cls is ModelIterable:
+            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                schema,
+                deferred,
+                select_related_keys,
+                joins_by_key,
+                select_related_restricted=self._native_select_related_restricted,
+                filtered_relations=self._native_filtered_relations,
+            )
+            if not ok_def:
+                ok = False
+                reason = "has_unsupported_lookup"
+        elif ok and iterable_cls not in (
+            ModelIterable,
+            ValuesIterable,
+            ValuesListIterable,
+            FlatValuesListIterable,
+            NamedValuesListIterable,
+        ):
+            ok = False
+            reason = "has_custom_init_or_signals"
+
+    if not ok:
+        recovered = _try_recover_clean_clone(self)
+        if recovered is not None:
+            return _patched_explain(recovered, format=format, **options)
+        record_fallback_execution(reason or "direct_query_access")
+        return _ORIG_METHODS["explain"](self, format=format, **options)
+
+    if _shadow._SHADOW_ENABLED and _shadow.decide_shadow_action() == "stock_only":
+        stock_qs = self._clone()
+        with _shadow.force_stock_context():
+            if stock_qs._query is None:
+                _materialize_django_query(stock_qs, "shadow_check")
+            return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
+
+    return _execute_native_explain(
+        self,
+        conn,
+        base_specs,
+        rel_specs_by_key,
+        for_update_args,
+        selected_annotations,
+        select_related_keys,
+        joins_by_key,
+        deferred,
+        format,
+        options,
+    )
+
+
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
 ) -> dict[Any, Any]:
@@ -7900,6 +8203,7 @@ def install() -> None:
         "count": _patched_count,
         "exists": _patched_exists,
         "contains": _patched_contains,
+        "explain": _patched_explain,
         "in_bulk": _patched_in_bulk,
         "get": _patched_get,
         "first": _patched_first,
