@@ -621,12 +621,26 @@ def _run_all_wave14_checks(db: str, *, is_pg: bool) -> None:
             .order_by("id")
             .values_list("label", flat=True)
         ),
-        # select_related + prefetch_related on LHS preserved
+        # select_related + prefetch_related on LHS and matching select_related on both sides
         lambda: [
             (it.name, it.owner.label)
             for it in (
                 W14Item.objects.using(db).select_related("owner").filter(score=10)
                 | W14Item.objects.using(db).filter(score=30)
+            ).order_by("id")
+        ],
+        lambda: [
+            (it.name, it.owner.label)
+            for it in (
+                W14Item.objects.using(db).select_related("owner").filter(owner__label="active")
+                | W14Item.objects.using(db).select_related("owner").filter(score=30)
+            ).order_by("id")
+        ],
+        lambda: [
+            (it.name, it.owner.label)
+            for it in (
+                W14Item.objects.using(db).select_related("owner").filter(owner__label="active")
+                & W14Item.objects.using(db).select_related("owner").filter(score__gte=10)
             ).order_by("id")
         ],
         lambda: [

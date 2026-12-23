@@ -6911,8 +6911,20 @@ def _combine_native_querysets(
             )
         )
         or lhs._native_deferred != rhs._native_deferred
-        or bool(rhs._native_select_related)
-        or (bool(lhs._native_select_related) and bool(rhs._native_joins))
+        or (
+            bool(rhs._native_select_related)
+            and (
+                lhs._native_select_related != rhs._native_select_related
+                or lhs._native_select_related_restricted != rhs._native_select_related_restricted
+            )
+        )
+        or (
+            bool(lhs._native_select_related)
+            and any(
+                jk in lhs._native_select_related and edge.is_multi_valued
+                for jk, edge in rhs._native_joins.items()
+            )
+        )
         or (op_symbol == "^" and (bool(lhs._native_joins) or bool(rhs._native_joins)))
     ):
         return orig_fn(lhs, rhs)
