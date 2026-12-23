@@ -154,6 +154,7 @@ jobs:
             tests/test_wave16_fast_prefetch.py \
             tests/test_wave16_streaming_copy.py \
             tests/test_wave16_pg_contrib_django6.py \
+            tests/test_wave17_async_coverage.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -291,6 +292,7 @@ jobs:
             tests/test_wave16_fast_prefetch.py \
             tests/test_wave16_streaming_copy.py \
             tests/test_wave16_pg_contrib_django6.py \
+            tests/test_wave17_async_coverage.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

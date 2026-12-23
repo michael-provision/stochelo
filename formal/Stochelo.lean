@@ -128,3 +128,5 @@ import Stochelo.Wave16StreamingCopy
 import Stochelo.Wave16StreamingCopyProofs
 import Stochelo.Wave16PgContribDjango6
 import Stochelo.Wave16PgContribDjango6Proofs
+import Stochelo.Wave17AsyncCoverage
+import Stochelo.Wave17AsyncCoverageProofs

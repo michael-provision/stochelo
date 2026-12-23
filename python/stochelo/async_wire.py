@@ -8,28 +8,39 @@ import threading
 from typing import Any
 
 from asgiref.sync import AsyncToSync
-from django.db import IntegrityError, connections, models, router
+from django.db import IntegrityError, NotSupportedError, connections, models, router
+from django.db.models import Model, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
+from django.db.models.fields.related_descriptors import (
+    ForwardManyToOneDescriptor,
+    ManyToManyDescriptor,
+    ReverseManyToOneDescriptor,
+    ReverseOneToOneDescriptor,
+)
 from django.db.models.query import (
     MAX_GET_RESULTS,
     FlatValuesListIterable,
     ModelIterable,
+    NamedValuesListIterable,
+    Prefetch,
     QuerySet,
     ValuesIterable,
     ValuesListIterable,
 )
 from django.db.models.signals import post_save, pre_save
-from django.db.models.utils import resolve_callables
+from django.db.models.utils import create_namedtuple_class, resolve_callables
 
 from stochelo import shadow as _shadow
 from stochelo._native import (
+    NativeFilter,
     apply_refresh_row,
     async_wire_close_pools,
     async_wire_exec_aggregate,
     async_wire_exec_count,
     async_wire_exec_exists,
     async_wire_exec_models,
+    async_wire_exec_models_with_key,
     async_wire_exec_models_with_relations,
     async_wire_exec_select_for_update_and_write,
     async_wire_exec_values,
@@ -37,21 +48,30 @@ from stochelo._native import (
     async_wire_exec_write,
     async_wire_exec_write_batch,
     async_wire_exec_write_returning,
+    attach_prefetch_forward_fk,
+    attach_prefetch_m2m,
+    attach_prefetch_reverse_fk,
+    attach_prefetch_reverse_o2o,
     compile_bulk_update,
     compile_insert,
     compile_pg_unnest_insert,
     compile_pg_unnest_upsert,
     compile_upsert,
     configure_async_pool as _native_configure_async_pool,
+    ensure_prefetched_caches,
     extract_bulk_insert_columnar,
     extract_bulk_insert_params,
     extract_bulk_update_batches,
     finalize_bulk_insert_objs,
     get_async_pool_stats as _native_get_async_pool_stats,
+    hydrate_models,
+    hydrate_models_with_relations,
+    hydrate_named_values_list,
     hydrate_single_model,
     reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
+    _group_by_items_to_rust,
     _prep_write_scalar,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -62,22 +82,52 @@ from stochelo.bridge import (
     prepare_update_assignments,
 )
 from stochelo.cascade import _pk_is_supported_scalar, _prep_pk_param
-from stochelo.combinators import check_not_supported_on_combinator
+from stochelo.combinators import (
+    _build_combinator_with_extra_order_cols,
+    _raise_combinator_compile_error,
+    _selected_model_ann_items,
+    check_not_supported_on_combinator,
+)
+from stochelo.coverage_ext import make_initial_plan
+from stochelo.oplog import _OPS_EMPTY
+from stochelo.prefetch import (
+    _ORIG_QUERY_ADD_Q,
+    _augment_deferred_for_required_attname,
+    _build_prefetch_qs_template_dict,
+    _copy_prefetch_lookups,
+    _extract_and_prep_keys,
+    _get_instance_attr_val,
+    _has_conflicting_or_duplicate_lookups,
+    _is_compatible_custom_qs,
+    _is_plain_manager,
+    _is_supported_pk_spec,
+    _maybe_recover_prefetch_qs,
+    _partition_uncached,
+    _qs_needs_rich_exec,
+)
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
+from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
     FieldSpec,
+    ForwardFkSpec,
     JoinEdge,
+    M2MRelSpec,
     ModelNativeSchema,
+    ReverseRelSpec,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
     can_native_create,
     can_native_delete,
     compute_auto_now_value,
+    get_m2m_rels_by_accessor,
     get_native_schema,
+    get_reverse_rels_by_accessor,
     has_standard_save_internals,
     is_standard_base_manager,
     is_standard_insert_base_manager,
+    logical_parent_join_key,
+    resolve_mti_join_key,
 )
 from stochelo.telemetry import record_native_execution
 from stochelo.upserts import (
@@ -105,6 +155,7 @@ from stochelo.wire import (
     _get_model_wire_meta,
     _get_returning_wire_coercions,
     _map_agg_coercion,
+    _resolve_wire_col_coercion,
     _resolve_wire_items_coercions,
     _resolve_wire_params,
     _wire_tz_cache_key,
@@ -201,6 +252,8 @@ class AsyncWireTelemetrySnapshot:
     async_wire_executions: int
     async_wire_fallbacks: int
     fallback_reasons: dict[str, int] = field(default_factory=dict)
+    async_prefetch_queries: int = 0
+    async_prefetch_concurrent_batches: int = 0
 
 
 class _AsyncWireTelemetryStore:
@@ -209,10 +262,20 @@ class _AsyncWireTelemetryStore:
         self._executions = 0
         self._fallbacks = 0
         self._reasons: Counter[str] = Counter()
+        self._prefetch_queries = 0
+        self._prefetch_concurrent_batches = 0
 
     def record_execution(self) -> None:
         with self._lock:
             self._executions += 1
+
+    def record_prefetch_query(self, count: int = 1) -> None:
+        with self._lock:
+            self._prefetch_queries += count
+
+    def record_prefetch_concurrent_batch(self) -> None:
+        with self._lock:
+            self._prefetch_concurrent_batches += 1
 
     def record_fallback(self, reason: str) -> None:
         with self._lock:
@@ -225,6 +288,8 @@ class _AsyncWireTelemetryStore:
                 async_wire_executions=self._executions,
                 async_wire_fallbacks=self._fallbacks,
                 fallback_reasons=dict(self._reasons),
+                async_prefetch_queries=self._prefetch_queries,
+                async_prefetch_concurrent_batches=self._prefetch_concurrent_batches,
             )
 
     def reset(self) -> None:
@@ -232,6 +297,8 @@ class _AsyncWireTelemetryStore:
             self._executions = 0
             self._fallbacks = 0
             self._reasons.clear()
+            self._prefetch_queries = 0
+            self._prefetch_concurrent_batches = 0
 
 
 _ASYNC_WIRE_TELEMETRY = _AsyncWireTelemetryStore()
@@ -453,41 +520,1634 @@ def _flush_async_deferred_filter(qs: QuerySet) -> None:
         has_non_shadow_query(qs)
 
 
-async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
-    if not is_direct_driver_enabled():
-        return False, None
+def _prepare_async_model_select_spec(
+    *,
+    model: type[models.Model],
+    db_alias: str,
+    plan: Any,
+    schema: ModelNativeSchema,
+    joins_by_key: dict[str, JoinEdge],
+    select_related_keys: tuple[str, ...],
+    selected_annotations: dict[str, Any],
+    deferred: tuple[frozenset[str], bool],
+    order_explicit: bool,
+    order_joins: dict[str, JoinEdge] | None,
+    group_by_items: tuple[tuple[str, Any], ...],
+    select_related_restricted: bool,
+    filtered_relations: dict[str, Any] | None,
+    conn: Any,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if schema.is_mti and not schema.parent_joins:
+        return False, None, "mti_model"
 
-    if getattr(qs, "_native_combinator_plan", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
-        return False, None
+    if not can_hydrate_model_natively(schema):
+        return False, None, "custom_model_hydration"
 
-    _flush_async_deferred_filter(qs)
-    plan = getattr(qs, "_native_plan", None)
+    for jk in select_related_keys:
+        edge = joins_by_key.get(jk)
+        if edge is None:
+            return False, None, "custom_model_hydration"
+        t_schema = edge.target_schema
+        if (t_schema.is_mti and not t_schema.parent_joins) or not can_hydrate_model_natively(
+            t_schema
+        ):
+            return False, None, "custom_model_hydration"
+
+    is_deferred_active = bool(deferred and deferred[0])
+    ok_def, base_specs, rel_specs_by_key = resolve_deferred_projection(
+        schema,
+        deferred,
+        select_related_keys,
+        joins_by_key,
+        select_related_restricted=select_related_restricted,
+        filtered_relations=filtered_relations,
+    )
+    if not ok_def or base_specs is None or rel_specs_by_key is None:
+        return False, None, "deferred_fields"
+
+    rel_offsets: list[tuple[str, JoinEdge, int, int | None, tuple[FieldSpec, ...]]] = []
+    ann_aliases: tuple[str, ...] = ()
+
+    if selected_annotations or select_related_keys or is_deferred_active:
+        model_items: list[tuple[str, Any]] = [
+            ("col", (spec.parent_join_key, spec.column)) for spec in base_specs
+        ]
+        ann_names_list: list[str] = []
+        for alias, ann in selected_annotations.items():
+            ann_names_list.append(alias)
+            if ann.is_agg and ann.agg is not None:
+                model_items.append(("agg", ann.agg))
+            else:
+                model_items.append(("expr", (alias, ann.scalar)))
+        ann_aliases = tuple(ann_names_list)
+
+        key_to_rel_idx: dict[str, int] = {}
+        extra_group_cols: list[tuple[str | None, str]] = []
+        for idx, join_key in enumerate(select_related_keys):
+            edge = joins_by_key[join_key]
+            key_to_rel_idx[join_key] = idx
+            logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
+            parent_rel_idx = None if logical_pjk is None else key_to_rel_idx.get(logical_pjk)
+            col_start = len(model_items)
+            t_specs = rel_specs_by_key[join_key]
+            rel_offsets.append((join_key, edge, col_start, parent_rel_idx, t_specs))
+            for t_spec in t_specs:
+                eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                model_items.append(("col", (eff_col_jk, t_spec.column)))
+                if plan.has_group_by():
+                    extra_group_cols.append((eff_col_jk, t_spec.column))
+        exec_items = tuple(model_items)
+        exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
+        if plan.has_group_by() and (extra_group_cols or is_deferred_active):
+            has_expr_gb = any(k == "expr" for k, _ in group_by_items)
+            selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+            if is_deferred_active:
+                mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                rel_key_set = (
+                    frozenset(
+                        jk
+                        for jk in joins_by_key
+                        if jk in rel_specs_by_key
+                        or (
+                            joins_by_key[jk].is_mti_parent
+                            and logical_parent_join_key(jk, joins_by_key) in rel_specs_by_key
+                        )
+                    )
+                    if rel_specs_by_key
+                    else frozenset()
+                )
+            else:
+                mti_keys = frozenset()
+                rel_key_set = frozenset()
+            if has_expr_gb:
+                if is_deferred_active:
+                    full_group_items: list[tuple[str, Any]] = [
+                        ("col", ref) for ref in selected_base
+                    ]
+                    seen_g_cols = set(selected_base)
+                    for k, p in group_by_items:
+                        if k == "expr":
+                            full_group_items.append((k, p))
+                        elif (
+                            k == "col"
+                            and p[0] not in mti_keys
+                            and p[0] not in rel_key_set
+                            and p not in seen_g_cols
+                        ):
+                            seen_g_cols.add(p)
+                            full_group_items.append(("col", p))
+                else:
+                    full_group_items = list(group_by_items)
+                    seen_g_cols = {p for k, p in group_by_items if k == "col"}
+                for g_col in extra_group_cols:
+                    if g_col not in seen_g_cols:
+                        seen_g_cols.add(g_col)
+                        full_group_items.append(("col", g_col))
+                exec_plan = exec_plan.with_group_by_items(
+                    _group_by_items_to_rust(full_group_items)
+                )
+            else:
+                if is_deferred_active:
+                    full_group = list(selected_base)
+                    for k, p in group_by_items:
+                        if (
+                            k == "col"
+                            and p[0] not in mti_keys
+                            and p[0] not in rel_key_set
+                            and p not in full_group
+                        ):
+                            full_group.append(p)
+                else:
+                    full_group = [
+                        p for k, p in group_by_items if k == "col"
+                    ] or list(selected_base)
+                for g_col in extra_group_cols:
+                    if g_col not in full_group:
+                        full_group.append(g_col)
+                exec_plan = exec_plan.with_group_by(full_group)
+    else:
+        exec_items = schema.default_select_items if schema.is_mti else ()
+        exec_plan = plan
+
+    exec_plan, joins_by_key = attach_default_ordering_joins(
+        exec_plan,
+        schema,
+        joins_by_key,
+        order_explicit,
+        order_joins,
+    )
+    is_empty, sql_str, params = exec_plan.compile_select("postgresql")
+    if is_empty:
+        return True, {"is_empty": True}, None
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        return False, None, "non_primitive_or_converter"
+
+    if not exec_items and not ann_aliases and not rel_offsets and not is_deferred_active:
+        eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+        if not eligible:
+            return False, None, "non_primitive_or_converter"
+        return (
+            True,
+            {
+                "is_empty": False,
+                "mode": "models",
+                "sql": sql_str,
+                "params": resolved_params,
+                "model": model,
+                "db_alias": db_alias,
+                "base_attnames": schema.attnames,
+                "coercions_b": coercions_b,
+                "use_inline": use_inline,
+            },
+            None,
+        )
+
+    coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
+    if coercions is None:
+        return False, None, "non_primitive_or_converter"
+    coercions_b = bytes(coercions)
+
+    base_field_attnames = (
+        tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
+    )
+    base_attnames = base_field_attnames + ann_aliases if ann_aliases else base_field_attnames
+    base_use_inline = not any(
+        hasattr(getattr(model, att, None), "__set__") for att in base_attnames
+    )
+
+    if rel_offsets:
+        base_len = len(base_attnames)
+        base_coercions_b = coercions_b[:base_len]
+        rel_payload = []
+        for _join_key, edge, col_start, parent_rel_idx, t_specs in rel_offsets:
+            target_schema = edge.target_schema
+            if t_specs is target_schema.concrete_fields:
+                t_attnames = target_schema.attnames
+                t_len = len(target_schema.columns)
+                t_pk_idx = target_schema.pk_index
+            else:
+                t_attnames = tuple(s.attname for s in t_specs)
+                t_len = len(t_specs)
+                t_pk_idx = next(
+                    i
+                    for i, s in enumerate(t_specs)
+                    if s.attname == target_schema.pk_spec.attname
+                )
+            t_coercions_b = coercions_b[col_start : col_start + t_len]
+            t_use_inline = not any(
+                hasattr(getattr(target_schema.model, att, None), "__set__")
+                for att in t_attnames
+            )
+            rel_payload.append(
+                (
+                    edge.cache_name,
+                    target_schema.model,
+                    t_attnames,
+                    t_coercions_b,
+                    col_start,
+                    col_start + t_pk_idx,
+                    edge.reverse_cache_name,
+                    parent_rel_idx,
+                    t_use_inline,
+                )
+            )
+        return (
+            True,
+            {
+                "is_empty": False,
+                "mode": "models_with_relations",
+                "sql": sql_str,
+                "params": resolved_params,
+                "model": model,
+                "db_alias": db_alias,
+                "base_attnames": base_attnames,
+                "base_coercions_b": base_coercions_b,
+                "base_use_inline": base_use_inline,
+                "rel_payload": rel_payload,
+            },
+            None,
+        )
+
+    return (
+        True,
+        {
+            "is_empty": False,
+            "mode": "models",
+            "sql": sql_str,
+            "params": resolved_params,
+            "model": model,
+            "db_alias": db_alias,
+            "base_attnames": base_attnames,
+            "coercions_b": coercions_b,
+            "use_inline": base_use_inline,
+        },
+        None,
+    )
+
+
+async def _exec_async_model_select_spec(
+    spec: dict[str, Any],
+    dsn: str,
+    prepare_threshold: int | None,
+) -> list[Any] | None:
+    if spec["is_empty"]:
+        return []
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if spec["mode"] == "models_with_relations":
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_models_with_relations,
+            dsn,
+            spec["sql"],
+            spec["params"],
+            spec["model"],
+            ModelState,
+            spec["db_alias"],
+            spec["base_attnames"],
+            spec["base_coercions_b"],
+            spec["base_use_inline"],
+            spec["rel_payload"],
+            prepare_threshold,
+        )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_models,
+        dsn,
+        spec["sql"],
+        spec["params"],
+        spec["model"],
+        ModelState,
+        spec["db_alias"],
+        spec["base_attnames"],
+        spec["coercions_b"],
+        spec["use_inline"],
+        prepare_threshold,
+    )
+
+
+def _preflight_async_prefetch_lookups(
+    root_model: type[models.Model],
+    root_schema: ModelNativeSchema,
+    lookups: tuple[Any, ...],
+) -> tuple[bool, str | None]:
+    if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
+        return False, "prefetch_monkeypatched_query"
+    if _has_conflicting_or_duplicate_lookups(lookups):
+        return False, "prefetch_conflicting_lookups"
+
+    declared_to_attrs: dict[tuple[type[models.Model], str], type[models.Model]] = {}
+
+    for lookup in lookups:
+        if isinstance(lookup, Prefetch):
+            through = lookup.prefetch_through
+            custom_qs = (
+                _maybe_recover_prefetch_qs(lookup.queryset)
+                if lookup.queryset is not None
+                else None
+            )
+            leaf_to_attr = lookup.to_attr
+        elif isinstance(lookup, str):
+            through = lookup
+            custom_qs = None
+            leaf_to_attr = None
+        else:
+            return False, "prefetch_unsupported_lookup"
+
+        parts = through.split("__")
+        cur_model: type[models.Model] = root_model
+        cur_schema: ModelNativeSchema | None = root_schema
+        for idx, attr_name in enumerate(parts):
+            if cur_schema is None:
+                return False, "prefetch_unsupported_model"
+            is_leaf = idx == len(parts) - 1
+            cur_to_attr = leaf_to_attr if is_leaf else None
+            if cur_to_attr is not None:
+                try:
+                    cur_model._meta.get_field(cur_to_attr)
+                    return False, "prefetch_to_attr_conflict"
+                except Exception:
+                    pass
+
+            next_model: type[models.Model] | None = None
+            fk = cur_schema.forward_fks_by_name.get(attr_name)
+            if fk is not None:
+                desc = getattr(cur_model, fk.fk_name, None)
+                if (
+                    not isinstance(desc, ForwardManyToOneDescriptor)
+                    or type(desc).get_queryset is not ForwardManyToOneDescriptor.get_queryset
+                    or type(desc).get_prefetch_querysets
+                    is not ForwardManyToOneDescriptor.get_prefetch_querysets
+                ):
+                    return False, "prefetch_custom_descriptor"
+                next_model = fk.target_model
+            else:
+                rev = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
+                if rev is not None:
+                    desc = getattr(cur_model, rev.accessor_name, None)
+                    if rev.is_one_to_one:
+                        if (
+                            not isinstance(desc, ReverseOneToOneDescriptor)
+                            or type(desc).get_queryset is not ReverseOneToOneDescriptor.get_queryset
+                            or type(desc).get_prefetch_querysets
+                            is not ReverseOneToOneDescriptor.get_prefetch_querysets
+                        ):
+                            return False, "prefetch_custom_descriptor"
+                    elif type(desc) is not ReverseManyToOneDescriptor:
+                        return False, "prefetch_custom_descriptor"
+                    next_model = rev.target_model
+                else:
+                    m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
+                    if m2m is not None:
+                        if cur_to_attr is None and m2m.reverse_query_name is None:
+                            return False, "prefetch_unsupported_m2m"
+                        desc = getattr(cur_model, m2m.accessor_name, None)
+                        if type(desc) is not ManyToManyDescriptor:
+                            return False, "prefetch_custom_descriptor"
+                        through_schema = get_native_schema(m2m.through_model)
+                        if through_schema is None or through_schema.is_mti:
+                            return False, "prefetch_unsupported_m2m"
+                        next_model = m2m.target_model
+                    elif not is_leaf and (cur_model, attr_name) in declared_to_attrs:
+                        next_model = declared_to_attrs[(cur_model, attr_name)]
+                    else:
+                        return False, "prefetch_unsupported_relation"
+
+            next_schema = get_native_schema(next_model)
+            if next_schema is None or (next_schema.is_mti and not next_schema.parent_joins):
+                return False, "prefetch_unsupported_model"
+
+            if is_leaf:
+                if custom_qs is not None:
+                    if (
+                        not isinstance(custom_qs, QuerySet)
+                        or custom_qs.model is not next_model
+                        or custom_qs._iterable_class is not ModelIterable
+                        or custom_qs._fields is not None
+                        or getattr(custom_qs, "_native_combinator_plan", None) is not None
+                    ):
+                        return False, "prefetch_unsupported_queryset"
+                    c_plan = getattr(custom_qs, "_native_plan", None)
+                    if (
+                        c_plan is None
+                        or c_plan.is_sliced()
+                        or c_plan.has_distinct_on()
+                        or c_plan.has_qualify()
+                    ):
+                        return False, "prefetch_unsupported_queryset"
+                if cur_to_attr is not None:
+                    declared_to_attrs[(cur_model, cur_to_attr)] = next_model
+
+            cur_model = next_model
+            cur_schema = next_schema
+
+    return True, None
+
+
+@dataclass
+class _AsyncPrefetchCursor:
+    through_parts: tuple[str, ...]
+    to_parts: tuple[str, ...]
+    level: int
+    instances: list[Model]
+    custom_qs: QuerySet | None
+    leaf_to_attr: str | None
+    done_prefix: str
+    followed_auto: frozenset[tuple[type[Model], str]]
+
+
+def _resolve_async_prefetch_source_qs(
+    *,
+    kind: str,
+    instances: list[Model],
+    desc: Any,
+    target_schema: ModelNativeSchema,
+    db_alias: str,
+    custom_qs: QuerySet | None,
+    required_attname: str | None,
+    for_m2m: bool = False,
+    m2m_source_attname: str | None = None,
+) -> tuple[bool, QuerySet | None, type[QuerySet], Any, Any, dict[str, JoinEdge], tuple[Any, ...], bool]:
+    base_joins: dict[str, JoinEdge] = {}
+    if custom_qs is not None:
+        if not _is_compatible_custom_qs(
+            custom_qs,
+            target_schema,
+            db_alias,
+            allow_joins=True,
+            allow_select_related=True,
+            allow_deferred=True,
+            required_attname=required_attname,
+            hints_instance=instances[0],
+            for_m2m=for_m2m,
+        ):
+            return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+        return (
+            True,
+            custom_qs,
+            custom_qs.__class__,
+            custom_qs._native_plan,
+            custom_qs._native_ops,
+            dict(getattr(custom_qs, "_native_joins", {})),
+            _copy_prefetch_lookups(custom_qs),
+            bool(getattr(custom_qs, "_native_order_explicit", False)),
+        )
+
+    if kind in ("forward_fk", "reverse_o2o"):
+        mgr = target_schema.model._base_manager
+        if _is_plain_manager(mgr):
+            if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
+                return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+            base_plan, base_joins = make_initial_plan(target_schema)
+            base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
+            return True, None, base_qs_cls, base_plan, _OPS_EMPTY, base_joins, (), False
+        default_qs = _maybe_recover_prefetch_qs(
+            mgr.db_manager(hints={"instance": instances[0]}).all()
+        )
+        if not _is_compatible_custom_qs(
+            default_qs,
+            target_schema,
+            db_alias,
+            allow_joins=True,
+            allow_select_related=True,
+            allow_deferred=True,
+            required_attname=required_attname,
+            hints_instance=instances[0],
+            for_m2m=False,
+        ):
+            return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+        return (
+            True,
+            default_qs,
+            default_qs.__class__,
+            default_qs._native_plan,
+            default_qs._native_ops,
+            dict(getattr(default_qs, "_native_joins", {})),
+            _copy_prefetch_lookups(default_qs),
+            bool(getattr(default_qs, "_native_order_explicit", False)),
+        )
+
+    mgr = target_schema.model._default_manager
+    if _is_plain_manager(mgr):
+        if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
+            return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+        base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
+        base_plan, base_joins = make_initial_plan(target_schema)
+        return True, None, base_qs_cls, base_plan, _OPS_EMPTY, base_joins, (), False
+
+    if for_m2m and m2m_source_attname is not None:
+        if (
+            not instances[0]._is_pk_set()
+            or m2m_source_attname not in instances[0].__dict__
+            or _get_instance_attr_val(instances[0], m2m_source_attname) is None
+        ):
+            return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+    rel_mgr_cls = desc.related_manager_cls
+    rel_mgr = rel_mgr_cls(instances[0])
+    default_qs = super(rel_mgr_cls, rel_mgr).get_queryset()
+    default_qs._add_hints(instance=instances[0])
+    default_qs = _maybe_recover_prefetch_qs(default_qs)
+    if not _is_compatible_custom_qs(
+        default_qs,
+        target_schema,
+        db_alias,
+        allow_joins=True,
+        allow_select_related=True,
+        allow_deferred=True,
+        required_attname=required_attname,
+        hints_instance=instances[0],
+        for_m2m=for_m2m,
+    ):
+        return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
+    return (
+        True,
+        default_qs,
+        default_qs.__class__,
+        default_qs._native_plan,
+        default_qs._native_ops,
+        dict(getattr(default_qs, "_native_joins", {})),
+        _copy_prefetch_lookups(default_qs),
+        bool(getattr(default_qs, "_native_order_explicit", False)),
+    )
+
+
+def _prepare_async_prefetch_model_task(
+    *,
+    kind: str,
+    instances: list[Model],
+    cur_model: type[Model],
+    cur_schema: ModelNativeSchema,
+    target_schema: ModelNativeSchema,
+    db_alias: str,
+    conn: Any,
+    custom_qs: QuerySet | None,
+    to_attr: str | None,
+    fk: ForwardFkSpec | None = None,
+    rev: ReverseRelSpec | None = None,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if target_schema.is_mti and not target_schema.parent_joins:
+        return False, None, "prefetch_mti_target"
+
+    if kind == "forward_fk":
+        assert fk is not None
+        desc = getattr(cur_model, fk.fk_name, None)
+        if (
+            not isinstance(desc, ForwardManyToOneDescriptor)
+            or type(desc).get_queryset is not ForwardManyToOneDescriptor.get_queryset
+            or type(desc).get_prefetch_querysets
+            is not ForwardManyToOneDescriptor.get_prefetch_querysets
+        ):
+            return False, None, "prefetch_custom_descriptor"
+        required_attname = fk.target_attname
+        cache_name = fk.fk_name
+        is_multi = False
+        parent_attr = fk.fk_attname
+        target_key_col = fk.target_join_col
+        target_key_spec = target_schema.fields_by_column.get(fk.target_join_col)
+        src_key_ok = target_key_spec is not None and _is_supported_pk_spec(target_key_spec)
+        clear_ordering = True
+    elif kind == "reverse_o2o":
+        assert rev is not None
+        desc = getattr(cur_model, rev.accessor_name, None)
+        if (
+            not isinstance(desc, ReverseOneToOneDescriptor)
+            or type(desc).get_queryset is not ReverseOneToOneDescriptor.get_queryset
+            or type(desc).get_prefetch_querysets
+            is not ReverseOneToOneDescriptor.get_prefetch_querysets
+        ):
+            return False, None, "prefetch_custom_descriptor"
+        required_attname = rev.target_fk_attname
+        cache_name = rev.cache_name
+        is_multi = False
+        parent_attr = rev.source_attname
+        target_key_col = rev.target_fk_col
+        src_spec = cur_schema.fields_by_column.get(rev.source_col)
+        target_key_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+        src_key_ok = (
+            src_spec is not None
+            and _is_supported_pk_spec(src_spec)
+            and target_key_spec is not None
+            and _is_supported_pk_spec(target_key_spec)
+        )
+        clear_ordering = True
+    else:
+        assert rev is not None
+        desc = getattr(cur_model, rev.accessor_name, None)
+        if type(desc) is not ReverseManyToOneDescriptor:
+            return False, None, "prefetch_custom_descriptor"
+        required_attname = rev.target_fk_attname
+        cache_name = rev.cache_name
+        is_multi = True
+        parent_attr = rev.source_attname
+        target_key_col = rev.target_fk_col
+        src_spec = cur_schema.fields_by_column.get(rev.source_col)
+        target_key_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+        src_key_ok = (
+            src_spec is not None
+            and _is_supported_pk_spec(src_spec)
+            and target_key_spec is not None
+            and _is_supported_pk_spec(target_key_spec)
+        )
+        clear_ordering = False
+
+    if not src_key_ok or target_key_spec is None:
+        return False, None, "prefetch_unsupported_key"
+
+    (
+        ok_src,
+        source_qs,
+        base_qs_cls,
+        base_plan,
+        base_ops,
+        base_joins,
+        extra_lookups,
+        order_explicit,
+    ) = _resolve_async_prefetch_source_qs(
+        kind=kind,
+        instances=instances,
+        desc=desc,
+        target_schema=target_schema,
+        db_alias=db_alias,
+        custom_qs=custom_qs,
+        required_attname=required_attname,
+    )
+    if not ok_src or base_plan is None:
+        return False, None, "prefetch_unsupported_queryset"
+
+    if kind == "reverse_fk" and target_schema.has_unsupported_default_ordering and not order_explicit:
+        return False, None, "unsupported_default_ordering"
+
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, cache_name, to_attr, is_multi=is_multi
+    )
+    if not uncached:
+        return (
+            True,
+            {
+                "kind": kind,
+                "needs_db": False,
+                "no_attach": True,
+                "already_objs": already_objs,
+                "extra_lookups": extra_lookups,
+            },
+            None,
+        )
+
+    if any(parent_attr not in o.__dict__ for o in uncached):
+        return False, None, "prefetch_deferred_source_attr"
+
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, parent_attr, target_key_spec, need_exact_map=(kind == "reverse_fk" and to_attr is None)
+    )
+    if not ok_keys:
+        return False, None, "prefetch_unsupported_key"
+
+    back_link_name: str | None = None
+    if kind == "reverse_fk":
+        assert rev is not None
+        skip_back_link = any(
+            (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
+            == rev.target_fk_name
+            for lkp in extra_lookups
+            if isinstance(lkp, (str, Prefetch))
+        )
+        back_link_name = None if skip_back_link else rev.target_fk_name
+
+    needs_rich_exec = _qs_needs_rich_exec(source_qs, base_plan)
+    select_spec: dict[str, Any] | None = None
+    if unique_keys:
+        in_filter = NativeFilter.atom(
+            target_key_col, "in", prepped_keys, target_key_spec.parent_join_key
+        )
+        exec_plan = (
+            base_plan.with_order_by([]).with_filter(in_filter, False)
+            if clear_ordering
+            else base_plan.with_filter(in_filter, False)
+        )
+        if source_qs is not None:
+            raw_deferred = getattr(source_qs, "_native_deferred", (frozenset(), True))
+            eff_deferred = (
+                _augment_deferred_for_required_attname(target_schema, raw_deferred, required_attname)
+                if raw_deferred and raw_deferred[0]
+                else raw_deferred
+            )
+            annotations = getattr(source_qs, "_native_annotations", None) or {}
+            selected_annotations = {k: v for k, v in annotations.items() if v.selected}
+            sr_keys = getattr(source_qs, "_native_select_related", ())
+            gb_items = getattr(source_qs, "_native_group_by", ())
+            ord_joins = None if clear_ordering else getattr(source_qs, "_native_order_joins", None)
+            sr_restricted = bool(getattr(source_qs, "_native_select_related_restricted", True))
+            filtered_rels = getattr(source_qs, "_native_filtered_relations", None)
+        else:
+            eff_deferred = (frozenset(), True)
+            selected_annotations = {}
+            sr_keys = ()
+            gb_items = ()
+            ord_joins = None
+            sr_restricted = True
+            filtered_rels = None
+
+        ok_sel, select_spec, sel_reason = _prepare_async_model_select_spec(
+            model=target_schema.model,
+            db_alias=db_alias,
+            plan=exec_plan,
+            schema=target_schema,
+            joins_by_key=base_joins,
+            select_related_keys=sr_keys,
+            selected_annotations=selected_annotations,
+            deferred=eff_deferred,
+            order_explicit=True if clear_ordering else order_explicit,
+            order_joins=ord_joins,
+            group_by_items=gb_items,
+            select_related_restricted=sr_restricted,
+            filtered_relations=filtered_rels,
+            conn=conn,
+        )
+        if not ok_sel or select_spec is None:
+            return False, None, sel_reason or "prefetch_unsupported_queryset"
+
+    needs_db = bool(select_spec is not None and not select_spec["is_empty"])
+    return (
+        True,
+        {
+            "kind": kind,
+            "needs_db": needs_db,
+            "no_attach": False,
+            "select_spec": select_spec,
+            "db_alias": db_alias,
+            "target_schema": target_schema,
+            "fk": fk,
+            "rev": rev,
+            "to_attr": to_attr,
+            "uncached": uncached,
+            "already_objs": already_objs,
+            "extra_lookups": extra_lookups,
+            "base_qs_cls": base_qs_cls,
+            "source_qs": source_qs,
+            "base_plan": base_plan,
+            "base_ops": base_ops,
+            "order_explicit": order_explicit,
+            "needs_rich_exec": needs_rich_exec,
+            "prepped_exact_by_key": prepped_exact_by_key,
+            "back_link_name": back_link_name,
+        },
+        None,
+    )
+
+
+def _prepare_async_prefetch_m2m_task(
+    *,
+    instances: list[Model],
+    cur_model: type[Model],
+    cur_schema: ModelNativeSchema,
+    m2m: M2MRelSpec,
+    target_schema: ModelNativeSchema,
+    db_alias: str,
+    conn: Any,
+    custom_qs: QuerySet | None,
+    to_attr: str | None,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if to_attr is None and m2m.reverse_query_name is None:
+        return False, None, "prefetch_unsupported_m2m"
+    if target_schema.is_mti and not target_schema.parent_joins:
+        return False, None, "prefetch_mti_target"
+
+    desc = getattr(cur_model, m2m.accessor_name, None)
+    if type(desc) is not ManyToManyDescriptor:
+        return False, None, "prefetch_custom_descriptor"
+
+    (
+        ok_src,
+        source_qs,
+        base_qs_cls,
+        base_plan,
+        base_ops,
+        base_joins,
+        extra_lookups,
+        order_explicit,
+    ) = _resolve_async_prefetch_source_qs(
+        kind="m2m",
+        instances=instances,
+        desc=desc,
+        target_schema=target_schema,
+        db_alias=db_alias,
+        custom_qs=custom_qs,
+        required_attname=None,
+        for_m2m=True,
+        m2m_source_attname=m2m.source_attname,
+    )
+    if not ok_src or base_plan is None:
+        return False, None, "prefetch_unsupported_queryset"
+
+    if (
+        target_schema.has_unsupported_default_ordering
+        and not order_explicit
+        and not base_plan.has_group_by()
+    ):
+        return False, None, "unsupported_default_ordering"
+
+    src_spec = cur_schema.fields_by_column.get(m2m.source_col)
+    if src_spec is None or not _is_supported_pk_spec(src_spec):
+        return False, None, "prefetch_unsupported_key"
+    target_pk_spec = target_schema.fields_by_column.get(m2m.target_pk_col)
+    if target_pk_spec is None:
+        return False, None, "prefetch_unsupported_key"
+
+    if not can_hydrate_model_natively(target_schema):
+        return False, None, "custom_model_hydration"
+
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, m2m.cache_name, to_attr, is_multi=True
+    )
+    if not uncached:
+        return (
+            True,
+            {
+                "kind": "m2m",
+                "needs_db": False,
+                "no_attach": True,
+                "already_objs": already_objs,
+                "extra_lookups": extra_lookups,
+            },
+            None,
+        )
+
+    if any(m2m.source_attname not in o.__dict__ for o in uncached):
+        return False, None, "prefetch_deferred_source_attr"
+
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, m2m.source_attname, src_spec, need_exact_map=(to_attr is None)
+    )
+    if not ok_keys:
+        return False, None, "prefetch_unsupported_key"
+
+    joins_by_key = dict(base_joins)
+    if source_qs is not None:
+        if any(edge.target_schema.table == m2m.through_table for edge in joins_by_key.values()):
+            return False, None, "prefetch_m2m_through_conflict"
+        if base_plan.has_group_by() and not m2m.through_model._meta.auto_created:
+            return False, None, "prefetch_m2m_explicit_groupby"
+
+    joined_plan = base_plan.with_join(
+        "__m2m__",
+        m2m.target_pk_col,
+        m2m.through_table,
+        m2m.through_to_col,
+        False,
+        [(m2m.through_from_col, False), (m2m.through_to_col, False)],
+        target_pk_spec.parent_join_key,
+    )
+
+    m2m_deferred = (
+        getattr(source_qs, "_native_deferred", (frozenset(), True))
+        if source_qs is not None
+        else (frozenset(), True)
+    )
+    has_m2m_deferred = bool(m2m_deferred and m2m_deferred[0])
+    select_related_keys = (
+        getattr(source_qs, "_native_select_related", ()) if source_qs is not None else ()
+    )
+    for jk in select_related_keys:
+        edge = joins_by_key.get(jk)
+        if edge is None:
+            return False, None, "custom_model_hydration"
+        ts = edge.target_schema
+        if (ts.is_mti and not ts.parent_joins) or not can_hydrate_model_natively(ts):
+            return False, None, "custom_model_hydration"
+
+    annotations = (
+        getattr(source_qs, "_native_annotations", None) if source_qs is not None else None
+    ) or {}
+    selected_annotations = {k: v for k, v in annotations.items() if v.selected} if annotations else {}
+    needs_m2m_rich = bool(
+        select_related_keys
+        or selected_annotations
+        or base_plan.has_group_by()
+        or base_plan.has_joins()
+        or base_plan.is_distinct()
+        or (source_qs is not None and getattr(source_qs, "_native_has_expr_order", False))
+    )
+
+    ok_def, target_specs, rel_specs_by_key = resolve_deferred_projection(
+        target_schema,
+        m2m_deferred,
+        select_related_keys,
+        joins_by_key,
+        select_related_restricted=bool(
+            getattr(source_qs, "_native_select_related_restricted", True)
+            if source_qs is not None
+            else True
+        ),
+        filtered_relations=(
+            getattr(source_qs, "_native_filtered_relations", None)
+            if source_qs is not None
+            else None
+        ),
+    )
+    if not ok_def or target_specs is None or rel_specs_by_key is None:
+        return False, None, "deferred_fields"
+
+    m2m_exec_spec: dict[str, Any] | None = None
+    if unique_keys:
+        in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
+        model_items: list[tuple[str, Any]] = [
+            ("col", (spec.parent_join_key, spec.column)) for spec in target_specs
+        ]
+        ann_names_list: list[str] = []
+        for alias, ann in selected_annotations.items():
+            ann_names_list.append(alias)
+            if ann.is_agg and ann.agg is not None:
+                model_items.append(("agg", ann.agg))
+            else:
+                model_items.append(("expr", (alias, ann.scalar)))
+        ann_aliases = tuple(ann_names_list)
+
+        rel_offsets: list[tuple[str, JoinEdge, int, int | None, tuple[FieldSpec, ...]]] = []
+        key_to_rel_idx: dict[str, int] = {}
+        extra_group_cols: list[tuple[str | None, str]] = []
+        for idx, join_key in enumerate(select_related_keys):
+            edge = joins_by_key[join_key]
+            key_to_rel_idx[join_key] = idx
+            logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
+            parent_rel_idx = None if logical_pjk is None else key_to_rel_idx.get(logical_pjk)
+            col_start = len(model_items)
+            t_specs = rel_specs_by_key[join_key]
+            rel_offsets.append((join_key, edge, col_start, parent_rel_idx, t_specs))
+            for t_spec in t_specs:
+                eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                model_items.append(("col", (eff_col_jk, t_spec.column)))
+                if base_plan.has_group_by():
+                    extra_group_cols.append((eff_col_jk, t_spec.column))
+
+        key_col_idx = len(model_items)
+        model_items.append(("col", ("__m2m__", m2m.through_from_col)))
+        exec_items = tuple(model_items)
+        if not needs_m2m_rich:
+            select_cols = [payload for _, payload in exec_items]
+            exec_plan = joined_plan.with_select_columns(select_cols).with_filter(in_filter, False)
+        else:
+            exec_plan = joined_plan.with_select_items(_to_rust_select_items(exec_items)).with_filter(
+                in_filter, False
+            )
+
+        if base_plan.has_group_by():
+            assert source_qs is not None
+            base_group = [p for k, p in getattr(source_qs, "_native_group_by", ()) if k == "col"]
+            seen_grp = set(base_group)
+            for ref in extra_group_cols:
+                if ref not in seen_grp:
+                    seen_grp.add(ref)
+                    base_group.append(ref)
+            m2m_key_ref = ("__m2m__", m2m.through_from_col)
+            if m2m_key_ref not in seen_grp:
+                base_group.append(m2m_key_ref)
+            exec_plan = exec_plan.with_group_by(base_group)
+            src_ord_joins = getattr(source_qs, "_native_order_joins", None)
+            if order_explicit and src_ord_joins:
+                exec_plan, joins_by_key = attach_default_ordering_joins(
+                    exec_plan, target_schema, joins_by_key, True, src_ord_joins
+                )
+        else:
+            exec_plan, joins_by_key = attach_default_ordering_joins(
+                exec_plan,
+                target_schema,
+                joins_by_key,
+                bool(order_explicit),
+                getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
+            )
+
+        is_empty, sql_str, params = exec_plan.compile_select("postgresql")
+        if not is_empty:
+            resolved_params = _resolve_wire_params(params, conn)
+            if resolved_params is None:
+                return False, None, "non_primitive_or_converter"
+
+            base_coercions = _resolve_wire_items_coercions(
+                target_schema, exec_items[:-1], joins_by_key, conn
+            )
+            if base_coercions is None:
+                return False, None, "non_primitive_or_converter"
+            cur_parent_joins = {e.join_key: e for e in cur_schema.parent_joins}
+            key_tag = _resolve_wire_col_coercion(
+                cur_schema, src_spec.parent_join_key, m2m.source_col, cur_parent_joins, conn
+            )
+            if key_tag is None:
+                return False, None, "non_primitive_or_converter"
+            full_coercions_b = bytes(base_coercions) + bytes((key_tag,))
+
+            base_field_attnames = (
+                tuple(s.attname for s in target_specs)
+                if has_m2m_deferred
+                else target_schema.attnames
+            )
+            base_attnames = (
+                base_field_attnames + ann_aliases if ann_aliases else base_field_attnames
+            )
+            base_use_inline = not any(
+                hasattr(getattr(target_schema.model, att, None), "__set__")
+                for att in base_attnames
+            )
+
+            if not rel_offsets:
+                m2m_exec_spec = {
+                    "mode": "models_with_key",
+                    "sql": sql_str,
+                    "params": resolved_params,
+                    "model": target_schema.model,
+                    "db_alias": db_alias,
+                    "base_attnames": base_attnames,
+                    "full_coercions_b": full_coercions_b,
+                    "base_use_inline": base_use_inline,
+                }
+            else:
+                rel_payload_hydrate: list[Any] = []
+                for _, edge, col_start, parent_rel_idx, t_specs in rel_offsets:
+                    t_schema = edge.target_schema
+                    t_len = len(t_specs)
+                    t_attnames = tuple(s.attname for s in t_specs)
+                    t_pk_idx = next(
+                        i for i, s in enumerate(t_specs) if s.attname == t_schema.pk_spec.attname
+                    )
+                    rel_payload_hydrate.append(
+                        (
+                            edge.cache_name,
+                            t_schema.model,
+                            t_attnames,
+                            [False] * t_len,
+                            col_start,
+                            col_start + t_pk_idx,
+                            edge.reverse_cache_name,
+                            parent_rel_idx,
+                        )
+                    )
+                m2m_exec_spec = {
+                    "mode": "rows_with_relations",
+                    "sql": sql_str,
+                    "params": resolved_params,
+                    "model": target_schema.model,
+                    "db_alias": db_alias,
+                    "base_attnames": base_attnames,
+                    "full_coercions_b": full_coercions_b,
+                    "rel_payload_hydrate": rel_payload_hydrate,
+                    "key_col_idx": key_col_idx,
+                }
+
+    preserve_m2m_state = has_m2m_deferred or needs_m2m_rich
+    return (
+        True,
+        {
+            "kind": "m2m",
+            "needs_db": m2m_exec_spec is not None,
+            "no_attach": False,
+            "m2m_exec_spec": m2m_exec_spec,
+            "db_alias": db_alias,
+            "target_schema": target_schema,
+            "m2m": m2m,
+            "to_attr": to_attr,
+            "uncached": uncached,
+            "already_objs": already_objs,
+            "extra_lookups": extra_lookups,
+            "base_qs_cls": base_qs_cls,
+            "source_qs": source_qs,
+            "joined_plan": joined_plan,
+            "base_ops": base_ops,
+            "order_explicit": order_explicit,
+            "preserve_m2m_state": preserve_m2m_state,
+            "prepped_exact_by_key": prepped_exact_by_key,
+        },
+        None,
+    )
+
+
+async def _exec_async_prefetch_db_task(
+    task: dict[str, Any],
+    dsn: str,
+    prepare_threshold: int | None,
+) -> Any:
+    if task["kind"] == "m2m":
+        spec = task["m2m_exec_spec"]
+        loop = asyncio.get_running_loop()
+        executor = _get_async_executor()
+        if spec["mode"] == "models_with_key":
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models_with_key,
+                dsn,
+                spec["sql"],
+                spec["params"],
+                spec["model"],
+                ModelState,
+                spec["db_alias"],
+                spec["base_attnames"],
+                spec["full_coercions_b"],
+                spec["base_use_inline"],
+                prepare_threshold,
+            )
+        rows = await loop.run_in_executor(
+            executor,
+            async_wire_exec_values_list,
+            dsn,
+            spec["sql"],
+            spec["params"],
+            spec["full_coercions_b"],
+            False,
+            prepare_threshold,
+        )
+        if rows is None:
+            return None
+        models_out = hydrate_models_with_relations(
+            spec["model"],
+            ModelState,
+            spec["db_alias"],
+            spec["base_attnames"],
+            [False] * len(spec["base_attnames"]),
+            spec["rel_payload_hydrate"],
+            rows,
+        )
+        return (models_out, rows, spec["key_col_idx"])
+
+    return await _exec_async_model_select_spec(task["select_spec"], dsn, prepare_threshold)
+
+
+def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[Model]:
+    if task["no_attach"]:
+        return list(task["already_objs"])
+
+    kind = task["kind"]
+    to_attr = task["to_attr"]
+    uncached: list[Model] = task["uncached"]
+    already_objs: list[Model] = task["already_objs"]
+
+    if kind == "forward_fk":
+        fk: ForwardFkSpec = task["fk"]
+        hydrated_objs: list[Model] = [] if raw_result is None else raw_result
+        attach_prefetch_forward_fk(
+            uncached,
+            hydrated_objs,
+            fk.fk_attname,
+            fk.target_attname,
+            fk.fk_name,
+            to_attr,
+            reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+        )
+        return already_objs + hydrated_objs
+
+    if kind == "reverse_o2o":
+        rev: ReverseRelSpec = task["rev"]
+        hydrated_objs = [] if raw_result is None else raw_result
+        attach_prefetch_reverse_o2o(
+            uncached,
+            hydrated_objs,
+            rev.source_attname,
+            rev.target_fk_attname,
+            rev.cache_name,
+            to_attr,
+            child_back_link_name=rev.target_fk_name if to_attr is None else None,
+        )
+        return already_objs + hydrated_objs
+
+    if kind == "reverse_fk":
+        rev = task["rev"]
+        all_children: list[Model] = [] if raw_result is None else raw_result
+        if to_attr is not None:
+            attach_prefetch_reverse_fk(
+                uncached,
+                all_children,
+                rev.source_attname,
+                rev.target_fk_attname,
+                rev.cache_name,
+                to_attr,
+                None,
+                back_link_name=task["back_link_name"],
+            )
+        else:
+            target_schema: ModelNativeSchema = task["target_schema"]
+            tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+                task["source_qs"],
+                target_schema,
+                task["db_alias"],
+                task["order_explicit"],
+                task["needs_rich_exec"],
+            )
+            fk_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+            fk_parent_jk = fk_spec.parent_join_key if fk_spec is not None else None
+            attach_prefetch_reverse_fk(
+                uncached,
+                all_children,
+                rev.source_attname,
+                rev.target_fk_attname,
+                rev.cache_name,
+                None,
+                None,
+                back_link_name=task["back_link_name"],
+                qs_cls=task["base_qs_cls"],
+                template_dict=tmpl_dict,
+                base_plan=task["base_plan"],
+                base_ops=task["base_ops"],
+                filter_col=rev.target_fk_col,
+                filter_join_key=fk_parent_jk,
+                op_filter_key=rev.target_fk_attname,
+                prepped_exact_by_key=task["prepped_exact_by_key"],
+                copy_mutable_dicts=copy_mut,
+            )
+        return already_objs + all_children
+
+    m2m: M2MRelSpec = task["m2m"]
+    if raw_result is None:
+        all_targets: list[Model] = []
+        m2m_pair_src: list[Any] = []
+        m2m_key_col: int | None = None
+    elif len(raw_result) == 2:
+        all_targets, m2m_pair_src = raw_result
+        m2m_key_col = None
+    else:
+        all_targets, m2m_pair_src, m2m_key_col = raw_result
+
+    if to_attr is not None:
+        attach_prefetch_m2m(
+            uncached,
+            all_targets,
+            m2m_pair_src,
+            m2m.source_attname,
+            None,
+            m2m.cache_name,
+            to_attr,
+            None,
+            None,
+            key_col_idx=m2m_key_col,
+        )
+    else:
+        tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+            task["source_qs"],
+            task["target_schema"],
+            task["db_alias"],
+            task["order_explicit"],
+            task["preserve_m2m_state"],
+        )
+        attach_prefetch_m2m(
+            uncached,
+            all_targets,
+            m2m_pair_src,
+            m2m.source_attname,
+            None,
+            m2m.cache_name,
+            None,
+            task["base_qs_cls"],
+            tmpl_dict,
+            key_col_idx=m2m_key_col,
+            base_plan=task["joined_plan"],
+            base_ops=task["base_ops"],
+            filter_col=m2m.through_from_col,
+            filter_join_key="__m2m__",
+            op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
+            prepped_exact_by_key=task["prepped_exact_by_key"],
+            copy_mutable_dicts=copy_mut,
+        )
+    return already_objs + all_targets
+
+
+def _build_async_prefetch_cursors(
+    instances: list[Model],
+    lookups: tuple[Any, ...],
+    done_prefix: str,
+    followed_auto: frozenset[tuple[type[Model], str]],
+) -> list[_AsyncPrefetchCursor] | None:
+    cursors: list[_AsyncPrefetchCursor] = []
+    for lookup in lookups:
+        if isinstance(lookup, Prefetch):
+            through = lookup.prefetch_through
+            prefetch_to = lookup.prefetch_to
+            custom_qs = (
+                _maybe_recover_prefetch_qs(lookup.queryset)
+                if lookup.queryset is not None
+                else None
+            )
+            leaf_to_attr = lookup.to_attr
+        elif isinstance(lookup, str):
+            through = lookup
+            prefetch_to = lookup
+            custom_qs = None
+            leaf_to_attr = None
+        else:
+            return None
+        if not through or not prefetch_to:
+            return None
+        through_parts = tuple(through.split("__"))
+        to_parts = tuple(prefetch_to.split("__"))
+        if len(through_parts) != len(to_parts):
+            return None
+        cursors.append(
+            _AsyncPrefetchCursor(
+                through_parts=through_parts,
+                to_parts=to_parts,
+                level=0,
+                instances=instances,
+                custom_qs=custom_qs,
+                leaf_to_attr=leaf_to_attr,
+                done_prefix=done_prefix,
+                followed_auto=followed_auto,
+            )
+        )
+    return cursors
+
+
+async def _run_async_prefetch_related(
+    instances: list[Model],
+    lookups: tuple[Any, ...],
+    db_alias: str,
+    dsn: str,
+    conn: Any,
+    prepare_threshold: int | None,
+) -> tuple[bool, str | None]:
+    if not instances or not lookups:
+        return True, None
+
+    if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
+        return False, "prefetch_monkeypatched_query"
+
+    if _has_conflicting_or_duplicate_lookups(lookups):
+        return False, "prefetch_conflicting_lookups"
+
+    ensure_prefetched_caches(instances)
+    done_queries: dict[str, list[Model]] = {}
+
+    active_cursors = _build_async_prefetch_cursors(instances, lookups, "", frozenset())
+    if active_cursors is None:
+        return False, "prefetch_unsupported_lookup"
+
+    while active_cursors:
+        progressed_cursors: list[_AsyncPrefetchCursor] = []
+        for cursor in active_cursors:
+            while cursor.level < len(cursor.through_parts) and cursor.instances:
+                cur_rel_to = "__".join(cursor.to_parts[: cursor.level + 1])
+                cur_full_to = (
+                    f"{cursor.done_prefix}__{cur_rel_to}" if cursor.done_prefix else cur_rel_to
+                )
+                is_leaf = cursor.level == len(cursor.through_parts) - 1
+                if cur_full_to in done_queries:
+                    if is_leaf and cursor.custom_qs is not None:
+                        return False, "prefetch_conflicting_lookups"
+                    cursor.instances = done_queries[cur_full_to]
+                    cursor.level += 1
+                    continue
+
+                attr_name = cursor.through_parts[cursor.level]
+                if not is_leaf and all(attr_name in o.__dict__ for o in cursor.instances):
+                    next_objs: list[Model] = []
+                    all_models = True
+                    for o in cursor.instances:
+                        val = o.__dict__[attr_name]
+                        if val is None:
+                            continue
+                        if isinstance(val, list):
+                            for item in val:
+                                if not isinstance(item, Model):
+                                    all_models = False
+                                    break
+                                next_objs.append(item)
+                        elif isinstance(val, Model):
+                            next_objs.append(val)
+                        else:
+                            all_models = False
+                        if not all_models:
+                            break
+                    if all_models:
+                        ensure_prefetched_caches(next_objs)
+                        cursor.instances = next_objs
+                        cursor.level += 1
+                        continue
+                break
+
+            if cursor.level < len(cursor.through_parts) and cursor.instances:
+                progressed_cursors.append(cursor)
+
+        if not progressed_cursors:
+            break
+
+        scheduled: list[tuple[_AsyncPrefetchCursor, dict[str, Any], str, tuple[type[Model], str]]] = []
+        deferred_for_next_wave: list[_AsyncPrefetchCursor] = []
+        wave_scheduled_full_to: set[str] = set()
+        wave_write_slots: set[tuple[int, str, str]] = set()
+        wave_producing_to_attrs: dict[int, set[str]] = {}
+
+        for cursor in progressed_cursors:
+            attr_name = cursor.through_parts[cursor.level]
+            cur_rel_to = "__".join(cursor.to_parts[: cursor.level + 1])
+            cur_full_to = (
+                f"{cursor.done_prefix}__{cur_rel_to}" if cursor.done_prefix else cur_rel_to
+            )
+            is_leaf = cursor.level == len(cursor.through_parts) - 1
+            cur_to_attr = cursor.leaf_to_attr if is_leaf else None
+            cur_custom_qs = cursor.custom_qs if is_leaf else None
+
+            if cur_full_to in wave_scheduled_full_to:
+                if is_leaf and cur_custom_qs is not None:
+                    return False, "prefetch_conflicting_lookups"
+                deferred_for_next_wave.append(cursor)
+                continue
+
+            inst_key = id(cursor.instances)
+            if not is_leaf and attr_name in wave_producing_to_attrs.get(inst_key, ()):
+                deferred_for_next_wave.append(cursor)
+                continue
+
+            cur_model = type(cursor.instances[0])
+            if not issubclass(cur_model, Model) or any(
+                type(o) is not cur_model for o in cursor.instances
+            ):
+                return False, "prefetch_heterogeneous_instances"
+            cur_schema = get_native_schema(cur_model)
+            if cur_schema is None:
+                return False, "prefetch_unsupported_model"
+
+            if cur_to_attr is not None:
+                try:
+                    cur_model._meta.get_field(cur_to_attr)
+                    return False, "prefetch_to_attr_conflict"
+                except Exception:
+                    pass
+
+            edge_key = (cur_model, attr_name)
+            task: dict[str, Any] | None = None
+            task_reason: str | None = None
+            write_slot: tuple[int, str, str] | None = None
+
+            fk = cur_schema.forward_fks_by_name.get(attr_name)
+            if fk is not None:
+                target_schema = get_native_schema(fk.target_model)
+                if target_schema is None:
+                    return False, "prefetch_unsupported_model"
+                write_slot = (
+                    (inst_key, "to_attr", cur_to_attr)
+                    if cur_to_attr is not None
+                    else (inst_key, "fields_cache", fk.fk_name)
+                )
+                if write_slot in wave_write_slots:
+                    if cur_to_attr is not None:
+                        return False, "prefetch_conflicting_lookups"
+                    deferred_for_next_wave.append(cursor)
+                    continue
+                ok_t, task, task_reason = _prepare_async_prefetch_model_task(
+                    kind="forward_fk",
+                    instances=cursor.instances,
+                    cur_model=cur_model,
+                    cur_schema=cur_schema,
+                    target_schema=target_schema,
+                    db_alias=db_alias,
+                    conn=conn,
+                    custom_qs=cur_custom_qs,
+                    to_attr=cur_to_attr,
+                    fk=fk,
+                )
+                if not ok_t or task is None:
+                    return False, task_reason or "prefetch_unsupported_relation"
+            else:
+                rev = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
+                if rev is not None:
+                    target_schema = get_native_schema(rev.target_model)
+                    if target_schema is None:
+                        return False, "prefetch_unsupported_model"
+                    slot_space = (
+                        "to_attr"
+                        if cur_to_attr is not None
+                        else ("fields_cache" if rev.is_one_to_one else "prefetched_cache")
+                    )
+                    slot_key = cur_to_attr if cur_to_attr is not None else rev.cache_name
+                    write_slot = (inst_key, slot_space, slot_key)
+                    if write_slot in wave_write_slots:
+                        if cur_to_attr is not None:
+                            return False, "prefetch_conflicting_lookups"
+                        deferred_for_next_wave.append(cursor)
+                        continue
+                    ok_t, task, task_reason = _prepare_async_prefetch_model_task(
+                        kind="reverse_o2o" if rev.is_one_to_one else "reverse_fk",
+                        instances=cursor.instances,
+                        cur_model=cur_model,
+                        cur_schema=cur_schema,
+                        target_schema=target_schema,
+                        db_alias=db_alias,
+                        conn=conn,
+                        custom_qs=cur_custom_qs,
+                        to_attr=cur_to_attr,
+                        rev=rev,
+                    )
+                    if not ok_t or task is None:
+                        return False, task_reason or "prefetch_unsupported_relation"
+                else:
+                    m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
+                    if m2m is None:
+                        return False, "prefetch_unsupported_relation"
+                    through_schema = get_native_schema(m2m.through_model)
+                    target_schema = get_native_schema(m2m.target_model)
+                    if through_schema is None or through_schema.is_mti or target_schema is None:
+                        return False, "prefetch_unsupported_m2m"
+                    write_slot = (
+                        (inst_key, "to_attr", cur_to_attr)
+                        if cur_to_attr is not None
+                        else (inst_key, "prefetched_cache", m2m.cache_name)
+                    )
+                    if write_slot in wave_write_slots:
+                        if cur_to_attr is not None:
+                            return False, "prefetch_conflicting_lookups"
+                        deferred_for_next_wave.append(cursor)
+                        continue
+                    ok_t, task, task_reason = _prepare_async_prefetch_m2m_task(
+                        instances=cursor.instances,
+                        cur_model=cur_model,
+                        cur_schema=cur_schema,
+                        m2m=m2m,
+                        target_schema=target_schema,
+                        db_alias=db_alias,
+                        conn=conn,
+                        custom_qs=cur_custom_qs,
+                        to_attr=cur_to_attr,
+                    )
+                    if not ok_t or task is None:
+                        return False, task_reason or "prefetch_unsupported_m2m"
+
+            wave_scheduled_full_to.add(cur_full_to)
+            assert write_slot is not None
+            wave_write_slots.add(write_slot)
+            if cur_to_attr is not None:
+                wave_producing_to_attrs.setdefault(inst_key, set()).add(cur_to_attr)
+            scheduled.append((cursor, task, cur_full_to, edge_key))
+
+        if not scheduled:
+            return False, "prefetch_stalled"
+
+        db_indices = [idx for idx, (_, t, _, _) in enumerate(scheduled) if t["needs_db"]]
+        raw_results: dict[int, Any] = {}
+        if len(db_indices) >= 2:
+            batch_out = await asyncio.gather(
+                *(
+                    _exec_async_prefetch_db_task(scheduled[idx][1], dsn, prepare_threshold)
+                    for idx in db_indices
+                )
+            )
+            for idx, res in zip(db_indices, batch_out):
+                if res is None:
+                    return False, "async_wire_exec_fallback"
+                raw_results[idx] = res
+            _ASYNC_WIRE_TELEMETRY.record_prefetch_concurrent_batch()
+            _ASYNC_WIRE_TELEMETRY.record_prefetch_query(len(db_indices))
+            for _ in db_indices:
+                record_native_execution(empty_short_circuit=False)
+                _ASYNC_WIRE_TELEMETRY.record_execution()
+                record_external_wire_execution()
+        elif len(db_indices) == 1:
+            idx0 = db_indices[0]
+            res0 = await _exec_async_prefetch_db_task(scheduled[idx0][1], dsn, prepare_threshold)
+            if res0 is None:
+                return False, "async_wire_exec_fallback"
+            raw_results[idx0] = res0
+            _ASYNC_WIRE_TELEMETRY.record_prefetch_query(1)
+            record_native_execution(empty_short_circuit=False)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+
+        next_wave_cursors: list[_AsyncPrefetchCursor] = []
+        for idx, (cursor, task, cur_full_to, edge_key) in enumerate(scheduled):
+            next_objs = _attach_async_prefetch_task(task, raw_results.get(idx))
+            done_queries[cur_full_to] = next_objs
+            extra_lookups = task["extra_lookups"]
+            if extra_lookups and next_objs and edge_key not in cursor.followed_auto:
+                if _has_conflicting_or_duplicate_lookups(extra_lookups):
+                    return False, "prefetch_conflicting_lookups"
+                ensure_prefetched_caches(next_objs)
+                spawned = _build_async_prefetch_cursors(
+                    next_objs,
+                    extra_lookups,
+                    cur_full_to,
+                    cursor.followed_auto | {edge_key},
+                )
+                if spawned is None:
+                    return False, "prefetch_unsupported_lookup"
+                next_wave_cursors.extend(spawned)
+            if cursor.level + 1 < len(cursor.through_parts) and next_objs:
+                ensure_prefetched_caches(next_objs)
+                cursor.level += 1
+                cursor.instances = next_objs
+                next_wave_cursors.append(cursor)
+
+        next_wave_cursors.extend(deferred_for_next_wave)
+        active_cursors = next_wave_cursors
+
+    return True, None
+
+
+async def _try_async_wire_combinator_select(
+    qs: QuerySet,
+    comb_plan: Any,
+) -> tuple[bool, list[Any] | None]:
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
-    if plan is None or schema is None:
+    if schema is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
-        return False, None
-
-    if schema.is_mti:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("mti_model")
-        return False, None
-
-    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
-    if schema.has_unsupported_default_ordering and not order_explicit and not plan.has_group_by():
-        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
     if qs._prefetch_related_lookups:
         _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
-        return False, None
-
-    if getattr(qs, "_native_for_update", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
-        return False, None
-
-    deferred = getattr(qs, "_native_deferred", (frozenset(), True))
-    if deferred and deferred[0]:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_fields")
         return False, None
 
     iterable_cls = qs._iterable_class
@@ -496,9 +2156,300 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         ValuesIterable,
         FlatValuesListIterable,
         ValuesListIterable,
+        NamedValuesListIterable,
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_iterable")
         return False, None
+
+    if iterable_cls is ModelIterable and not can_hydrate_model_natively(schema):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+        return False, None
+
+    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or dsn is None or conn is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, None
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_select("postgresql")
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return True, []
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, None
+
+    joins_by_key = getattr(qs, "_native_joins", {})
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+
+    if iterable_cls is ModelIterable:
+        ann_aliases, _ = _selected_model_ann_items(qs)
+        if ann_aliases:
+            exec_items = qs._native_select_items
+            coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
+            if coercions is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return False, None
+            coercions_b = bytes(coercions)
+            base_attnames = schema.attnames + ann_aliases
+            use_inline = not any(
+                hasattr(getattr(qs.model, att, None), "__set__") for att in base_attnames
+            )
+        else:
+            eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+            if not eligible:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return False, None
+            base_attnames = schema.attnames
+        result = await loop.run_in_executor(
+            executor,
+            async_wire_exec_models,
+            dsn,
+            sql_str,
+            resolved_params,
+            qs.model,
+            ModelState,
+            qs.db,
+            base_attnames,
+            coercions_b,
+            use_inline,
+            prepare_threshold,
+        )
+    else:
+        exec_items = qs._native_select_items
+        coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
+        if coercions is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return False, None
+        coercions_b = bytes(coercions)
+        if iterable_cls is ValuesIterable:
+            result = await loop.run_in_executor(
+                executor,
+                async_wire_exec_values,
+                dsn,
+                sql_str,
+                resolved_params,
+                qs._native_select_keys,
+                coercions_b,
+                prepare_threshold,
+            )
+        elif iterable_cls is FlatValuesListIterable:
+            result = await loop.run_in_executor(
+                executor,
+                async_wire_exec_values_list,
+                dsn,
+                sql_str,
+                resolved_params,
+                coercions_b,
+                True,
+                prepare_threshold,
+            )
+        elif iterable_cls is NamedValuesListIterable:
+            raw_rows = await loop.run_in_executor(
+                executor,
+                async_wire_exec_values_list,
+                dsn,
+                sql_str,
+                resolved_params,
+                coercions_b,
+                False,
+                prepare_threshold,
+            )
+            if raw_rows is None:
+                result = None
+            else:
+                tuple_cls = create_namedtuple_class(*qs._native_select_keys)
+                result = hydrate_named_values_list(
+                    tuple_cls, [False] * len(qs._native_select_keys), raw_rows
+                )
+        else:
+            result = await loop.run_in_executor(
+                executor,
+                async_wire_exec_values_list,
+                dsn,
+                sql_str,
+                resolved_params,
+                coercions_b,
+                False,
+                prepare_threshold,
+            )
+
+    if result is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+        return False, None
+
+    record_native_execution(empty_short_circuit=False)
+    _ASYNC_WIRE_TELEMETRY.record_execution()
+    record_external_wire_execution()
+    return True, result
+
+
+async def _try_async_wire_combinator_count(
+    qs: QuerySet,
+    comb_plan: Any,
+) -> tuple[bool, int]:
+    if (
+        getattr(qs, "_native_combinator_visible_cols", None) is not None
+        and not comb_plan.is_sliced()
+    ):
+        rebuilt = _build_combinator_with_extra_order_cols(qs, [], qs._native_combinator_ops)
+        if rebuilt is not None and rebuilt._native_combinator_plan is not None:
+            comb_plan = rebuilt._native_combinator_plan
+
+    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or dsn is None or conn is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, 0
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_count("postgresql")
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return True, 0
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, 0
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(
+        _get_async_executor(),
+        async_wire_exec_count,
+        dsn,
+        sql_str,
+        resolved_params,
+        prepare_threshold,
+    )
+    if result is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+        return False, 0
+
+    record_native_execution(empty_short_circuit=False)
+    _ASYNC_WIRE_TELEMETRY.record_execution()
+    record_external_wire_execution()
+    return True, int(result)
+
+
+async def _try_async_wire_combinator_exists(
+    qs: QuerySet,
+    comb_plan: Any,
+) -> tuple[bool, bool]:
+    if (
+        getattr(qs, "_native_combinator_visible_cols", None) is not None
+        and qs._native_combinator_op != "union"
+        and not comb_plan.is_sliced()
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_visible_cols")
+        return False, False
+
+    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or dsn is None or conn is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, False
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql")
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return True, False
+
+    resolved_params = _resolve_wire_params(params, conn)
+    if resolved_params is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, False
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(
+        _get_async_executor(),
+        async_wire_exec_exists,
+        dsn,
+        sql_str,
+        resolved_params,
+        prepare_threshold,
+    )
+    if result is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+        return False, False
+
+    record_native_execution(empty_short_circuit=False)
+    _ASYNC_WIRE_TELEMETRY.record_execution()
+    record_external_wire_execution()
+    return True, bool(result)
+
+
+async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
+    if not is_direct_driver_enabled():
+        return False, None
+
+    comb_plan = getattr(qs, "_native_combinator_plan", None)
+    if comb_plan is not None:
+        return await _try_async_wire_combinator_select(qs, comb_plan)
+
+    _flush_async_deferred_filter(qs)
+    plan = getattr(qs, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    if plan is None or schema is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
+        return False, None
+
+    if schema.is_mti and not schema.parent_joins:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("mti_model")
+        return False, None
+
+    if getattr(qs, "_native_has_outer_ref", False):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_outer_ref")
+        return False, None
+
+    order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    if schema.has_unsupported_default_ordering and not order_explicit and not plan.has_group_by():
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
+        return False, None
+
+    if getattr(qs, "_native_for_update", None) is not None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
+        return False, None
+
+    if plan.has_distinct_on() and not plan.is_known_empty() and (
+        plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False)
+    ):
+        raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+
+    iterable_cls = qs._iterable_class
+    if iterable_cls not in (
+        ModelIterable,
+        ValuesIterable,
+        FlatValuesListIterable,
+        ValuesListIterable,
+        NamedValuesListIterable,
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_iterable")
+        return False, None
+
+    prefetch_lookups = tuple(qs._prefetch_related_lookups) if qs._prefetch_related_lookups else ()
+    if prefetch_lookups:
+        if iterable_cls is not ModelIterable:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_non_model_iterable")
+            return False, None
+        ok_pre, pre_reason = _preflight_async_prefetch_lookups(qs.model, schema, prefetch_lookups)
+        if not ok_pre:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(pre_reason or "prefetch_related")
+            return False, None
 
     dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
@@ -509,62 +2460,66 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
     annotations = getattr(qs, "_native_annotations", {})
     selected_annotations = {k: v for k, v in annotations.items() if v.selected}
-
-    rel_offsets: list[tuple[str, JoinEdge, int, int | None]] = []
-    ann_aliases: tuple[str, ...] = ()
+    deferred = getattr(qs, "_native_deferred", (frozenset(), True))
 
     if iterable_cls is ModelIterable:
-        if not can_hydrate_model_natively(schema):
-            _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+        ok_spec, model_spec, spec_reason = _prepare_async_model_select_spec(
+            model=qs.model,
+            db_alias=qs.db,
+            plan=plan,
+            schema=schema,
+            joins_by_key=joins_by_key,
+            select_related_keys=select_related_keys,
+            selected_annotations=selected_annotations,
+            deferred=deferred,
+            order_explicit=order_explicit,
+            order_joins=getattr(qs, "_native_order_joins", None),
+            group_by_items=getattr(qs, "_native_group_by", ()),
+            select_related_restricted=bool(
+                getattr(qs, "_native_select_related_restricted", True)
+            ),
+            filtered_relations=getattr(qs, "_native_filtered_relations", None),
+            conn=conn,
+        )
+        if not ok_spec or model_spec is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(spec_reason or "async_wire_exec_fallback")
             return False, None
-        for jk in select_related_keys:
-            t_schema = joins_by_key[jk].target_schema
-            if t_schema.is_mti or not can_hydrate_model_natively(t_schema):
-                _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+
+        if model_spec["is_empty"]:
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return True, []
+
+        result = await _exec_async_model_select_spec(model_spec, dsn, prepare_threshold)
+        if result is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+            return False, None
+
+        if qs._known_related_objects and result:
+            _apply_known_related_objects(qs, result)
+
+        if prefetch_lookups and result:
+            ok_pf, pf_reason = await _run_async_prefetch_related(
+                result,
+                prefetch_lookups,
+                qs.db,
+                dsn,
+                conn,
+                prepare_threshold,
+            )
+            if not ok_pf:
+                _ASYNC_WIRE_TELEMETRY.record_fallback(pf_reason or "prefetch_related")
                 return False, None
-        if selected_annotations or select_related_keys:
-            model_items: list[tuple[str, Any]] = [
-                ("col", (None, spec.column)) for spec in schema.concrete_fields
-            ]
-            ann_names_list: list[str] = []
-            for alias, ann in selected_annotations.items():
-                ann_names_list.append(alias)
-                if ann.is_agg and ann.agg is not None:
-                    model_items.append(("agg", ann.agg))
-                else:
-                    model_items.append(("expr", (alias, ann.scalar)))
-            ann_aliases = tuple(ann_names_list)
 
-            key_to_rel_idx: dict[str, int] = {}
-            extra_group_cols: list[tuple[str | None, str]] = []
-            for idx, join_key in enumerate(select_related_keys):
-                edge = joins_by_key[join_key]
-                key_to_rel_idx[join_key] = idx
-                parent_rel_idx = (
-                    None
-                    if edge.parent_join_key is None
-                    else key_to_rel_idx.get(edge.parent_join_key)
-                )
-                col_start = len(model_items)
-                rel_offsets.append((join_key, edge, col_start, parent_rel_idx))
-                for t_spec in edge.target_schema.concrete_fields:
-                    model_items.append(("col", (join_key, t_spec.column)))
-                    if plan.has_group_by():
-                        extra_group_cols.append((join_key, t_spec.column))
-            exec_items = tuple(model_items)
-            exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
-            if extra_group_cols:
-                full_group = [(None, spec.column) for spec in schema.concrete_fields] + extra_group_cols
-                exec_plan = exec_plan.with_group_by(full_group)
-        else:
-            exec_items = ()
-            exec_plan = plan
-    else:
-        exec_items = qs._native_select_items
-        exec_plan = plan
+        record_native_execution(empty_short_circuit=False)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return True, result
 
+    exec_items = qs._native_select_items
     exec_plan, joins_by_key = attach_default_ordering_joins(
-        exec_plan,
+        plan,
         schema,
         joins_by_key,
         order_explicit,
@@ -581,134 +2536,70 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
-    params = resolved_params
+
+    coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
+    if coercions is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+        return False, None
+    coercions_b = bytes(coercions)
 
     loop = asyncio.get_running_loop()
     executor = _get_async_executor()
-
-    if iterable_cls is ModelIterable and not ann_aliases and not rel_offsets:
-        eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
-        if not eligible:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return False, None
+    if iterable_cls is ValuesIterable:
         result = await loop.run_in_executor(
             executor,
-            async_wire_exec_models,
+            async_wire_exec_values,
             dsn,
             sql_str,
-            params,
-            qs.model,
-            ModelState,
-            qs.db,
-            schema.attnames,
+            resolved_params,
+            qs._native_select_keys,
             coercions_b,
-            use_inline,
             prepare_threshold,
         )
-    else:
-        coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-        if coercions is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return False, None
-        coercions_b = bytes(coercions)
-        if iterable_cls is ModelIterable:
-            base_attnames = schema.attnames + ann_aliases if ann_aliases else schema.attnames
-            _, _, base_model_inline = _get_model_wire_meta(schema, conn)
-            base_use_inline = base_model_inline and not any(
-                hasattr(getattr(qs.model, a, None), "__set__") for a in ann_aliases
-            )
-            if rel_offsets:
-                base_len = len(base_attnames)
-                base_coercions_b = coercions_b[:base_len]
-                rel_payload = []
-                for _join_key, edge, col_start, parent_rel_idx in rel_offsets:
-                    target_schema = edge.target_schema
-                    t_len = len(target_schema.columns)
-                    t_coercions_b = coercions_b[col_start : col_start + t_len]
-                    _, _, t_use_inline = _get_model_wire_meta(target_schema, conn)
-                    rel_payload.append(
-                        (
-                            edge.cache_name,
-                            target_schema.model,
-                            target_schema.attnames,
-                            t_coercions_b,
-                            col_start,
-                            col_start + target_schema.pk_index,
-                            edge.reverse_cache_name,
-                            parent_rel_idx,
-                            t_use_inline,
-                        )
-                    )
-                result = await loop.run_in_executor(
-                    executor,
-                    async_wire_exec_models_with_relations,
-                    dsn,
-                    sql_str,
-                    params,
-                    qs.model,
-                    ModelState,
-                    qs.db,
-                    base_attnames,
-                    base_coercions_b,
-                    base_use_inline,
-                    rel_payload,
-                    prepare_threshold,
-                )
-            else:
-                result = await loop.run_in_executor(
-                    executor,
-                    async_wire_exec_models,
-                    dsn,
-                    sql_str,
-                    params,
-                    qs.model,
-                    ModelState,
-                    qs.db,
-                    base_attnames,
-                    coercions_b,
-                    base_use_inline,
-                    prepare_threshold,
-                )
-        elif iterable_cls is ValuesIterable:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values,
-                dsn,
-                sql_str,
-                params,
-                qs._native_select_keys,
-                coercions_b,
-                prepare_threshold,
-            )
-        elif iterable_cls is FlatValuesListIterable:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values_list,
-                dsn,
-                sql_str,
-                params,
-                coercions_b,
-                True,
-                prepare_threshold,
-            )
+    elif iterable_cls is FlatValuesListIterable:
+        result = await loop.run_in_executor(
+            executor,
+            async_wire_exec_values_list,
+            dsn,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            True,
+            prepare_threshold,
+        )
+    elif iterable_cls is NamedValuesListIterable:
+        raw_rows = await loop.run_in_executor(
+            executor,
+            async_wire_exec_values_list,
+            dsn,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            False,
+            prepare_threshold,
+        )
+        if raw_rows is None:
+            result = None
         else:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values_list,
-                dsn,
-                sql_str,
-                params,
-                coercions_b,
-                False,
-                prepare_threshold,
+            tuple_cls = create_namedtuple_class(*qs._native_select_keys)
+            result = hydrate_named_values_list(
+                tuple_cls, [False] * len(qs._native_select_keys), raw_rows
             )
+    else:
+        result = await loop.run_in_executor(
+            executor,
+            async_wire_exec_values_list,
+            dsn,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            False,
+            prepare_threshold,
+        )
 
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, None
-
-    if iterable_cls is ModelIterable and qs._known_related_objects and result:
-        _apply_known_related_objects(qs, result)
 
     record_native_execution(empty_short_circuit=False)
     _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -720,9 +2611,9 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     if not is_direct_driver_enabled():
         return False, 0
 
-    if getattr(qs, "_native_combinator_plan", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
-        return False, 0
+    comb_plan = getattr(qs, "_native_combinator_plan", None)
+    if comb_plan is not None:
+        return await _try_async_wire_combinator_count(qs, comb_plan)
 
     _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
@@ -812,9 +2703,9 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if not is_direct_driver_enabled():
         return False, False
 
-    if getattr(qs, "_native_combinator_plan", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_plan")
-        return False, False
+    comb_plan = getattr(qs, "_native_combinator_plan", None)
+    if comb_plan is not None:
+        return await _try_async_wire_combinator_exists(qs, comb_plan)
 
     _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
@@ -914,10 +2805,16 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
-        clone = self.filter(*args, **kwargs)
-        if getattr(clone, "_native_plan", None) is not None:
-            if not clone._native_plan.is_sliced():
+    if is_direct_driver_enabled():
+        comb_plan = getattr(self, "_native_combinator_plan", None)
+        if comb_plan is not None:
+            if args or kwargs:
+                raise NotSupportedError(
+                    "Calling QuerySet.get(...) with filters after %s() is not supported."
+                    % self._native_combinator_op
+                )
+            clone = self._chain()
+            if not comb_plan.is_sliced():
                 clone = clone.order_by()
                 clone = clone[:MAX_GET_RESULTS]
                 limit: int | None = MAX_GET_RESULTS
@@ -937,6 +2834,29 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                     f"get() returned more than one {self.model._meta.object_name} -- "
                     f"it returned {returned_desc}!"
                 )
+        elif getattr(self, "_native_plan", None) is not None:
+            clone = self.filter(*args, **kwargs)
+            if getattr(clone, "_native_plan", None) is not None:
+                if not clone._native_plan.is_sliced():
+                    clone = clone.order_by()
+                    clone = clone[:MAX_GET_RESULTS]
+                    limit = MAX_GET_RESULTS
+                else:
+                    limit = None
+                ok, rows = await try_async_wire_select(clone)
+                if ok and rows is not None:
+                    num = len(rows)
+                    if num == 1:
+                        return rows[0]
+                    if not num:
+                        raise self.model.DoesNotExist(
+                            f"{self.model._meta.object_name} matching query does not exist."
+                        )
+                    returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+                    raise self.model.MultipleObjectsReturned(
+                        f"get() returned more than one {self.model._meta.object_name} -- "
+                        f"it returned {returned_desc}!"
+                    )
     return await orig_aget(self, *args, **kwargs)
 
 
@@ -962,42 +2882,66 @@ async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
 
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
-        plan = self._native_plan
-        if not (plan.has_group_by() and not self.ordered):
+    if is_direct_driver_enabled():
+        if getattr(self, "_native_combinator_plan", None) is not None:
+            if self.ordered and self._result_cache is not None:
+                return self._result_cache[0] if self._result_cache else None
             qs = self if self.ordered else self.order_by("pk")
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
+        elif getattr(self, "_native_plan", None) is not None:
+            plan = self._native_plan
+            if not (plan.has_group_by() and not self.ordered):
+                if (
+                    self.ordered
+                    and self._result_cache is not None
+                    and (not self._prefetch_related_lookups or self._prefetch_done)
+                ):
+                    return self._result_cache[0] if self._result_cache else None
+                qs = self if self.ordered else self.order_by("pk")
+                ok, rows = await try_async_wire_select(qs[:1])
+                if ok and rows is not None:
+                    return rows[0] if rows else None
     return await orig_afirst(self)
 
 
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled() and getattr(self, "_native_plan", None) is not None:
-        plan = self._native_plan
-        if not (plan.has_group_by() and not self.ordered):
+    if is_direct_driver_enabled():
+        if getattr(self, "_native_combinator_plan", None) is not None:
             qs = self.reverse() if self.ordered else self.order_by("-pk")
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
+        elif getattr(self, "_native_plan", None) is not None:
+            plan = self._native_plan
+            if not (plan.has_group_by() and not self.ordered):
+                qs = self.reverse() if self.ordered else self.order_by("-pk")
+                ok, rows = await try_async_wire_select(qs[:1])
+                if ok and rows is not None:
+                    return rows[0] if rows else None
     return await orig_alast(self)
 
 
 async def alist(qs: QuerySet) -> list[Any]:
-    if qs._result_cache is not None:
+    if qs._result_cache is not None and (not qs._prefetch_related_lookups or qs._prefetch_done):
         return list(qs._result_cache)
     if is_direct_driver_enabled():
         ok, rows = await try_async_wire_select(qs)
         if ok and rows is not None:
             qs._result_cache = rows
+            if qs._prefetch_related_lookups:
+                qs._prefetch_done = True
             return list(rows)
     return [obj async for obj in qs]
 
 
 def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
     async def generator():
-        if self._result_cache is not None:
+        if self._result_cache is not None and (
+            not self._prefetch_related_lookups or self._prefetch_done
+        ):
             for item in self._result_cache:
                 yield item
             return
@@ -1005,6 +2949,8 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
             ok, rows = await try_async_wire_select(self)
             if ok and rows is not None:
                 self._result_cache = rows
+                if self._prefetch_related_lookups:
+                    self._prefetch_done = True
                 for item in self._result_cache:
                     yield item
                 return
@@ -1099,6 +3045,29 @@ async def patched_ain_bulk_impl(
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
         return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+
+    deferred = getattr(self, "_native_deferred", (frozenset(), True))
+    if field_name != "pk" and deferred and deferred[0]:
+        ok_def, base_specs, _ = resolve_deferred_projection(
+            schema,
+            deferred,
+            getattr(self, "_native_select_related", ()),
+            getattr(self, "_native_joins", {}),
+            select_related_restricted=bool(
+                getattr(self, "_native_select_related_restricted", True)
+            ),
+            filtered_relations=getattr(self, "_native_filtered_relations", None),
+        )
+        if (
+            not ok_def
+            or base_specs is None
+            or (
+                field_spec is not None
+                and not any(s.attname == field_spec.attname for s in base_specs)
+            )
+        ):
+            _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
     if id_tuple is not None:
         batch_size = connections[self.db].ops.bulk_batch_size([opts.pk], id_tuple)
