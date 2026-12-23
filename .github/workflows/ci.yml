@@ -179,7 +179,7 @@ jobs:
             many_to_one_null one_to_one reverse_lookup defer defer_regress \
             select_for_update distinct_on_fields model_fields many_to_many \
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
-            proxy_models proxy_model_inheritance filtered_relation
+            proxy_models proxy_model_inheritance filtered_relation composite_pk
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -310,4 +310,4 @@ jobs:
             bulk_create update delete aggregation expressions \
             expressions_case expressions_window defer select_for_update \
             distinct_on_fields many_to_many proxy_models transactions \
-            filtered_relation async
+            filtered_relation async composite_pk model_fields queries

@@ -3,80 +3,80 @@
   "workloads": {
     "select_related_3hop_100_rows_400_models": {
       "django_stock": {
-        "median_us": 849.01,
-        "ops_per_sec": 1177.8
+        "median_us": 856.44,
+        "ops_per_sec": 1167.6
       },
       "stochelo_native": {
-        "median_us": 327.6,
-        "ops_per_sec": 3052.5
+        "median_us": 316.26,
+        "ops_per_sec": 3162.0
       },
-      "speedup_x": 2.59
+      "speedup_x": 2.71
     },
     "exclude_3hop_nullable_100_rows": {
       "django_stock": {
-        "median_us": 352.93,
-        "ops_per_sec": 2833.5
+        "median_us": 349.82,
+        "ops_per_sec": 2858.6
       },
       "stochelo_native": {
-        "median_us": 109.22,
-        "ops_per_sec": 9156.1
+        "median_us": 93.17,
+        "ops_per_sec": 10733.3
       },
-      "speedup_x": 3.23
+      "speedup_x": 3.75
     },
     "reverse_o2o_select_related_60_rows": {
       "django_stock": {
-        "median_us": 323.79,
-        "ops_per_sec": 3088.4
+        "median_us": 333.47,
+        "ops_per_sec": 2998.8
       },
       "stochelo_native": {
-        "median_us": 127.05,
-        "ops_per_sec": 7870.9
+        "median_us": 127.62,
+        "ops_per_sec": 7835.5
       },
-      "speedup_x": 2.55
+      "speedup_x": 2.61
     },
     "reverse_fk_model_annotate_group_having": {
       "django_stock": {
-        "median_us": 396.85,
-        "ops_per_sec": 2519.9
+        "median_us": 414.49,
+        "ops_per_sec": 2412.6
       },
       "stochelo_native": {
-        "median_us": 188.05,
-        "ops_per_sec": 5317.7
+        "median_us": 216.98,
+        "ops_per_sec": 4608.7
       },
-      "speedup_x": 2.11
+      "speedup_x": 1.91
     },
     "prefetch_rev_fk_60_parents_540_children": {
       "django_stock": {
-        "median_us": 2940.71,
-        "ops_per_sec": 340.1
+        "median_us": 3053.99,
+        "ops_per_sec": 327.4
       },
       "stochelo_native": {
-        "median_us": 1241.26,
-        "ops_per_sec": 805.6
+        "median_us": 1112.27,
+        "ops_per_sec": 899.1
       },
-      "speedup_x": 2.37
+      "speedup_x": 2.75
     },
     "prefetch_m2m_100_novels_300_topics": {
       "django_stock": {
-        "median_us": 2763.99,
-        "ops_per_sec": 361.8
+        "median_us": 2769.32,
+        "ops_per_sec": 361.1
       },
       "stochelo_native": {
-        "median_us": 1319.04,
-        "ops_per_sec": 758.1
+        "median_us": 1084.9,
+        "ops_per_sec": 921.7
       },
-      "speedup_x": 2.1
+      "speedup_x": 2.55
     },
     "prefetch_custom_to_attr_60_parents": {
       "django_stock": {
-        "median_us": 1776.53,
-        "ops_per_sec": 562.9
+        "median_us": 1854.11,
+        "ops_per_sec": 539.3
       },
       "stochelo_native": {
-        "median_us": 688.87,
-        "ops_per_sec": 1451.7
+        "median_us": 754.06,
+        "ops_per_sec": 1326.2
       },
-      "speedup_x": 2.58
+      "speedup_x": 2.46
     }
   }
 }
