@@ -14,6 +14,7 @@ import zoneinfo
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.postgresql.base import (
     DatabaseWrapper as DjangoPgDatabaseWrapper,
 )
@@ -37,6 +38,7 @@ from stochelo._native import (
     RustPgSession,
     pg_needs_client_side_binding as _needs_pg_client_side_binding,
 )
+from stochelo.backends._signals import send_parent_connection_created
 from stochelo.wire import record_server_side_cursor_fetch, register_fork_handler
 
 register_fork_handler()
@@ -45,6 +47,23 @@ _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
 _ZONEINFO_CACHE: dict[str, zoneinfo.ZoneInfo | None] = {"UTC": None, "Etc/UTC": None}
 _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
 _OBJ_GETATTR = object.__getattribute__
+_ORIG_DJANGO_PG_EXECUTE_SQL_FLUSH = (
+    DjangoPgDatabaseOperations.execute_sql_flush
+    if (
+        getattr(DjangoPgDatabaseOperations.execute_sql_flush, "__module__", None)
+        in ("django.db.backends.base.operations", "django.db.backends.postgresql.operations")
+        and getattr(DjangoPgDatabaseOperations.execute_sql_flush, "__qualname__", None)
+        in ("BaseDatabaseOperations.execute_sql_flush", "DatabaseOperations.execute_sql_flush")
+    )
+    else BaseDatabaseOperations.execute_sql_flush
+    if (
+        getattr(BaseDatabaseOperations.execute_sql_flush, "__module__", None)
+        == "django.db.backends.base.operations"
+        and getattr(BaseDatabaseOperations.execute_sql_flush, "__qualname__", None)
+        == "BaseDatabaseOperations.execute_sql_flush"
+    )
+    else None
+)
 
 
 def _is_debug_or_logged(conn: Any) -> bool:
@@ -480,6 +499,11 @@ class RustPgOperations(DjangoPgDatabaseOperations):
         return safe_set, incoming_frozen, table_seqs_frozen
 
     def execute_sql_flush(self, sql_list):
+        if (
+            DjangoPgDatabaseOperations.execute_sql_flush
+            is not _ORIG_DJANGO_PG_EXECUTE_SQL_FLUSH
+        ):
+            return super().execute_sql_flush(sql_list)
         if not sql_list:
             return
         conn = self.connection
@@ -1131,6 +1155,11 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
     def __init__(self, settings_dict, alias="default"):
         self._stochelo_rust_session: RustPgSession | None = None
         super().__init__(settings_dict, alias=alias)
+
+    @async_unsafe
+    def connect(self):
+        super().connect()
+        send_parent_connection_created(self, DjangoPgDatabaseWrapper)
 
     def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
         options = self.settings_dict.get("OPTIONS") or {}

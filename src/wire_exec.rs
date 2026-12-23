@@ -204,6 +204,7 @@ pub enum WireError {
     ConnectionFailed(String),
     QueryFailed(String),
     Interrupted,
+    AuthorizationDenied(String),
     AcquireTimeout(String),
 }
 

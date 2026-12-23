@@ -163,6 +163,7 @@ jobs:
             tests/test_wave19_post_migrate_and_sql_parity.py \
             tests/test_wave20_migrations_accel.py \
             tests/test_wave20_flush_and_sqlite_factory.py \
+            tests/test_wave21_compat_hooks.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -308,6 +309,7 @@ jobs:
             tests/test_wave19_wire_flush_bridge.py \
             tests/test_wave19_migrations_accel.py \
             tests/test_wave19_post_migrate_and_sql_parity.py \
+            tests/test_wave21_compat_hooks.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

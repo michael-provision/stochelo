@@ -9,6 +9,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.sqlite3._functions import register as register_functions
 from django.db.backends.sqlite3.base import (
     FORMAT_QMARK_REGEX,
@@ -22,6 +23,7 @@ from django.utils.dateparse import parse_date, parse_datetime, parse_time
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustSqliteSession
+from stochelo.backends._signals import send_parent_connection_created
 from stochelo.wire import register_fork_handler
 
 register_fork_handler()
@@ -30,6 +32,23 @@ _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
 _OBJ_GETATTR = object.__getattribute__
 _SQLITE_CONVERT_QUERY_CACHE: dict[str, str] = {}
 _SQLITE_CONVERT_QUERY_CACHE_MAX = 512
+_ORIG_DJANGO_SQLITE_EXECUTE_SQL_FLUSH = (
+    DjangoSQLiteDatabaseOperations.execute_sql_flush
+    if (
+        getattr(DjangoSQLiteDatabaseOperations.execute_sql_flush, "__module__", None)
+        in ("django.db.backends.base.operations", "django.db.backends.sqlite3.operations")
+        and getattr(DjangoSQLiteDatabaseOperations.execute_sql_flush, "__qualname__", None)
+        in ("BaseDatabaseOperations.execute_sql_flush", "DatabaseOperations.execute_sql_flush")
+    )
+    else BaseDatabaseOperations.execute_sql_flush
+    if (
+        getattr(BaseDatabaseOperations.execute_sql_flush, "__module__", None)
+        == "django.db.backends.base.operations"
+        and getattr(BaseDatabaseOperations.execute_sql_flush, "__qualname__", None)
+        == "BaseDatabaseOperations.execute_sql_flush"
+    )
+    else None
+)
 
 
 def _is_debug_or_logged(conn: Any) -> bool:
@@ -265,6 +284,9 @@ class _RustSqliteDbapiConnection:
     def set_progress_handler(self, progress_handler: Any, n: int) -> None:
         self._session.set_progress_handler(progress_handler, int(n))
 
+    def set_authorizer(self, authorizer_callback: Any) -> None:
+        self._session.set_authorizer(authorizer_callback)
+
     def backup(
         self,
         target: Any,
@@ -335,6 +357,11 @@ class _RustSqliteDbapiConnection:
 
 class RustSqliteOperations(DjangoSQLiteDatabaseOperations):
     def execute_sql_flush(self, sql_list):
+        if (
+            DjangoSQLiteDatabaseOperations.execute_sql_flush
+            is not _ORIG_DJANGO_SQLITE_EXECUTE_SQL_FLUSH
+        ):
+            return super().execute_sql_flush(sql_list)
         if not sql_list:
             return
         conn = self.connection
@@ -374,6 +401,11 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
     def __init__(self, settings_dict, alias="default"):
         self._stochelo_rust_session: RustSqliteSession | None = None
         super().__init__(settings_dict, alias=alias)
+
+    @async_unsafe
+    def connect(self):
+        super().connect()
+        send_parent_connection_created(self, DjangoSQLiteDatabaseWrapper)
 
     def get_database_version(self):
         if _has_custom_sqlite_factory(self.settings_dict.get("OPTIONS")):

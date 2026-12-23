@@ -1009,14 +1009,176 @@ pub(crate) fn join_sql_flush_batch(sql_list: &[String]) -> String {
 
 #[cfg(any(feature = "python", test))]
 fn map_sqlite_wire_err(err: rusqlite::Error) -> WireError {
-    if matches!(
-        err,
-        rusqlite::Error::SqliteFailure(ref ffi_err, _)
-            if ffi_err.code == RusqliteErrorCode::OperationInterrupted
-    ) {
-        WireError::Interrupted
-    } else {
-        WireError::QueryFailed(err.to_string())
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == RusqliteErrorCode::OperationInterrupted =>
+        {
+            WireError::Interrupted
+        }
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == RusqliteErrorCode::AuthorizationForStatementDenied =>
+        {
+            WireError::AuthorizationDenied(err.to_string())
+        }
+        _ => WireError::QueryFailed(err.to_string()),
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn sqlite_auth_action_to_parts<'a>(
+    action: rusqlite::hooks::AuthAction<'a>,
+) -> (i32, Option<&'a str>, Option<&'a str>) {
+    use rusqlite::ffi as sffi;
+    use rusqlite::hooks::{AuthAction, TransactionOperation};
+
+    match action {
+        AuthAction::CreateIndex {
+            index_name,
+            table_name,
+        } => (
+            sffi::SQLITE_CREATE_INDEX,
+            Some(index_name),
+            Some(table_name),
+        ),
+        AuthAction::CreateTable { table_name } => {
+            (sffi::SQLITE_CREATE_TABLE, Some(table_name), None)
+        }
+        AuthAction::CreateTempIndex {
+            index_name,
+            table_name,
+        } => (
+            sffi::SQLITE_CREATE_TEMP_INDEX,
+            Some(index_name),
+            Some(table_name),
+        ),
+        AuthAction::CreateTempTable { table_name } => {
+            (sffi::SQLITE_CREATE_TEMP_TABLE, Some(table_name), None)
+        }
+        AuthAction::CreateTempTrigger {
+            trigger_name,
+            table_name,
+        } => (
+            sffi::SQLITE_CREATE_TEMP_TRIGGER,
+            Some(trigger_name),
+            Some(table_name),
+        ),
+        AuthAction::CreateTempView { view_name } => {
+            (sffi::SQLITE_CREATE_TEMP_VIEW, Some(view_name), None)
+        }
+        AuthAction::CreateTrigger {
+            trigger_name,
+            table_name,
+        } => (
+            sffi::SQLITE_CREATE_TRIGGER,
+            Some(trigger_name),
+            Some(table_name),
+        ),
+        AuthAction::CreateView { view_name } => (sffi::SQLITE_CREATE_VIEW, Some(view_name), None),
+        AuthAction::Delete { table_name } => (sffi::SQLITE_DELETE, Some(table_name), None),
+        AuthAction::DropIndex {
+            index_name,
+            table_name,
+        } => (sffi::SQLITE_DROP_INDEX, Some(index_name), Some(table_name)),
+        AuthAction::DropTable { table_name } => (sffi::SQLITE_DROP_TABLE, Some(table_name), None),
+        AuthAction::DropTempIndex {
+            index_name,
+            table_name,
+        } => (
+            sffi::SQLITE_DROP_TEMP_INDEX,
+            Some(index_name),
+            Some(table_name),
+        ),
+        AuthAction::DropTempTable { table_name } => {
+            (sffi::SQLITE_DROP_TEMP_TABLE, Some(table_name), None)
+        }
+        AuthAction::DropTempTrigger {
+            trigger_name,
+            table_name,
+        } => (
+            sffi::SQLITE_DROP_TEMP_TRIGGER,
+            Some(trigger_name),
+            Some(table_name),
+        ),
+        AuthAction::DropTempView { view_name } => {
+            (sffi::SQLITE_DROP_TEMP_VIEW, Some(view_name), None)
+        }
+        AuthAction::DropTrigger {
+            trigger_name,
+            table_name,
+        } => (
+            sffi::SQLITE_DROP_TRIGGER,
+            Some(trigger_name),
+            Some(table_name),
+        ),
+        AuthAction::DropView { view_name } => (sffi::SQLITE_DROP_VIEW, Some(view_name), None),
+        AuthAction::Insert { table_name } => (sffi::SQLITE_INSERT, Some(table_name), None),
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => (sffi::SQLITE_PRAGMA, Some(pragma_name), pragma_value),
+        AuthAction::Read {
+            table_name,
+            column_name,
+        } => (sffi::SQLITE_READ, Some(table_name), Some(column_name)),
+        AuthAction::Select => (sffi::SQLITE_SELECT, None, None),
+        AuthAction::Transaction { operation } => {
+            let op_str = match operation {
+                TransactionOperation::Begin => Some("BEGIN"),
+                TransactionOperation::Release => Some("RELEASE"),
+                TransactionOperation::Rollback => Some("ROLLBACK"),
+                TransactionOperation::Unknown => Some("COMMIT"),
+                _ => None,
+            };
+            (sffi::SQLITE_TRANSACTION, op_str, None)
+        }
+        AuthAction::Update {
+            table_name,
+            column_name,
+        } => (sffi::SQLITE_UPDATE, Some(table_name), Some(column_name)),
+        AuthAction::Attach { filename } => (sffi::SQLITE_ATTACH, Some(filename), None),
+        AuthAction::Detach { database_name } => (sffi::SQLITE_DETACH, Some(database_name), None),
+        AuthAction::AlterTable {
+            database_name,
+            table_name,
+        } => (
+            sffi::SQLITE_ALTER_TABLE,
+            Some(database_name),
+            Some(table_name),
+        ),
+        AuthAction::Reindex { index_name } => (sffi::SQLITE_REINDEX, Some(index_name), None),
+        AuthAction::Analyze { table_name } => (sffi::SQLITE_ANALYZE, Some(table_name), None),
+        AuthAction::CreateVtable {
+            table_name,
+            module_name,
+        } => (
+            sffi::SQLITE_CREATE_VTABLE,
+            Some(table_name),
+            Some(module_name),
+        ),
+        AuthAction::DropVtable {
+            table_name,
+            module_name,
+        } => (
+            sffi::SQLITE_DROP_VTABLE,
+            Some(table_name),
+            Some(module_name),
+        ),
+        AuthAction::Function { function_name } => (sffi::SQLITE_FUNCTION, None, Some(function_name)),
+        AuthAction::Savepoint {
+            operation,
+            savepoint_name,
+        } => {
+            let op_str = match operation {
+                TransactionOperation::Begin => Some("BEGIN"),
+                TransactionOperation::Release => Some("RELEASE"),
+                TransactionOperation::Rollback => Some("ROLLBACK"),
+                _ => None,
+            };
+            (sffi::SQLITE_SAVEPOINT, op_str, Some(savepoint_name))
+        }
+        AuthAction::Recursive => (sffi::SQLITE_RECURSIVE, None, None),
+        AuthAction::Unknown { code, arg1, arg2 } => (code, arg1, arg2),
+        _ => (-1, None, None),
     }
 }
 
@@ -3538,6 +3700,7 @@ mod py_wire_v2 {
             rusqlite::Error::SqliteFailure(ffi_err, _) => match ffi_err.code {
                 SqliteErrorCode::ConstraintViolation => "IntegrityError",
                 SqliteErrorCode::TypeMismatch => "InterfaceError",
+                SqliteErrorCode::AuthorizationForStatementDenied => "DatabaseError",
                 SqliteErrorCode::DatabaseBusy
                 | SqliteErrorCode::DatabaseLocked
                 | SqliteErrorCode::ReadOnly
@@ -3573,17 +3736,37 @@ mod py_wire_v2 {
         PyRuntimeError::new_err(msg)
     }
 
+    fn sqlite_database_err_to_py(py: Python<'_>, msg: String) -> PyErr {
+        if let Ok(sqlite3_mod) = py.import("sqlite3")
+            && let Ok(exc_cls) = sqlite3_mod.getattr("DatabaseError")
+            && let Ok(val) = exc_cls.call1((msg.clone(),))
+        {
+            return PyErr::from_value(val);
+        }
+        PyRuntimeError::new_err(msg)
+    }
+
     fn sqlite_wire_err_to_py_opt<T>(py: Python<'_>, err: WireError) -> PyResult<Option<T>> {
-        if matches!(err, WireError::Interrupted) {
-            if PyErr::occurred(py) {
-                let _ = PyErr::take(py);
+        match err {
+            WireError::Interrupted => {
+                if PyErr::occurred(py) {
+                    let _ = PyErr::take(py);
+                }
+                Err(sqlite_operational_err_to_py(py, "interrupted".to_string()))
             }
-            return Err(sqlite_operational_err_to_py(py, "interrupted".to_string()));
+            WireError::AuthorizationDenied(msg) => {
+                if PyErr::occurred(py) {
+                    let _ = PyErr::take(py);
+                }
+                Err(sqlite_database_err_to_py(py, msg))
+            }
+            _ => {
+                if PyErr::occurred(py) {
+                    let _ = PyErr::take(py);
+                }
+                Ok(None)
+            }
         }
-        if PyErr::occurred(py) {
-            let _ = PyErr::take(py);
-        }
-        Ok(None)
     }
 
     fn run_sqlite_backup(
@@ -4846,6 +5029,61 @@ mod py_wire_v2 {
                 }
                 _ => {
                     conn.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            Ok(())
+        }
+
+        fn set_authorizer(
+            &self,
+            py: Python<'_>,
+            callback: Option<Py<PyAny>>,
+        ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            guard.sql_cache.clear();
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            conn.flush_prepared_statement_cache();
+            match callback {
+                Some(func) => {
+                    let func_wrap = AssertUnwindSafe(func);
+                    conn.authorizer(Some(
+                        move |ctx: rusqlite::hooks::AuthContext<'_>| -> rusqlite::hooks::Authorization {
+                            let (action_code, arg1, arg2) =
+                                super::sqlite_auth_action_to_parts(ctx.action);
+                            Python::attach(|py| {
+                                let res = func_wrap.0.call1(
+                                    py,
+                                    (action_code, arg1, arg2, ctx.database_name, ctx.accessor),
+                                );
+                                match res {
+                                    Ok(val) => match val.extract::<i32>(py) {
+                                        Ok(rusqlite::ffi::SQLITE_OK) => {
+                                            rusqlite::hooks::Authorization::Allow
+                                        }
+                                        Ok(rusqlite::ffi::SQLITE_IGNORE) => {
+                                            rusqlite::hooks::Authorization::Ignore
+                                        }
+                                        _ => rusqlite::hooks::Authorization::Deny,
+                                    },
+                                    Err(_) => rusqlite::hooks::Authorization::Deny,
+                                }
+                            })
+                        },
+                    ));
+                }
+                None => {
+                    conn.authorizer(
+                        None::<
+                            fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization,
+                        >,
+                    );
                 }
             }
             Ok(())
@@ -17234,5 +17472,259 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(rows, vec![(1, "alpha".to_string()), (2, "beta".to_string())]);
+    }
+
+    #[test]
+    fn sqlite_authorizer_action_mapping_and_stmt_cache_expiry() {
+        use rusqlite::ffi as sffi;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateIndex {
+                index_name: "ix",
+                table_name: "t"
+            }),
+            (sffi::SQLITE_CREATE_INDEX, Some("ix"), Some("t"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTable { table_name: "t" }),
+            (sffi::SQLITE_CREATE_TABLE, Some("t"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTempIndex {
+                index_name: "ix",
+                table_name: "tt"
+            }),
+            (sffi::SQLITE_CREATE_TEMP_INDEX, Some("ix"), Some("tt"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTempTable { table_name: "tt" }),
+            (sffi::SQLITE_CREATE_TEMP_TABLE, Some("tt"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTempTrigger {
+                trigger_name: "tr",
+                table_name: "tt"
+            }),
+            (sffi::SQLITE_CREATE_TEMP_TRIGGER, Some("tr"), Some("tt"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTempView { view_name: "tv" }),
+            (sffi::SQLITE_CREATE_TEMP_VIEW, Some("tv"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateTrigger {
+                trigger_name: "tr",
+                table_name: "t"
+            }),
+            (sffi::SQLITE_CREATE_TRIGGER, Some("tr"), Some("t"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateView { view_name: "v" }),
+            (sffi::SQLITE_CREATE_VIEW, Some("v"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Delete { table_name: "t" }),
+            (sffi::SQLITE_DELETE, Some("t"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropIndex {
+                index_name: "ix",
+                table_name: "t"
+            }),
+            (sffi::SQLITE_DROP_INDEX, Some("ix"), Some("t"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTable { table_name: "t" }),
+            (sffi::SQLITE_DROP_TABLE, Some("t"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTempIndex {
+                index_name: "ix",
+                table_name: "tt"
+            }),
+            (sffi::SQLITE_DROP_TEMP_INDEX, Some("ix"), Some("tt"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTempTable { table_name: "tt" }),
+            (sffi::SQLITE_DROP_TEMP_TABLE, Some("tt"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTempTrigger {
+                trigger_name: "tr",
+                table_name: "tt"
+            }),
+            (sffi::SQLITE_DROP_TEMP_TRIGGER, Some("tr"), Some("tt"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTempView { view_name: "tv" }),
+            (sffi::SQLITE_DROP_TEMP_VIEW, Some("tv"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropTrigger {
+                trigger_name: "tr",
+                table_name: "t"
+            }),
+            (sffi::SQLITE_DROP_TRIGGER, Some("tr"), Some("t"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropView { view_name: "v" }),
+            (sffi::SQLITE_DROP_VIEW, Some("v"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Insert { table_name: "t" }),
+            (sffi::SQLITE_INSERT, Some("t"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Pragma {
+                pragma_name: "user_version",
+                pragma_value: Some("1")
+            }),
+            (sffi::SQLITE_PRAGMA, Some("user_version"), Some("1"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Read {
+                table_name: "t",
+                column_name: "c"
+            }),
+            (sffi::SQLITE_READ, Some("t"), Some("c"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Select),
+            (sffi::SQLITE_SELECT, None, None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Transaction {
+                operation: TransactionOperation::Begin
+            }),
+            (sffi::SQLITE_TRANSACTION, Some("BEGIN"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Transaction {
+                operation: TransactionOperation::Unknown
+            }),
+            (sffi::SQLITE_TRANSACTION, Some("COMMIT"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Transaction {
+                operation: TransactionOperation::Rollback
+            }),
+            (sffi::SQLITE_TRANSACTION, Some("ROLLBACK"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Update {
+                table_name: "t",
+                column_name: "c"
+            }),
+            (sffi::SQLITE_UPDATE, Some("t"), Some("c"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Attach { filename: ":memory:" }),
+            (sffi::SQLITE_ATTACH, Some(":memory:"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Detach {
+                database_name: "aux"
+            }),
+            (sffi::SQLITE_DETACH, Some("aux"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::AlterTable {
+                database_name: "main",
+                table_name: "t"
+            }),
+            (sffi::SQLITE_ALTER_TABLE, Some("main"), Some("t"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Reindex { index_name: "ix" }),
+            (sffi::SQLITE_REINDEX, Some("ix"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Analyze { table_name: "t" }),
+            (sffi::SQLITE_ANALYZE, Some("t"), None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::CreateVtable {
+                table_name: "vt",
+                module_name: "fts5"
+            }),
+            (sffi::SQLITE_CREATE_VTABLE, Some("vt"), Some("fts5"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::DropVtable {
+                table_name: "vt",
+                module_name: "fts5"
+            }),
+            (sffi::SQLITE_DROP_VTABLE, Some("vt"), Some("fts5"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Function {
+                function_name: "lower"
+            }),
+            (sffi::SQLITE_FUNCTION, None, Some("lower"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Savepoint {
+                operation: TransactionOperation::Begin,
+                savepoint_name: "sp1"
+            }),
+            (sffi::SQLITE_SAVEPOINT, Some("BEGIN"), Some("sp1"))
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Recursive),
+            (sffi::SQLITE_RECURSIVE, None, None)
+        );
+        assert_eq!(
+            sqlite_auth_action_to_parts(AuthAction::Unknown {
+                code: 999,
+                arg1: Some("a"),
+                arg2: Some("b")
+            }),
+            (999, Some("a"), Some("b"))
+        );
+
+        let conn = SqliteConnection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        {
+            let mut stmt = conn
+                .prepare_cached("INSERT INTO items (name) VALUES (?1)")
+                .unwrap();
+            stmt.execute(["before"]).unwrap();
+        }
+        let log: Arc<StdMutex<Vec<(i32, Option<String>, Option<String>)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let log_clone = Arc::clone(&log);
+        conn.flush_prepared_statement_cache();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            let (code, a1, a2) = sqlite_auth_action_to_parts(ctx.action);
+            log_clone.lock().unwrap().push((
+                code,
+                a1.map(str::to_owned),
+                a2.map(str::to_owned),
+            ));
+            Authorization::Allow
+        }));
+        {
+            let mut stmt = conn
+                .prepare_cached("INSERT INTO items (name) VALUES (?1)")
+                .unwrap();
+            stmt.execute(["after"]).unwrap();
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(sffi::SQLITE_INSERT, Some("items".to_string()), None)]
+        );
+        conn.flush_prepared_statement_cache();
+        conn.authorizer(Some(|_: AuthContext<'_>| Authorization::Deny));
+        let err = match conn.prepare_cached("SELECT name FROM items") {
+            Err(err) => err,
+            Ok(_) => panic!("expected authorizer deny error"),
+        };
+        assert!(matches!(
+            map_sqlite_wire_err(err),
+            WireError::AuthorizationDenied(_)
+        ));
     }
 }
