@@ -24,6 +24,8 @@ use rusqlite::backup::{Backup as SqliteBackup, StepResult as SqliteBackupStepRes
 #[cfg(feature = "python")]
 use rusqlite::limits::Limit;
 #[cfg(feature = "python")]
+use rusqlite::serialize::OwnedData as SqliteOwnedData;
+#[cfg(feature = "python")]
 use rusqlite::DatabaseName as SqliteDatabaseName;
 #[cfg(any(feature = "python", test))]
 use rusqlite::{params_from_iter, Connection as SqliteConnection, ErrorCode as RusqliteErrorCode, OpenFlags};
@@ -268,6 +270,453 @@ pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
         || kw.eq_ignore_ascii_case("ALTER")
         || kw.eq_ignore_ascii_case("DETACH")
         || kw.eq_ignore_ascii_case("VACUUM")
+}
+
+#[inline]
+fn match_pg_dollar_tag(bytes: &[u8], pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = pos + 1;
+    if j >= len {
+        return None;
+    }
+    if bytes[j] == b'$' {
+        return Some(j + 1);
+    }
+    let first = bytes[j];
+    if first.is_ascii_alphabetic() || first == b'_' || first >= 0x80 {
+        j += 1;
+        while j < len
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] >= 0x80)
+        {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'$' {
+            return Some(j + 1);
+        }
+    }
+    None
+}
+
+fn is_pg_client_bind_keyword(kw: &str) -> bool {
+    kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("DO")
+        || kw.eq_ignore_ascii_case("EXECUTE")
+        || kw.eq_ignore_ascii_case("EXPLAIN")
+        || kw.eq_ignore_ascii_case("PREPARE")
+        || kw.eq_ignore_ascii_case("DEALLOCATE")
+        || kw.eq_ignore_ascii_case("SET")
+        || kw.eq_ignore_ascii_case("RESET")
+        || kw.eq_ignore_ascii_case("GRANT")
+        || kw.eq_ignore_ascii_case("REVOKE")
+        || kw.eq_ignore_ascii_case("COMMENT")
+        || kw.eq_ignore_ascii_case("LOCK")
+        || kw.eq_ignore_ascii_case("LISTEN")
+        || kw.eq_ignore_ascii_case("UNLISTEN")
+        || kw.eq_ignore_ascii_case("NOTIFY")
+        || kw.eq_ignore_ascii_case("TRUNCATE")
+        || kw.eq_ignore_ascii_case("VACUUM")
+        || kw.eq_ignore_ascii_case("ANALYZE")
+        || kw.eq_ignore_ascii_case("REINDEX")
+        || kw.eq_ignore_ascii_case("CLUSTER")
+        || kw.eq_ignore_ascii_case("DISCARD")
+        || kw.eq_ignore_ascii_case("LOAD")
+        || kw.eq_ignore_ascii_case("SECURITY")
+        || kw.eq_ignore_ascii_case("REASSIGN")
+        || kw.eq_ignore_ascii_case("REFRESH")
+        || kw.eq_ignore_ascii_case("IMPORT")
+        || kw.eq_ignore_ascii_case("COPY")
+}
+
+pub fn pg_needs_client_side_binding(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b';' {
+            i += 1;
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    let kw_start = i;
+    while i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i > kw_start && is_pg_client_bind_keyword(&sql[kw_start..i]) {
+        return true;
+    }
+    if !bytes.contains(&b'$') && !bytes.contains(&b';') {
+        return false;
+    }
+    let mut j = 0usize;
+    let mut saw_semi = false;
+    while j < len {
+        let b = bytes[j];
+        if saw_semi && !b.is_ascii_whitespace() && b != b';' {
+            if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+                j += 2;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len {
+                    j += 1;
+                }
+                continue;
+            }
+            if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                let mut depth = 1usize;
+                j += 2;
+                while j < len && depth > 0 {
+                    if bytes[j] == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            return true;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            j += 1;
+            while j < len {
+                if bytes[j] == q {
+                    if j + 1 < len && bytes[j + 1] == q {
+                        j += 2;
+                    } else {
+                        j += 1;
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+        } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < len {
+                j += 1;
+            }
+        } else if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+            let mut depth = 1usize;
+            j += 2;
+            while j < len && depth > 0 {
+                if bytes[j] == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+        } else if b == b'$' {
+            if match_pg_dollar_tag(bytes, j).is_some() {
+                return true;
+            }
+            j += 1;
+        } else if b == b';' {
+            saw_semi = true;
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn is_pg_no_row_ddl_or_control_keyword(kw: &str) -> bool {
+    kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("SET")
+        || kw.eq_ignore_ascii_case("RESET")
+        || kw.eq_ignore_ascii_case("DISCARD")
+        || kw.eq_ignore_ascii_case("PREPARE")
+        || kw.eq_ignore_ascii_case("DEALLOCATE")
+        || kw.eq_ignore_ascii_case("VACUUM")
+        || kw.eq_ignore_ascii_case("ANALYZE")
+        || kw.eq_ignore_ascii_case("TRUNCATE")
+        || kw.eq_ignore_ascii_case("REINDEX")
+        || kw.eq_ignore_ascii_case("CLUSTER")
+        || kw.eq_ignore_ascii_case("DO")
+        || kw.eq_ignore_ascii_case("LOCK")
+        || kw.eq_ignore_ascii_case("LISTEN")
+        || kw.eq_ignore_ascii_case("UNLISTEN")
+        || kw.eq_ignore_ascii_case("NOTIFY")
+        || kw.eq_ignore_ascii_case("COMMENT")
+        || kw.eq_ignore_ascii_case("GRANT")
+        || kw.eq_ignore_ascii_case("REVOKE")
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn multi_stmt_invalidates_prepared(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b';' {
+            at_stmt_start = true;
+            i += 1;
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'\'' || b == b'"' {
+            at_stmt_start = false;
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'$' {
+            at_stmt_start = false;
+            if let Some(tag_end) = match_pg_dollar_tag(bytes, i) {
+                let tag = &bytes[i..tag_end];
+                i = tag_end;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if at_stmt_start && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let kw = &sql[start..i];
+            if kw.eq_ignore_ascii_case("DROP")
+                || kw.eq_ignore_ascii_case("ALTER")
+                || kw.eq_ignore_ascii_case("DISCARD")
+                || kw.eq_ignore_ascii_case("DEALLOCATE")
+                || kw.eq_ignore_ascii_case("PREPARE")
+                || kw.eq_ignore_ascii_case("DO")
+            {
+                return true;
+            }
+            at_stmt_start = false;
+        } else {
+            at_stmt_start = false;
+            i += 1;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn stmt_keyword_may_change_ddl(kw: &str, sql: &str) -> bool {
+    if kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("DO")
+        || kw.eq_ignore_ascii_case("DISCARD")
+        || kw.eq_ignore_ascii_case("RESET")
+    {
+        return true;
+    }
+    if kw.eq_ignore_ascii_case("SET") {
+        return contains_ascii_ignore_case(sql, "search_path")
+            || contains_ascii_ignore_case(sql, "role")
+            || contains_ascii_ignore_case(sql, "session");
+    }
+    false
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn multi_stmt_may_change_ddl(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+    let mut in_set_stmt = false;
+    let mut set_stmt_start = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b';' {
+            if in_set_stmt {
+                let slice = &sql[set_stmt_start..i];
+                if contains_ascii_ignore_case(slice, "search_path")
+                    || contains_ascii_ignore_case(slice, "role")
+                    || contains_ascii_ignore_case(slice, "session")
+                {
+                    return true;
+                }
+                in_set_stmt = false;
+            }
+            at_stmt_start = true;
+            i += 1;
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'\'' || b == b'"' {
+            at_stmt_start = false;
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'$' {
+            at_stmt_start = false;
+            if let Some(tag_end) = match_pg_dollar_tag(bytes, i) {
+                let tag = &bytes[i..tag_end];
+                i = tag_end;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if at_stmt_start && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let kw = &sql[start..i];
+            if kw.eq_ignore_ascii_case("CREATE")
+                || kw.eq_ignore_ascii_case("ALTER")
+                || kw.eq_ignore_ascii_case("DROP")
+                || kw.eq_ignore_ascii_case("DO")
+                || kw.eq_ignore_ascii_case("DISCARD")
+                || kw.eq_ignore_ascii_case("RESET")
+            {
+                return true;
+            }
+            if kw.eq_ignore_ascii_case("SET") {
+                in_set_stmt = true;
+                set_stmt_start = start;
+            }
+            at_stmt_start = false;
+        } else {
+            at_stmt_start = false;
+            i += 1;
+        }
+    }
+    if in_set_stmt {
+        let slice = &sql[set_stmt_start..];
+        if contains_ascii_ignore_case(slice, "search_path")
+            || contains_ascii_ignore_case(slice, "role")
+            || contains_ascii_ignore_case(slice, "session")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn join_sql_flush_batch(sql_list: &[String]) -> String {
+    let mut out = String::new();
+    for raw in sql_list {
+        let trimmed = raw.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
 #[cfg(any(feature = "python", test))]
@@ -1072,6 +1521,7 @@ struct PgSessionCore {
     server_version: i32,
     timezone_name: String,
     tz_changed_in_tx: bool,
+    ddl_changed_in_tx: bool,
     begin_sql: String,
 }
 
@@ -1110,6 +1560,7 @@ impl PgSessionCore {
             self.in_tx = false;
             self.tx_aborted = false;
             self.tz_changed_in_tx = false;
+            self.ddl_changed_in_tx = false;
             self.io_errored = true;
         }
     }
@@ -1161,6 +1612,7 @@ impl PgSessionCore {
             server_version,
             timezone_name,
             tz_changed_in_tx: false,
+            ddl_changed_in_tx: false,
             begin_sql,
         })
     }
@@ -2567,9 +3019,10 @@ fn format_pg_db_error_message(
 
 #[cfg(feature = "python")]
 mod py_wire_v2 {
+    use std::collections::HashSet;
     use std::os::raw::c_int;
     use std::panic::AssertUnwindSafe;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -2598,18 +3051,19 @@ mod py_wire_v2 {
         first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
         format_pg_range_text_wire, has_multiple_sql_statements, infer_wire_param_oids_inline,
         invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
-        is_pg_prepare_type_mismatch, is_rollback_to_savepoint, is_valid_ymd, map_sqlite_wire_err,
-        parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
-        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
-        pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid, pipeline_ordered,
-        push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
-        run_async_pg_query_with_threshold, scalar_oid_to_array_oid,
-        try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
-        widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
-        PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
-        PgSessionCore, PgSqlMode, PgUnnamedParam, PgWireQueryErr, SimpleQueryMessage,
-        SqliteBackup, SqliteBackupStepResult, SqliteConnection, SqliteDatabaseName,
-        SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
+        is_pg_no_row_ddl_or_control_keyword, is_pg_prepare_type_mismatch, is_rollback_to_savepoint,
+        is_valid_ymd, join_sql_flush_batch, map_sqlite_wire_err, multi_stmt_invalidates_prepared,
+        multi_stmt_may_change_ddl, parse_iso_date, parse_iso_datetime, parse_iso_time,
+        parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name,
+        pg_interval_to_dsu, pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid,
+        pipeline_all, pipeline_ordered, push_pg_array_text_str, quote_pg_savepoint_ident,
+        rewrite_django_sql, run_async_pg_query_with_threshold, scalar_oid_to_array_oid,
+        stmt_keyword_may_change_ddl, try_elide_pending_savepoint_commit,
+        try_local_savepoint_rollback, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros,
+        Limit, OpenCursorEntry, ParamOids, PendingControlOp, PgColDesc, PgCoreConnectErr,
+        PgDbapiBoundParam, PgRawBytes, PgSessionCore, PgSqlMode, PgUnnamedParam, PgWireQueryErr,
+        SimpleQueryMessage, SqliteBackup, SqliteBackupStepResult, SqliteConnection,
+        SqliteDatabaseName, SqliteOwnedData, SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
     };
     use crate::ir::Dialect;
     use crate::pg_copy::py_pg_copy::{
@@ -4186,6 +4640,146 @@ mod py_wire_v2 {
                     .as_mut()
                     .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
                 run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
+            }
+        }
+
+        fn is_empty_schema(&self, py: Python<'_>) -> PyResult<bool> {
+            self.ensure_owner_pid(py)?;
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            let mut stmt = conn
+                .prepare_cached("SELECT 1 FROM sqlite_master LIMIT 1")
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            let mut rows = stmt.raw_query();
+            let has_row = rows.next().map_err(|e| sqlite_err_to_py(py, e))?.is_some();
+            Ok(!has_row)
+        }
+
+        fn restore_from_bytes(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            if data.is_empty() {
+                return Ok(());
+            }
+            let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Err("sqlite session lock poisoned"))?;
+                let dst_conn = guard
+                    .conn
+                    .as_mut()
+                    .ok_or(Err("SQLite session is closed"))?;
+
+                let len = data.len();
+                let raw_ptr = unsafe { rusqlite::ffi::sqlite3_malloc64(len as u64) }.cast::<u8>();
+                let Some(non_null) = std::ptr::NonNull::new(raw_ptr) else {
+                    return Err(Ok(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
+                        None,
+                    )));
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), non_null.as_ptr(), len);
+                }
+                let owned = unsafe { SqliteOwnedData::from_raw_nonnull(non_null, len) };
+
+                let mut src = SqliteConnection::open_in_memory().map_err(Ok)?;
+                src.deserialize(SqliteDatabaseName::Main, owned, true)
+                    .map_err(Ok)?;
+                {
+                    let backup = SqliteBackup::new(&src, dst_conn).map_err(Ok)?;
+                    backup
+                        .run_to_completion(1000, Duration::from_millis(0), None)
+                        .map_err(Ok)?;
+                }
+                dst_conn.flush_prepared_statement_cache();
+                guard.sql_cache.clear();
+                Ok(())
+            });
+            match res {
+                Ok(()) => Ok(()),
+                Err(Ok(e)) => Err(sqlite_err_to_py(py, e)),
+                Err(Err(msg)) => Err(PyRuntimeError::new_err(msg)),
+            }
+        }
+
+        fn exec_sql_flush_batch(&self, py: Python<'_>, sql_list: Vec<String>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            if sql_list.is_empty() {
+                return Ok(());
+            }
+            let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Err("sqlite session lock poisoned"))?;
+                let conn = guard
+                    .conn
+                    .as_mut()
+                    .ok_or(Err("SQLite session is closed"))?;
+                let started_tx = conn.is_autocommit();
+                if started_tx {
+                    let mut begin_stmt = conn.prepare_cached("BEGIN").map_err(Ok)?;
+                    begin_stmt.raw_execute().map_err(Ok)?;
+                }
+                let mut invalidate_cache = false;
+                let mut exec_err: Option<rusqlite::Error> = None;
+                for raw_sql in &sql_list {
+                    let sql = raw_sql.trim();
+                    if sql.is_empty() {
+                        continue;
+                    }
+                    let step_res = if has_multiple_sql_statements(sql) {
+                        invalidate_cache = true;
+                        conn.execute_batch(sql)
+                    } else {
+                        let kw = first_sql_keyword(sql);
+                        if invalidates_sqlite_stmt_cache(kw) {
+                            invalidate_cache = true;
+                        }
+                        match conn.prepare_cached(sql) {
+                            Ok(mut stmt) => stmt.raw_execute().map(|_| ()),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    if let Err(e) = step_res {
+                        exec_err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(err) = exec_err {
+                    if started_tx && !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    if invalidate_cache {
+                        conn.flush_prepared_statement_cache();
+                    }
+                    return Err(Ok(err));
+                }
+                if started_tx && !conn.is_autocommit() {
+                    let mut commit_stmt = conn.prepare_cached("COMMIT").map_err(Ok)?;
+                    if let Err(e) = commit_stmt.raw_execute() {
+                        if !conn.is_autocommit() {
+                            let _ = conn.execute_batch("ROLLBACK");
+                        }
+                        return Err(Ok(e));
+                    }
+                }
+                if invalidate_cache {
+                    conn.flush_prepared_statement_cache();
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) => Ok(()),
+                Err(Ok(e)) => Err(sqlite_err_to_py(py, e)),
+                Err(Err(msg)) => Err(PyRuntimeError::new_err(msg)),
             }
         }
 
@@ -7030,11 +7624,152 @@ mod py_wire_v2 {
         }
     }
 
+    static NEXT_PG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+    const PG_FLUSH_SAFE_TABLES_SQL: &str = "SELECT \
+        c.relname::text, \
+        (\
+            c.relkind = 'r' \
+            AND NOT c.relrowsecurity \
+            AND NOT c.relforcerowsecurity \
+            AND NOT EXISTS (\
+                SELECT 1 FROM pg_catalog.pg_trigger t \
+                WHERE t.tgrelid = c.oid \
+                  AND NOT t.tgisinternal \
+                  AND (t.tgtype & 40) <> 0\
+            ) \
+            AND NOT EXISTS (\
+                SELECT 1 FROM pg_catalog.pg_rewrite r \
+                WHERE r.ev_class = c.oid\
+            ) \
+            AND NOT EXISTS (\
+                SELECT 1 FROM pg_catalog.pg_inherits i \
+                WHERE i.inhrelid = c.oid OR i.inhparent = c.oid\
+            ) \
+            AND NOT EXISTS (\
+                SELECT 1 FROM pg_catalog.pg_constraint fk \
+                WHERE fk.confrelid = c.oid \
+                  AND fk.contype = 'f' \
+                  AND (NOT fk.condeferrable OR fk.confdeltype <> 'a')\
+            ) \
+            AND NOT EXISTS (\
+                SELECT 1 FROM pg_catalog.pg_event_trigger et \
+                WHERE et.evtenabled <> 'D'\
+            )\
+        ) AS is_safe \
+        FROM pg_catalog.pg_class c \
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+        WHERE c.relkind IN ('r', 'p', 'f') \
+          AND n.nspname NOT IN ('pg_catalog', 'pg_toast') \
+          AND pg_catalog.pg_table_is_visible(c.oid)";
+
+    const PG_FLUSH_FK_EDGES_SQL: &str = "SELECT \
+        ref_c.relname::text, \
+        CASE \
+            WHEN pg_catalog.pg_table_is_visible(src_c.oid) THEN src_c.relname::text \
+            ELSE '' \
+        END \
+        FROM pg_catalog.pg_constraint fk \
+        JOIN pg_catalog.pg_class ref_c ON ref_c.oid = fk.confrelid \
+        JOIN pg_catalog.pg_class src_c ON src_c.oid = fk.conrelid \
+        WHERE fk.contype = 'f' \
+          AND pg_catalog.pg_table_is_visible(ref_c.oid)";
+
+    const PG_INTROSPECT_CONSTRAINTS_SQL: &str = "SELECT \
+        c.conname::text, \
+        array(\
+            SELECT ca.attname::text \
+            FROM unnest(c.conkey) WITH ORDINALITY cols(colid, arridx) \
+            JOIN pg_attribute AS ca ON cols.colid = ca.attnum \
+            WHERE ca.attrelid = c.conrelid \
+            ORDER BY cols.arridx\
+        ), \
+        c.contype::text, \
+        (SELECT fkc.relname::text || '.' || fka.attname::text \
+        FROM pg_attribute AS fka \
+        JOIN pg_class AS fkc ON fka.attrelid = fkc.oid \
+        WHERE fka.attrelid = c.confrelid AND fka.attnum = c.confkey[1]), \
+        cl.reloptions \
+        FROM pg_constraint AS c \
+        JOIN pg_class AS cl ON c.conrelid = cl.oid \
+        WHERE cl.relname = $1 AND pg_catalog.pg_table_is_visible(cl.oid)";
+
+    const PG_INTROSPECT_INDEXES_SQL: &str = "SELECT \
+        indexname::text, \
+        array_agg(attname::text ORDER BY arridx), \
+        indisunique, \
+        indisprimary, \
+        array_agg(ordering ORDER BY arridx), \
+        amname::text, \
+        exprdef, \
+        s2.attoptions \
+        FROM (\
+            SELECT \
+                c2.relname as indexname, idx.*, attr.attname, am.amname, \
+                CASE \
+                    WHEN idx.indexprs IS NOT NULL THEN \
+                        pg_get_indexdef(idx.indexrelid) \
+                END AS exprdef, \
+                CASE am.amname \
+                    WHEN $1 THEN \
+                        CASE (option & 1) \
+                            WHEN 1 THEN 'DESC' ELSE 'ASC' \
+                        END \
+                END as ordering, \
+                c2.reloptions as attoptions \
+            FROM (\
+                SELECT * \
+                FROM \
+                    pg_index i, \
+                    unnest(i.indkey, i.indoption) \
+                        WITH ORDINALITY koi(key, option, arridx)\
+            ) idx \
+            LEFT JOIN pg_class c ON idx.indrelid = c.oid \
+            LEFT JOIN pg_class c2 ON idx.indexrelid = c2.oid \
+            LEFT JOIN pg_am am ON c2.relam = am.oid \
+            LEFT JOIN \
+                pg_attribute attr ON attr.attrelid = c.oid AND attr.attnum = idx.key \
+            WHERE c.relname = $2 AND pg_catalog.pg_table_is_visible(c.oid)\
+        ) s2 \
+        GROUP BY indexname, indisunique, indisprimary, amname, exprdef, attoptions";
+
+    const PG_INTROSPECT_TABLE_LIST_SQL: &str = "SELECT \
+        c.relname::text, \
+        CASE \
+            WHEN c.relispartition THEN 'p' \
+            WHEN c.relkind IN ('m', 'v') THEN 'v' \
+            ELSE 't' \
+        END, \
+        obj_description(c.oid, 'pg_class') \
+        FROM pg_catalog.pg_class c \
+        LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+        WHERE c.relkind IN ('f', 'm', 'p', 'r', 'v') \
+          AND n.nspname NOT IN ('pg_catalog', 'pg_toast') \
+          AND pg_catalog.pg_table_is_visible(c.oid)";
+
+    fn opt_str_slice_to_py_list<'py>(
+        py: Python<'py>,
+        vals: &[Option<String>],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for item in vals {
+            match item {
+                Some(s) => out.append(s.as_str())?,
+                None => out.append(py.None())?,
+            }
+        }
+        Ok(out)
+    }
+
+    type PgFlushMetadata = (Vec<String>, Vec<(String, String)>);
+
     #[pyclass]
     pub struct RustPgSession {
+        session_id: u64,
         owner_pid: u32,
         inner: Mutex<PgSessionCore>,
         tz_is_utc: AtomicBool,
+        ddl_epoch: AtomicU64,
     }
 
     impl RustPgSession {
@@ -7087,10 +7822,34 @@ mod py_wire_v2 {
                 })?;
             let tz_is_utc = AtomicBool::new(core.timezone_name == "UTC");
             Ok(Self {
+                session_id: NEXT_PG_SESSION_ID.fetch_add(1, Ordering::Relaxed),
                 owner_pid: std::process::id(),
                 inner: Mutex::new(core),
                 tz_is_utc,
+                ddl_epoch: AtomicU64::new(0),
             })
+        }
+
+        #[getter]
+        fn session_id(&self) -> u64 {
+            self.session_id
+        }
+
+        #[getter]
+        fn ddl_epoch(&self) -> u64 {
+            self.ddl_epoch.load(Ordering::Relaxed)
+        }
+
+        #[getter]
+        fn cached_stmt_count(&self) -> PyResult<usize> {
+            if self.discard_if_forked() {
+                return Ok(0);
+            }
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+            Ok(guard.stmts.total)
         }
 
         #[getter]
@@ -7228,6 +7987,7 @@ mod py_wire_v2 {
                 guard.in_tx = false;
                 guard.tx_aborted = false;
                 guard.tz_changed_in_tx = false;
+                guard.ddl_changed_in_tx = false;
                 if let Some(handle) = guard.conn_handle.take() {
                     let _ = guard.runtime.block_on(async move {
                         let _ = tokio::time::timeout(
@@ -7271,6 +8031,7 @@ mod py_wire_v2 {
                     };
                     guard.in_tx = false;
                     guard.tx_aborted = false;
+                    guard.ddl_changed_in_tx = false;
                     guard.known_savepoints.clear();
                     guard.savepoints_tracked = true;
                     guard.open_cursors.retain(|_, entry| entry.with_hold);
@@ -7351,6 +8112,10 @@ mod py_wire_v2 {
                     }
                     guard.in_tx = false;
                     guard.open_cursors.retain(|_, entry| entry.with_hold);
+                    if guard.ddl_changed_in_tx {
+                        guard.ddl_changed_in_tx = false;
+                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
                     if guard.tz_changed_in_tx {
                         guard.tz_changed_in_tx = false;
                         let PgSessionCore {
@@ -7487,6 +8252,7 @@ mod py_wire_v2 {
                         open_cursors,
                         timezone_name,
                         tz_changed_in_tx,
+                        ddl_changed_in_tx,
                         ..
                     } = &mut *guard;
                     let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -7519,6 +8285,9 @@ mod py_wire_v2 {
                                         known_savepoints.truncate(pos + 1);
                                     }
                                 }
+                                if *ddl_changed_in_tx {
+                                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if *tz_changed_in_tx {
                                     refresh_pg_timezone(
                                         &self.tz_is_utc,
@@ -7547,6 +8316,9 @@ mod py_wire_v2 {
                                     if let Some(pos) = known_savepoints.iter().rposition(|s| s == sid) {
                                         known_savepoints.truncate(pos + 1);
                                     }
+                                }
+                                if *ddl_changed_in_tx {
+                                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                                 }
                                 if *tz_changed_in_tx {
                                     refresh_pg_timezone(
@@ -7653,6 +8425,7 @@ mod py_wire_v2 {
                     open_cursors,
                     timezone_name,
                     tz_changed_in_tx,
+                    ddl_changed_in_tx,
                     ..
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -7681,6 +8454,9 @@ mod py_wire_v2 {
                                 for entry in open_cursors.values_mut() {
                                     entry.needs_existence_check = true;
                                 }
+                                if *ddl_changed_in_tx {
+                                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if *tz_changed_in_tx {
                                     refresh_pg_timezone(
                                         &self.tz_is_utc,
@@ -7706,6 +8482,9 @@ mod py_wire_v2 {
                                 *tx_aborted = false;
                                 for entry in open_cursors.values_mut() {
                                     entry.needs_existence_check = true;
+                                }
+                                if *ddl_changed_in_tx {
+                                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                                 }
                                 if *tz_changed_in_tx {
                                     refresh_pg_timezone(
@@ -7758,11 +8537,14 @@ mod py_wire_v2 {
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let kw = first_sql_keyword(sql);
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
+            let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
 
-            let is_commit = kw.eq_ignore_ascii_case("COMMIT") && no_params;
-            let is_rollback =
-                kw.eq_ignore_ascii_case("ROLLBACK") && !is_rollback_to_savepoint(sql) && no_params;
-            let is_begin = kw.eq_ignore_ascii_case("BEGIN") && no_params;
+            let is_commit = !is_multi_stmt && kw.eq_ignore_ascii_case("COMMIT") && no_params;
+            let is_rollback = !is_multi_stmt
+                && kw.eq_ignore_ascii_case("ROLLBACK")
+                && !is_rollback_to_savepoint(sql)
+                && no_params;
+            let is_begin = !is_multi_stmt && kw.eq_ignore_ascii_case("BEGIN") && no_params;
             if is_commit || is_rollback || is_begin {
                 py.detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
@@ -7806,6 +8588,12 @@ mod py_wire_v2 {
                         guard.known_savepoints.clear();
                         guard.savepoints_tracked = true;
                         guard.open_cursors.retain(|_, entry| entry.with_hold);
+                        if guard.ddl_changed_in_tx {
+                            guard.ddl_changed_in_tx = false;
+                            if is_rollback {
+                                self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     } else if res.is_ok() {
                         guard.in_tx = true;
                         guard.tx_aborted = false;
@@ -7830,7 +8618,7 @@ mod py_wire_v2 {
             }
 
             if no_params
-                && !has_multiple_sql_statements(sql)
+                && !is_multi_stmt
                 && (kw.eq_ignore_ascii_case("SAVEPOINT")
                     || kw.eq_ignore_ascii_case("RELEASE")
                     || is_rollback_to_savepoint(sql))
@@ -7839,46 +8627,106 @@ mod py_wire_v2 {
                 return Ok((PyList::empty(py), None, -1));
             }
 
-            let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
             let is_set_tz = super::sql_may_change_timezone(kw, sql, is_multi_stmt);
             let multi_touches_sp = is_multi_stmt && contains_ascii_ignore_case(sql, "savepoint");
-            if no_params
-                && (is_multi_stmt
-                    || kw.eq_ignore_ascii_case("SAVEPOINT")
-                    || kw.eq_ignore_ascii_case("RELEASE")
-                    || is_rollback_to_savepoint(sql)
-                    || kw.eq_ignore_ascii_case("CREATE")
-                    || kw.eq_ignore_ascii_case("DROP")
-                    || kw.eq_ignore_ascii_case("ALTER")
-                    || kw.eq_ignore_ascii_case("SET")
-                    || kw.eq_ignore_ascii_case("RESET")
-                    || kw.eq_ignore_ascii_case("DISCARD")
-                    || kw.eq_ignore_ascii_case("PREPARE")
-                    || kw.eq_ignore_ascii_case("DEALLOCATE")
-                    || kw.eq_ignore_ascii_case("VACUUM")
-                    || kw.eq_ignore_ascii_case("ANALYZE")
-                    || kw.eq_ignore_ascii_case("TRUNCATE")
-                    || kw.eq_ignore_ascii_case("REINDEX")
-                    || kw.eq_ignore_ascii_case("CLUSTER")
-                    || kw.eq_ignore_ascii_case("DO")
-                    || kw.eq_ignore_ascii_case("LOCK")
-                    || kw.eq_ignore_ascii_case("LISTEN")
-                    || kw.eq_ignore_ascii_case("UNLISTEN")
-                    || kw.eq_ignore_ascii_case("NOTIFY")
-                    || kw.eq_ignore_ascii_case("COMMENT")
-                    || kw.eq_ignore_ascii_case("GRANT")
-                    || kw.eq_ignore_ascii_case("REVOKE"))
-            {
-                let clear_stmts = is_multi_stmt
-                    || kw.eq_ignore_ascii_case("DROP")
+
+            if no_params && !is_multi_stmt && is_pg_no_row_ddl_or_control_keyword(kw) {
+                let clear_stmts = kw.eq_ignore_ascii_case("DROP")
                     || kw.eq_ignore_ascii_case("ALTER")
                     || kw.eq_ignore_ascii_case("DISCARD")
                     || kw.eq_ignore_ascii_case("PREPARE")
                     || kw.eq_ignore_ascii_case("DEALLOCATE")
                     || kw.eq_ignore_ascii_case("DO");
+                let ddl_changed = stmt_keyword_may_change_ddl(kw, sql);
+                py.detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let needs_begin = !guard.autocommit && !guard.in_tx;
+                    let ctrl = build_pg_control_batch(
+                        needs_begin,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    );
+                    guard.pending_savepoint_ops.clear();
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        timezone_name,
+                        tz_changed_in_tx,
+                        ddl_changed_in_tx,
+                        in_tx,
+                        tx_aborted,
+                        io_errored,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                    if let Some(ctrl_sql) = ctrl {
+                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.batch_execute(sql),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        if let Err(e) = q_res {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    } else if let Err(e) = runtime.block_on(client.batch_execute(sql)) {
+                        if *in_tx && e.as_db_error().is_some() {
+                            *tx_aborted = true;
+                        } else if e.as_db_error().is_none() {
+                            *io_errored = true;
+                        }
+                        return Err(PgExecErr::Pg(e));
+                    }
+                    if clear_stmts {
+                        stmts.clear();
+                    }
+                    if ddl_changed {
+                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                        if *in_tx {
+                            *ddl_changed_in_tx = true;
+                        }
+                    }
+                    if is_set_tz {
+                        if *in_tx {
+                            *tz_changed_in_tx = true;
+                        }
+                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                    }
+                    Ok(())
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+                return Ok((PyList::empty(py), None, -1));
+            }
+
+            if no_params && is_multi_stmt {
+                let clear_stmts = multi_stmt_invalidates_prepared(sql);
+                let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        if multi_touches_sp {
+                            guard.savepoints_tracked = false;
+                            guard.known_savepoints.clear();
+                        }
                         let needs_begin = !guard.autocommit && !guard.in_tx;
                         let ctrl = build_pg_control_batch(
                             needs_begin,
@@ -7892,8 +8740,10 @@ mod py_wire_v2 {
                             stmts,
                             timezone_name,
                             tz_changed_in_tx,
+                            ddl_changed_in_tx,
                             in_tx,
                             tx_aborted,
+                            io_errored,
                             ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -7911,6 +8761,8 @@ mod py_wire_v2 {
                                 Err(e) => {
                                     if *in_tx && e.as_db_error().is_some() {
                                         *tx_aborted = true;
+                                    } else if e.as_db_error().is_none() {
+                                        *io_errored = true;
                                     }
                                     return Err(PgExecErr::Pg(e));
                                 }
@@ -7920,6 +8772,8 @@ mod py_wire_v2 {
                                 Err(e) => {
                                     if *in_tx && e.as_db_error().is_some() {
                                         *tx_aborted = true;
+                                    } else if e.as_db_error().is_none() {
+                                        *io_errored = true;
                                     }
                                     return Err(PgExecErr::Pg(e));
                                 }
@@ -7930,6 +8784,8 @@ mod py_wire_v2 {
                                 Err(e) => {
                                     if *in_tx && e.as_db_error().is_some() {
                                         *tx_aborted = true;
+                                    } else if e.as_db_error().is_none() {
+                                        *io_errored = true;
                                     }
                                     return Err(PgExecErr::Pg(e));
                                 }
@@ -7937,6 +8793,12 @@ mod py_wire_v2 {
                         };
                         if clear_stmts {
                             stmts.clear();
+                        }
+                        if ddl_changed {
+                            self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                            if *in_tx {
+                                *ddl_changed_in_tx = true;
+                            }
                         }
                         if is_set_tz {
                             if *in_tx {
@@ -8727,6 +9589,16 @@ mod py_wire_v2 {
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
 
+            if stmt_keyword_may_change_ddl(kw, sql) || contains_ascii_ignore_case(sql, "set_config")
+            {
+                self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut guard) = self.inner.lock()
+                    && guard.in_tx
+                {
+                    guard.ddl_changed_in_tx = true;
+                }
+            }
+
             match outcome {
                 DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                 DbapiOutcome::Rows(col_meta, pg_rows) => {
@@ -9019,6 +9891,1122 @@ mod py_wire_v2 {
                 Ok(total)
             })
             .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn exec_sql_flush_batch(&self, py: Python<'_>, sql_list: Vec<String>) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let joined = join_sql_flush_batch(&sql_list);
+            if joined.is_empty() {
+                return Ok(());
+            }
+            let clear_stmts = multi_stmt_invalidates_prepared(&joined);
+            let ddl_changed = multi_stmt_may_change_ddl(&joined);
+            let is_set_tz = super::sql_may_change_timezone("", &joined, true);
+            let touches_sp = contains_ascii_ignore_case(&joined, "savepoint");
+
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if touches_sp {
+                    guard.savepoints_tracked = false;
+                    guard.known_savepoints.clear();
+                }
+                if !guard.in_tx {
+                    let ctrl = build_pg_control_batch(
+                        false,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    );
+                    guard.pending_savepoint_ops.clear();
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        begin_sql,
+                        timezone_name,
+                        io_errored,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                    let mut batch = String::with_capacity(begin_sql.len() + joined.len() + 12);
+                    batch.push_str(begin_sql);
+                    batch.push_str("; ");
+                    batch.push_str(&joined);
+                    batch.push_str("; COMMIT");
+                    let exec_res = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.batch_execute(&batch),
+                        ));
+                        b_res.and(q_res)
+                    } else {
+                        runtime.block_on(client.batch_execute(&batch))
+                    };
+                    if let Err(e) = exec_res {
+                        if e.as_db_error().is_some() {
+                            let _ = runtime.block_on(client.batch_execute("ROLLBACK"));
+                        } else {
+                            *io_errored = true;
+                        }
+                        return Err(PgExecErr::Pg(e));
+                    }
+                    if clear_stmts {
+                        stmts.clear();
+                    }
+                    if ddl_changed {
+                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if is_set_tz {
+                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                    }
+                    Ok(())
+                } else {
+                    let ctrl = build_pg_control_batch(
+                        false,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    );
+                    guard.pending_savepoint_ops.clear();
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        timezone_name,
+                        tz_changed_in_tx,
+                        ddl_changed_in_tx,
+                        tx_aborted,
+                        io_errored,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                    let exec_res = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.batch_execute(&joined),
+                        ));
+                        b_res.and(q_res)
+                    } else {
+                        runtime.block_on(client.batch_execute(&joined))
+                    };
+                    if let Err(e) = exec_res {
+                        if e.as_db_error().is_some() {
+                            *tx_aborted = true;
+                        } else {
+                            *io_errored = true;
+                        }
+                        return Err(PgExecErr::Pg(e));
+                    }
+                    if clear_stmts {
+                        stmts.clear();
+                    }
+                    if ddl_changed {
+                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                        *ddl_changed_in_tx = true;
+                    }
+                    if is_set_tz {
+                        *tz_changed_in_tx = true;
+                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                    }
+                    Ok(())
+                }
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn get_delete_safe_flush_metadata(&self, py: Python<'_>) -> PyResult<PgFlushMetadata> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let use_prepared = guard.prepare_threshold.is_some();
+                let needs_begin = !guard.autocommit && !guard.in_tx;
+                let ctrl = build_pg_control_batch(
+                    needs_begin,
+                    &guard.begin_sql,
+                    &guard.pending_savepoint_ops,
+                );
+                guard.pending_savepoint_ops.clear();
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    stmts,
+                    in_tx,
+                    tx_aborted,
+                    io_errored,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+
+                let (rows_safe, rows_fk) = if use_prepared {
+                    let s1 = stmts
+                        .get(PG_FLUSH_SAFE_TABLES_SQL, PgSqlMode::Native, &[])
+                        .map(|e| e.stmt.clone());
+                    let s2 = stmts
+                        .get(PG_FLUSH_FK_EDGES_SQL, PgSqlMode::Native, &[])
+                        .map(|e| e.stmt.clone());
+                    let (stmt1, stmt2, pending_ctrl) = match (s1, s2) {
+                        (Some(a), Some(b)) => (a, b, ctrl),
+                        (opt_a, opt_b) => {
+                            if let Some(ctrl_sql) = ctrl {
+                                match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                                    Ok(()) => {
+                                        if needs_begin {
+                                            *in_tx = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        } else if e.as_db_error().is_none() {
+                                            *io_errored = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
+                            }
+                            let (a, b) = match (opt_a, opt_b) {
+                                (None, None) => {
+                                    let (p1, p2) = runtime.block_on(pipeline_ordered(
+                                        client.prepare(PG_FLUSH_SAFE_TABLES_SQL),
+                                        client.prepare(PG_FLUSH_FK_EDGES_SQL),
+                                    ));
+                                    let st1 = match p1 {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            } else if e.as_db_error().is_none() {
+                                                *io_errored = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    };
+                                    let st2 = match p2 {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            } else if e.as_db_error().is_none() {
+                                                *io_errored = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    };
+                                    stmts.insert(
+                                        PG_FLUSH_SAFE_TABLES_SQL,
+                                        PgSqlMode::Native,
+                                        &[],
+                                        st1.clone(),
+                                        0,
+                                    );
+                                    stmts.insert(
+                                        PG_FLUSH_FK_EDGES_SQL,
+                                        PgSqlMode::Native,
+                                        &[],
+                                        st2.clone(),
+                                        0,
+                                    );
+                                    (st1, st2)
+                                }
+                                (None, Some(b)) => {
+                                    let st1 = match runtime
+                                        .block_on(client.prepare(PG_FLUSH_SAFE_TABLES_SQL))
+                                    {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            } else if e.as_db_error().is_none() {
+                                                *io_errored = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    };
+                                    stmts.insert(
+                                        PG_FLUSH_SAFE_TABLES_SQL,
+                                        PgSqlMode::Native,
+                                        &[],
+                                        st1.clone(),
+                                        0,
+                                    );
+                                    (st1, b)
+                                }
+                                (Some(a), None) => {
+                                    let st2 = match runtime
+                                        .block_on(client.prepare(PG_FLUSH_FK_EDGES_SQL))
+                                    {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            } else if e.as_db_error().is_none() {
+                                                *io_errored = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    };
+                                    stmts.insert(
+                                        PG_FLUSH_FK_EDGES_SQL,
+                                        PgSqlMode::Native,
+                                        &[],
+                                        st2.clone(),
+                                        0,
+                                    );
+                                    (a, st2)
+                                }
+                                (Some(a), Some(b)) => (a, b),
+                            };
+                            (a, b, None)
+                        }
+                    };
+                    if let Some(ctrl_sql) = pending_ctrl {
+                        let (b_res, (q1, q2)) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            pipeline_ordered(
+                                client.query(&stmt1, &[]),
+                                client.query(&stmt2, &[]),
+                            ),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        let r1 = match q1 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        let r2 = match q2 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        (r1, r2)
+                    } else {
+                        let (q1, q2) = runtime.block_on(pipeline_ordered(
+                            client.query(&stmt1, &[]),
+                            client.query(&stmt2, &[]),
+                        ));
+                        let r1 = match q1 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        let r2 = match q2 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        (r1, r2)
+                    }
+                } else {
+                    let (q1, q2) = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, pair) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            pipeline_ordered(
+                                client.query_typed(PG_FLUSH_SAFE_TABLES_SQL, &[]),
+                                client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                            ),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        pair
+                    } else {
+                        runtime.block_on(pipeline_ordered(
+                            client.query_typed(PG_FLUSH_SAFE_TABLES_SQL, &[]),
+                            client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                        ))
+                    };
+                    let r1 = match q1 {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    };
+                    let r2 = match q2 {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    };
+                    (r1, r2)
+                };
+
+                let mut safe_tables = Vec::with_capacity(rows_safe.len());
+                for row in &rows_safe {
+                    let is_safe: bool = row.get(1);
+                    if is_safe {
+                        safe_tables.push(row.get::<_, String>(0));
+                    }
+                }
+                let mut fk_edges = Vec::with_capacity(rows_fk.len());
+                for row in &rows_fk {
+                    fk_edges.push((row.get::<_, String>(0), row.get::<_, String>(1)));
+                }
+                Ok((safe_tables, fk_edges))
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        fn check_nonempty_tables(
+            &self,
+            py: Python<'_>,
+            tables: Vec<String>,
+        ) -> PyResult<Vec<bool>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            if tables.is_empty() {
+                return Ok(Vec::new());
+            }
+            const MAX_COLS_PER_QUERY: usize = 1000;
+            let mut chunk_sqls: Vec<(String, usize)> =
+                Vec::with_capacity(tables.len().div_ceil(MAX_COLS_PER_QUERY));
+            for chunk in tables.chunks(MAX_COLS_PER_QUERY) {
+                let mut sql = String::with_capacity(chunk.len() * 32 + 8);
+                sql.push_str("SELECT ");
+                for (idx, tbl) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str("EXISTS(SELECT 1 FROM ");
+                    sql.push_str(&quote_pg_savepoint_ident(tbl));
+                    sql.push(')');
+                }
+                chunk_sqls.push((sql, chunk.len()));
+            }
+            let total_tables = tables.len();
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let needs_begin = !guard.autocommit && !guard.in_tx;
+                let ctrl = build_pg_control_batch(
+                    needs_begin,
+                    &guard.begin_sql,
+                    &guard.pending_savepoint_ops,
+                );
+                guard.pending_savepoint_ops.clear();
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    in_tx,
+                    tx_aborted,
+                    io_errored,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+
+                if chunk_sqls.len() == 1 {
+                    let (ref sql, count) = chunk_sqls[0];
+                    let row_res = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.query_typed_one(sql, &[]),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        q_res
+                    } else {
+                        runtime.block_on(client.query_typed_one(sql, &[]))
+                    };
+                    let row = match row_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    };
+                    let mut out = Vec::with_capacity(count);
+                    for idx in 0..count {
+                        out.push(row.get::<usize, bool>(idx));
+                    }
+                    return Ok(out);
+                }
+
+                if let Some(ctrl_sql) = ctrl {
+                    match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                        Ok(()) => {
+                            if needs_begin {
+                                *in_tx = true;
+                            }
+                        }
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    }
+                }
+                let futs: Vec<_> = chunk_sqls
+                    .iter()
+                    .map(|(sql, _)| client.query_typed_one(sql, &[]))
+                    .collect();
+                let results = runtime.block_on(pipeline_all(futs));
+                let mut out = Vec::with_capacity(total_tables);
+                for (res, (_, count)) in results.into_iter().zip(chunk_sqls.iter()) {
+                    let row = match res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    };
+                    for idx in 0..*count {
+                        out.push(row.get::<usize, bool>(idx));
+                    }
+                }
+                Ok(out)
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        #[pyo3(signature = (table_name, default_am="btree", index_suffix="idx"))]
+        fn introspect_constraints<'py>(
+            &self,
+            py: Python<'py>,
+            table_name: &str,
+            default_am: &str,
+            index_suffix: &str,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            const TEXT_OID_1: &[u32] = &[25];
+            const TEXT_OID_2: &[u32] = &[25, 25];
+
+            let (con_rows, idx_rows) = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let use_prepared = guard.prepare_threshold.is_some();
+                    let needs_begin = !guard.autocommit && !guard.in_tx;
+                    let ctrl = build_pg_control_batch(
+                        needs_begin,
+                        &guard.begin_sql,
+                        &guard.pending_savepoint_ops,
+                    );
+                    guard.pending_savepoint_ops.clear();
+                    let PgSessionCore {
+                        runtime,
+                        client,
+                        stmts,
+                        in_tx,
+                        tx_aborted,
+                        io_errored,
+                        ..
+                    } = &mut *guard;
+                    let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+
+                    if use_prepared {
+                        let s1 = stmts
+                            .get(PG_INTROSPECT_CONSTRAINTS_SQL, PgSqlMode::Native, TEXT_OID_1)
+                            .map(|e| e.stmt.clone());
+                        let s2 = stmts
+                            .get(PG_INTROSPECT_INDEXES_SQL, PgSqlMode::Native, TEXT_OID_2)
+                            .map(|e| e.stmt.clone());
+                        let (stmt1, stmt2, pending_ctrl) = match (s1, s2) {
+                            (Some(a), Some(b)) => (a, b, ctrl),
+                            (opt_a, opt_b) => {
+                                if let Some(ctrl_sql) = ctrl {
+                                    match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                                        Ok(()) => {
+                                            if needs_begin {
+                                                *in_tx = true;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if *in_tx && e.as_db_error().is_some() {
+                                                *tx_aborted = true;
+                                            } else if e.as_db_error().is_none() {
+                                                *io_errored = true;
+                                            }
+                                            return Err(PgExecErr::Pg(e));
+                                        }
+                                    }
+                                }
+                                let (a, b) = match (opt_a, opt_b) {
+                                    (None, None) => {
+                                        let (p1, p2) = runtime.block_on(pipeline_ordered(
+                                            client.prepare_typed(
+                                                PG_INTROSPECT_CONSTRAINTS_SQL,
+                                                &[PgType::TEXT],
+                                            ),
+                                            client.prepare_typed(
+                                                PG_INTROSPECT_INDEXES_SQL,
+                                                &[PgType::TEXT, PgType::TEXT],
+                                            ),
+                                        ));
+                                        let st1 = match p1 {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                if *in_tx && e.as_db_error().is_some() {
+                                                    *tx_aborted = true;
+                                                } else if e.as_db_error().is_none() {
+                                                    *io_errored = true;
+                                                }
+                                                return Err(PgExecErr::Pg(e));
+                                            }
+                                        };
+                                        let st2 = match p2 {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                if *in_tx && e.as_db_error().is_some() {
+                                                    *tx_aborted = true;
+                                                } else if e.as_db_error().is_none() {
+                                                    *io_errored = true;
+                                                }
+                                                return Err(PgExecErr::Pg(e));
+                                            }
+                                        };
+                                        stmts.insert(
+                                            PG_INTROSPECT_CONSTRAINTS_SQL,
+                                            PgSqlMode::Native,
+                                            TEXT_OID_1,
+                                            st1.clone(),
+                                            1,
+                                        );
+                                        stmts.insert(
+                                            PG_INTROSPECT_INDEXES_SQL,
+                                            PgSqlMode::Native,
+                                            TEXT_OID_2,
+                                            st2.clone(),
+                                            2,
+                                        );
+                                        (st1, st2)
+                                    }
+                                    (None, Some(b)) => {
+                                        let st1 = match runtime.block_on(client.prepare_typed(
+                                            PG_INTROSPECT_CONSTRAINTS_SQL,
+                                            &[PgType::TEXT],
+                                        )) {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                if *in_tx && e.as_db_error().is_some() {
+                                                    *tx_aborted = true;
+                                                } else if e.as_db_error().is_none() {
+                                                    *io_errored = true;
+                                                }
+                                                return Err(PgExecErr::Pg(e));
+                                            }
+                                        };
+                                        stmts.insert(
+                                            PG_INTROSPECT_CONSTRAINTS_SQL,
+                                            PgSqlMode::Native,
+                                            TEXT_OID_1,
+                                            st1.clone(),
+                                            1,
+                                        );
+                                        (st1, b)
+                                    }
+                                    (Some(a), None) => {
+                                        let st2 = match runtime.block_on(client.prepare_typed(
+                                            PG_INTROSPECT_INDEXES_SQL,
+                                            &[PgType::TEXT, PgType::TEXT],
+                                        )) {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                if *in_tx && e.as_db_error().is_some() {
+                                                    *tx_aborted = true;
+                                                } else if e.as_db_error().is_none() {
+                                                    *io_errored = true;
+                                                }
+                                                return Err(PgExecErr::Pg(e));
+                                            }
+                                        };
+                                        stmts.insert(
+                                            PG_INTROSPECT_INDEXES_SQL,
+                                            PgSqlMode::Native,
+                                            TEXT_OID_2,
+                                            st2.clone(),
+                                            2,
+                                        );
+                                        (a, st2)
+                                    }
+                                    (Some(a), Some(b)) => (a, b),
+                                };
+                                (a, b, None)
+                            }
+                        };
+                        let p1: [&(dyn ToSql + Sync); 1] = [&table_name];
+                        let p2: [&(dyn ToSql + Sync); 2] = [&default_am, &table_name];
+                        let (q1, q2) = if let Some(ctrl_sql) = pending_ctrl {
+                            let (b_res, pair) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(&ctrl_sql),
+                                pipeline_ordered(
+                                    client.query(&stmt1, &p1),
+                                    client.query(&stmt2, &p2),
+                                ),
+                            ));
+                            match b_res {
+                                Ok(()) => {
+                                    if needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    } else if e.as_db_error().is_none() {
+                                        *io_errored = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            pair
+                        } else {
+                            runtime.block_on(pipeline_ordered(
+                                client.query(&stmt1, &p1),
+                                client.query(&stmt2, &p2),
+                            ))
+                        };
+                        let r1 = match q1 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        let r2 = match q2 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        Ok((r1, r2))
+                    } else {
+                        let p1: [(&(dyn ToSql + Sync), PgType); 1] = [(&table_name, PgType::TEXT)];
+                        let p2: [(&(dyn ToSql + Sync), PgType); 2] =
+                            [(&default_am, PgType::TEXT), (&table_name, PgType::TEXT)];
+                        let (q1, q2) = if let Some(ctrl_sql) = ctrl {
+                            let (b_res, pair) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(&ctrl_sql),
+                                pipeline_ordered(
+                                    client.query_typed(PG_INTROSPECT_CONSTRAINTS_SQL, &p1),
+                                    client.query_typed(PG_INTROSPECT_INDEXES_SQL, &p2),
+                                ),
+                            ));
+                            match b_res {
+                                Ok(()) => {
+                                    if needs_begin {
+                                        *in_tx = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if *in_tx && e.as_db_error().is_some() {
+                                        *tx_aborted = true;
+                                    } else if e.as_db_error().is_none() {
+                                        *io_errored = true;
+                                    }
+                                    return Err(PgExecErr::Pg(e));
+                                }
+                            }
+                            pair
+                        } else {
+                            runtime.block_on(pipeline_ordered(
+                                client.query_typed(PG_INTROSPECT_CONSTRAINTS_SQL, &p1),
+                                client.query_typed(PG_INTROSPECT_INDEXES_SQL, &p2),
+                            ))
+                        };
+                        let r1 = match q1 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        let r2 = match q2 {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        };
+                        Ok((r1, r2))
+                    }
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+
+            let constraints = PyDict::new(py);
+            let mut seen_constraints: HashSet<String> = HashSet::with_capacity(con_rows.len());
+            for row in &con_rows {
+                let conname: String = row.get(0);
+                let columns: Vec<Option<String>> = row.get(1);
+                let kind: String = row.get(2);
+                let used_cols: Option<String> = row.get(3);
+                let options: Option<Vec<Option<String>>> = row.get(4);
+
+                let entry = PyDict::new(py);
+                entry.set_item("columns", opt_str_slice_to_py_list(py, &columns)?)?;
+                entry.set_item("primary_key", kind == "p")?;
+                entry.set_item("unique", kind == "p" || kind == "u")?;
+                if kind == "f" {
+                    if let Some(ref uc) = used_cols {
+                        if let Some((ref_tbl, ref_col)) = uc.split_once('.') {
+                            entry.set_item("foreign_key", (ref_tbl, ref_col))?;
+                        } else {
+                            entry.set_item("foreign_key", (uc.as_str(),))?;
+                        }
+                    } else {
+                        entry.set_item("foreign_key", py.None())?;
+                    }
+                } else {
+                    entry.set_item("foreign_key", py.None())?;
+                }
+                entry.set_item("check", kind == "c")?;
+                entry.set_item("index", false)?;
+                entry.set_item("definition", py.None())?;
+                match options {
+                    Some(ref opts) => {
+                        entry.set_item("options", opt_str_slice_to_py_list(py, opts)?)?;
+                    }
+                    None => entry.set_item("options", py.None())?,
+                }
+                constraints.set_item(&conname, entry)?;
+                seen_constraints.insert(conname);
+            }
+
+            for row in &idx_rows {
+                let index_name: String = row.get(0);
+                if seen_constraints.contains(&index_name) {
+                    continue;
+                }
+                let columns: Option<Vec<Option<String>>> = row.get(1);
+                let unique: bool = row.get(2);
+                let primary: bool = row.get(3);
+                let orders: Option<Vec<Option<String>>> = row.get(4);
+                let type_: Option<String> = row.get(5);
+                let definition: Option<String> = row.get(6);
+                let options: Option<Vec<Option<String>>> = row.get(7);
+
+                let basic_index = type_.as_deref() == Some(default_am)
+                    && !index_name.ends_with("_btree")
+                    && options.is_none();
+
+                let cols_py = match columns.as_deref() {
+                    None | Some([None]) => PyList::empty(py),
+                    Some(slice) => opt_str_slice_to_py_list(py, slice)?,
+                };
+                let orders_py = match orders.as_deref() {
+                    None | Some([None]) => PyList::empty(py),
+                    Some(slice) => opt_str_slice_to_py_list(py, slice)?,
+                };
+
+                let entry = PyDict::new(py);
+                entry.set_item("columns", cols_py)?;
+                entry.set_item("orders", orders_py)?;
+                entry.set_item("primary_key", primary)?;
+                entry.set_item("unique", unique)?;
+                entry.set_item("foreign_key", py.None())?;
+                entry.set_item("check", false)?;
+                entry.set_item("index", true)?;
+                if basic_index {
+                    entry.set_item("type", index_suffix)?;
+                } else {
+                    match type_ {
+                        Some(ref t) => entry.set_item("type", t.as_str())?,
+                        None => entry.set_item("type", py.None())?,
+                    }
+                }
+                match definition {
+                    Some(ref d) => entry.set_item("definition", d.as_str())?,
+                    None => entry.set_item("definition", py.None())?,
+                }
+                match options {
+                    Some(ref opts) => {
+                        entry.set_item("options", opt_str_slice_to_py_list(py, opts)?)?;
+                    }
+                    None => entry.set_item("options", py.None())?,
+                }
+                constraints.set_item(&index_name, entry)?;
+            }
+
+            Ok(constraints)
+        }
+
+        fn introspect_table_list(
+            &self,
+            py: Python<'_>,
+        ) -> PyResult<Vec<(String, String, Option<String>)>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            py.detach(|| {
+                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let use_prepared = guard.prepare_threshold.is_some();
+                let needs_begin = !guard.autocommit && !guard.in_tx;
+                let ctrl = build_pg_control_batch(
+                    needs_begin,
+                    &guard.begin_sql,
+                    &guard.pending_savepoint_ops,
+                );
+                guard.pending_savepoint_ops.clear();
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    stmts,
+                    in_tx,
+                    tx_aborted,
+                    io_errored,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+
+                let rows = if use_prepared {
+                    let cached = stmts
+                        .get(PG_INTROSPECT_TABLE_LIST_SQL, PgSqlMode::Native, &[])
+                        .map(|e| e.stmt.clone());
+                    let (stmt, pending_ctrl) = match cached {
+                        Some(s) => (s, ctrl),
+                        None => {
+                            let s = if let Some(ctrl_sql) = ctrl {
+                                let (b_res, p_res) = runtime.block_on(pipeline_ordered(
+                                    client.batch_execute(&ctrl_sql),
+                                    client.prepare(PG_INTROSPECT_TABLE_LIST_SQL),
+                                ));
+                                match b_res {
+                                    Ok(()) => {
+                                        if needs_begin {
+                                            *in_tx = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        } else if e.as_db_error().is_none() {
+                                            *io_errored = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
+                                match p_res {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        } else if e.as_db_error().is_none() {
+                                            *io_errored = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
+                            } else {
+                                match runtime.block_on(client.prepare(PG_INTROSPECT_TABLE_LIST_SQL))
+                                {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        if *in_tx && e.as_db_error().is_some() {
+                                            *tx_aborted = true;
+                                        } else if e.as_db_error().is_none() {
+                                            *io_errored = true;
+                                        }
+                                        return Err(PgExecErr::Pg(e));
+                                    }
+                                }
+                            };
+                            stmts.insert(
+                                PG_INTROSPECT_TABLE_LIST_SQL,
+                                PgSqlMode::Native,
+                                &[],
+                                s.clone(),
+                                0,
+                            );
+                            (s, None)
+                        }
+                    };
+                    let q_res = if let Some(ctrl_sql) = pending_ctrl {
+                        let (b_res, q) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.query(&stmt, &[]),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        q
+                    } else {
+                        runtime.block_on(client.query(&stmt, &[]))
+                    };
+                    match q_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    }
+                } else {
+                    let q_res = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, q) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            client.query_typed(PG_INTROSPECT_TABLE_LIST_SQL, &[]),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                if *in_tx && e.as_db_error().is_some() {
+                                    *tx_aborted = true;
+                                } else if e.as_db_error().is_none() {
+                                    *io_errored = true;
+                                }
+                                return Err(PgExecErr::Pg(e));
+                            }
+                        }
+                        q
+                    } else {
+                        runtime.block_on(client.query_typed(PG_INTROSPECT_TABLE_LIST_SQL, &[]))
+                    };
+                    match q_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if *in_tx && e.as_db_error().is_some() {
+                                *tx_aborted = true;
+                            } else if e.as_db_error().is_none() {
+                                *io_errored = true;
+                            }
+                            return Err(PgExecErr::Pg(e));
+                        }
+                    }
+                };
+
+                let mut out = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    out.push((
+                        row.get::<_, String>(0),
+                        row.get::<_, String>(1),
+                        row.get::<_, Option<String>>(2),
+                    ));
+                }
+                Ok(out)
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        #[pyo3(signature = (include_views=false))]
+        fn introspect_table_names(
+            &self,
+            py: Python<'_>,
+            include_views: bool,
+        ) -> PyResult<Vec<String>> {
+            let entries = self.introspect_table_list(py)?;
+            let mut names: Vec<String> = entries
+                .into_iter()
+                .filter(|(_, kind, _)| include_views || kind == "t")
+                .map(|(name, _, _)| name)
+                .collect();
+            names.sort();
+            Ok(names)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -14547,5 +16535,125 @@ mod tests {
         assert!(is_dml_keyword(first_sql_keyword(
             "/* My comment */ DELETE FROM t WHERE id = 1"
         )));
+    }
+
+    #[test]
+    fn pg_needs_client_side_binding_matches_rules() {
+        assert!(pg_needs_client_side_binding(
+            "CREATE FUNCTION pg_temp.f() AS $$ BEGIN END; $$"
+        ));
+        assert!(pg_needs_client_side_binding(
+            "/* comment */ EXPLAIN (FORMAT JSON) EXECUTE q (%s)"
+        ));
+        assert!(pg_needs_client_side_binding(
+            "-- line\nDO $$ BEGIN PERFORM %s; END; $$"
+        ));
+        assert!(pg_needs_client_side_binding("SELECT 1; SELECT %s"));
+        assert!(pg_needs_client_side_binding("SELECT $tag$hello$tag$"));
+        assert!(!pg_needs_client_side_binding(
+            "SELECT \"id\" FROM \"tbl\" WHERE \"x\" = %s"
+        ));
+        assert!(!pg_needs_client_side_binding(
+            "SELECT '$100' AS price WHERE id = %s"
+        ));
+        assert!(!pg_needs_client_side_binding("SELECT 1;   -- trailing"));
+        assert!(!pg_needs_client_side_binding(
+            "SELECT 1; /* trailing /* nested */ */ "
+        ));
+        assert!(!pg_needs_client_side_binding("SELECT $1"));
+    }
+
+    #[test]
+    fn multi_stmt_invalidation_and_ddl_helpers() {
+        assert!(!multi_stmt_invalidates_prepared(
+            "BEGIN; LOCK TABLE \"t1\" IN ACCESS EXCLUSIVE MODE; SET CONSTRAINTS ALL DEFERRED; DELETE FROM \"t1\"; DELETE FROM \"t2\"; COMMIT;"
+        ));
+        assert!(!multi_stmt_invalidates_prepared(
+            "TRUNCATE \"drop_log\", \"alter_items\";"
+        ));
+        assert!(!multi_stmt_invalidates_prepared(
+            "DELETE FROM \"t\" WHERE kind = 'DROP TABLE x'; SELECT 1;"
+        ));
+        assert!(multi_stmt_invalidates_prepared(
+            "SELECT 1; ALTER TABLE \"t1\" ADD COLUMN x int;"
+        ));
+        assert!(multi_stmt_invalidates_prepared(
+            "BEGIN; /* comment */ DROP TABLE \"t1\"; COMMIT;"
+        ));
+        assert!(multi_stmt_invalidates_prepared("SELECT 1; DISCARD ALL;"));
+        assert!(multi_stmt_invalidates_prepared(
+            "PREPARE p1 AS SELECT 1; DEALLOCATE p1;"
+        ));
+        assert!(multi_stmt_invalidates_prepared(
+            "BEGIN; DO $$ BEGIN PERFORM 1; END; $$; COMMIT;"
+        ));
+
+        assert!(!multi_stmt_may_change_ddl(
+            "BEGIN; LOCK TABLE \"t1\" IN ACCESS EXCLUSIVE MODE; SET CONSTRAINTS ALL DEFERRED; DELETE FROM \"t1\"; COMMIT;"
+        ));
+        assert!(multi_stmt_may_change_ddl(
+            "BEGIN; CREATE TRIGGER tr AFTER DELETE ON \"t1\" FOR EACH ROW EXECUTE FUNCTION fn(); COMMIT;"
+        ));
+        assert!(multi_stmt_may_change_ddl("SET search_path TO custom_schema;"));
+        assert!(stmt_keyword_may_change_ddl("CREATE", "CREATE TABLE x (id int)"));
+        assert!(!stmt_keyword_may_change_ddl("SET", "SET CONSTRAINTS ALL DEFERRED"));
+        assert!(stmt_keyword_may_change_ddl("SET", "SET LOCAL search_path = public"));
+        assert!(is_pg_no_row_ddl_or_control_keyword("CREATE"));
+        assert!(is_pg_no_row_ddl_or_control_keyword("truncate"));
+        assert!(is_pg_no_row_ddl_or_control_keyword("LOCK"));
+        assert!(!is_pg_no_row_ddl_or_control_keyword("SELECT"));
+        assert!(!is_pg_no_row_ddl_or_control_keyword("DELETE"));
+        assert_eq!(
+            join_sql_flush_batch(&[
+                "  DELETE FROM \"a\"; ".to_string(),
+                "".to_string(),
+                ";".to_string(),
+                "DELETE FROM \"b\";;".to_string(),
+            ]),
+            "DELETE FROM \"a\"; DELETE FROM \"b\""
+        );
+    }
+
+    #[test]
+    fn sqlite_serialize_deserialize_backup_preserves_shared_memory() {
+        use rusqlite::backup::Backup;
+        use rusqlite::serialize::OwnedData;
+        use rusqlite::DatabaseName;
+        use std::ptr::NonNull;
+
+        let src_seed = SqliteConnection::open_in_memory().unwrap();
+        src_seed
+            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+        let serialized = src_seed.serialize(DatabaseName::Main).unwrap();
+        let raw_bytes: Vec<u8> = serialized.to_vec();
+        assert!(!raw_bytes.is_empty());
+
+        let uri = "file:stochelo_rust_unit_shm_bridge?mode=memory&cache=shared";
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI;
+        let mut dst1 = SqliteConnection::open_with_flags(uri, flags).unwrap();
+        let dst2 = SqliteConnection::open_with_flags(uri, flags).unwrap();
+
+        let p = unsafe { rusqlite::ffi::sqlite3_malloc64(raw_bytes.len() as u64) }.cast::<u8>();
+        let nn = NonNull::new(p).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(raw_bytes.as_ptr(), nn.as_ptr(), raw_bytes.len()) };
+        let owned = unsafe { OwnedData::from_raw_nonnull(nn, raw_bytes.len()) };
+        let mut tmp = SqliteConnection::open_in_memory().unwrap();
+        tmp.deserialize(DatabaseName::Main, owned, true).unwrap();
+        {
+            let b = Backup::new(&tmp, &mut dst1).unwrap();
+            b.run_to_completion(1000, Duration::from_millis(0), None)
+                .unwrap();
+        }
+        let rows: Vec<(i64, String)> = dst2
+            .prepare("SELECT id, name FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, vec![(1, "alpha".to_string()), (2, "beta".to_string())]);
     }
 }

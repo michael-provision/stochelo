@@ -1905,19 +1905,34 @@ pub(crate) fn render_expr_ctx(
             out.push(')');
         }
         SqlExpr::Not(inner) => {
-            out.push_str("NOT (");
-            render_expr_ctx(
-                out,
-                params,
-                dialect,
-                schema,
-                base_qualifier,
-                joins,
-                outer_ctx,
-                subq_counter,
-                inner,
-            );
-            out.push(')');
+            if matches!(inner.as_ref(), SqlExpr::Exists(subq) if !subq.is_statically_empty()) {
+                out.push_str("NOT ");
+                render_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    inner,
+                );
+            } else {
+                out.push_str("NOT (");
+                render_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    inner,
+                );
+                out.push(')');
+            }
         }
         SqlExpr::ConstTrue => out.push_str("1 = 1"),
         SqlExpr::ConstFalse => out.push_str("1 = 0"),

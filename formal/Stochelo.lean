@@ -136,3 +136,5 @@ import Stochelo.Wave17GenericFkPrefetch
 import Stochelo.Wave17GenericFkPrefetchProofs
 import Stochelo.Wave18ProdFixes
 import Stochelo.Wave18ProdFixesProofs
+import Stochelo.Wave19MigFlush
+import Stochelo.Wave19MigFlushProofs

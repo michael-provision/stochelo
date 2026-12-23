@@ -17,6 +17,10 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.base import (
     DatabaseWrapper as DjangoPgDatabaseWrapper,
 )
+from django.db.backends.postgresql.introspection import (
+    DatabaseIntrospection as DjangoPgDatabaseIntrospection,
+    TableInfo as PgTableInfo,
+)
 from django.db.backends.postgresql.operations import (
     DatabaseOperations as DjangoPgDatabaseOperations,
 )
@@ -25,10 +29,14 @@ from django.db.backends.postgresql.schema import (
     DatabaseSchemaEditor as DjangoPgDatabaseSchemaEditor,
 )
 from django.db.backends.utils import CursorDebugWrapper as BaseCursorDebugWrapper
+from django.db.models import Index as DjangoIndex
 from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
-from stochelo._native import RustPgSession
+from stochelo._native import (
+    RustPgSession,
+    pg_needs_client_side_binding as _needs_pg_client_side_binding,
+)
 from stochelo.wire import record_server_side_cursor_fetch, register_fork_handler
 
 register_fork_handler()
@@ -185,157 +193,82 @@ def _quote_pg_literal(value: Any) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-_PG_CLIENT_BIND_KEYWORDS = frozenset(
-    {
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "DO",
-        "EXECUTE",
-        "EXPLAIN",
-        "PREPARE",
-        "DEALLOCATE",
-        "SET",
-        "RESET",
-        "GRANT",
-        "REVOKE",
-        "COMMENT",
-        "LOCK",
-        "LISTEN",
-        "UNLISTEN",
-        "NOTIFY",
-        "TRUNCATE",
-        "VACUUM",
-        "ANALYZE",
-        "REINDEX",
-        "CLUSTER",
-        "DISCARD",
-        "LOAD",
-        "SECURITY",
-        "REASSIGN",
-        "REFRESH",
-        "IMPORT",
-        "COPY",
-    }
-)
 _PSYCOPG_CLIENT_TRANSFORMER: Any = None
 _PSYCOPG_CLIENT_QUERY_CLS: Any = None
 _PSYCOPG_CLIENT_INIT_DONE: bool = False
 
 
-def _first_pg_sql_keyword(sql_str: str) -> str:
-    n = len(sql_str)
+def _quote_pg_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _parse_simple_truncate_sql(sql: str) -> tuple[list[str], bool] | None:
+    s = sql.strip()
+    if s.endswith(";"):
+        s = s[:-1].rstrip()
+    if len(s) < 10 or s[:8].upper() != "TRUNCATE" or not s[8].isspace():
+        return None
+    rest = s[8:].strip()
+    if not rest:
+        return None
+    cascade = False
+    if len(rest) >= 8 and rest[-7:].upper() == "CASCADE" and rest[-8].isspace():
+        cascade = True
+        rest = rest[:-7].rstrip()
+    if not rest:
+        return None
+    tables: list[str] = []
     i = 0
+    n = len(rest)
     while i < n:
-        ch = sql_str[i]
-        if ch.isspace() or ch == ";":
+        while i < n and rest[i].isspace():
             i += 1
-        elif ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
-            nl = sql_str.find("\n", i + 2)
-            if nl == -1:
-                return ""
-            i = nl + 1
-        elif ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-        else:
-            break
-    start = i
-    while i < n and (sql_str[i].isalpha() or sql_str[i] == "_"):
+        if i >= n or rest[i] != '"':
+            return None
         i += 1
-    return sql_str[start:i].upper()
-
-
-def _has_pg_dollar_quote_or_multi_stmt(sql_str: str) -> bool:
-    if "$" not in sql_str and ";" not in sql_str:
-        return False
-    n = len(sql_str)
-    i = 0
-    saw_semi = False
-    while i < n:
-        ch = sql_str[i]
-        if saw_semi and not ch.isspace() and ch != ";":
-            if ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
-                nl = sql_str.find("\n", i + 2)
-                if nl == -1:
+        buf: list[str] = []
+        closed = False
+        while i < n:
+            ch = rest[i]
+            if ch == '"':
+                if i + 1 < n and rest[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                else:
+                    i += 1
+                    closed = True
                     break
-                i = nl + 1
-                continue
-            if ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
-                depth = 1
-                i += 2
-                while i < n and depth > 0:
-                    if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
-                        depth += 1
-                        i += 2
-                    elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
-                        depth -= 1
-                        i += 2
-                    else:
-                        i += 1
-                continue
-            return True
-        if ch in ("'", '"'):
-            quote = ch
+            else:
+                buf.append(ch)
+                i += 1
+        if not closed or not buf:
+            return None
+        tables.append("".join(buf))
+        while i < n and rest[i].isspace():
             i += 1
-            while i < n:
-                if sql_str[i] == quote:
-                    if i + 1 < n and sql_str[i + 1] == quote:
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-        elif ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
-            nl = sql_str.find("\n", i + 2)
-            if nl == -1:
-                break
-            i = nl + 1
-        elif ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-        elif ch == "$":
-            j = i + 1
-            if j < n and sql_str[j] == "$":
-                return True
-            if j < n and (sql_str[j].isalpha() or sql_str[j] == "_"):
-                j += 1
-                while j < n and (sql_str[j].isalnum() or sql_str[j] == "_"):
-                    j += 1
-                if j < n and sql_str[j] == "$":
-                    return True
-            i += 1
-        elif ch == ";":
-            saw_semi = True
-            i += 1
-        else:
-            i += 1
-    return False
+        if i == n:
+            break
+        if rest[i] != ",":
+            return None
+        i += 1
+        if i >= n:
+            return None
+    return (tables, cascade) if tables else None
 
 
-def _needs_pg_client_side_binding(sql_str: str) -> bool:
-    if _first_pg_sql_keyword(sql_str) in _PG_CLIENT_BIND_KEYWORDS:
-        return True
-    return _has_pg_dollar_quote_or_multi_stmt(sql_str)
+def _resolve_wrapper_tz(wrapper: "DatabaseWrapper") -> tuple[bool, Any]:
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
+    wdict = wrapper.__dict__
+    if use_tz:
+        tz = wdict.get("timezone")
+        if tz is None:
+            tz = wrapper.timezone
+        return True, tz
+    tz_name = wdict.get("timezone_name")
+    if tz_name is None:
+        tz_name = wrapper.timezone_name
+    return False, _resolve_session_zoneinfo(tz_name)
 
 
 def _compose_pg_client_sql(sql_str: str, params: Any) -> str:
@@ -421,6 +354,12 @@ def _convert_named_pg_params(sql_str: str, params: Mapping[str, Any]) -> tuple[s
 
 
 class RustPgOperations(DjangoPgDatabaseOperations):
+    def __init__(self, connection):
+        super().__init__(connection)
+        self._flush_meta_cache: (
+            tuple[int, int, frozenset[str], dict[str, tuple[str, ...]]] | None
+        ) = None
+
     def compose_sql(self, sql, params):
         return _compose_pg_sql(str(sql), params)
 
@@ -432,6 +371,150 @@ class RustPgOperations(DjangoPgDatabaseOperations):
 
     def adapt_integerfield_value(self, value, internal_type):
         return value
+
+    def _get_delete_safe_flush_meta(
+        self, session: RustPgSession
+    ) -> tuple[frozenset[str], dict[str, tuple[str, ...]]]:
+        sid = session.session_id
+        epoch = session.ddl_epoch
+        cached = self._flush_meta_cache
+        if cached is not None and cached[0] == sid and cached[1] == epoch:
+            return cached[2], cached[3]
+        safe_list, fk_edges = session.get_delete_safe_flush_metadata()
+        safe_set = frozenset(safe_list)
+        incoming: dict[str, list[str]] = {}
+        for ref_table, src_table in fk_edges:
+            incoming.setdefault(ref_table, []).append(src_table)
+        incoming_frozen = {k: tuple(v) for k, v in incoming.items()}
+        self._flush_meta_cache = (sid, epoch, safe_set, incoming_frozen)
+        return safe_set, incoming_frozen
+
+    def execute_sql_flush(self, sql_list):
+        if not sql_list:
+            return
+        conn = self.connection
+        if (
+            _is_debug_or_logged(conn)
+            or conn.execute_wrappers
+            or conn.in_atomic_block
+            or conn.closed_in_transaction
+            or conn.needs_rollback
+            or not conn.autocommit
+        ):
+            super().execute_sql_flush(sql_list)
+            return
+        if conn._thread_ident != _thread.get_ident():
+            conn.validate_thread_sharing()
+        if conn.health_check_enabled and not conn.health_check_done:
+            conn.close_if_health_check_failed()
+        if conn.connection is None:
+            conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        if session is None or session.in_transaction:
+            super().execute_sql_flush(sql_list)
+            return
+
+        if len(sql_list) == 1:
+            parsed = _parse_simple_truncate_sql(sql_list[0])
+            if parsed is not None:
+                target_tables, has_cascade = parsed
+                with conn.wrap_database_errors:
+                    safe_tables, incoming_fks = self._get_delete_safe_flush_meta(session)
+                    target_set = set(target_tables)
+                    if has_cascade:
+                        closure = set(target_set)
+                        stack = list(target_set)
+                        while stack:
+                            tbl = stack.pop()
+                            for ref in incoming_fks.get(tbl, ()):
+                                if ref not in closure:
+                                    closure.add(ref)
+                                    stack.append(ref)
+                        can_delete = all(t in safe_tables for t in closure)
+                        check_tables = sorted(closure)
+                    else:
+                        can_delete = all(
+                            t in safe_tables
+                            and all(ref in target_set for ref in incoming_fks.get(t, ()))
+                            for t in target_set
+                        )
+                        check_tables = sorted(target_set)
+                    if can_delete and check_tables:
+                        nonempty_flags = session.check_nonempty_tables(check_tables)
+                        nonempty = [
+                            tbl
+                            for tbl, has_rows in zip(check_tables, nonempty_flags)
+                            if has_rows
+                        ]
+                        if not nonempty:
+                            return
+                        quoted = [_quote_pg_ident(t) for t in nonempty]
+                        lock_sql = f"LOCK TABLE {', '.join(quoted)} IN ACCESS EXCLUSIVE MODE"
+                        batch = [lock_sql, "SET CONSTRAINTS ALL DEFERRED"]
+                        batch.extend(f"DELETE FROM {q}" for q in quoted)
+                        session.exec_sql_flush_batch(batch)
+                        return
+
+        with conn.wrap_database_errors:
+            session.exec_sql_flush_batch(list(sql_list))
+
+
+class RustPgIntrospection(DjangoPgDatabaseIntrospection):
+    def _fast_introspect_session(self, cursor: Any = None) -> RustPgSession | None:
+        conn = self.connection
+        if (
+            _is_debug_or_logged(conn)
+            or conn.execute_wrappers
+            or conn.closed_in_transaction
+            or conn.needs_rollback
+        ):
+            return None
+        if cursor is not None and isinstance(cursor, BaseCursorDebugWrapper):
+            return None
+        if conn._thread_ident != _thread.get_ident():
+            conn.validate_thread_sharing()
+        if conn.health_check_enabled and not conn.health_check_done:
+            conn.close_if_health_check_failed()
+        if conn.connection is None:
+            conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        if session is None:
+            return None
+        if cursor is not None:
+            raw_cur = getattr(cursor, "cursor", cursor)
+            if not (isinstance(raw_cur, _RustPgDbapiCursor) and raw_cur._session is session):
+                return None
+        return session
+
+    def get_constraints(self, cursor, table_name):
+        session = self._fast_introspect_session(cursor)
+        if session is not None:
+            with self.connection.wrap_database_errors:
+                return session.introspect_constraints(
+                    table_name,
+                    self.index_default_access_method,
+                    DjangoIndex.suffix,
+                )
+        return super().get_constraints(cursor, table_name)
+
+    def get_table_list(self, cursor):
+        session = self._fast_introspect_session(cursor)
+        if session is not None:
+            with self.connection.wrap_database_errors:
+                rows = session.introspect_table_list()
+            ignored = self.ignored_tables
+            if ignored:
+                return [PgTableInfo(*row) for row in rows if row[0] not in ignored]
+            return [PgTableInfo(*row) for row in rows]
+        return super().get_table_list(cursor)
+
+    def table_names(self, cursor=None, include_views=False):
+        if cursor is None and not self.ignored_tables:
+            session = self._fast_introspect_session(None)
+            if session is not None:
+                with self.connection.wrap_database_errors:
+                    return session.introspect_table_names(bool(include_views))
+        return super().table_names(cursor=cursor, include_views=include_views)
 
 
 class RustPgSchemaEditor(DjangoPgDatabaseSchemaEditor):
@@ -498,30 +581,30 @@ class _RustPgDbapiCursor:
         return q.encode("utf-8") if q is not None else None
 
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
-        sql_str = str(query)
+        sql_str = query if type(query) is str else str(query)
         exec_params = params
-        if params is not None and isinstance(params, Mapping):
-            sql_str, exec_params = _convert_named_pg_params(sql_str, params)
+        if params is not None:
+            if isinstance(params, Mapping):
+                sql_str, exec_params = _convert_named_pg_params(sql_str, params)
+            self._last_sql = sql_str
+            self._last_params = (
+                tuple(exec_params) if type(exec_params) is list else exec_params
+            )
+            self._last_query_cache = None
+            if exec_params:
+                opts = self._wrapper.settings_dict.get("OPTIONS")
+                if (
+                    not (opts and opts.get("server_side_binding") is True)
+                    and _needs_pg_client_side_binding(sql_str)
+                ):
+                    sql_str = _compose_pg_client_sql(sql_str, exec_params)
+                    exec_params = None
+        else:
+            self._last_sql = sql_str
+            self._last_params = None
+            self._last_query_cache = None
 
-        self._last_sql = sql_str
-        self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
-        self._last_query_cache = None
-
-        if (
-            exec_params
-            and self._wrapper.settings_dict.get("OPTIONS", {}).get("server_side_binding")
-            is not True
-            and _needs_pg_client_side_binding(sql_str)
-        ):
-            sql_str = _compose_pg_client_sql(sql_str, exec_params)
-            exec_params = None
-
-        use_tz = bool(settings.USE_TZ)
-        tz = (
-            self._wrapper.timezone
-            if use_tz
-            else _resolve_session_zoneinfo(self._wrapper.timezone_name)
-        )
+        use_tz, tz = _resolve_wrapper_tz(self._wrapper)
         rows, col_meta, rowcount = self._session.dbapi_execute(
             sql_str,
             exec_params,
@@ -634,13 +717,7 @@ class _RustPgServerSideCursor:
             raise psycopg.InterfaceError("the cursor is closed")
 
     def _resolve_tz(self) -> tuple[bool, zoneinfo.ZoneInfo | Any]:
-        use_tz = bool(settings.USE_TZ)
-        tz = (
-            self._wrapper.timezone
-            if use_tz
-            else _resolve_session_zoneinfo(self._wrapper.timezone_name)
-        )
-        return use_tz, tz
+        return _resolve_wrapper_tz(self._wrapper)
 
     @property
     def description(self) -> tuple[Column, ...] | None:
@@ -923,6 +1000,7 @@ class _RustPgDbapiConnection:
 
 class DatabaseWrapper(DjangoPgDatabaseWrapper):
     ops_class = RustPgOperations
+    introspection_class = RustPgIntrospection
     SchemaEditorClass = RustPgSchemaEditor
     _stochelo_is_unified_backend = True
 

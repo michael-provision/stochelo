@@ -151,6 +151,10 @@ from stochelo.query_proxy import (
     validate_tracked_query,
     wrap_tracked_query,
 )
+from stochelo.post_migrate_accel import (
+    install_post_migrate_accel,
+    uninstall_post_migrate_accel,
+)
 from stochelo.prefetch import native_prefetch_related_objects, run_native_prefetch_related
 from stochelo import shadow as _shadow
 from stochelo.schema import (
@@ -4280,6 +4284,43 @@ def _resolve_for_update_exec(
     return True, (nowait, skip_locked, no_key, of_join_keys), None
 
 
+def _apply_debug_values_aliases(
+    qs: QuerySet,
+    exec_plan: NativeQueryPlan,
+    exec_items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
+) -> NativeQueryPlan:
+    if exec_plan.has_qualify():
+        return exec_plan
+    select_keys = qs._native_select_keys
+    if not select_keys or len(select_keys) != len(exec_items):
+        return exec_plan
+    explicit_fields = bool(qs._fields)
+    if explicit_fields:
+        if not any(kind == "col" for kind, _ in exec_items):
+            return exec_plan
+    elif not (
+        joins_by_key
+        and any(kind == "col" and payload[0] is not None for kind, payload in exec_items)
+    ):
+        return exec_plan
+    debug_rust_items: list[tuple[str, Any]] = []
+    for idx, (kind, payload) in enumerate(exec_items):
+        if kind == "col" and (explicit_fields or payload[0] is not None):
+            jk, col = payload
+            debug_rust_items.append(
+                ("expr", (select_keys[idx], NativeExpr.col(col, jk)))
+            )
+        elif kind == "col":
+            debug_rust_items.append(("col", payload))
+        elif kind == "expr":
+            alias, scalar_meta = payload
+            debug_rust_items.append(("expr", (alias, scalar_meta.native_expr)))
+        elif kind == "agg":
+            debug_rust_items.append(("agg", payload.native_agg))
+    return exec_plan.with_select_items(debug_rust_items)
+
+
 def _execute_native_fetch_results(
     self: QuerySet,
     conn: Any,
@@ -4455,28 +4496,8 @@ def _execute_native_fetch_results(
     else:
         exec_items = self._native_select_items
         exec_plan = plan
-        if joins_by_key and not exec_plan.has_qualify() and is_debug_or_logged(conn):
-            select_keys = self._native_select_keys
-            if (
-                select_keys
-                and len(select_keys) == len(exec_items)
-                and any(kind == "col" and payload[0] is not None for kind, payload in exec_items)
-            ):
-                debug_rust_items: list[tuple[str, Any]] = []
-                for idx, (kind, payload) in enumerate(exec_items):
-                    if kind == "col" and payload[0] is not None:
-                        jk, col = payload
-                        debug_rust_items.append(
-                            ("expr", (select_keys[idx], NativeExpr.col(col, jk)))
-                        )
-                    elif kind == "col":
-                        debug_rust_items.append(("col", payload))
-                    elif kind == "expr":
-                        alias, scalar_meta = payload
-                        debug_rust_items.append(("expr", (alias, scalar_meta.native_expr)))
-                    elif kind == "agg":
-                        debug_rust_items.append(("agg", payload.native_agg))
-                exec_plan = exec_plan.with_select_items(debug_rust_items)
+        if is_debug_or_logged(conn):
+            exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if (
         schema.default_ordering_edges
@@ -6043,28 +6064,8 @@ def _execute_native_explain(
     else:
         exec_items = self._native_select_items
         exec_plan = plan
-        if joins_by_key and not exec_plan.has_qualify() and is_debug_or_logged(conn):
-            select_keys = self._native_select_keys
-            if (
-                select_keys
-                and len(select_keys) == len(exec_items)
-                and any(kind == "col" and payload[0] is not None for kind, payload in exec_items)
-            ):
-                debug_rust_items: list[tuple[str, Any]] = []
-                for idx, (kind, payload) in enumerate(exec_items):
-                    if kind == "col" and payload[0] is not None:
-                        jk, col = payload
-                        debug_rust_items.append(
-                            ("expr", (select_keys[idx], NativeExpr.col(col, jk)))
-                        )
-                    elif kind == "col":
-                        debug_rust_items.append(("col", payload))
-                    elif kind == "expr":
-                        alias, scalar_meta = payload
-                        debug_rust_items.append(("expr", (alias, scalar_meta.native_expr)))
-                    elif kind == "agg":
-                        debug_rust_items.append(("agg", payload.native_agg))
-                exec_plan = exec_plan.with_select_items(debug_rust_items)
+        if is_debug_or_logged(conn):
+            exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if (schema.default_ordering_edges and not self._native_order_explicit) or self._native_order_joins:
         exec_plan, joins_by_key = attach_default_ordering_joins(
@@ -8307,6 +8308,20 @@ async def _patched_model_arefresh_from_db(
     )
 
 
+def _call_optional_migrations_accel(fn_name: str) -> None:
+    import importlib
+
+    try:
+        _migrations_accel = importlib.import_module("stochelo.migrations_accel")
+    except ModuleNotFoundError as exc:
+        if exc.name == "stochelo.migrations_accel":
+            return
+        raise
+    fn = getattr(_migrations_accel, fn_name, None)
+    if callable(fn):
+        fn()
+
+
 def install() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     register_fork_handler()
@@ -8434,6 +8449,9 @@ def install() -> None:
     models.prefetch_related_objects = native_prefetch_related_objects
     django_query.prefetch_related_objects = native_prefetch_related_objects
 
+    install_post_migrate_accel()
+    _call_optional_migrations_accel("install_migrations_accel")
+
     _INSTALLED = True
 
 
@@ -8441,6 +8459,9 @@ def uninstall() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     if not _INSTALLED:
         return
+
+    _call_optional_migrations_accel("uninstall_migrations_accel")
+    uninstall_post_migrate_accel()
 
     detach_all_tracked_queries()
 

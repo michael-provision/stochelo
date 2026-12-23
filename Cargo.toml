@@ -1,6 +1,6 @@
 [package]
 name = "stochelo"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 
 [lib]
@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 futures-util = { version = "0.3", default-features = false }
 pyo3 = { version = "0.29", optional = true }
-rusqlite = { version = "0.32", features = ["bundled", "limits", "functions", "column_decltype", "backup", "hooks"] }
+rusqlite = { version = "0.32", features = ["bundled", "limits", "functions", "column_decltype", "backup", "hooks", "serialize"] }
 postgres = "0.19"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

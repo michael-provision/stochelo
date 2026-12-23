@@ -2806,19 +2806,6 @@ def _build_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta |
                 def_tag = 5
             else:
                 def_tag = 7
-        elif spec.has_now_db_default:
-            def_tag = 6
-        elif spec.has_const_db_default:
-            if spec.const_db_default_mutable:
-                def_tag = 2
-                def_obj = _make_deepcopy_callable(spec.const_db_default)
-            elif spec.const_db_default is None:
-                def_tag = 0
-            elif _static_default_matches_kind(kind_tag, spec.const_db_default, json_custom_enc):
-                def_tag = 1
-                def_obj = spec.const_db_default
-            else:
-                def_tag = 7
         elif field_obj.default is not models.NOT_PROVIDED:
             raw_d = field_obj.default
             if callable(raw_d):
@@ -2834,6 +2821,19 @@ def _build_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta |
             elif _static_default_matches_kind(kind_tag, raw_d, json_custom_enc):
                 def_tag = 1
                 def_obj = raw_d
+            else:
+                def_tag = 7
+        elif spec.has_now_db_default:
+            def_tag = 6
+        elif spec.has_const_db_default:
+            if spec.const_db_default_mutable:
+                def_tag = 2
+                def_obj = _make_deepcopy_callable(spec.const_db_default)
+            elif spec.const_db_default is None:
+                def_tag = 0
+            elif _static_default_matches_kind(kind_tag, spec.const_db_default, json_custom_enc):
+                def_tag = 1
+                def_obj = spec.const_db_default
             else:
                 def_tag = 7
         else:

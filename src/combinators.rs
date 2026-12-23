@@ -760,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             anti.sql,
-            "SELECT \"parent\".\"id\" FROM \"parent\" WHERE NOT (EXISTS(SELECT 1 AS \"a\" FROM \"child\" AS \"u0\" WHERE (\"u0\".\"parent_id\" = \"parent\".\"id\" AND \"u0\".\"score\" = %s) LIMIT 1))"
+            "SELECT \"parent\".\"id\" FROM \"parent\" WHERE NOT EXISTS(SELECT 1 AS \"a\" FROM \"child\" AS \"u0\" WHERE (\"u0\".\"parent_id\" = \"parent\".\"id\" AND \"u0\".\"score\" = %s) LIMIT 1)"
         );
         assert_eq!(anti.params, vec![SqlParam::Int(5)]);
 

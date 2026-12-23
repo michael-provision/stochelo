@@ -5003,6 +5003,11 @@ pub(crate) mod py_bindings {
         crate::wire_v2::reset_async_pg_pool_stats();
     }
 
+    #[pyfunction]
+    fn pg_needs_client_side_binding(sql: &str) -> bool {
+        crate::wire_v2::pg_needs_client_side_binding(sql)
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<NativeSchema>()?;
@@ -5047,6 +5052,7 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(configure_async_pool, m)?)?;
         m.add_function(wrap_pyfunction!(get_async_pool_stats, m)?)?;
         m.add_function(wrap_pyfunction!(reset_async_pool_stats, m)?)?;
+        m.add_function(wrap_pyfunction!(pg_needs_client_side_binding, m)?)?;
         crate::wire_v2::register_wire_v2(m)?;
         Ok(())
     }

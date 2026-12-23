@@ -25,6 +25,7 @@ from stochelo import shadow as _shadow
 from stochelo.oplog import _OPS_EMPTY, _push_op
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo._native import (
+    NativeExpr,
     NativeFilter,
     NativeQueryPlan,
     attach_prefetch_forward_fk,
@@ -74,6 +75,7 @@ from stochelo.wire import (
     _hydrate_wire_rows_from_db,
     _wire_tz_cache_key,
     can_pipeline_pg_batch,
+    is_debug_or_logged,
     is_direct_driver_enabled,
     is_supported_native_vendor,
     try_execute_wire_coerced_rows,
@@ -1583,6 +1585,14 @@ def _prefetch_reverse_fk(
     return True, already_objs + all_children, extra_lookups
 
 
+def _m2m_prefetch_val_alias(desc: Any, m2m: M2MRelSpec) -> str:
+    src_field_name = (
+        desc.field.m2m_reverse_field_name() if desc.reverse else desc.field.m2m_field_name()
+    )
+    fk = m2m.through_model._meta.get_field(src_field_name)
+    return f"_prefetch_related_val_{fk.local_related_fields[0].attname}"
+
+
 def _prefetch_m2m(
     instances: list[Model],
     cur_model: type[Model],
@@ -1780,7 +1790,17 @@ def _prefetch_m2m(
             key_col_idx = len(model_items)
             model_items.append(("col", ("__m2m__", m2m.through_from_col)))
             exec_items = tuple(model_items)
-            exec_plan = joined_plan.with_select_items(_to_rust_select_items(exec_items)).with_filter(
+            rust_select_items = _to_rust_select_items(exec_items)
+            if is_debug_or_logged(conn):
+                rust_select_items = list(rust_select_items)
+                rust_select_items[key_col_idx] = (
+                    "expr",
+                    (
+                        _m2m_prefetch_val_alias(desc, m2m),
+                        NativeExpr.col(m2m.through_from_col, "__m2m__"),
+                    ),
+                )
+            exec_plan = joined_plan.with_select_items(rust_select_items).with_filter(
                 in_filter, False
             )
             if base_plan.has_group_by():
@@ -1912,16 +1932,32 @@ def _prefetch_m2m(
             if has_m2m_deferred:
                 target_cols = tuple(s.column for s in target_specs)
                 target_attnames = tuple(s.attname for s in target_specs)
-                select_cols = [(s.parent_join_key, s.column) for s in target_specs] + [
-                    ("__m2m__", m2m.through_from_col)
-                ]
+                base_select_cols = [(s.parent_join_key, s.column) for s in target_specs]
             else:
                 target_cols = target_schema.columns
                 target_attnames = target_schema.attnames
-                select_cols = list(target_schema.select_refs) + [
-                    ("__m2m__", m2m.through_from_col)
+                base_select_cols = list(target_schema.select_refs)
+            if is_debug_or_logged(conn):
+                debug_m2m_items: list[tuple[str, Any]] = [
+                    ("col", col_ref) for col_ref in base_select_cols
                 ]
-            exec_plan = joined_plan.with_select_columns(select_cols).with_filter(in_filter, False)
+                debug_m2m_items.append(
+                    (
+                        "expr",
+                        (
+                            _m2m_prefetch_val_alias(desc, m2m),
+                            NativeExpr.col(m2m.through_from_col, "__m2m__"),
+                        ),
+                    )
+                )
+                exec_plan = joined_plan.with_select_items(debug_m2m_items).with_filter(
+                    in_filter, False
+                )
+            else:
+                select_cols = base_select_cols + [("__m2m__", m2m.through_from_col)]
+                exec_plan = joined_plan.with_select_columns(select_cols).with_filter(
+                    in_filter, False
+                )
             exec_plan, _ = attach_default_ordering_joins(
                 exec_plan,
                 target_schema,

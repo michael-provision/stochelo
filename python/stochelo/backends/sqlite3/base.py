@@ -14,6 +14,9 @@ from django.db.backends.sqlite3.base import (
     FORMAT_QMARK_REGEX,
     DatabaseWrapper as DjangoSQLiteDatabaseWrapper,
 )
+from django.db.backends.sqlite3.operations import (
+    DatabaseOperations as DjangoSQLiteDatabaseOperations,
+)
 from django.utils.asyncio import async_unsafe
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
 from django.utils.functional import empty as _EMPTY_SETTING
@@ -330,8 +333,36 @@ class _RustSqliteDbapiConnection:
         raise TypeError("backup() argument 1 must be sqlite3.Connection")
 
 
+class RustSqliteOperations(DjangoSQLiteDatabaseOperations):
+    def execute_sql_flush(self, sql_list):
+        if not sql_list:
+            return
+        conn = self.connection
+        if (
+            _is_debug_or_logged(conn)
+            or conn.execute_wrappers
+            or conn.in_atomic_block
+            or conn.closed_in_transaction
+            or conn.needs_rollback
+            or not conn.autocommit
+        ):
+            super().execute_sql_flush(sql_list)
+            return
+        if conn._thread_ident != _thread.get_ident():
+            conn.validate_thread_sharing()
+        if conn.connection is None:
+            conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        if session is None or session.in_transaction:
+            super().execute_sql_flush(sql_list)
+            return
+        with conn.wrap_database_errors:
+            session.exec_sql_flush_batch(list(sql_list))
+
+
 class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
     Database = Database
+    ops_class = RustSqliteOperations
     _stochelo_is_unified_backend = True
 
     def __init__(self, settings_dict, alias="default"):
@@ -350,6 +381,26 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         timeout_ms = max(1, int(float(timeout_sec) * 1000))
 
         session = RustSqliteSession(db_path, uri=uri, timeout_ms=timeout_ms)
+        if uri:
+            db_lower = db_path.lower()
+            if (
+                db_lower.startswith("file:")
+                and "mode=memory" in db_lower
+                and "cache=shared" in db_lower
+                and session.is_empty_schema()
+            ):
+                try:
+                    with closing(Database.connect(db_path, uri=True)) as stdlib_conn:
+                        if (
+                            stdlib_conn.execute(
+                                "SELECT 1 FROM sqlite_master LIMIT 1"
+                            ).fetchone()
+                            is not None
+                        ):
+                            raw = stdlib_conn.serialize()
+                            session.restore_from_bytes(raw)
+                except (Database.Error, AttributeError):
+                    pass
         self._stochelo_rust_session = session
         conn = _RustSqliteDbapiConnection(session)
         register_functions(conn)
