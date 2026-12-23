@@ -308,8 +308,9 @@ def pg_env():
             has_trgm = False
 
     if has_hstore:
-        from django.contrib.postgres.signals import register_type_handlers
+        from django.contrib.postgres.signals import get_hstore_oids, register_type_handlers
 
+        get_hstore_oids.cache_clear()
         connections["w16_pg_stock"].close()
         connections["w16_pg_uni"].close()
         connections["w16_pg_stock"].ensure_connection()

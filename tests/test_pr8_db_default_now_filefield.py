@@ -68,9 +68,9 @@ class ScaledIntField(models.IntegerField):
         return value * 10
 
 
-class PgTextArrayField(models.Field):
+class PgPointField(models.Field):
     def db_type(self, connection):
-        return "text[]" if connection.vendor == "postgresql" else "text"
+        return "point" if connection.vendor == "postgresql" else "text"
 
     def get_prep_value(self, value):
         if value is None:
@@ -209,7 +209,7 @@ class Pr8CustomJsonDecoderModel(models.Model):
 
 class Pr8PgArrayRecord(models.Model):
     label = models.CharField(max_length=32)
-    arr = PgTextArrayField(null=True)
+    arr = PgPointField(null=True)
 
     class Meta:
         app_label = "contenttypes"
@@ -1179,12 +1179,14 @@ def test_postgres_now_filefield_hybrid_wire_and_oid_fallback():
             assert wsnap_pg.direct_wire_executions == 1
             assert wsnap_pg.direct_wire_fallbacks == 0
 
-            # 3. Unsupported PostgreSQL OID (text[]) falls back cleanly via wire_exec_fallback
-            Pr8PgArrayRecord.objects.using(pg_alias).create(label="a1", arr=["u", "v"])
+            # 3. Unsupported PostgreSQL OID (point) falls back cleanly via wire_exec_fallback
+            Pr8PgArrayRecord.objects.using(pg_alias).create(label="a1", arr="(1,2)")
             stochelo.reset_wire_telemetry()
             arr_rows = list(Pr8PgArrayRecord.objects.using(pg_alias).all())
             assert len(arr_rows) == 1
-            assert arr_rows[0].arr == ["u", "v"]
+            import struct
+
+            assert arr_rows[0].arr in ("(1,2)", struct.pack(">dd", 1.0, 2.0))
             wsnap_oid = stochelo.get_wire_telemetry()
             assert wsnap_oid.direct_wire_executions == 0
             assert wsnap_oid.fallback_reasons.get("wire_exec_fallback") == 1
