@@ -22,6 +22,7 @@ from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import (
     NativeFilter,
+    NativeQueryPlan,
     apply_refresh_row,
     compile_bulk_update,
     compile_exact_lookup,
@@ -50,6 +51,7 @@ from stochelo.bridge import (
     kwargs_has_uncommitted_file,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
+    prepare_internal_update_assignments,
     prepare_related_fields_for_bulk,
     resolve_db_params,
 )
@@ -63,6 +65,7 @@ from stochelo.schema import (
     compute_auto_now_value,
     get_fast_create_meta,
     get_native_schema,
+    resolve_field_converter,
     has_standard_save_internals,
     hydrate_models_from_db,
     is_standard_base_manager,
@@ -2690,6 +2693,97 @@ def native_model_save(
             pending_defaults=pending_upd_defaults,
         )
         if upd_params is None or upd_params[-1] is None:
+            if (
+                upd_params is None
+                and conn.features.can_return_rows_from_update
+            ):
+                pk_raw = instance.__dict__.get(pk_attname)
+                if pk_raw is not None and not isinstance(
+                    pk_raw, (BaseExpression, Combinable, DatabaseDefault)
+                ):
+                    ok_pk, pk_prepped, _ = _prep_write_scalar(
+                        schema.pk_spec, pk_raw, for_queryset_update=True
+                    )
+                    if ok_pk and pk_prepped is not None:
+                        expr_specs: list[FieldSpec] = []
+                        upd_values_list: list[tuple[models.Field, Any, Any]] = []
+                        expr_ok = True
+                        inst_dict = instance.__dict__
+                        for sp in upd_specs[:-1]:
+                            if sp.attname not in inst_dict:
+                                getattr(instance, sp.attname)
+                            raw_v = inst_dict.get(sp.attname)
+                            if isinstance(raw_v, (BaseExpression, Combinable)) and not isinstance(
+                                raw_v, DatabaseDefault
+                            ):
+                                if sp.is_foreign_key:
+                                    expr_ok = False
+                                    break
+                                expr_specs.append(sp)
+                            upd_values_list.append((sp.field, None, raw_v))
+                        if expr_ok and expr_specs:
+                            expr_sub_dbs: set[str] = set()
+                            expr_assigns, expr_reason = prepare_internal_update_assignments(
+                                schema, upd_values_list, subquery_dbs=expr_sub_dbs
+                            )
+                            if (
+                                expr_reason is None
+                                and expr_assigns is not None
+                                and not any(sdb != db_alias for sdb in expr_sub_dbs)
+                            ):
+                                upd_plan = NativeQueryPlan(schema.native_schema).with_filter(
+                                    NativeFilter.atom(schema.pk_column, "exact", pk_prepped, None),
+                                    False,
+                                )
+                                is_empty_e, sql_expr_upd, expr_params = upd_plan.compile_update(
+                                    conn.vendor, expr_assigns
+                                )
+                                if not is_empty_e:
+                                    ret_cols_sql = ", ".join(
+                                        f'"{sp.column}"' for sp in expr_specs
+                                    )
+                                    sql_with_ret = f"{sql_expr_upd} RETURNING {ret_cols_sql}"
+                                    with transaction.mark_for_rollback_on_error(using=db_alias):
+                                        with conn.cursor() as cursor:
+                                            cursor.execute(
+                                                sql_with_ret,
+                                                resolve_db_params(expr_params, conn),
+                                            )
+                                            ret_row = cursor.fetchone()
+                                    if ret_row is not None:
+                                        for r_idx, sp in enumerate(expr_specs):
+                                            r_val = ret_row[r_idx]
+                                            is_bool_c, conv_entry = resolve_field_converter(
+                                                schema, sp.column, conn
+                                            )
+                                            if conv_entry is not None:
+                                                col_expr, conv_fns = conv_entry
+                                                for fn in conv_fns:
+                                                    r_val = fn(r_val, col_expr, conn)
+                                            elif is_bool_c and r_val is not None:
+                                                r_val = bool(r_val)
+                                            setattr(instance, sp.attname, r_val)
+                                        instance._state.db = db_alias
+                                        instance._state.adding = False
+                                        record_native_execution(empty_short_circuit=False)
+                                        if send_signals and post_save.has_listeners(origin):
+                                            post_save.send(
+                                                sender=origin,
+                                                instance=instance,
+                                                created=False,
+                                                update_fields=update_fields_set,
+                                                raw=False,
+                                                using=db_alias,
+                                            )
+                                        return
+                                    if force_update:
+                                        raise instance.NotUpdated(
+                                            "Forced update did not affect any rows."
+                                        )
+                                    if update_fields_set:
+                                        raise instance.NotUpdated(
+                                            "Save with update_fields did not affect any rows."
+                                        )
             return _fallback_after_pre_save("unsupported_filter_or_value")
 
         with transaction.mark_for_rollback_on_error(using=db_alias):

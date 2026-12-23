@@ -348,7 +348,9 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
                 merge_flags(scalar_window_flags(expr), scalar_window_flags(substr))
             }
             crate::coverage_ext::CoverageExtExpr::Mod { left, right, .. }
-            | crate::coverage_ext::CoverageExtExpr::Power { left, right } => {
+            | crate::coverage_ext::CoverageExtExpr::Power { left, right }
+            | crate::coverage_ext::CoverageExtExpr::DurationArith { left, right, .. }
+            | crate::coverage_ext::CoverageExtExpr::TemporalSub { left, right, .. } => {
                 merge_flags(scalar_window_flags(left), scalar_window_flags(right))
             }
             crate::coverage_ext::CoverageExtExpr::BoolFilter(node) => filter_window_flags(node),
@@ -415,6 +417,15 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtFilter::ExprRange { lhs, .. }
             | crate::coverage_ext::CoverageExtFilter::ExprTextLookup { lhs, .. } => {
                 scalar_window_flags(lhs)
+            }
+            crate::coverage_ext::CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => {
+                merge_flags(
+                    merge_flags(scalar_window_flags(lhs), scalar_window_flags(lo)),
+                    scalar_window_flags(hi),
+                )
+            }
+            crate::coverage_ext::CoverageExtFilter::ExprTextLookupExpr { lhs, rhs, .. } => {
+                merge_flags(scalar_window_flags(lhs), scalar_window_flags(rhs))
             }
             crate::coverage_ext::CoverageExtFilter::JsonLookup { op, .. } => match op {
                 crate::coverage_ext::JsonLookupOp::ContainsExpr { rhs }

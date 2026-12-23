@@ -907,11 +907,13 @@ def _get_model_wire_meta(
 
 
 def _map_expr_coercion(
-    coerce_kind: str | None,
+    coerce_kind: str | tuple[Any, ...] | None,
     value_kind: str,
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> int | None:
+    if isinstance(coerce_kind, tuple):
+        return None
     is_sqlite = conn.vendor == "sqlite"
     if coerce_kind == "bool_cast":
         return None if is_sqlite else COERCE_NONE
@@ -1103,6 +1105,15 @@ def _resolve_wire_items_coercions(
     return coercions
 
 
+def _make_trunc_datetime_converter(tzinfo: Any) -> Any:
+    def _conv(val: Any, _expr: Any, _conn: Any) -> Any:
+        if val is None or not settings.USE_TZ:
+            return val
+        return timezone.make_aware(val.replace(tzinfo=None), tzinfo)
+
+    return _conv
+
+
 def _resolve_wire_items_coercions_hybrid(
     schema: ModelNativeSchema,
     items: tuple[tuple[str, Any], ...],
@@ -1154,16 +1165,33 @@ def _resolve_wire_items_coercions_hybrid(
                     col_expr, combined = conv_entry
                     converters.append((idx, col_expr, combined))
             else:
-                if eff_tz is None and (
-                    scalar_meta.coerce_kind == "datetime" or scalar_meta.value_kind == "datetime"
+                if (
+                    isinstance(scalar_meta.coerce_kind, tuple)
+                    and scalar_meta.coerce_kind[0] == "trunc_datetime"
                 ):
-                    eff_tz = _wire_tz_cache_key(conn)
-                tag = _map_expr_coercion(
-                    scalar_meta.coerce_kind, scalar_meta.value_kind, conn, eff_tz
-                )
-                if tag is None:
-                    return None
-                coercions.append(tag)
+                    tz_ov = scalar_meta.coerce_kind[1]
+                    if eff_tz is None:
+                        eff_tz = _wire_tz_cache_key(conn)
+                    if (
+                        conn.vendor == "sqlite"
+                        and (tz_ov is None or tz_ov == _UTC)
+                        and _wire_datetime_coercion(conn, eff_tz) == COERCE_DATETIME_UTC
+                    ):
+                        coercions.append(COERCE_DATETIME_UTC)
+                    else:
+                        coercions.append(COERCE_DATETIME_NAIVE)
+                        converters.append((idx, None, [_make_trunc_datetime_converter(tz_ov)]))
+                else:
+                    if eff_tz is None and (
+                        scalar_meta.coerce_kind == "datetime" or scalar_meta.value_kind == "datetime"
+                    ):
+                        eff_tz = _wire_tz_cache_key(conn)
+                    tag = _map_expr_coercion(
+                        scalar_meta.coerce_kind, scalar_meta.value_kind, conn, eff_tz
+                    )
+                    if tag is None:
+                        return None
+                    coercions.append(tag)
         elif kind == "agg":
             agg_meta = payload
             if eff_tz is None and agg_meta.coerce_kind == "datetime":
@@ -1433,6 +1461,14 @@ def _get_items_wire_coercions_hybrid(
                         if ts.has_tz_sensitive_field:
                             any_tz = True
                 else:
+                    if isinstance(sm.coerce_kind, tuple):
+                        if sm.coerce_kind[0] != "trunc_datetime":
+                            return False, b"", ()
+                        try:
+                            hash(sm.coerce_kind)
+                        except TypeError:
+                            return False, b"", ()
+                        any_tz = True
                     key_parts.append(("e", sm.coerce_kind, sm.value_kind))
                     if sm.coerce_kind == "datetime" or sm.value_kind == "datetime":
                         any_tz = True

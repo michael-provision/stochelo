@@ -337,6 +337,9 @@ _SQLITE_WIRE_UNSAFE_MARKERS = (
     "django_time_trunc(",
     "django_datetime_cast_date(",
     "django_datetime_cast_time(",
+    "django_format_dtdelta(",
+    "django_timestamp_diff(",
+    "django_time_diff(",
     " REGEXP ",
     "REPEAT(",
     "REVERSE(",
@@ -371,6 +374,18 @@ _SQLITE_WIRE_UNSAFE_MARKERS = (
 )
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
+
+
+def _make_tz_params(tzinfo: Any) -> tuple[Any, Any, Any] | None:
+    if not settings.USE_TZ:
+        return None
+    from stochelo.bridge import DeferredTzParam
+
+    return (
+        DeferredTzParam(tzinfo, "sqlite_tz"),
+        DeferredTzParam(tzinfo, "sqlite_conn_tz"),
+        DeferredTzParam(tzinfo, "pg_tz"),
+    )
 
 
 def _is_datetime_tz_safe() -> bool:
@@ -574,9 +589,9 @@ def build_slice12_scalar_expr(
             getattr(expr, "extra", None)
             or expr.template != expr_type.template
             or getattr(expr, "lookup_name", None) != part
-            or getattr(expr, "tzinfo", None) is not None
         ):
             return None, "has_annotations_or_expressions"
+        expr_tzinfo = getattr(expr, "tzinfo", None)
         explicit_out = bridge._get_explicit_output_field(expr)
         if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "int":
             return None, "has_annotations_or_expressions"
@@ -596,13 +611,13 @@ def build_slice12_scalar_expr(
         )
         if reason is not None or arg_meta is None:
             return None, reason or "has_annotations_or_expressions"
+        if arg_meta.value_kind != "datetime" and expr_tzinfo is not None:
+            return None, "has_annotations_or_expressions"
         if arg_meta.value_kind == "date":
             if part not in DATE_TRANSFORM_PARTS:
                 return None, "has_annotations_or_expressions"
             source_kind = "date"
         elif arg_meta.value_kind == "datetime":
-            if not _is_datetime_tz_safe():
-                return None, "has_annotations_or_expressions"
             source_kind = "datetime"
         elif arg_meta.value_kind == "time":
             if part not in TIME_TRANSFORM_PARTS:
@@ -613,10 +628,18 @@ def build_slice12_scalar_expr(
         hw, he, hb = bridge._merge_win_flags(arg_meta)
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
-        use_utc_tz = source_kind == "datetime" and bool(settings.USE_TZ)
+        tz_params = _make_tz_params(expr_tzinfo) if source_kind == "datetime" else None
+        year_lookup_explicit_tz = (
+            expr_type in (ExtractYear, ExtractIsoYear)
+            and source_kind == "datetime"
+            and expr_tzinfo is not None
+            and settings.USE_TZ
+        )
         return (
             bridge.ScalarExprMeta(
-                native_expr=NativeExpr.date_extract(part, source_kind, arg_meta.native_expr, use_utc_tz),
+                native_expr=NativeExpr.date_extract(
+                    part, source_kind, arg_meta.native_expr, False, tz_params
+                ),
                 value_kind="int",
                 is_col=False,
                 nullable=arg_meta.nullable,
@@ -626,19 +649,16 @@ def build_slice12_scalar_expr(
                 has_bounded_value_range=hb,
                 contains_agg=arg_meta.contains_agg,
                 ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+                year_lookup_explicit_tz=year_lookup_explicit_tz,
             ),
             None,
         )
 
     if expr_type in (TruncDate, TruncTime):
         expected_out = "date" if expr_type is TruncDate else "time"
-        if (
-            not _is_datetime_tz_safe()
-            or getattr(expr, "extra", None)
-            or expr.template != expr_type.template
-            or getattr(expr, "tzinfo", None) is not None
-        ):
+        if getattr(expr, "extra", None) or expr.template != expr_type.template:
             return None, "has_annotations_or_expressions"
+        expr_tzinfo = getattr(expr, "tzinfo", None)
         explicit_out = bridge._get_explicit_output_field(expr)
         if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != expected_out:
             return None, "has_annotations_or_expressions"
@@ -663,11 +683,11 @@ def build_slice12_scalar_expr(
         hw, he, hb = bridge._merge_win_flags(arg_meta)
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
-        use_utc_tz = bool(settings.USE_TZ)
+        tz_params = _make_tz_params(expr_tzinfo)
         native = (
-            NativeExpr.trunc_date(arg_meta.native_expr, use_utc_tz)
+            NativeExpr.trunc_date(arg_meta.native_expr, False, tz_params)
             if expr_type is TruncDate
-            else NativeExpr.trunc_time(arg_meta.native_expr, use_utc_tz)
+            else NativeExpr.trunc_time(arg_meta.native_expr, False, tz_params)
         )
         return (
             bridge.ScalarExprMeta(
@@ -693,12 +713,9 @@ def build_slice12_scalar_expr(
         )
         if kind not in DATETIME_TRUNC_KINDS:
             return None, "has_annotations_or_expressions"
-        if (
-            getattr(expr, "extra", None)
-            or expr.template != expr_type.template
-            or getattr(expr, "tzinfo", None) is not None
-        ):
+        if getattr(expr, "extra", None) or expr.template != expr_type.template:
             return None, "has_annotations_or_expressions"
+        expr_tzinfo = getattr(expr, "tzinfo", None)
         src_exprs = getattr(expr, "source_expressions", None)
         if not src_exprs or len(src_exprs) != 1:
             return None, "has_annotations_or_expressions"
@@ -718,7 +735,7 @@ def build_slice12_scalar_expr(
         source_kind = arg_meta.value_kind
         if source_kind not in ("date", "datetime", "time"):
             return None, "has_annotations_or_expressions"
-        if source_kind == "datetime" and not _is_datetime_tz_safe():
+        if source_kind != "datetime" and expr_tzinfo is not None:
             return None, "has_annotations_or_expressions"
         explicit_out = bridge._get_explicit_output_field(expr)
         if explicit_out is None:
@@ -739,16 +756,21 @@ def build_slice12_scalar_expr(
         hw, he, hb = bridge._merge_win_flags(arg_meta)
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
-        use_utc_tz = source_kind == "datetime" and bool(settings.USE_TZ)
+        tz_params = _make_tz_params(expr_tzinfo) if source_kind == "datetime" else None
+        out_coerce: Any = (
+            ("trunc_datetime", expr_tzinfo)
+            if (source_kind == "datetime" and output_kind == "datetime" and settings.USE_TZ)
+            else output_kind
+        )
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.date_trunc(
-                    kind, source_kind, output_kind, arg_meta.native_expr, use_utc_tz
+                    kind, source_kind, output_kind, arg_meta.native_expr, False, tz_params
                 ),
                 value_kind=output_kind,
                 is_col=False,
                 nullable=arg_meta.nullable,
-                coerce_kind=output_kind,
+                coerce_kind=out_coerce,
                 contains_window=hw,
                 has_frame_exclusion=he,
                 has_bounded_value_range=hb,
@@ -1851,8 +1873,6 @@ def apply_transform_chain_to_expr(
                     return None
                 src_kind = "date"
             elif cur_kind == "datetime":
-                if not _is_datetime_tz_safe():
-                    return None
                 src_kind = "datetime"
             elif cur_kind == "time":
                 if part not in TIME_TRANSFORM_PARTS:
@@ -1860,22 +1880,22 @@ def apply_transform_chain_to_expr(
                 src_kind = "time"
             else:
                 return None
-            use_utc_tz = src_kind == "datetime" and bool(settings.USE_TZ)
-            cur_expr = NativeExpr.date_extract(part, src_kind, cur_expr, use_utc_tz)
+            tz_params = _make_tz_params(None) if src_kind == "datetime" else None
+            cur_expr = NativeExpr.date_extract(part, src_kind, cur_expr, False, tz_params)
             cur_kind = "int"
             cur_field = _SYNTH_INT_FIELD
             cur_coerce = "int"
         elif tf is TruncDate:
-            if cur_kind != "datetime" or not _is_datetime_tz_safe():
+            if cur_kind != "datetime":
                 return None
-            cur_expr = NativeExpr.trunc_date(cur_expr, bool(settings.USE_TZ))
+            cur_expr = NativeExpr.trunc_date(cur_expr, False, _make_tz_params(None))
             cur_kind = "date"
             cur_field = _SYNTH_DATE_FIELD
             cur_coerce = "date"
         elif tf is TruncTime:
-            if cur_kind != "datetime" or not _is_datetime_tz_safe():
+            if cur_kind != "datetime":
                 return None
-            cur_expr = NativeExpr.trunc_time(cur_expr, bool(settings.USE_TZ))
+            cur_expr = NativeExpr.trunc_time(cur_expr, False, _make_tz_params(None))
             cur_kind = "time"
             cur_field = _SYNTH_TIME_FIELD
             cur_coerce = "time"
@@ -2031,6 +2051,7 @@ def build_transform_chain_filter(
     # on DateField / DateTimeField `year` and `iso_year` transforms.
     if (
         spec is not None
+        and (spec.is_date or _is_datetime_tz_safe())
         and len(tf_chain) == 1
         and last_tf in (ExtractYear, ExtractIsoYear)
         and terminal_lookup in ("exact", "gt", "gte", "lt", "lte")
@@ -2987,12 +3008,34 @@ def _stream_native_iterator(
                         extra_group_cols.append((join_key, t_spec.column))
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(patch_mod._to_rust_select_items(exec_items))
-            if extra_group_cols:
+            if plan.has_group_by() and (extra_group_cols or is_deferred_active):
                 cur_gb = getattr(qs, "_native_group_by", ())
                 has_expr_gb = any(k == "expr" for k, _ in cur_gb)
                 if has_expr_gb:
-                    full_group_items: list[tuple[str, Any]] = list(cur_gb)
-                    seen_g_cols = {p for k, p in cur_gb if k == "col"}
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                        )
+                        full_group_items: list[tuple[str, Any]] = [
+                            ("col", ref) for ref in selected_base
+                        ]
+                        seen_g_cols = set(selected_base)
+                        for k, p in cur_gb:
+                            if k == "expr":
+                                full_group_items.append((k, p))
+                            elif (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in seen_g_cols
+                            ):
+                                seen_g_cols.add(p)
+                                full_group_items.append(("col", p))
+                    else:
+                        full_group_items = list(cur_gb)
+                        seen_g_cols = {p for k, p in cur_gb if k == "col"}
                     for g_col in extra_group_cols:
                         if g_col not in seen_g_cols:
                             seen_g_cols.add(g_col)
@@ -3001,9 +3044,25 @@ def _stream_native_iterator(
                         patch_mod._group_by_items_to_rust(full_group_items)
                     )
                 else:
-                    full_group = [
-                        p for k, p in cur_gb if k == "col"
-                    ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
+                    if is_deferred_active:
+                        selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
+                        mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
+                        rel_key_set = (
+                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                        )
+                        full_group = list(selected_base)
+                        for k, p in cur_gb:
+                            if (
+                                k == "col"
+                                and p[0] not in mti_keys
+                                and p[0] not in rel_key_set
+                                and p not in full_group
+                            ):
+                                full_group.append(p)
+                    else:
+                        full_group = [
+                            p for k, p in cur_gb if k == "col"
+                        ] or [(spec.parent_join_key, spec.column) for spec in base_specs]
                     for g_col in extra_group_cols:
                         if g_col not in full_group:
                             full_group.append(g_col)

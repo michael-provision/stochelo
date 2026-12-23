@@ -17,6 +17,7 @@ from django.core.files.base import File
 from django.db import models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.aggregates import AggregateFilter
+from django.db.backends.utils import split_tzname_delta
 from django.db.models.expressions import (
     BaseExpression,
     Case,
@@ -29,6 +30,7 @@ from django.db.models.expressions import (
     NegatedExpression,
     OrderBy,
     OuterRef,
+    Sliced,
     Star,
     Subquery,
     When,
@@ -413,6 +415,12 @@ class DeferredDbPrep:
     for_save: bool = False
 
 
+@dataclass(frozen=True)
+class DeferredTzParam:
+    tzinfo: Any
+    role: str
+
+
 _CACHED_ENSURE_NATIVE_PLAN: Any = None
 
 
@@ -448,18 +456,38 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
         return params
     has_deferred = False
     for p in params:
-        if type(p) is DeferredDbPrep:
+        tp = type(p)
+        if tp is DeferredDbPrep or tp is DeferredTzParam:
             has_deferred = True
             break
     if not has_deferred:
         return params
     out: list[Any] = []
     for p in params:
-        if type(p) is DeferredDbPrep:
+        tp = type(p)
+        if tp is DeferredDbPrep:
             if p.for_save:
                 out.append(p.field.get_db_prep_save(p.value, connection=conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
+        elif tp is DeferredTzParam:
+            if p.role == "sqlite_conn_tz":
+                out.append(conn.timezone_name)
+            else:
+                tzname = (
+                    timezone.get_current_timezone_name()
+                    if p.tzinfo is None
+                    else timezone._get_timezone_name(p.tzinfo)
+                )
+                if p.role == "pg_tz":
+                    prep_delta = getattr(conn.ops, "_prepare_tzname_delta", None)
+                    if prep_delta is not None:
+                        tzname = prep_delta(tzname)
+                    else:
+                        base_tz, sign, offset = split_tzname_delta(tzname)
+                        if offset:
+                            tzname = f"{base_tz}{'-' if sign == '+' else '+'}{offset}"
+                out.append(tzname)
         else:
             out.append(p)
     return tuple(out)
@@ -475,7 +503,7 @@ class ScalarExprMeta:
     is_col: bool
     nullable: bool
     col_ref: tuple[str | None, str] | None = None
-    coerce_kind: str | None = None
+    coerce_kind: str | tuple[Any, ...] | None = None
     contains_window: bool = False
     has_frame_exclusion: bool = False
     has_bounded_value_range: bool = False
@@ -484,6 +512,8 @@ class ScalarExprMeta:
     ungrouped_col_refs: tuple[tuple[str | None, str], ...] = ()
     col_target_nullable: bool = False
     json_key: tuple[FieldSpec, tuple[str | None, str], tuple[str, ...], bool] | None = None
+    needs_output_field: bool = False
+    year_lookup_explicit_tz: bool = False
 
 
 def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
@@ -733,6 +763,8 @@ def _kinds_comparable(left_kind: str, right_kind: str) -> bool:
         return False
     if left_kind in NUMERIC_KINDS and right_kind in NUMERIC_KINDS:
         return True
+    if left_kind in ("date", "datetime") and right_kind in ("date", "datetime"):
+        return True
     return left_kind == right_kind
 
 
@@ -852,9 +884,24 @@ def _prep_kind_value(kind: str, value: Any, *, allow_str: bool = True) -> tuple[
     return False, None
 
 
-def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any = None) -> Any:
+def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any = None) -> Any:
     if val is None:
         return 0 if coerce_kind == "count" else None
+    if isinstance(coerce_kind, tuple):
+        if coerce_kind[0] == "trunc_datetime":
+            if isinstance(val, str):
+                parsed_dt = parse_datetime(val)
+                if parsed_dt is None:
+                    parsed_d = parse_date(val)
+                    if parsed_d is not None:
+                        parsed_dt = datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
+                val = parsed_dt
+                if val is None:
+                    return None
+            if isinstance(val, datetime.datetime) and settings.USE_TZ:
+                return timezone.make_aware(val.replace(tzinfo=None), coerce_kind[1])
+            return val
+        return val
     if coerce_kind == "count":
         return int(val)
     if coerce_kind == "avg_float":
@@ -878,11 +925,15 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
             return _SQLITE_DECIMAL_CTX.create_decimal_from_float(val)
         return Decimal(str(val))
     if coerce_kind == "date":
-        if type(val) is datetime.date:
+        if isinstance(val, datetime.date):
             return val
-        if isinstance(val, datetime.datetime):
-            return val.date()
         if isinstance(val, str):
+            parsed_d = parse_date(val)
+            if parsed_d is not None:
+                return parsed_d
+            parsed_dt = parse_datetime(val)
+            if parsed_dt is not None:
+                return parsed_dt.date()
             return datetime.date.fromisoformat(val)
         return val
     if coerce_kind == "datetime":
@@ -890,8 +941,18 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
             if conn is not None:
                 conv = getattr(conn.ops, "convert_datetimefield_value", None)
                 if conv is not None:
+                    if isinstance(val, str) and parse_datetime(val) is None:
+                        parsed_d = parse_date(val)
+                        if parsed_d is not None:
+                            val = datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
                     return conv(val, None, conn)
             if isinstance(val, str):
+                parsed_dt = parse_datetime(val)
+                if parsed_dt is not None:
+                    return parsed_dt
+                parsed_d = parse_date(val)
+                if parsed_d is not None:
+                    return datetime.datetime(parsed_d.year, parsed_d.month, parsed_d.day)
                 return datetime.datetime.fromisoformat(val)
         return val
     if coerce_kind == "time":
@@ -911,8 +972,8 @@ def coerce_output_value(val: Any, coerce_kind: str, is_sqlite: bool, conn: Any =
     if coerce_kind == "duration":
         if isinstance(val, datetime.timedelta):
             return val
-        if isinstance(val, int):
-            return datetime.timedelta(microseconds=val)
+        if isinstance(val, (int, float)):
+            return datetime.timedelta(0, 0, val)
         return val
     if coerce_kind in ("json", "json_key"):
         if not isinstance(val, str):
@@ -2330,7 +2391,12 @@ def _replay_inner_ops_with_outer(
                         filter_annotations=annotations,
                         filtered_relations=filtered_relations,
                     )
-                    if reason is not None or sc_m is None or sc_m.value_kind == "null":
+                    if (
+                        reason is not None
+                        or sc_m is None
+                        or sc_m.value_kind == "null"
+                        or sc_m.needs_output_field
+                    ):
                         return None, None, {}, {}, False, False, False, reason or "has_annotations_or_expressions"
                     if is_post_slice and (
                         sc_m.contains_agg
@@ -2862,9 +2928,13 @@ def _build_key_transform_scalar_expr(
         return None, "has_annotations_or_expressions"
     if getattr(expr, "extra", None):
         return None, "has_annotations_or_expressions"
-    if _has_explicit_output_field(expr):
-        return None, "has_annotations_or_expressions"
     as_text = outer_type is KeyTextTransform
+    explicit_out = _get_explicit_output_field(expr)
+    if explicit_out is not None:
+        explicit_kind = _output_field_value_kind(explicit_out)
+        expected_kt_kind = "str" if as_text else "json"
+        if explicit_kind != expected_kt_kind:
+            return None, "has_annotations_or_expressions"
 
     keys: list[str] = [expr.key_name]
     cur: Any = expr.lhs
@@ -3443,9 +3513,32 @@ def build_native_scalar_expr(
         val = expr.value
         if val is None:
             if explicit_kind is not None:
+                null_expr = NativeExpr.lit(None)
+                if explicit_kind == "decimal":
+                    null_expr = NativeExpr.cast_numeric(null_expr)
+                elif explicit_kind == "date":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "date")
+                elif explicit_kind == "datetime":
+                    null_expr = NativeExpr.pg_type_cast(
+                        null_expr, "timestamptz" if settings.USE_TZ else "timestamp"
+                    )
+                elif explicit_kind == "time":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "time")
+                elif explicit_kind == "duration":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "interval")
+                elif explicit_kind == "uuid":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "uuid")
+                elif explicit_kind == "int":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "integer")
+                elif explicit_kind == "float":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "double precision")
+                elif explicit_kind == "bool":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "boolean")
+                elif explicit_kind == "str":
+                    null_expr = NativeExpr.pg_type_cast(null_expr, "text")
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.lit(None),
+                        native_expr=null_expr,
                         value_kind=explicit_kind,
                         is_col=False,
                         nullable=True,
@@ -3841,8 +3934,11 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.lit(
-                        DeferredDbPrep(explicit_out or _SYNTH_DURATION_FIELD, val, "lit")
+                    native_expr=NativeExpr.pg_type_cast(
+                        NativeExpr.lit(
+                            DeferredDbPrep(explicit_out or _SYNTH_DURATION_FIELD, val, "lit")
+                        ),
+                        "interval",
                     ),
                     value_kind="duration",
                     is_col=False,
@@ -3854,9 +3950,74 @@ def build_native_scalar_expr(
             )
         return None, "has_annotations_or_expressions"
 
-    if expr_type is CombinedExpression:
+    if expr_type is Sliced:
         if _has_explicit_output_field(expr):
             return None, "has_annotations_or_expressions"
+        start = getattr(expr, "start", None)
+        length = getattr(expr, "length", None)
+        if type(start) is not int or start < 1:
+            return None, "has_annotations_or_expressions"
+        if length is not None and (type(length) is not int or length < 0):
+            return None, "has_annotations_or_expressions"
+        inner_meta, reason = build_native_scalar_expr(
+            schema,
+            expr.obj,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+            filter_annotations=filter_annotations,
+        )
+        if reason is not None or inner_meta is None:
+            return None, reason or "has_annotations_or_expressions"
+        if inner_meta.value_kind != "str":
+            return None, "has_annotations_or_expressions"
+        if inner_meta.is_col and inner_meta.col_ref is not None:
+            c_jk, c_col = inner_meta.col_ref
+            c_schema = (
+                schema
+                if c_jk is None
+                else (required_joins[c_jk].target_schema if c_jk in required_joins else None)
+            )
+            c_spec = c_schema.fields_by_column.get(c_col) if c_schema is not None else None
+            if c_spec is None:
+                return None, "has_annotations_or_expressions"
+            target_f = c_spec.field.target_field if c_spec.is_foreign_key else c_spec.field
+            if type(target_f).slice_expression not in (
+                models.CharField.slice_expression,
+                models.TextField.slice_expression,
+            ):
+                return None, "has_annotations_or_expressions"
+        hw, he, hb = _merge_win_flags(inner_meta)
+        if hw and inner_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        pos_expr = _pg_int_lit(start)
+        len_expr = _pg_int_lit(length) if length is not None else None
+        return (
+            ScalarExprMeta(
+                native_expr=NativeExpr.substr(inner_meta.native_expr, pos_expr, len_expr),
+                value_kind="str",
+                is_col=False,
+                nullable=inner_meta.nullable,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=inner_meta.contains_agg,
+                ungrouped_col_refs=inner_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type is CombinedExpression:
+        explicit_out = _get_explicit_output_field(expr)
+        explicit_kind: str | None = None
+        if explicit_out is not None:
+            explicit_kind = _output_field_value_kind(explicit_out)
+            if explicit_kind is None:
+                return None, "has_annotations_or_expressions"
         op = expr.connector
         if op not in ARITH_OPS:
             return None, "has_annotations_or_expressions"
@@ -3892,29 +4053,69 @@ def build_native_scalar_expr(
         hw, he, hb = _merge_win_flags(left_meta, right_meta)
         if hw and has_agg:
             return None, "has_annotations_or_expressions"
-        if op == "^" and left_meta.value_kind != right_meta.value_kind:
+        lk = left_meta.value_kind
+        rk = right_meta.value_kind
+        needs_out = left_meta.needs_output_field or right_meta.needs_output_field
+        if op == "^" and lk != rk:
             return None, "has_annotations_or_expressions"
-        if left_meta.value_kind == "decimal" or right_meta.value_kind == "decimal":
-            if (
-                left_meta.value_kind not in ("decimal", "int")
-                or right_meta.value_kind not in ("decimal", "int")
-            ):
+        if op in ("+", "-") and lk == "duration" and rk == "duration":
+            res_kind = "duration"
+            out_coerce: str | None = "duration"
+            comb_expr = NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
+        elif (
+            op == "+"
+            and (
+                (lk in ("date", "datetime") and rk == "duration")
+                or (lk == "duration" and rk in ("date", "datetime"))
+            )
+        ) or (op == "-" and lk in ("date", "datetime") and rk == "duration"):
+            res_kind = "datetime"
+            out_coerce = "datetime"
+            comb_expr = NativeExpr.duration_arith(op, left_meta.native_expr, right_meta.native_expr)
+        elif (
+            op == "+"
+            and ((lk == "time" and rk == "duration") or (lk == "duration" and rk == "time"))
+        ) or (op == "-" and lk == "time" and rk == "duration"):
+            res_kind = "time"
+            out_coerce = "time"
+            comb_expr = NativeExpr.duration_arith(op, left_meta.native_expr, right_meta.native_expr)
+        elif (
+            op == "*"
+            and (
+                (lk == "duration" and rk in ("int", "float", "decimal"))
+                or (rk == "duration" and lk in ("int", "float", "decimal"))
+            )
+        ) or (op == "/" and lk == "duration" and rk in ("int", "float", "decimal")):
+            res_kind = "duration"
+            out_coerce = "duration"
+            needs_out = True
+            comb_expr = NativeExpr.duration_arith(op, left_meta.native_expr, right_meta.native_expr)
+        elif op == "-" and lk == rk and lk in ("date", "datetime", "time"):
+            res_kind = "duration"
+            out_coerce = "duration"
+            comb_expr = NativeExpr.temporal_sub(lk, left_meta.native_expr, right_meta.native_expr)
+        elif lk == "decimal" or rk == "decimal":
+            if lk not in ("decimal", "int") or rk not in ("decimal", "int"):
                 return None, "has_annotations_or_expressions"
             res_kind = "decimal"
-            out_coerce: str | None = "decimal"
+            out_coerce = "decimal"
             comb_expr = NativeExpr.cast_numeric(
                 NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
             )
-        elif left_meta.value_kind in NUMERIC_KINDS and right_meta.value_kind in NUMERIC_KINDS:
-            res_kind = (
-                "float"
-                if (left_meta.value_kind == "float" or right_meta.value_kind == "float")
-                else "int"
-            )
+        elif lk in NUMERIC_KINDS and rk in NUMERIC_KINDS:
+            res_kind = "float" if (lk == "float" or rk == "float") else "int"
             out_coerce = res_kind if has_agg else None
             comb_expr = NativeExpr.bin_op(op, left_meta.native_expr, right_meta.native_expr)
         else:
             return None, "has_annotations_or_expressions"
+        if explicit_kind is not None:
+            if explicit_kind != res_kind and not (
+                explicit_kind == "date" and res_kind == "datetime"
+            ):
+                return None, "has_annotations_or_expressions"
+            res_kind = explicit_kind
+            out_coerce = explicit_kind
+            needs_out = False
         res_nullable = (op in ("/", "%%", "^")) or left_meta.nullable or right_meta.nullable
         return (
             ScalarExprMeta(
@@ -3928,6 +4129,7 @@ def build_native_scalar_expr(
                 has_bounded_value_range=hb,
                 contains_agg=has_agg,
                 ungrouped_col_refs=left_meta.ungrouped_col_refs + right_meta.ungrouped_col_refs,
+                needs_output_field=needs_out,
             ),
             None,
         )
@@ -4382,8 +4584,10 @@ def build_native_scalar_expr(
         if reason is not None or inner_meta is None:
             return None, reason or "has_annotations_or_expressions"
         if inner_meta.value_kind != "null" and inner_meta.value_kind != out_kind:
-            if not (out_kind in NUMERIC_KINDS and inner_meta.value_kind in NUMERIC_KINDS) and not (
-                out_kind == "decimal" and inner_meta.value_kind == "int"
+            if (
+                not (out_kind in NUMERIC_KINDS and inner_meta.value_kind in NUMERIC_KINDS)
+                and not (out_kind == "decimal" and inner_meta.value_kind == "int")
+                and not (out_kind == "date" and inner_meta.value_kind == "datetime")
             ):
                 return None, "has_annotations_or_expressions"
         hw, he, hb = _merge_win_flags(inner_meta)
@@ -4409,7 +4613,7 @@ def build_native_scalar_expr(
             None,
         )
 
-    if expr_type is Subquery:
+    if expr_type is Subquery or isinstance(expr, QuerySet):
         sub_plan, sub_kind, _, reason = build_native_subquery_plan(
             expr,
             schema,
@@ -4422,7 +4626,7 @@ def build_native_scalar_expr(
         )
         if reason is not None or sub_plan is None or sub_kind is None:
             return None, reason or "has_annotations_or_expressions"
-        explicit_out = _get_explicit_output_field(expr)
+        explicit_out = _get_explicit_output_field(expr) if expr_type is Subquery else None
         coerce_kind = (
             _output_field_value_kind(explicit_out)
             if explicit_out is not None
@@ -5136,6 +5340,25 @@ def _build_lookup_atom(
         return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
+        if spec.is_uuid:
+            if type(value) is str:
+                val_str = value
+            elif isinstance(value, str):
+                val_str = str(value)
+            elif isinstance(value, uuid.UUID):
+                val_str = str(value)
+            else:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.expr_text_lookup(
+                    NativeExpr.col(spec.column, join_key),
+                    lookup_name,
+                    val_str,
+                    guard_lhs_null=True,
+                    strip_hyphens_sqlite=(lookup_name not in ("regex", "iregex")),
+                ),
+                None,
+            )
         if not (spec.is_fast_str or spec.is_file):
             return None, "has_unsupported_lookup"
         if type(value) is str:
@@ -5237,7 +5460,7 @@ def _build_col_vs_expr_filter(
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
-    if lookup_name not in EXPR_CMP_LOOKUPS:
+    if lookup_name not in EXPR_CMP_LOOKUPS and lookup_name not in TEXT_LOOKUPS:
         return None, "has_annotations_or_expressions"
     if not _lookup_class_is_standard(spec.field, lookup_name):
         return None, "has_unsupported_lookup"
@@ -5257,9 +5480,23 @@ def _build_col_vs_expr_filter(
         return None, reason or "has_annotations_or_expressions"
     if rhs_meta.value_kind == "null":
         return None, "has_annotations_or_expressions"
+    lhs_expr = NativeExpr.col(spec.column, join_key)
+    if lookup_name in TEXT_LOOKUPS:
+        if lhs_kind not in ("str", "uuid") or rhs_meta.value_kind != "str":
+            return None, "has_annotations_or_expressions"
+        return (
+            NativeFilter.expr_text_lookup_expr(
+                lhs_expr,
+                lookup_name,
+                rhs_meta.native_expr,
+                guard_lhs_null=True,
+                guard_rhs_null=_rhs_needs_null_guard(rhs_meta),
+                strip_hyphens_sqlite=(lhs_kind == "uuid" and lookup_name not in ("regex", "iregex")),
+            ),
+            None,
+        )
     if not _kinds_comparable(lhs_kind, rhs_meta.value_kind):
         return None, "has_annotations_or_expressions"
-    lhs_expr = NativeExpr.col(spec.column, join_key)
     return (
         NativeFilter.expr_cmp(
             lhs_expr,
@@ -5267,6 +5504,66 @@ def _build_col_vs_expr_filter(
             rhs_meta.native_expr,
             guard_lhs_null=True,
             guard_rhs_null=_rhs_needs_null_guard(rhs_meta),
+        ),
+        None,
+    )
+
+
+def _build_col_range_expr_filter(
+    schema: ModelNativeSchema,
+    spec: FieldSpec,
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, AnnotationMeta],
+    required_joins: dict[str, JoinEdge],
+    outer_ctx: OuterRefContext | None = None,
+    subquery_dbs: set[str] | None = None,
+) -> tuple[NativeFilter | None, str | None]:
+    if not _lookup_class_is_standard(spec.field, "range"):
+        return None, "has_unsupported_lookup"
+    lhs_kind = _field_value_kind(spec)
+    if lhs_kind == "other":
+        return None, "has_annotations_or_expressions"
+    lo_raw, hi_raw = value
+    if lo_raw is None or hi_raw is None:
+        return None, "has_unsupported_lookup"
+    bound_exprs: list[NativeExpr] = []
+    for raw_b in (lo_raw, hi_raw):
+        if isinstance(raw_b, QuerySet):
+            return None, "has_annotations_or_expressions"
+        if isinstance(raw_b, (BaseExpression, Combinable)):
+            b_meta, b_reason = build_native_scalar_expr(
+                schema,
+                raw_b,
+                annotations,
+                required_joins,
+                allow_multi_valued=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if (
+                b_reason is not None
+                or b_meta is None
+                or b_meta.contains_window
+                or b_meta.value_kind == "null"
+                or not _kinds_comparable(lhs_kind, b_meta.value_kind)
+            ):
+                return None, b_reason or "has_annotations_or_expressions"
+            bound_exprs.append(b_meta.native_expr)
+        else:
+            ok_b, prepped_b = _prep_scalar_value(spec, raw_b, "range")
+            if not ok_b:
+                return None, "has_unsupported_lookup"
+            b_expr = NativeExpr.lit(prepped_b)
+            if lhs_kind == "decimal":
+                b_expr = NativeExpr.cast_numeric(b_expr)
+            bound_exprs.append(b_expr)
+    return (
+        NativeFilter.expr_range_expr(
+            NativeExpr.col(spec.column, join_key),
+            bound_exprs[0],
+            bound_exprs[1],
+            guard_lhs_null=True,
         ),
         None,
     )
@@ -5489,6 +5786,13 @@ def _build_annotation_filter(
             )
             return wf_j, None, None, r_j
 
+        if (
+            scalar_meta.year_lookup_explicit_tz
+            and lookup_name in ("exact", "gt", "gte", "lt", "lte")
+            and value is not None
+            and not isinstance(value, (BaseExpression, Combinable, QuerySet))
+        ):
+            return None, None, None, "has_annotations_or_expressions"
         if lookup_name == "isnull":
             if type(value) is not bool:
                 return None, None, None, "has_unsupported_lookup"
@@ -5567,6 +5871,51 @@ def _build_annotation_filter(
             lo_raw, hi_raw = value
             if lo_raw is None or hi_raw is None:
                 return None, None, None, "has_unsupported_lookup"
+            if isinstance(lo_raw, (BaseExpression, Combinable)) or isinstance(
+                hi_raw, (BaseExpression, Combinable)
+            ):
+                if is_qualify:
+                    return None, None, None, "has_annotations_or_expressions"
+                bound_exprs: list[NativeExpr] = []
+                for raw_b in (lo_raw, hi_raw):
+                    if isinstance(raw_b, QuerySet):
+                        return None, None, None, "has_annotations_or_expressions"
+                    if isinstance(raw_b, (BaseExpression, Combinable)):
+                        b_meta, b_reason = build_native_scalar_expr(
+                            schema,
+                            raw_b,
+                            annotations,
+                            required_joins,
+                            allow_multi_valued=False,
+                            outer_ctx=outer_ctx,
+                            subquery_dbs=subquery_dbs,
+                            allow_aggregates=is_having,
+                        )
+                        if (
+                            b_reason is not None
+                            or b_meta is None
+                            or b_meta.contains_window
+                            or b_meta.value_kind == "null"
+                            or not _kinds_comparable(scalar_meta.value_kind, b_meta.value_kind)
+                        ):
+                            return None, None, None, b_reason or "has_annotations_or_expressions"
+                        bound_exprs.append(b_meta.native_expr)
+                    else:
+                        ok_b, prepped_b = _prep_kind_value(scalar_meta.value_kind, raw_b)
+                        if not ok_b:
+                            return None, None, None, "has_annotations_or_expressions"
+                        b_expr = NativeExpr.lit(prepped_b)
+                        if scalar_meta.value_kind == "decimal":
+                            b_expr = NativeExpr.cast_numeric(b_expr)
+                        bound_exprs.append(b_expr)
+                return _route(
+                    NativeFilter.expr_range_expr(
+                        lhs_expr,
+                        bound_exprs[0],
+                        bound_exprs[1],
+                        guard_lhs_null=False,
+                    )
+                )
             ok_lo, lo = _prep_kind_value(scalar_meta.value_kind, lo_raw)
             ok_hi, hi = _prep_kind_value(scalar_meta.value_kind, hi_raw)
             if not (ok_lo and ok_hi):
@@ -5580,17 +5929,51 @@ def _build_annotation_filter(
                 )
             )
         if lookup_name in TEXT_LOOKUPS:
-            if not is_having and scalar_meta.value_kind == "str":
+            if not is_having and scalar_meta.value_kind in ("str", "uuid"):
+                strip_hy = scalar_meta.value_kind == "uuid" and lookup_name not in ("regex", "iregex")
+                if isinstance(value, (BaseExpression, Combinable)):
+                    if is_qualify or isinstance(value, QuerySet):
+                        return None, None, None, "has_annotations_or_expressions"
+                    rhs_meta, reason = build_native_scalar_expr(
+                        schema,
+                        value,
+                        annotations,
+                        required_joins,
+                        allow_multi_valued=False,
+                        outer_ctx=outer_ctx,
+                        subquery_dbs=subquery_dbs,
+                        allow_aggregates=False,
+                    )
+                    if (
+                        reason is not None
+                        or rhs_meta is None
+                        or rhs_meta.value_kind != "str"
+                        or rhs_meta.contains_window
+                    ):
+                        return None, None, None, reason or "has_annotations_or_expressions"
+                    return _route(
+                        NativeFilter.expr_text_lookup_expr(
+                            lhs_expr,
+                            lookup_name,
+                            rhs_meta.native_expr,
+                            guard_lhs_null=False,
+                            guard_rhs_null=False,
+                            strip_hyphens_sqlite=strip_hy,
+                        )
+                    )
                 if type(value) is str:
                     val_str = value
                 elif isinstance(value, str):
                     val_str = str(value)
-                elif isinstance(value, uuid.UUID) or type(value) is int:
+                elif isinstance(value, uuid.UUID) or (
+                    scalar_meta.value_kind == "str" and type(value) is int
+                ):
                     val_str = str(value)
                 else:
                     return None, None, None, "has_unsupported_lookup"
                 if (
                     not is_qualify
+                    and scalar_meta.value_kind == "str"
                     and scalar_meta.is_col
                     and scalar_meta.col_ref is not None
                     and not (under_negation and scalar_meta.nullable)
@@ -5603,6 +5986,7 @@ def _build_annotation_filter(
                         lookup_name,
                         val_str,
                         guard_lhs_null=False,
+                        strip_hyphens_sqlite=strip_hy,
                     )
                 )
             return None, None, None, "has_annotations_or_expressions"
@@ -5904,6 +6288,25 @@ def _build_atom_filter(
                 under_negation,
                 outer_ctx,
                 guard_lhs_null=True,
+                subquery_dbs=subquery_dbs,
+            )
+        if (
+            lookup_name == "range"
+            and isinstance(value, (list, tuple))
+            and len(value) == 2
+            and (
+                isinstance(value[0], (BaseExpression, Combinable))
+                or isinstance(value[1], (BaseExpression, Combinable))
+            )
+        ):
+            return _build_col_range_expr_filter(
+                schema,
+                target_spec,
+                value,
+                jk,
+                annotations,
+                required_joins,
+                outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
         return _build_lookup_atom(target_spec, lookup_name, value, jk)
@@ -6376,6 +6779,54 @@ def _build_q_filter(
                 return None, None, None, reason or "has_annotations_or_expressions", False
             where_children.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
             local_subquery_seen[0] = True
+        elif type(child) is Subquery:
+            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+                child,
+                schema,
+                annotations,
+                required_joins,
+                for_exists=False,
+                for_in=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if reason is not None or sub_plan is None or sub_kind != "bool":
+                return None, None, None, reason or "has_annotations_or_expressions", False
+            where_children.append(
+                NativeFilter.expr_cmp(
+                    NativeExpr.subquery(sub_plan),
+                    "exact",
+                    NativeExpr.pg_type_cast(NativeExpr.lit(True), "boolean"),
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                )
+            )
+            local_subquery_seen[0] = True
+        elif type(child) is NegatedExpression and type(child.expression) is Subquery:
+            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+                child.expression,
+                schema,
+                annotations,
+                required_joins,
+                for_exists=False,
+                for_in=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if reason is not None or sub_plan is None or sub_kind != "bool":
+                return None, None, None, reason or "has_annotations_or_expressions", False
+            where_children.append(
+                NativeFilter.negate(
+                    NativeFilter.expr_cmp(
+                        NativeExpr.subquery(sub_plan),
+                        "exact",
+                        NativeExpr.pg_type_cast(NativeExpr.lit(True), "boolean"),
+                        guard_lhs_null=False,
+                        guard_rhs_null=False,
+                    )
+                )
+            )
+            local_subquery_seen[0] = True
         elif isinstance(child, tuple) and len(child) == 2:
             key, val = child
             w_atom, h_atom, q_atom, reason = _build_atom_filter(
@@ -6589,6 +7040,54 @@ def build_native_filter(
             if reason is not None or sub_plan is None:
                 return None, None, {}, reason or "has_annotations_or_expressions", False
             where_parts.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
+            local_subquery_seen[0] = True
+        elif type(arg) is Subquery:
+            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+                arg,
+                schema,
+                ann_map,
+                required_joins,
+                for_exists=False,
+                for_in=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if reason is not None or sub_plan is None or sub_kind != "bool":
+                return None, None, {}, reason or "has_annotations_or_expressions", False
+            where_parts.append(
+                NativeFilter.expr_cmp(
+                    NativeExpr.subquery(sub_plan),
+                    "exact",
+                    NativeExpr.pg_type_cast(NativeExpr.lit(True), "boolean"),
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                )
+            )
+            local_subquery_seen[0] = True
+        elif type(arg) is NegatedExpression and type(arg.expression) is Subquery:
+            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+                arg.expression,
+                schema,
+                ann_map,
+                required_joins,
+                for_exists=False,
+                for_in=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if reason is not None or sub_plan is None or sub_kind != "bool":
+                return None, None, {}, reason or "has_annotations_or_expressions", False
+            where_parts.append(
+                NativeFilter.negate(
+                    NativeFilter.expr_cmp(
+                        NativeExpr.subquery(sub_plan),
+                        "exact",
+                        NativeExpr.pg_type_cast(NativeExpr.lit(True), "boolean"),
+                        guard_lhs_null=False,
+                        guard_rhs_null=False,
+                    )
+                )
+            )
             local_subquery_seen[0] = True
         else:
             return None, None, {}, "has_annotations_or_expressions", False
@@ -7948,6 +8447,7 @@ def prepare_update_assignments(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
     subquery_dbs: set[str] | None = None,
+    annotations: dict[str, AnnotationMeta] | None = None,
 ) -> tuple[list[tuple[str, Any]] | None, str | None]:
     assignments: list[tuple[str, Any]] = []
     seen_columns: set[str] = set()
@@ -7985,7 +8485,7 @@ def prepare_update_assignments(
             expr_meta, reason = build_native_scalar_expr(
                 schema,
                 val,
-                {},
+                annotations or {},
                 expr_joins,
                 allow_multi_valued=False,
                 subquery_dbs=subquery_dbs,
@@ -8000,7 +8500,15 @@ def prepare_update_assignments(
                     return None, "has_annotations_or_expressions"
                 if lhs_kind == "float" and expr_meta.value_kind not in NUMERIC_KINDS:
                     return None, "has_annotations_or_expressions"
-                if lhs_kind in ("str", "bool", "decimal", "date", "datetime", "time", "uuid") and expr_meta.value_kind != lhs_kind:
+                if (
+                    lhs_kind == "date"
+                    and expr_meta.value_kind not in ("date", "datetime")
+                ):
+                    return None, "has_annotations_or_expressions"
+                if (
+                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration")
+                    and expr_meta.value_kind != lhs_kind
+                ):
                     return None, "has_annotations_or_expressions"
             assignments.append((spec.column, expr_meta.native_expr))
             continue
@@ -8094,7 +8602,12 @@ def prepare_internal_update_assignments(
                 if lhs_kind == "float" and expr_meta.value_kind not in NUMERIC_KINDS:
                     return None, "has_annotations_or_expressions"
                 if (
-                    lhs_kind in ("str", "bool", "decimal", "date", "datetime", "time", "uuid")
+                    lhs_kind == "date"
+                    and expr_meta.value_kind not in ("date", "datetime")
+                ):
+                    return None, "has_annotations_or_expressions"
+                if (
+                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration")
                     and expr_meta.value_kind != lhs_kind
                 ):
                     return None, "has_annotations_or_expressions"
