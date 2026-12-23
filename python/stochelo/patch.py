@@ -4,17 +4,30 @@ import datetime
 from decimal import Decimal
 from itertools import chain
 import keyword
+import logging
 import math
 import operator
+import os
 import sys
+import threading
 import time
 from typing import Any, Iterator
 import uuid
 from weakref import WeakSet, ref as _weakref_ref
 
 from django.conf import settings as _django_settings
-from django.core.exceptions import FieldError
-from django.db import NotSupportedError, connections, models, router, transaction
+from django.core.exceptions import (
+    EmptyResultSet,
+    FieldDoesNotExist,
+    FieldError,
+    FullResultSet,
+    ImproperlyConfigured,
+    MultipleObjectsReturned,
+    ObjectDoesNotExist,
+    SuspiciousOperation,
+    ValidationError,
+)
+from django.db import Error as DjangoDbError, NotSupportedError, connections, models, router, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, lookups as django_lookups, query as django_query, sql
 from django.db.models.aggregates import AggregateFilter
@@ -188,8 +201,12 @@ from stochelo.query_recovery import (
     try_recover_native_plan_on_clone,
 )
 from stochelo.telemetry import (
+    record_circuit_breaker_open,
+    record_fail_open_recovery,
     record_fallback_execution,
     record_native_execution,
+    set_circuit_breaker_open_state,
+    suppress_telemetry,
 )
 from stochelo.upserts import (
     _is_nested_fallback,
@@ -378,7 +395,455 @@ _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
+_INSTALLED_MIGRATIONS_ACCEL = False
+_INSTALLED_POST_MIGRATE_ACCEL = False
 _ADDED_BASE_CONN_UNIFIED_ATTR = False
+
+logger = logging.getLogger("stochelo.patch")
+
+_RUNTIME_ENABLED: bool = os.environ.get("STOCHELO_DISABLED") != "1"
+_FAIL_OPEN_ENABLED: bool = False
+_FAIL_OPEN_THRESHOLD: int = 10
+_FAIL_OPEN_COOLDOWN: float = 60.0
+_CIRCUIT_LOCK = threading.Lock()
+_CIRCUIT_STATE: str = "closed"
+_CIRCUIT_OPEN: bool = False
+_CIRCUIT_OPEN_UNTIL: float = 0.0
+_CIRCUIT_ERROR_COUNT: int = 0
+_CIRCUIT_PROBE_IN_FLIGHT: bool = False
+_CIRCUIT_PROBE_THREAD: int | None = None
+_FAIL_OPEN_LOCAL = threading.local()
+_FAIL_OPEN_STOCK_THREADS: int = 0
+_FAST_NATIVE_OK: bool = _RUNTIME_ENABLED
+
+_NON_FAIL_OPEN_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    KeyboardInterrupt,
+    SystemExit,
+    GeneratorExit,
+    MemoryError,
+    ObjectDoesNotExist,
+    MultipleObjectsReturned,
+    FieldError,
+    FieldDoesNotExist,
+    ValidationError,
+    EmptyResultSet,
+    FullResultSet,
+    SuspiciousOperation,
+    ImproperlyConfigured,
+    DjangoDbError,
+    _shadow.ShadowMismatchError,
+)
+
+_USER_CODE_BOUNDARY_STOCHELO_FUNCS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("stochelo.bridge", "apply_row_converters"),
+        ("stochelo.bridge", "resolve_db_params"),
+        ("stochelo.schema", "hydrate_models_from_db"),
+        ("stochelo.wire", "_hydrate_wire_rows_from_db"),
+        ("stochelo.patch", "_resolve_qs_db"),
+    }
+)
+
+_DJANGO_FIELD_VALIDATION_FUNCS: frozenset[str] = frozenset(
+    {
+        "get_prep_value",
+        "get_db_prep_value",
+        "get_db_prep_lookup",
+        "get_db_prep_save",
+        "to_python",
+        "from_db_value",
+        "clean",
+        "validate",
+        "run_validators",
+    }
+)
+
+
+def _refresh_fast_native_ok_locked() -> None:
+    global _FAST_NATIVE_OK
+    _FAST_NATIVE_OK = (
+        _RUNTIME_ENABLED and (not _CIRCUIT_OPEN) and (_FAIL_OPEN_STOCK_THREADS == 0)
+    )
+
+
+def _close_circuit_locked() -> None:
+    global _CIRCUIT_STATE, _CIRCUIT_OPEN, _CIRCUIT_OPEN_UNTIL
+    global _CIRCUIT_ERROR_COUNT, _CIRCUIT_PROBE_IN_FLIGHT, _CIRCUIT_PROBE_THREAD
+    _CIRCUIT_STATE = "closed"
+    _CIRCUIT_OPEN = False
+    _CIRCUIT_OPEN_UNTIL = 0.0
+    _CIRCUIT_ERROR_COUNT = 0
+    _CIRCUIT_PROBE_IN_FLIGHT = False
+    _CIRCUIT_PROBE_THREAD = None
+    _refresh_fast_native_ok_locked()
+
+
+def set_enabled(enabled: bool) -> None:
+    global _RUNTIME_ENABLED
+    if not isinstance(enabled, bool):
+        raise ValueError(f"enabled must be a bool, got {enabled!r}.")
+    with _CIRCUIT_LOCK:
+        _RUNTIME_ENABLED = enabled
+        _refresh_fast_native_ok_locked()
+
+
+def is_enabled() -> bool:
+    return _RUNTIME_ENABLED and os.environ.get("STOCHELO_DISABLED") != "1"
+
+
+def configure_fail_open(
+    enabled: bool = False,
+    threshold: int = 10,
+    cooldown: float = 60.0,
+) -> None:
+    global _FAIL_OPEN_ENABLED, _FAIL_OPEN_THRESHOLD, _FAIL_OPEN_COOLDOWN
+    global _CIRCUIT_ERROR_COUNT
+    if not isinstance(enabled, bool):
+        raise ValueError(f"FAIL_OPEN must be a bool, got {enabled!r}.")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
+        raise ValueError(
+            f"FAIL_OPEN_THRESHOLD must be an integer >= 0, got {threshold!r}."
+        )
+    if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)):
+        raise ValueError(
+            f"FAIL_OPEN_COOLDOWN must be a finite number >= 0.0, got {cooldown!r}."
+        )
+    cooldown_f = float(cooldown)
+    if not math.isfinite(cooldown_f) or cooldown_f < 0.0:
+        raise ValueError(
+            f"FAIL_OPEN_COOLDOWN must be a finite number >= 0.0, got {cooldown!r}."
+        )
+    closed_circuit = False
+    with _CIRCUIT_LOCK:
+        _FAIL_OPEN_ENABLED = enabled
+        _FAIL_OPEN_THRESHOLD = threshold
+        _FAIL_OPEN_COOLDOWN = cooldown_f
+        _CIRCUIT_ERROR_COUNT = 0
+        if (not enabled or threshold == 0) and _CIRCUIT_OPEN:
+            _close_circuit_locked()
+            closed_circuit = True
+    if closed_circuit:
+        set_circuit_breaker_open_state(False)
+
+
+def reset_circuit_breaker() -> None:
+    with _CIRCUIT_LOCK:
+        _close_circuit_locked()
+    set_circuit_breaker_open_state(False)
+
+
+def is_circuit_breaker_open() -> bool:
+    return _CIRCUIT_OPEN
+
+
+@contextmanager
+def _fail_open_stock_context() -> Iterator[None]:
+    global _FAIL_OPEN_STOCK_THREADS
+    depth = getattr(_FAIL_OPEN_LOCAL, "in_stock_depth", 0)
+    if depth == 0:
+        with _CIRCUIT_LOCK:
+            _FAIL_OPEN_STOCK_THREADS += 1
+            _refresh_fast_native_ok_locked()
+    _FAIL_OPEN_LOCAL.in_stock_depth = depth + 1
+    with suppress_telemetry():
+        try:
+            yield
+        finally:
+            _FAIL_OPEN_LOCAL.in_stock_depth = depth
+            if depth == 0:
+                with _CIRCUIT_LOCK:
+                    _FAIL_OPEN_STOCK_THREADS -= 1
+                    _refresh_fast_native_ok_locked()
+
+
+def _is_in_fail_open_stock() -> bool:
+    if _FAIL_OPEN_STOCK_THREADS == 0:
+        return False
+    return getattr(_FAIL_OPEN_LOCAL, "in_stock_depth", 0) > 0
+
+
+def _bypass_reason() -> str:
+    if not _RUNTIME_ENABLED:
+        return "runtime_disabled"
+    if _CIRCUIT_OPEN:
+        return "circuit_breaker_open"
+    return "fail_open"
+
+
+def _should_bypass_for_write() -> bool:
+    if not _RUNTIME_ENABLED:
+        return True
+    if _FAIL_OPEN_STOCK_THREADS and getattr(_FAIL_OPEN_LOCAL, "in_stock_depth", 0) > 0:
+        return True
+    return _CIRCUIT_OPEN
+
+
+def _should_bypass_for_builder() -> bool:
+    global _CIRCUIT_STATE
+    if not _RUNTIME_ENABLED:
+        return True
+    if _FAIL_OPEN_STOCK_THREADS and getattr(_FAIL_OPEN_LOCAL, "in_stock_depth", 0) > 0:
+        return True
+    if not _CIRCUIT_OPEN:
+        return False
+    with _CIRCUIT_LOCK:
+        if not _RUNTIME_ENABLED:
+            return True
+        if _CIRCUIT_STATE == "closed":
+            return False
+        if _CIRCUIT_STATE == "open":
+            if _FAIL_OPEN_COOLDOWN > 0.0 and time.monotonic() >= _CIRCUIT_OPEN_UNTIL:
+                _CIRCUIT_STATE = "half_open"
+                return False
+            return True
+        if _CIRCUIT_PROBE_IN_FLIGHT:
+            return threading.get_ident() != _CIRCUIT_PROBE_THREAD
+        return False
+
+
+def _enter_circuit_read_probe() -> tuple[bool, bool]:
+    global _CIRCUIT_STATE, _CIRCUIT_PROBE_IN_FLIGHT, _CIRCUIT_PROBE_THREAD
+    with _CIRCUIT_LOCK:
+        if not _RUNTIME_ENABLED:
+            return True, False
+        if _CIRCUIT_STATE == "closed":
+            return False, False
+        if _CIRCUIT_STATE == "open":
+            if _FAIL_OPEN_COOLDOWN > 0.0 and time.monotonic() >= _CIRCUIT_OPEN_UNTIL:
+                _CIRCUIT_STATE = "half_open"
+            else:
+                return True, False
+        tid = threading.get_ident()
+        if _CIRCUIT_PROBE_IN_FLIGHT:
+            if _CIRCUIT_PROBE_THREAD == tid:
+                return False, False
+            return True, False
+        _CIRCUIT_PROBE_IN_FLIGHT = True
+        _CIRCUIT_PROBE_THREAD = tid
+        return False, True
+
+
+def _enter_read_gate() -> tuple[bool, bool]:
+    if not _RUNTIME_ENABLED:
+        return True, False
+    if _FAIL_OPEN_STOCK_THREADS and getattr(_FAIL_OPEN_LOCAL, "in_stock_depth", 0) > 0:
+        return True, False
+    if not _CIRCUIT_OPEN:
+        return False, False
+    return _enter_circuit_read_probe()
+
+
+def _release_read_probe_if_held() -> None:
+    global _CIRCUIT_PROBE_IN_FLIGHT, _CIRCUIT_PROBE_THREAD
+    tid = threading.get_ident()
+    with _CIRCUIT_LOCK:
+        if _CIRCUIT_PROBE_IN_FLIGHT and _CIRCUIT_PROBE_THREAD == tid:
+            _CIRCUIT_PROBE_IN_FLIGHT = False
+            _CIRCUIT_PROBE_THREAD = None
+
+
+def _on_native_read_success() -> None:
+    global _CIRCUIT_ERROR_COUNT
+    closed_circuit = False
+    tid = threading.get_ident()
+    with _CIRCUIT_LOCK:
+        if _CIRCUIT_STATE == "half_open" and _CIRCUIT_PROBE_THREAD == tid:
+            _close_circuit_locked()
+            closed_circuit = True
+        elif _CIRCUIT_STATE == "closed" and _CIRCUIT_ERROR_COUNT > 0:
+            _CIRCUIT_ERROR_COUNT = 0
+    if closed_circuit:
+        set_circuit_breaker_open_state(False)
+
+
+def _raise_django_api_error(exc: Exception) -> None:
+    exc._stochelo_expected_django_error = True  # type: ignore[attr-defined]
+    raise exc
+
+
+def _is_user_or_django_traceback(tb: Any) -> bool:
+    while tb is not None:
+        frame = tb.tb_frame
+        mod = frame.f_globals.get("__name__", "")
+        func = frame.f_code.co_name
+        if (mod, func) in _USER_CODE_BOUNDARY_STOCHELO_FUNCS:
+            nxt = tb.tb_next
+            if nxt is not None:
+                next_mod = nxt.tb_frame.f_globals.get("__name__", "")
+                if not next_mod.startswith("stochelo.") and not next_mod.startswith(
+                    "unittest.mock"
+                ):
+                    return True
+        elif mod.startswith("django.dispatch"):
+            return True
+        elif mod == "django.db.models.base" and func in ("from_db", "__init__"):
+            return True
+        elif mod == "django.db.backends.utils" and func == "_execute_with_wrappers":
+            nxt = tb.tb_next
+            if nxt is not None:
+                next_mod = nxt.tb_frame.f_globals.get("__name__", "")
+                if not next_mod.startswith("django.db.backends.") and not next_mod.startswith(
+                    "stochelo."
+                ):
+                    return True
+        elif (
+            mod.startswith("django.db.models.fields")
+            and func in _DJANGO_FIELD_VALIDATION_FUNCS
+        ):
+            return True
+        elif mod.startswith("django.db.models.sql"):
+            return True
+        elif mod == "django.db.models.options" and func == "get_field":
+            return True
+        elif mod == "django.db.models.query" and func != "create_namedtuple_class":
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _should_fail_open_for_exception(exc: BaseException) -> bool:
+    if isinstance(exc, _NON_FAIL_OPEN_EXCEPTIONS):
+        return False
+    if not isinstance(exc, Exception):
+        if type(exc).__name__ != "PanicException" or type(exc).__module__ != "pyo3_runtime":
+            return False
+    if getattr(exc, "_stochelo_expected_django_error", False):
+        return False
+    if _is_user_or_django_traceback(exc.__traceback__):
+        return False
+    return True
+
+
+def _record_fail_open_failure(operation: str, model: Any, exc: BaseException) -> None:
+    global _CIRCUIT_STATE, _CIRCUIT_OPEN, _CIRCUIT_OPEN_UNTIL
+    global _CIRCUIT_ERROR_COUNT, _CIRCUIT_PROBE_IN_FLIGHT, _CIRCUIT_PROBE_THREAD
+    model_label = model._meta.label if model is not None else "<unknown>"
+    exc_name = type(exc).__name__
+    logger.warning(
+        "Stochelo fail-open recovery on %s.%s after %s: %s",
+        model_label,
+        operation,
+        exc_name,
+        exc,
+        exc_info=True,
+        extra={
+            "stochelo_fail_open": {
+                "operation": operation,
+                "model": model_label,
+                "error_type": exc_name,
+                "error": str(exc),
+            }
+        },
+    )
+    record_fail_open_recovery(operation, exc_name, model=model_label)
+
+    tripped = False
+    threshold = 0
+    cooldown = 0.0
+    with _CIRCUIT_LOCK:
+        threshold = _FAIL_OPEN_THRESHOLD
+        cooldown = _FAIL_OPEN_COOLDOWN
+        if _CIRCUIT_STATE == "half_open":
+            _CIRCUIT_STATE = "open"
+            _CIRCUIT_OPEN = True
+            _CIRCUIT_OPEN_UNTIL = (
+                time.monotonic() + cooldown if cooldown > 0.0 else math.inf
+            )
+            _CIRCUIT_PROBE_IN_FLIGHT = False
+            _CIRCUIT_PROBE_THREAD = None
+            _refresh_fast_native_ok_locked()
+            tripped = True
+        elif threshold > 0:
+            _CIRCUIT_ERROR_COUNT += 1
+            if _CIRCUIT_ERROR_COUNT >= threshold and _CIRCUIT_STATE == "closed":
+                _CIRCUIT_STATE = "open"
+                _CIRCUIT_OPEN = True
+                _CIRCUIT_OPEN_UNTIL = (
+                    time.monotonic() + cooldown if cooldown > 0.0 else math.inf
+                )
+                _CIRCUIT_PROBE_IN_FLIGHT = False
+                _CIRCUIT_PROBE_THREAD = None
+                _refresh_fast_native_ok_locked()
+                tripped = True
+
+    if tripped:
+        logger.warning(
+            "Stochelo fail-open circuit breaker opened on %s.%s after %s (threshold=%d, cooldown=%.1fs)",
+            model_label,
+            operation,
+            exc_name,
+            threshold,
+            cooldown,
+            extra={
+                "stochelo_circuit_breaker": {
+                    "operation": operation,
+                    "model": model_label,
+                    "error_type": exc_name,
+                    "threshold": threshold,
+                    "cooldown": cooldown,
+                }
+            },
+        )
+        record_circuit_breaker_open(
+            operation=operation,
+            error_type=exc_name,
+            threshold=threshold,
+            cooldown=cooldown,
+            model=model_label,
+        )
+
+
+def _ensure_stock_query(qs: QuerySet, reason: str = "runtime_disabled") -> None:
+    q = qs._query
+    if q is not None and not is_tracked_query(q):
+        return
+    deferred = qs._deferred_filter
+    if deferred is not None and q is None and qs._native_plan is not None:
+        qs._deferred_filter = None
+        django_query = _build_django_query_from_native(qs)
+        qs._query = django_query
+        qs._native_plan = None
+        qs._native_ops = _OPS_EMPTY
+        qs._native_fallback_reason = reason
+        qs._native_filter_is_sticky = False
+        qs._native_sticky_used_mv = _EMPTY_FROZENSET
+        if qs._native_state_mask & (_MASK_STICKY_FILTER | _MASK_STICKY_MV):
+            qs._native_state_mask &= ~(_MASK_STICKY_FILTER | _MASK_STICKY_MV)
+        negate, f_args, f_kwargs = deferred
+        _ORIG_METHODS["_filter_or_exclude_inplace"](qs, negate, f_args, f_kwargs)
+        return
+    if q is None or is_tracked_query(q):
+        _materialize_django_query(qs, reason)
+
+
+def _build_stock_queryset_for_read(qs: QuerySet, reason: str) -> QuerySet:
+    stock_qs = _OBJ_NEW(type(qs))
+    d = qs.__dict__.copy()
+    for attr in _NATIVE_ATTRS:
+        d.pop(attr, None)
+    d["_result_cache"] = None
+    d["_prefetch_done"] = False
+    d["_native_fallback_reason"] = reason
+    lookups = d.get("_prefetch_related_lookups")
+    if lookups and type(lookups) is not tuple:
+        d["_prefetch_related_lookups"] = lookups[:]
+    q = qs._query
+    if q is None:
+        deferred = qs._deferred_filter
+        d["_deferred_filter"] = None
+        with _fail_open_stock_context():
+            d["_query"] = _build_django_query_from_native(qs)
+            stock_qs.__dict__ = d
+            if deferred is not None:
+                negate, f_args, f_kwargs = deferred
+                _ORIG_METHODS["_filter_or_exclude_inplace"](stock_qs, negate, f_args, f_kwargs)
+        return stock_qs
+    if is_tracked_query(q):
+        d["_query"] = q.clone()
+    else:
+        d["_query"] = q.chain()
+    stock_qs.__dict__ = d
+    return stock_qs
 _EMPTY_DICT: dict[str, Any] = {}
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
 _DEFAULT_DEFERRED: tuple[frozenset[str], bool] = (_EMPTY_FROZENSET, True)
@@ -1048,6 +1513,9 @@ def _can_execute_plan(
 
 
 def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        _ORIG_METHODS["__init__"](self, model=model, query=query, using=using, hints=hints)
+        return
     if query is None and model is not None:
         schema = get_native_schema(model)
         if schema is not None:
@@ -1097,6 +1565,10 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
 
 
 def _patched_query_get(self: QuerySet) -> sql.Query:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        if self._query is None or is_tracked_query(self._query):
+            _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["query"].fget(self)
     if self._deferred_filter is not None and self._query is None and self._native_plan is not None:
         _flush_deferred_filter(self)
     if self._query is None:
@@ -1124,6 +1596,13 @@ def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
 
 
 def _patched_chain(self: QuerySet) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["_chain"](target)
     if (
         type(self) is QuerySet
         and self._native_combinator_plan is None
@@ -1172,6 +1651,13 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
 
 
 def _patched_clone(self: QuerySet) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["_clone"](target)
     comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
         return clone_combinator_queryset(self, comb_plan.clone_plan(), self._native_combinator_ops)
@@ -1197,6 +1683,13 @@ def _patched_clone(self: QuerySet) -> QuerySet:
 
 
 def _patched_has_filters(self: QuerySet) -> Any:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["_has_filters"](target)
     if _ensure_native_combinator_plan(self) is not None:
         return False
     plan = _ensure_native_plan(self)
@@ -1208,6 +1701,14 @@ def _patched_has_filters(self: QuerySet) -> Any:
 
 
 def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        _ORIG_METHODS["_not_support_combined_queries"](target, operation_name)
+        return
     if not has_non_shadow_query(self):
         if self._native_combinator_op is not None:
             check_not_supported_on_combinator(self, operation_name)
@@ -1216,6 +1717,13 @@ def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -
 
 
 def _patched_ordered_get(self: QuerySet) -> bool:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["ordered"].fget(target)
     comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
         return comb_plan.is_ordered()
@@ -1757,6 +2265,13 @@ def _try_fast_filter_kwargs(
 def _patched_filter_or_exclude(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["_filter_or_exclude"](target, negate, args, kwargs)
     plan = (
         self._native_plan
         if (self._deferred_filter is None and self._query is None)
@@ -1764,7 +2279,9 @@ def _patched_filter_or_exclude(
     )
     if plan is not None:
         if (args or kwargs) and plan.is_sliced():
-            raise TypeError("Cannot filter a query once a slice has been taken.")
+            _raise_django_api_error(
+                TypeError("Cannot filter a query once a slice has been taken.")
+            )
         mask = self._native_state_mask
         if (
             (args or kwargs)
@@ -1869,6 +2386,10 @@ def _patched_filter_or_exclude(
 def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        _ensure_stock_query(self, _bypass_reason())
+        _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+        return
     if self._native_plan is not None and drop_valid_tracked_query(self):
         if _try_apply_filter_fast_inplace(self, negate, args, kwargs):
             return
@@ -2048,6 +2569,13 @@ def _filter_or_exclude_inplace_materialized(
 
 
 def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["filter"](target, *args, **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "filter")
     if type(self) is QuerySet:
@@ -2056,6 +2584,13 @@ def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
 
 
 def _patched_exclude(self: QuerySet, *args, **kwargs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["exclude"](target, *args, **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "exclude")
     if type(self) is QuerySet:
@@ -2450,10 +2985,24 @@ def _apply_native_annotate(
 
 
 def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["annotate"](target, *args, **kwargs)
     return _apply_native_annotate(self, args, kwargs, select=True)
 
 
 def _patched_alias(self: QuerySet, *args, **kwargs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["alias"](target, *args, **kwargs)
     return _apply_native_annotate(self, args, kwargs, select=False)
 
 
@@ -2564,6 +3113,8 @@ def _execute_fast_native_aggregate(
         }
 
     record_native_execution()
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
     return result
 
 
@@ -2573,12 +3124,46 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["aggregate"](target, *args, **kwargs)
+
+    fallback_args = [args, kwargs]
+    try:
+        return _patched_aggregate_impl(self, args, kwargs, fallback_args)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("aggregate", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["aggregate"](
+                stock_qs, *fallback_args[0], **fallback_args[1]
+            )
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_aggregate_impl(
+    self: QuerySet,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    fallback_args: list[Any],
+) -> dict[str, Any]:
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_aggregate(recovered, *args, **kwargs)
+            return _patched_aggregate_impl(recovered, args, kwargs, fallback_args)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
@@ -2605,6 +3190,8 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
 
     if not args and not kwargs:
         record_native_execution(empty_short_circuit=True)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
         return {}
 
     filtered_relations = self._native_filtered_relations
@@ -2633,7 +3220,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 record_fallback_execution("cross_db_subquery")
                 return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
             exec_plan = plan if updated_plan is None else updated_plan
-            return _execute_fast_native_aggregate(
+            fast_agg_res = _execute_fast_native_aggregate(
                 conn,
                 exec_plan,
                 rust_items,
@@ -2642,6 +3229,9 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 empty_defaults,
                 elide_empty,
             )
+            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                _on_native_read_success()
+            return fast_agg_res
         if rust_meta.is_stale():
             schema.__dict__.pop("_rust_schema_meta", None)
 
@@ -2663,6 +3253,8 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
         agg_kwargs: dict[str, Any] = kwargs
     else:
         args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
+        fallback_args[0] = args
+        fallback_args[1] = kwargs
 
         for val in (*args, *kwargs.values()):
             if not isinstance(val, (BaseExpression, Combinable)):
@@ -2914,7 +3506,10 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             )
             return chosen
 
-    return _execute_native_aggregate(self, conn, plan, required_joins, agg_metas)
+    res = _execute_native_aggregate(self, conn, plan, required_joins, agg_metas)
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
+    return res
 
 
 def prepare_aggregate_for_async(
@@ -3148,6 +3743,13 @@ def prepare_aggregate_for_async(
 
 
 def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["order_by"](target, *field_names)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_order_by(
             self, field_names, _ORIG_METHODS["order_by"], _materialize_django_query
@@ -3160,7 +3762,9 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         return _ORIG_METHODS["order_by"](self, *field_names)
 
     if plan.is_sliced():
-        raise TypeError("Cannot reorder a query once a slice has been taken.")
+        _raise_django_api_error(
+            TypeError("Cannot reorder a query once a slice has been taken.")
+        )
 
     n_fields = len(field_names)
     if n_fields == 0 and not self._native_has_outer_ref:
@@ -3268,6 +3872,13 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["select_related"](target, *fields)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "select_related")
     if self._fields is not None:
@@ -3407,6 +4018,13 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
 
 
 def _patched_reverse(self: QuerySet) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["reverse"](target)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_reverse(self)
     plan = _ensure_native_plan(self)
@@ -3418,7 +4036,9 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
         return _ORIG_METHODS["reverse"](self)
 
     if plan.is_sliced():
-        raise TypeError("Cannot reverse a query once a slice has been taken.")
+        _raise_django_api_error(
+            TypeError("Cannot reverse a query once a slice has been taken.")
+        )
 
     if plan.has_group_by() and not self._native_order_explicit:
         clone = self._chain()
@@ -3436,6 +4056,13 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
 
 
 def _patched_defer(self: QuerySet, *fields) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["defer"](target, *fields)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "defer")
     if self._fields is not None:
@@ -3476,6 +4103,13 @@ def _patched_defer(self: QuerySet, *fields) -> QuerySet:
 
 
 def _patched_only(self: QuerySet, *fields) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["only"](target, *fields)
     if self._fields is not None:
         raise TypeError("Cannot call only() after .values() or .values_list()")
     if fields == (None,):
@@ -3523,6 +4157,15 @@ def _patched_select_for_update(
     of: tuple[str, ...] = (),
     no_key: bool = False,
 ) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["select_for_update"](
+            target, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
+        )
     if nowait and skip_locked:
         raise ValueError("The nowait option cannot be used with skip_locked.")
 
@@ -3558,6 +4201,13 @@ def _patched_select_for_update(
 
 
 def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["distinct"](target, *field_names)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "distinct")
     plan = _ensure_native_plan(self)
@@ -3609,6 +4259,13 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _patched_none(self: QuerySet) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["none"](target)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_none(self)
     plan = _ensure_native_plan(self)
@@ -3737,6 +4394,13 @@ def _try_fast_local_values_clone(
 
 
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["values"](target, *fields, **expressions)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
@@ -3852,6 +4516,13 @@ def _patched_values_list(
     flat: bool = False,
     named: bool = False,
 ) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["values_list"](target, *fields, flat=flat, named=named)
     if flat and named:
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) > 1:
@@ -4027,6 +4698,15 @@ def _patched_values_list(
 
 
 def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        if self._result_cache is not None:
+            return self._result_cache[k]
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["__getitem__"](target, k)
     if not isinstance(k, (int, slice)):
         raise TypeError(f"QuerySet indices must be integers or slices, not {type(k).__name__}.")
     if (isinstance(k, int) and k < 0) or (
@@ -4140,6 +4820,13 @@ def _resolve_items_converters(
 
 
 def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["prefetch_related"](target, *lookups)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "prefetch_related")
     plan = _ensure_native_plan(self)
@@ -4173,16 +4860,40 @@ def _patched_prefetch_related_objects(self: QuerySet) -> None:
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            _ORIG_METHODS["_prefetch_related_objects"](self)
+            return
     if self._fields is not None or self._iterable_class is not ModelIterable:
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
     if not self._result_cache or not self._prefetch_related_lookups:
         self._prefetch_done = True
         return
-    run_native_prefetch_related(
-        self._result_cache, tuple(self._prefetch_related_lookups), _resolve_qs_db(self)
-    )
-    self._prefetch_done = True
+    try:
+        run_native_prefetch_related(
+            self._result_cache, tuple(self._prefetch_related_lookups), _resolve_qs_db(self)
+        )
+        self._prefetch_done = True
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("_prefetch_related_objects", self.model, exc)
+        with _fail_open_stock_context():
+            _ORIG_METHODS["_prefetch_related_objects"](self)
+
+
+def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> None:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
+        return
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
+            return
+    native_prefetch_related_objects(model_instances, *related_lookups)
 
 
 def _resolve_deferred_projection(
@@ -4728,6 +5439,37 @@ def _patched_fetch_all(self: QuerySet) -> None:
         _ORIG_METHODS["_fetch_all"](self)
         return
 
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            if self._query is not None and not is_tracked_query(self._query):
+                _ORIG_METHODS["_fetch_all"](self)
+                return
+            stock_qs = _build_stock_queryset_for_read(self, _bypass_reason())
+            with _fail_open_stock_context():
+                _ORIG_METHODS["_fetch_all"](stock_qs)
+            self._result_cache = stock_qs._result_cache
+            self._prefetch_done = stock_qs._prefetch_done
+            return
+
+    try:
+        _patched_fetch_all_impl(self)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("_fetch_all", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            _ORIG_METHODS["_fetch_all"](stock_qs)
+        self._result_cache = stock_qs._result_cache
+        self._prefetch_done = stock_qs._prefetch_done
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_fetch_all_impl(self: QuerySet) -> None:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
@@ -4793,6 +5535,8 @@ def _patched_fetch_all(self: QuerySet) -> None:
             apply_row_converters,
             apply_row_coercions,
         )
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
         return
 
     db_alias = _resolve_qs_db(self)
@@ -4818,6 +5562,8 @@ def _patched_fetch_all(self: QuerySet) -> None:
         if plan_check.has_distinct_on():
             if plan_check.is_known_empty():
                 record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 self._result_cache = []
                 if self._prefetch_related_lookups and not self._prefetch_done:
                     self._prefetch_related_objects()
@@ -4827,7 +5573,9 @@ def _patched_fetch_all(self: QuerySet) -> None:
                     "DISTINCT ON fields is not supported by this database backend"
                 )
             if plan_check.has_group_by() or self._native_has_agg_annotations:
-                raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+                _raise_django_api_error(
+                    NotImplementedError("annotate() + distinct(fields) is not implemented.")
+                )
         if ok:
             ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
                 for_update,
@@ -4867,7 +5615,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            _patched_fetch_all(recovered)
+            _patched_fetch_all_impl(recovered)
             self._result_cache = recovered._result_cache
             self._prefetch_done = recovered._prefetch_done
             return
@@ -4949,6 +5697,8 @@ def _patched_fetch_all(self: QuerySet) -> None:
         deferred,
         db_alias=db_alias,
     )
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
 
 
 def _patched_iterator(self: QuerySet, chunk_size=None):
@@ -4958,6 +5708,16 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
+
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["iterator"](target, chunk_size=chunk_size)
 
     recovered = _try_recover_clean_clone(self)
     target_qs = recovered if recovered is not None else self
@@ -4999,6 +5759,32 @@ def _patched_count(self: QuerySet) -> int:
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["count"](self)
 
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["count"](target)
+
+    try:
+        return _patched_count_impl(self)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("count", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["count"](stock_qs)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_count_impl(self: QuerySet) -> int:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
@@ -5042,14 +5828,17 @@ def _patched_count(self: QuerySet) -> int:
                     native_us=native_us,
                 )
                 return chosen
-        return execute_combinator_count(self, _ORIG_METHODS["count"])
+        comb_cnt = execute_combinator_count(self, _ORIG_METHODS["count"])
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_cnt
 
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_count(recovered)
+            return _patched_count_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["count"](self)
 
@@ -5057,13 +5846,17 @@ def _patched_count(self: QuerySet) -> int:
     if plan.has_distinct_on():
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
+            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                _on_native_read_success()
             return 0
         if not conn.features.can_distinct_on_fields:
             raise NotSupportedError(
                 "DISTINCT ON fields is not supported by this database backend"
             )
         if plan.has_group_by() or self._native_has_agg_annotations:
-            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            _raise_django_api_error(
+                NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            )
 
     exec_plan = plan
     distinct_aliases = exec_plan.distinct_on_aliases()
@@ -5192,7 +5985,10 @@ def _patched_count(self: QuerySet) -> int:
             )
             return chosen
 
-    return _execute_native_count(exec_plan, conn)
+    cnt = _execute_native_count(exec_plan, conn)
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
+    return cnt
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
@@ -5230,6 +6026,32 @@ def _patched_exists(self: QuerySet) -> bool:
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["exists"](self)
 
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["exists"](target)
+
+    try:
+        return _patched_exists_impl(self)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("exists", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["exists"](stock_qs)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_exists_impl(self: QuerySet) -> bool:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
@@ -5273,14 +6095,17 @@ def _patched_exists(self: QuerySet) -> bool:
                     native_us=native_us,
                 )
                 return chosen
-        return execute_combinator_exists(self, _ORIG_METHODS["exists"])
+        comb_ex = execute_combinator_exists(self, _ORIG_METHODS["exists"])
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_ex
 
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_exists(recovered)
+            return _patched_exists_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["exists"](self)
 
@@ -5288,13 +6113,17 @@ def _patched_exists(self: QuerySet) -> bool:
     if plan.has_distinct_on():
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
+            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                _on_native_read_success()
             return False
         if not conn.features.can_distinct_on_fields:
             raise NotSupportedError(
                 "DISTINCT ON fields is not supported by this database backend"
             )
         if plan.has_group_by() or self._native_has_agg_annotations:
-            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            _raise_django_api_error(
+                NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            )
 
     for_update = self._native_for_update
     exec_plan = plan
@@ -5422,12 +6251,55 @@ def _patched_exists(self: QuerySet) -> bool:
             )
             return chosen
 
-    return _execute_native_exists(exec_plan, conn)
+    ex = _execute_native_exists(exec_plan, conn)
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
+    return ex
 
 
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["get"](self, *args, **kwargs)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["get"](target, *args, **kwargs)
+
+    fallback_args = [args, kwargs]
+    try:
+        return _patched_get_impl(self, args, kwargs, fallback_args)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("get", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["get"](stock_qs, *fallback_args[0], **fallback_args[1])
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_get_impl(
+    self: QuerySet,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    fallback_args: list[Any],
+) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
-        return execute_combinator_get(self, args, kwargs)
+        comb_res = execute_combinator_get(self, args, kwargs)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_res
     plan = (
         self._native_plan
         if (self._deferred_filter is None and self._query is None)
@@ -5436,7 +6308,7 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_get(recovered, *args, **kwargs)
+            return _patched_get_impl(recovered, args, kwargs, fallback_args)
         return _ORIG_METHODS["get"](self, *args, **kwargs)
 
     if (
@@ -5494,6 +6366,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                             )
                             if pk_ok:
                                 record_native_execution()
+                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                                    _on_native_read_success()
                                 num = len(pk_results)
                                 if num == 1:
                                     return pk_results[0]
@@ -5543,6 +6417,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                             results = wire_result
                             if not results and exec_plan.is_known_empty():
                                 record_native_execution(empty_short_circuit=True)
+                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                                    _on_native_read_success()
                                 raise self.model.DoesNotExist(
                                     f"{self.model._meta.object_name} matching query does not exist."
                                 )
@@ -5550,6 +6426,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                             if is_empty:
                                 record_native_execution(empty_short_circuit=True)
+                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                                    _on_native_read_success()
                                 raise self.model.DoesNotExist(
                                     f"{self.model._meta.object_name} matching query does not exist."
                                 )
@@ -5597,6 +6475,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                                         rows,
                                     )
                         record_native_execution()
+                        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                            _on_native_read_success()
                         num = len(results)
                         if num == 1:
                             return results[0]
@@ -5651,6 +6531,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                 )
 
     args, kwargs = materialize_filter_args_kwargs(args, kwargs)
+    fallback_args[0] = args
+    fallback_args[1] = kwargs
     clone = self.filter(*args, **kwargs)
     if clone._native_plan is None:
         return _ORIG_METHODS["get"](self, *args, **kwargs)
@@ -5729,13 +6611,17 @@ def _try_direct_first_or_last(
     if plan.has_distinct_on():
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
+            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                _on_native_read_success()
             return True, None
         if not conn.features.can_distinct_on_fields:
             raise NotSupportedError(
                 "DISTINCT ON fields is not supported by this database backend"
             )
         if plan.has_group_by() or self._native_has_agg_annotations:
-            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            _raise_django_api_error(
+                NotImplementedError("annotate() + distinct(fields) is not implemented.")
+            )
 
     ok_fu, for_update_args, _ = _resolve_for_update_exec(
         self._native_for_update,
@@ -5798,12 +6684,48 @@ def _try_direct_first_or_last(
         db_alias=db_alias,
         limit_one_spec=limit_one_spec,
     )
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
     return True, (results[0] if results else None)
 
 
 def _patched_first(self: QuerySet) -> Any:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["first"](self)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["first"](target)
+
+    try:
+        return _patched_first_impl(self)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("first", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["first"](stock_qs)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_first_impl(self: QuerySet) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
-        return execute_combinator_first(self)
+        comb_res = execute_combinator_first(self)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_res
     plan = (
         self._native_plan
         if (self._deferred_filter is None and self._query is None)
@@ -5812,7 +6734,7 @@ def _patched_first(self: QuerySet) -> Any:
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_first(recovered)
+            return _patched_first_impl(recovered)
         return _ORIG_METHODS["first"](self)
     handled, res = _try_direct_first_or_last(self, plan, is_last=False)
     if handled:
@@ -5829,8 +6751,42 @@ def _patched_first(self: QuerySet) -> Any:
 
 
 def _patched_last(self: QuerySet) -> Any:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["last"](self)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["last"](target)
+
+    try:
+        return _patched_last_impl(self)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("last", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["last"](stock_qs)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_last_impl(self: QuerySet) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
-        return execute_combinator_last(self)
+        comb_res = execute_combinator_last(self)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_res
     plan = (
         self._native_plan
         if (self._deferred_filter is None and self._query is None)
@@ -5839,7 +6795,7 @@ def _patched_last(self: QuerySet) -> Any:
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_last(recovered)
+            return _patched_last_impl(recovered)
         return _ORIG_METHODS["last"](self)
     handled, res = _try_direct_first_or_last(self, plan, is_last=True)
     if handled:
@@ -5854,14 +6810,47 @@ def _patched_last(self: QuerySet) -> Any:
 
 
 def _patched_earliest(self: QuerySet, *fields) -> Any:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["earliest"](self, *fields)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["earliest"](target, *fields)
+
+    try:
+        return _patched_earliest_impl(self, fields)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("earliest", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["earliest"](stock_qs, *fields)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_earliest_impl(self: QuerySet, fields: tuple[Any, ...]) -> Any:
     plan = _ensure_native_plan(self)
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_earliest(recovered, *fields)
+            return _patched_earliest_impl(recovered, fields)
         return _ORIG_METHODS["earliest"](self, *fields)
     if plan.is_sliced():
-        raise TypeError("Cannot change a query once a slice has been taken.")
+        _raise_django_api_error(
+            TypeError("Cannot change a query once a slice has been taken.")
+        )
     if fields:
         order_by = fields
     else:
@@ -5869,9 +6858,11 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
         if order_by and not isinstance(order_by, (tuple, list)):
             order_by = (order_by,)
     if order_by is None:
-        raise ValueError(
-            "earliest() and latest() require either fields as positional "
-            "arguments or 'get_latest_by' in the model's Meta."
+        _raise_django_api_error(
+            ValueError(
+                "earliest() and latest() require either fields as positional "
+                "arguments or 'get_latest_by' in the model's Meta."
+            )
         )
     ordered = self.order_by(*order_by)
     if ordered._native_plan is None:
@@ -5880,14 +6871,47 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
 
 
 def _patched_latest(self: QuerySet, *fields) -> Any:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["latest"](self, *fields)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["latest"](target, *fields)
+
+    try:
+        return _patched_latest_impl(self, fields)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("latest", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["latest"](stock_qs, *fields)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_latest_impl(self: QuerySet, fields: tuple[Any, ...]) -> Any:
     plan = _ensure_native_plan(self)
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_latest(recovered, *fields)
+            return _patched_latest_impl(recovered, fields)
         return _ORIG_METHODS["latest"](self, *fields)
     if plan.is_sliced():
-        raise TypeError("Cannot change a query once a slice has been taken.")
+        _raise_django_api_error(
+            TypeError("Cannot change a query once a slice has been taken.")
+        )
     if fields:
         order_by = fields
     else:
@@ -5895,9 +6919,11 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
         if order_by and not isinstance(order_by, (tuple, list)):
             order_by = (order_by,)
     if order_by is None:
-        raise ValueError(
-            "earliest() and latest() require either fields as positional "
-            "arguments or 'get_latest_by' in the model's Meta."
+        _raise_django_api_error(
+            ValueError(
+                "earliest() and latest() require either fields as positional "
+                "arguments or 'get_latest_by' in the model's Meta."
+            )
         )
     ordered = self.order_by(*order_by)
     if ordered._native_plan is None:
@@ -5906,23 +6932,58 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
 
 
 def _patched_contains(self: QuerySet, obj: Any) -> bool:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["contains"](self, obj)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["contains"](target, obj)
+
+    try:
+        return _patched_contains_impl(self, obj)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("contains", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["contains"](stock_qs, obj)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_contains_impl(self: QuerySet, obj: Any) -> bool:
     plan = _ensure_native_plan(self)
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_contains(recovered, obj)
+            return _patched_contains_impl(recovered, obj)
         return _ORIG_METHODS["contains"](self, obj)
     if self._fields is not None:
-        raise TypeError(
-            "Cannot call QuerySet.contains() after .values() or .values_list()."
+        _raise_django_api_error(
+            TypeError(
+                "Cannot call QuerySet.contains() after .values() or .values_list()."
+            )
         )
     try:
         if obj._meta.concrete_model != self.model._meta.concrete_model:
             return False
     except AttributeError:
-        raise TypeError("'obj' must be a model instance.")
+        _raise_django_api_error(TypeError("'obj' must be a model instance."))
     if not obj._is_pk_set():
-        raise ValueError("QuerySet.contains() cannot be used on unsaved objects.")
+        _raise_django_api_error(
+            ValueError("QuerySet.contains() cannot be used on unsaved objects.")
+        )
     if self._result_cache is not None:
         return obj in self._result_cache
     return self.filter(pk=obj.pk).exists()
@@ -6106,6 +7167,34 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
         if not EXPLAIN_OPTIONS_PATTERN.fullmatch(option_name) or "--" in option_name:
             raise ValueError(f"Invalid option name: {option_name!r}.")
 
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["explain"](target, format=format, **options)
+
+    try:
+        return _patched_explain_impl(self, format, options)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("explain", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_explain_impl(
+    self: QuerySet, format: str | None, options: dict[str, Any]
+) -> str:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED and _shadow.decide_shadow_action() == "stock_only":
             stock_qs = self._clone()
@@ -6113,7 +7202,10 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
                 if stock_qs._query is None:
                     _materialize_django_query(stock_qs, "shadow_check")
                 return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
-        return execute_combinator_explain(self, _ORIG_METHODS["explain"], format, options)
+        comb_exp = execute_combinator_explain(self, _ORIG_METHODS["explain"], format, options)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return comb_exp
 
     db_alias = _resolve_qs_db(self)
     ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
@@ -6137,13 +7229,17 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
         if plan_check.has_distinct_on():
             if plan_check.is_known_empty():
                 record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return ""
             if not conn.features.can_distinct_on_fields:
                 raise NotSupportedError(
                     "DISTINCT ON fields is not supported by this database backend"
                 )
             if plan_check.has_group_by() or self._native_has_agg_annotations:
-                raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+                _raise_django_api_error(
+                    NotImplementedError("annotate() + distinct(fields) is not implemented.")
+                )
         ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
             for_update,
             conn,
@@ -6182,7 +7278,7 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_explain(recovered, format=format, **options)
+            return _patched_explain_impl(recovered, format, options)
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["explain"](self, format=format, **options)
 
@@ -6193,7 +7289,7 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
                 _materialize_django_query(stock_qs, "shadow_check")
             return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
 
-    return _execute_native_explain(
+    exp_res = _execute_native_explain(
         self,
         conn,
         base_specs,
@@ -6206,23 +7302,69 @@ def _patched_explain(self: QuerySet, *, format: str | None = None, **options: An
         format,
         options,
     )
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
+    return exp_res
 
 
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
+) -> dict[Any, Any]:
+    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
+
+    is_probe = False
+    if not _FAST_NATIVE_OK:
+        bypass, is_probe = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["in_bulk"](target, id_list=id_list, field_name=field_name)
+
+    fallback_id_list = [id_list]
+    try:
+        return _patched_in_bulk_impl(self, id_list, field_name, fallback_id_list)
+    except BaseException as exc:
+        if not _FAIL_OPEN_ENABLED or not _should_fail_open_for_exception(exc):
+            raise
+        _record_fail_open_failure("in_bulk", self.model, exc)
+        stock_qs = _build_stock_queryset_for_read(self, "fail_open")
+        with _fail_open_stock_context():
+            return _ORIG_METHODS["in_bulk"](
+                stock_qs, id_list=fallback_id_list[0], field_name=field_name
+            )
+    finally:
+        if is_probe:
+            _release_read_probe_if_held()
+
+
+def _patched_in_bulk_impl(
+    self: QuerySet,
+    id_list: Any,
+    field_name: str,
+    fallback_id_list: list[Any],
 ) -> dict[Any, Any]:
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is None or schema is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            return _patched_in_bulk(recovered, id_list=id_list, field_name=field_name)
+            return _patched_in_bulk_impl(recovered, id_list, field_name, fallback_id_list)
         return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
 
     if plan.is_sliced():
-        raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
+        _raise_django_api_error(
+            TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
+        )
     if not issubclass(self._iterable_class, ModelIterable):
-        raise TypeError("in_bulk() cannot be used with values() or values_list().")
+        _raise_django_api_error(
+            TypeError("in_bulk() cannot be used with values() or values_list().")
+        )
 
     opts = self.model._meta
     if field_name != "pk":
@@ -6237,21 +7379,28 @@ def _patched_in_bulk(
             and field_name not in unique_fields
             and distinct_fields != (field_name,)
         ):
-            raise ValueError(
-                "in_bulk()'s field_name must be a unique field but %r isn't." % field_name
+            _raise_django_api_error(
+                ValueError(
+                    "in_bulk()'s field_name must be a unique field but %r isn't." % field_name
+                )
             )
 
     if id_list is not None:
         if isinstance(id_list, (list, tuple, set, frozenset)):
             if not id_list:
                 record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return {}
             id_tuple = id_list if type(id_list) is tuple else tuple(id_list)
         else:
             id_tuple = tuple(id_list)
             if not id_tuple:
                 record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return {}
+        fallback_id_list[0] = id_tuple
     else:
         id_tuple = None
 
@@ -6322,16 +7471,22 @@ def _patched_in_bulk(
             if wire_ok and wire_objs is not None:
                 if not wire_objs and exec_plan.is_known_empty():
                     record_native_execution(empty_short_circuit=True)
+                    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                        _on_native_read_success()
                     return {}
                 if self._known_related_objects and wire_objs:
                     _apply_known_related_objects(self, wire_objs)
                 key_att = field_spec.attname
                 result = {getattr(obj, key_att): obj for obj in wire_objs}
                 record_native_execution()
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return result
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if is_empty:
                 record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return {}
             wire_ok, wire_objs = try_execute_wire_model_select(
                 conn, schema, db_alias, sql_str, params
@@ -6342,6 +7497,8 @@ def _patched_in_bulk(
                 key_att = field_spec.attname
                 result = {getattr(obj, key_att): obj for obj in wire_objs}
                 record_native_execution()
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
                 return result
             with conn.cursor() as cursor:
                 cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -6366,12 +7523,17 @@ def _patched_in_bulk(
             if self._known_related_objects and result:
                 _apply_known_related_objects(self, list(result.values()))
             record_native_execution()
+            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                _on_native_read_success()
             return result
 
     return {getattr(obj, field_name): obj for obj in target_qs}
 
 
 def _patched_create(self: QuerySet, **kwargs) -> Any:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["create"](self, **kwargs)
     schema: ModelNativeSchema | None = self._native_schema
     if schema is None:
         schema = get_native_schema(self.model)
@@ -6614,6 +7776,17 @@ def _patched_bulk_create(
     update_fields=None,
     unique_fields=None,
 ):
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["bulk_create"](
+            self,
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
     if batch_size is not None and batch_size <= 0:
         raise ValueError("Batch size must be a positive integer.")
 
@@ -7011,10 +8184,16 @@ def _patched_bulk_create(
 
 
 def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["bulk_update"](self, objs, fields, batch_size=batch_size)
     return native_bulk_update(self, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
 
 
 def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["get_or_create"](self, defaults=defaults, **kwargs)
     orig_save = _ORIG_MODEL_METHODS.get("save", models.Model.save)
     return native_get_or_create(
         self,
@@ -7030,6 +8209,11 @@ def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any
 def _patched_update_or_create(
     self: QuerySet, defaults=None, create_defaults=None, **kwargs
 ) -> tuple[Any, bool]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["update_or_create"](
+            self, defaults=defaults, create_defaults=create_defaults, **kwargs
+        )
     orig_save = _ORIG_MODEL_METHODS.get("save", models.Model.save)
     return native_update_or_create(
         self,
@@ -7051,6 +8235,15 @@ def _patched_model_save(
     using=None,
     update_fields=None,
 ) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ORIG_MODEL_METHODS["save"](
+            self,
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
+        return
     native_model_save(
         self,
         force_insert=force_insert,
@@ -7067,6 +8260,13 @@ def _patched_model_refresh_from_db(
     fields=None,
     from_queryset=None,
 ) -> None:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            _ORIG_MODEL_METHODS["refresh_from_db"](
+                self, using=using, fields=fields, from_queryset=from_queryset
+            )
+            return
     native_model_refresh_from_db(
         self,
         using=using,
@@ -7081,6 +8281,8 @@ def _patched_model_delete(
     using=None,
     keep_parents=False,
 ) -> tuple[int, dict[str, int]]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        return _ORIG_MODEL_METHODS["delete"](self, using=using, keep_parents=keep_parents)
     if not self._is_pk_set():
         raise ValueError(
             "%s object can't be deleted because its %s attribute is set "
@@ -7096,6 +8298,9 @@ def _patched_model_delete(
 
 
 def _patched_update(self: QuerySet, **kwargs) -> int:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["update"](self, **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "update")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
@@ -7256,6 +8461,9 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
 
 def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> Any:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if plan is not None and plan.is_sliced():
@@ -7313,6 +8521,9 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
 
 
 def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["delete"](self)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "delete")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
@@ -7451,6 +8662,9 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
 
 def _patched_raw_delete(self: QuerySet, using: str) -> int:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["_raw_delete"](self, using)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
     if (
@@ -7730,18 +8944,85 @@ def _combine_native_querysets(
 
 
 def _patched_and(self: QuerySet, other: Any) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        rhs_t = (
+            other
+            if (
+                not isinstance(other, QuerySet)
+                or (other._query is not None and not is_tracked_query(other._query))
+            )
+            else _build_stock_queryset_for_read(other, reason)
+        )
+        return _ORIG_METHODS["__and__"](lhs_t, rhs_t)
     return _combine_native_querysets(self, other, "&", sql.AND, _ORIG_METHODS["__and__"])
 
 
 def _patched_or(self: QuerySet, other: Any) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        rhs_t = (
+            other
+            if (
+                not isinstance(other, QuerySet)
+                or (other._query is not None and not is_tracked_query(other._query))
+            )
+            else _build_stock_queryset_for_read(other, reason)
+        )
+        return _ORIG_METHODS["__or__"](lhs_t, rhs_t)
     return _combine_native_querysets(self, other, "|", sql.OR, _ORIG_METHODS["__or__"])
 
 
 def _patched_xor(self: QuerySet, other: Any) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        rhs_t = (
+            other
+            if (
+                not isinstance(other, QuerySet)
+                or (other._query is not None and not is_tracked_query(other._query))
+            )
+            else _build_stock_queryset_for_read(other, reason)
+        )
+        return _ORIG_METHODS["__xor__"](lhs_t, rhs_t)
     return _combine_native_querysets(self, other, "^", sql.XOR, _ORIG_METHODS["__xor__"])
 
 
 def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        others_t = tuple(
+            (
+                q
+                if (
+                    not isinstance(q, QuerySet)
+                    or (q._query is not None and not is_tracked_query(q._query))
+                )
+                else _build_stock_queryset_for_read(q, reason)
+            )
+            for q in other_qs
+        )
+        return _ORIG_METHODS["union"](lhs_t, *others_t, all=all)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
@@ -7756,6 +9037,25 @@ def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
 
 
 def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        others_t = tuple(
+            (
+                q
+                if (
+                    not isinstance(q, QuerySet)
+                    or (q._query is not None and not is_tracked_query(q._query))
+                )
+                else _build_stock_queryset_for_read(q, reason)
+            )
+            for q in other_qs
+        )
+        return _ORIG_METHODS["intersection"](lhs_t, *others_t)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
@@ -7775,6 +9075,25 @@ def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
 
 
 def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        reason = _bypass_reason()
+        lhs_t = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, reason)
+        )
+        others_t = tuple(
+            (
+                q
+                if (
+                    not isinstance(q, QuerySet)
+                    or (q._query is not None and not is_tracked_query(q._query))
+                )
+                else _build_stock_queryset_for_read(q, reason)
+            )
+            for q in other_qs
+        )
+        return _ORIG_METHODS["difference"](lhs_t, *others_t)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
@@ -7949,6 +9268,16 @@ def _deepcopy_django_into(
 
 
 def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        obj = target.__class__.__new__(target.__class__)
+        memo[id(self)] = obj
+        _deepcopy_django_into(target, obj, memo)
+        return obj
     if not has_non_shadow_query(self) and (
         getattr(self, "_native_plan", None) is not None
         or getattr(self, "_native_combinator_plan", None) is not None
@@ -8018,6 +9347,17 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
 
 
 def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        if isinstance(queryset, QuerySet) and (
+            queryset._query is None or is_tracked_query(queryset._query)
+        ):
+            queryset = _build_stock_queryset_for_read(queryset, _bypass_reason())
+        self.__dict__["_native_subquery_qs"] = None
+        self.__dict__["_native_subquery_is_exists"] = False
+        _ORIG_SUBQUERY_METHODS["Subquery.__init__"](
+            self, queryset, output_field=output_field, **extra
+        )
+        return
     if isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
@@ -8049,6 +9389,15 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
 
 
 def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        if isinstance(queryset, QuerySet) and (
+            queryset._query is None or is_tracked_query(queryset._query)
+        ):
+            queryset = _build_stock_queryset_for_read(queryset, _bypass_reason())
+        self.__dict__["_native_subquery_qs"] = None
+        self.__dict__["_native_subquery_is_exists"] = False
+        _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
+        return
     if isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
@@ -8141,34 +9490,108 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
 
 
 async def _patched_aget(self: QuerySet, *args, **kwargs) -> Any:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["aget"](target, *args, **kwargs)
     return await patched_aget_impl(self, _ORIG_METHODS["aget"], *args, **kwargs)
 
 
 async def _patched_acount(self: QuerySet) -> int:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["acount"](target)
     return await patched_acount_impl(self, _ORIG_METHODS["acount"])
 
 
 async def _patched_aexists(self: QuerySet) -> bool:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["aexists"](target)
     return await patched_aexists_impl(self, _ORIG_METHODS["aexists"])
 
 
 async def _patched_afirst(self: QuerySet) -> Any:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["afirst"](target)
     return await patched_afirst_impl(self, _ORIG_METHODS["afirst"])
 
 
 async def _patched_alast(self: QuerySet) -> Any:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["alast"](target)
     return await patched_alast_impl(self, _ORIG_METHODS["alast"])
 
 
 async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["aaggregate"](target, *args, **kwargs)
     return await patched_aaggregate_impl(self, _ORIG_METHODS["aaggregate"], *args, **kwargs)
 
 
 def _patched_aiter(self: QuerySet):
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return _ORIG_METHODS["__aiter__"](target)
     return patched_aiter_impl(self, _ORIG_METHODS["__aiter__"])
 
 
 async def _patched_aiterator(self: QuerySet, chunk_size=2000):
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            async for item in _ORIG_METHODS["aiterator"](target, chunk_size=chunk_size):
+                yield item
+            return
     async for item in patched_aiterator_impl(
         self, _ORIG_METHODS["aiterator"], chunk_size=chunk_size
     ):
@@ -8178,32 +9601,77 @@ async def _patched_aiterator(self: QuerySet, chunk_size=2000):
 async def _patched_ain_bulk(
     self: QuerySet, id_list=None, *, field_name="pk"
 ) -> dict[Any, Any]:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["ain_bulk"](target, id_list=id_list, field_name=field_name)
     return await patched_ain_bulk_impl(
         self, _ORIG_METHODS["ain_bulk"], id_list=id_list, field_name=field_name
     )
 
 
 async def _patched_aearliest(self: QuerySet, *fields) -> Any:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["aearliest"](target, *fields)
     return await patched_aearliest_impl(self, _ORIG_METHODS["aearliest"], *fields)
 
 
 async def _patched_alatest(self: QuerySet, *fields) -> Any:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["alatest"](target, *fields)
     return await patched_alatest_impl(self, _ORIG_METHODS["alatest"], *fields)
 
 
 async def _patched_acontains(self: QuerySet, obj: Any) -> bool:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            target = (
+                self
+                if (self._query is not None and not is_tracked_query(self._query))
+                else _build_stock_queryset_for_read(self, _bypass_reason())
+            )
+            return await _ORIG_METHODS["acontains"](target, obj)
     return await patched_acontains_impl(self, _ORIG_METHODS["acontains"], obj)
 
 
 async def _patched_acreate(self: QuerySet, **kwargs) -> Any:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["acreate"](self, **kwargs)
     return await patched_acreate_impl(self, _ORIG_METHODS["acreate"], **kwargs)
 
 
 async def _patched_aupdate(self: QuerySet, **kwargs) -> int:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["aupdate"](self, **kwargs)
     return await patched_aupdate_impl(self, _ORIG_METHODS["aupdate"], **kwargs)
 
 
 async def _patched_adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["adelete"](self)
     return await patched_adelete_impl(self, _ORIG_METHODS["adelete"])
 
 
@@ -8216,6 +9684,17 @@ async def _patched_abulk_create(
     update_fields=None,
     unique_fields=None,
 ):
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["abulk_create"](
+            self,
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
     return await patched_abulk_create_impl(
         self,
         _ORIG_METHODS["abulk_create"],
@@ -8229,6 +9708,11 @@ async def _patched_abulk_create(
 
 
 async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["abulk_update"](
+            self, objs, fields, batch_size=batch_size
+        )
     return await patched_abulk_update_impl(
         self,
         _ORIG_METHODS["abulk_update"],
@@ -8239,6 +9723,9 @@ async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -
 
 
 async def _patched_aget_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["aget_or_create"](self, defaults=defaults, **kwargs)
     return await patched_aget_or_create_impl(
         self,
         _ORIG_METHODS["aget_or_create"],
@@ -8253,6 +9740,14 @@ async def _patched_aupdate_or_create(
     create_defaults=None,
     **kwargs,
 ) -> tuple[Any, bool]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(self, _bypass_reason())
+        return await _ORIG_METHODS["aupdate_or_create"](
+            self,
+            defaults=defaults,
+            create_defaults=create_defaults,
+            **kwargs,
+        )
     return await patched_aupdate_or_create_impl(
         self,
         _ORIG_METHODS["aupdate_or_create"],
@@ -8270,6 +9765,14 @@ async def _patched_model_asave(
     using=None,
     update_fields=None,
 ) -> None:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        return await _ORIG_MODEL_METHODS["asave"](
+            self,
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
     return await patched_model_asave_impl(
         self,
         _ORIG_MODEL_METHODS["asave"],
@@ -8285,6 +9788,10 @@ async def _patched_model_adelete(
     using=None,
     keep_parents=False,
 ) -> tuple[int, dict[str, int]]:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        return await _ORIG_MODEL_METHODS["adelete"](
+            self, using=using, keep_parents=keep_parents
+        )
     return await patched_model_adelete_impl(
         self,
         _ORIG_MODEL_METHODS["adelete"],
@@ -8299,6 +9806,12 @@ async def _patched_model_arefresh_from_db(
     fields=None,
     from_queryset=None,
 ) -> None:
+    if not _FAST_NATIVE_OK:
+        bypass, _ = _enter_read_gate()
+        if bypass:
+            return await _ORIG_MODEL_METHODS["arefresh_from_db"](
+                self, using=using, fields=fields, from_queryset=from_queryset
+            )
     return await patched_model_arefresh_from_db_impl(
         self,
         _ORIG_MODEL_METHODS["arefresh_from_db"],
@@ -8322,8 +9835,37 @@ def _call_optional_migrations_accel(fn_name: str) -> None:
         fn()
 
 
-def install() -> None:
+def reconcile_accel_toggles(
+    *,
+    accelerate_migrations: bool = True,
+    accelerate_post_migrate: bool = True,
+) -> None:
+    global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
+    if not _INSTALLED:
+        return
+    if accelerate_post_migrate and not _INSTALLED_POST_MIGRATE_ACCEL:
+        install_post_migrate_accel()
+        _INSTALLED_POST_MIGRATE_ACCEL = True
+    elif not accelerate_post_migrate and _INSTALLED_POST_MIGRATE_ACCEL:
+        uninstall_post_migrate_accel()
+        _INSTALLED_POST_MIGRATE_ACCEL = False
+    if accelerate_migrations and not _INSTALLED_MIGRATIONS_ACCEL:
+        _call_optional_migrations_accel("install_migrations_accel")
+        _INSTALLED_MIGRATIONS_ACCEL = True
+    elif not accelerate_migrations and _INSTALLED_MIGRATIONS_ACCEL:
+        _call_optional_migrations_accel("uninstall_migrations_accel")
+        _INSTALLED_MIGRATIONS_ACCEL = False
+
+
+def install(
+    *,
+    accelerate_migrations: bool = True,
+    accelerate_post_migrate: bool = True,
+) -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
+    if os.environ.get("STOCHELO_DISABLED") == "1":
+        return
     register_fork_handler()
     if _INSTALLED:
         return
@@ -8446,22 +9988,36 @@ def install() -> None:
 
     _ORIG_PREFETCH_FUNCS["models"] = models.prefetch_related_objects
     _ORIG_PREFETCH_FUNCS["query"] = django_query.prefetch_related_objects
-    models.prefetch_related_objects = native_prefetch_related_objects
-    django_query.prefetch_related_objects = native_prefetch_related_objects
+    models.prefetch_related_objects = _patched_prefetch_related_objects_fn
+    django_query.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
-    install_post_migrate_accel()
-    _call_optional_migrations_accel("install_migrations_accel")
+    if accelerate_post_migrate:
+        install_post_migrate_accel()
+        _INSTALLED_POST_MIGRATE_ACCEL = True
+    else:
+        _INSTALLED_POST_MIGRATE_ACCEL = False
+
+    if accelerate_migrations:
+        _call_optional_migrations_accel("install_migrations_accel")
+        _INSTALLED_MIGRATIONS_ACCEL = True
+    else:
+        _INSTALLED_MIGRATIONS_ACCEL = False
 
     _INSTALLED = True
 
 
 def uninstall() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
 
-    _call_optional_migrations_accel("uninstall_migrations_accel")
-    uninstall_post_migrate_accel()
+    if _INSTALLED_MIGRATIONS_ACCEL:
+        _call_optional_migrations_accel("uninstall_migrations_accel")
+        _INSTALLED_MIGRATIONS_ACCEL = False
+    if _INSTALLED_POST_MIGRATE_ACCEL:
+        uninstall_post_migrate_accel()
+        _INSTALLED_POST_MIGRATE_ACCEL = False
 
     detach_all_tracked_queries()
 
@@ -8508,6 +10064,9 @@ def uninstall() -> None:
 
     _ORIG_METHODS.clear()
     _INSTALLED = False
+    with _CIRCUIT_LOCK:
+        _RUNTIME_ENABLED = os.environ.get("STOCHELO_DISABLED") != "1"
+        _refresh_fast_native_ok_locked()
 
 
 def is_installed() -> bool:
@@ -8515,10 +10074,17 @@ def is_installed() -> bool:
 
 
 @contextmanager
-def patch_django() -> Iterator[None]:
+def patch_django(
+    *,
+    accelerate_migrations: bool = True,
+    accelerate_post_migrate: bool = True,
+) -> Iterator[None]:
     was_installed = is_installed()
     if not was_installed:
-        install()
+        install(
+            accelerate_migrations=accelerate_migrations,
+            accelerate_post_migrate=accelerate_post_migrate,
+        )
     try:
         yield
     finally:

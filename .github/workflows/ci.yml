@@ -164,6 +164,8 @@ jobs:
             tests/test_wave20_migrations_accel.py \
             tests/test_wave20_flush_and_sqlite_factory.py \
             tests/test_wave21_compat_hooks.py \
+            tests/test_wave22_fail_open_and_toggles.py \
+            tests/test_wave22_apm_observability.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -310,6 +312,9 @@ jobs:
             tests/test_wave19_migrations_accel.py \
             tests/test_wave19_post_migrate_and_sql_parity.py \
             tests/test_wave21_compat_hooks.py \
+            tests/test_wave22_sync_pool_and_hardening.py \
+            tests/test_wave22_fail_open_and_toggles.py \
+            tests/test_wave22_apm_observability.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

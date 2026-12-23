@@ -3,7 +3,11 @@ from stochelo._native import (
     get_plan_cache_stats,
     reset_plan_cache_stats,
 )
-from stochelo.apps import StocheloConfig
+from stochelo.apps import (
+    StocheloConfig,
+    get_pg_max_prepared_statements,
+    set_pg_max_prepared_statements,
+)
 from stochelo.async_wire import (
     AsyncPoolStats,
     AsyncWireTelemetrySnapshot,
@@ -14,7 +18,17 @@ from stochelo.async_wire import (
     reset_async_wire_telemetry,
     reset_pool_stats,
 )
-from stochelo.patch import install, is_installed, patch_django, uninstall
+from stochelo.patch import (
+    configure_fail_open,
+    install,
+    is_circuit_breaker_open,
+    is_enabled,
+    is_installed,
+    patch_django,
+    reset_circuit_breaker,
+    set_enabled,
+    uninstall,
+)
 from stochelo.queryset import StocheloManager, StocheloQuerySet
 from stochelo.shadow import (
     ShadowMismatchError,
@@ -25,6 +39,11 @@ from stochelo.shadow import (
     is_shadow_enabled,
     reset_shadow_telemetry,
     shadow_check,
+)
+from stochelo.sync_pool import (
+    close_sync_pools,
+    get_sync_pool_stats,
+    reset_sync_pool_stats,
 )
 from stochelo.telemetry import (
     TelemetrySnapshot,
@@ -58,31 +77,41 @@ __all__ = [
     "alist",
     "clear_plan_cache",
     "close_direct_connections",
+    "close_sync_pools",
     "configure_async_pool",
+    "configure_fail_open",
     "direct_driver",
     "disable_direct_driver",
     "disable_shadow_check",
     "enable_direct_driver",
     "enable_shadow_check",
     "get_async_wire_telemetry",
+    "get_pg_max_prepared_statements",
     "get_plan_cache_stats",
     "get_pool_stats",
     "get_shadow_telemetry",
+    "get_sync_pool_stats",
     "get_telemetry",
     "get_telemetry_hook",
     "get_wire_telemetry",
     "install",
+    "is_circuit_breaker_open",
     "is_direct_driver_enabled",
+    "is_enabled",
     "is_installed",
     "is_shadow_enabled",
     "patch_django",
     "reset_after_fork",
     "reset_async_wire_telemetry",
+    "reset_circuit_breaker",
     "reset_plan_cache_stats",
     "reset_pool_stats",
     "reset_shadow_telemetry",
+    "reset_sync_pool_stats",
     "reset_telemetry",
     "reset_wire_telemetry",
+    "set_enabled",
+    "set_pg_max_prepared_statements",
     "set_telemetry_hook",
     "shadow_check",
     "uninstall",

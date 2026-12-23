@@ -125,6 +125,12 @@ def test_appconfig_attributes_and_settings_validation():
         "ASYNC_POOL_IDLE_TIMEOUT": 300.0,
         "ASYNC_POOL_MAX_LIFETIME": 3600.0,
         "ASYNC_POOL_ACQUIRE_TIMEOUT": 30.0,
+        "FAIL_OPEN": False,
+        "FAIL_OPEN_THRESHOLD": 10,
+        "FAIL_OPEN_COOLDOWN": 60.0,
+        "ACCELERATE_MIGRATIONS": True,
+        "ACCELERATE_POST_MIGRATE": True,
+        "PG_MAX_PREPARED_STATEMENTS": 256,
     }
 
     assert parse_stochelo_settings(None) == defaults

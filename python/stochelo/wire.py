@@ -12,6 +12,7 @@ import itertools
 import os
 import sys
 import threading
+import types
 from typing import Any, Callable, Iterator
 import uuid
 import weakref
@@ -21,6 +22,7 @@ from django.conf import settings
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
+from django.db.backends.utils import CursorWrapper as _DjangoCursorWrapper
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -474,8 +476,89 @@ def _session_matches_vendor(session: Any, vendor: str) -> bool:
     return False
 
 
+def _is_stock_cursor_wrapper_method(fn: Any, expected_qualname: str) -> bool:
+    return (
+        isinstance(fn, types.FunctionType)
+        and getattr(fn, "__module__", None) == "django.db.backends.utils"
+        and getattr(fn, "__qualname__", None) == expected_qualname
+        and getattr(fn, "__wrapped__", None) is None
+        and fn.__closure__ is None
+    )
+
+
+def _find_stock_cursor_wrapper_method(fn: Any, expected_qualname: str) -> Any | None:
+    cur = fn
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        if _is_stock_cursor_wrapper_method(cur, expected_qualname):
+            return cur
+        seen.add(id(cur))
+        cur = getattr(cur, "__wrapped__", None)
+    return None
+
+
+_STOCK_CURSOR_WRAPPER_EXECUTE: Any | None = _find_stock_cursor_wrapper_method(
+    _DjangoCursorWrapper.execute, "CursorWrapper.execute"
+)
+_STOCK_CURSOR_WRAPPER_EXECUTEMANY: Any | None = _find_stock_cursor_wrapper_method(
+    _DjangoCursorWrapper.executemany, "CursorWrapper.executemany"
+)
+_STOCK_CURSOR_WRAPPER__EXECUTE: Any | None = _find_stock_cursor_wrapper_method(
+    _DjangoCursorWrapper._execute, "CursorWrapper._execute"
+)
+_STOCK_CURSOR_WRAPPER__EXECUTEMANY: Any | None = _find_stock_cursor_wrapper_method(
+    _DjangoCursorWrapper._executemany, "CursorWrapper._executemany"
+)
+
+
+def _is_cursor_wrapper_instrumented(many: bool = False) -> bool:
+    global _STOCK_CURSOR_WRAPPER_EXECUTE, _STOCK_CURSOR_WRAPPER_EXECUTEMANY
+    global _STOCK_CURSOR_WRAPPER__EXECUTE, _STOCK_CURSOR_WRAPPER__EXECUTEMANY
+    if not many:
+        cur_exec = _DjangoCursorWrapper.execute
+        if cur_exec is not _STOCK_CURSOR_WRAPPER_EXECUTE:
+            if _STOCK_CURSOR_WRAPPER_EXECUTE is None and _is_stock_cursor_wrapper_method(
+                cur_exec, "CursorWrapper.execute"
+            ):
+                _STOCK_CURSOR_WRAPPER_EXECUTE = cur_exec
+            else:
+                return True
+        cur_inner = _DjangoCursorWrapper._execute
+        if cur_inner is not _STOCK_CURSOR_WRAPPER__EXECUTE:
+            if _STOCK_CURSOR_WRAPPER__EXECUTE is None and _is_stock_cursor_wrapper_method(
+                cur_inner, "CursorWrapper._execute"
+            ):
+                _STOCK_CURSOR_WRAPPER__EXECUTE = cur_inner
+            else:
+                return True
+        return False
+
+    cur_exec = _DjangoCursorWrapper.executemany
+    if cur_exec is not _STOCK_CURSOR_WRAPPER_EXECUTEMANY:
+        if _STOCK_CURSOR_WRAPPER_EXECUTEMANY is None and _is_stock_cursor_wrapper_method(
+            cur_exec, "CursorWrapper.executemany"
+        ):
+            _STOCK_CURSOR_WRAPPER_EXECUTEMANY = cur_exec
+        else:
+            return True
+    cur_inner = _DjangoCursorWrapper._executemany
+    if cur_inner is not _STOCK_CURSOR_WRAPPER__EXECUTEMANY:
+        if _STOCK_CURSOR_WRAPPER__EXECUTEMANY is None and _is_stock_cursor_wrapper_method(
+            cur_inner, "CursorWrapper._executemany"
+        ):
+            _STOCK_CURSOR_WRAPPER__EXECUTEMANY = cur_inner
+        else:
+            return True
+    return False
+
+
 def _get_unified_session_fast(conn: Any) -> Any | None:
     if _is_async_unsafe_active():
+        return None
+    if (
+        _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+        or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    ) and _is_cursor_wrapper_instrumented():
         return None
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
@@ -572,21 +655,91 @@ class _DirectWireCursorShim:
         self._query: Any = None
 
 
+class _DirectWireSpanCursor:
+    __slots__ = (
+        "db",
+        "connection",
+        "rowcount",
+        "description",
+        "query",
+        "last_query",
+        "lastrowid",
+        "statusmessage",
+        "arraysize",
+        "closed",
+        "name",
+        "_query",
+        "_exec_fn",
+    )
+
+    def __init__(
+        self,
+        conn: Any,
+        sql: str | None,
+        exec_fn: Callable[[Any, Any, bool], Any],
+    ) -> None:
+        self.db = conn
+        self.connection = conn
+        self.rowcount: int = -1
+        self.description: Any = None
+        self.query: str | None = sql
+        self.last_query: str | None = sql
+        self.lastrowid: Any = None
+        self.statusmessage: str | None = None
+        self.arraysize: int = 1
+        self.closed: bool = False
+        self.name: str | None = None
+        self._query: Any = None
+        self._exec_fn = exec_fn
+
+    def execute(self, sql: Any, params: Any = None) -> Any:
+        return self._exec_fn(sql, params, False)
+
+    def executemany(self, sql: Any, param_list: Any) -> Any:
+        return self._exec_fn(sql, param_list, True)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class DirectWireCursorWrapper(_DjangoCursorWrapper):
+    pass
+
+
 def _exec_raw_cursor_bypass_wrappers(
     conn: Any,
     sql: Any,
     params: Any,
     many: bool,
     fetch_mode: str,
-    shim: _DirectWireCursorShim | None = None,
+    shim: Any = None,
 ) -> Any:
     with conn.cursor() as cursor:
         if many:
-            exec_many = getattr(cursor, "_executemany", cursor.executemany)
-            exec_many(sql, params)
+            if isinstance(cursor, _DjangoCursorWrapper):
+                if _STOCK_CURSOR_WRAPPER__EXECUTEMANY is not None:
+                    _STOCK_CURSOR_WRAPPER__EXECUTEMANY(cursor, sql, params)
+                else:
+                    conn.validate_no_broken_transaction()
+                    with conn.wrap_database_errors:
+                        cursor.cursor.executemany(sql, params)
+            else:
+                exec_many = getattr(cursor, "_executemany", cursor.executemany)
+                exec_many(sql, params)
         else:
-            exec_one = getattr(cursor, "_execute", cursor.execute)
-            exec_one(sql, params)
+            if isinstance(cursor, _DjangoCursorWrapper):
+                if _STOCK_CURSOR_WRAPPER__EXECUTE is not None:
+                    _STOCK_CURSOR_WRAPPER__EXECUTE(cursor, sql, params)
+                else:
+                    conn.validate_no_broken_transaction()
+                    with conn.wrap_database_errors:
+                        if params is None:
+                            cursor.cursor.execute(sql)
+                        else:
+                            cursor.cursor.execute(sql, params)
+            else:
+                exec_one = getattr(cursor, "_execute", cursor.execute)
+                exec_one(sql, params)
         if shim is not None:
             shim.rowcount = cursor.rowcount
             shim.description = cursor.description
@@ -613,12 +766,13 @@ def run_with_execute_wrappers(
     many: bool,
     rust_executor: Callable[[str, tuple[Any, ...]], Any],
     *,
-    fallback_executor: Callable[[Any, Any, bool, _DirectWireCursorShim], Any] | None = None,
+    fallback_executor: Callable[[Any, Any, bool, Any], Any] | None = None,
     rowcount_fn: Callable[[Any], int] | None = None,
 ) -> tuple[str, Any]:
     conn = _unwrap_conn(conn)
     wrappers = conn.execute_wrappers
-    if not wrappers:
+    cursor_instrumented = _is_cursor_wrapper_instrumented(many=many)
+    if not wrappers and not cursor_instrumented:
         try:
             res = rust_executor(sql, params)
         except Exception:
@@ -628,9 +782,66 @@ def run_with_execute_wrappers(
             return "miss", None
         return "wire", res
 
+    if cursor_instrumented:
+        state: list[Any] = [False, "short_circuit", None]
+
+        def _exec_direct(eff_sql: Any, eff_params: Any, eff_many: bool) -> Any:
+            state[0] = True
+            if conn.needs_rollback:
+                conn.validate_no_broken_transaction()
+            if isinstance(eff_sql, str):
+                span_cursor.query = eff_sql
+                span_cursor.last_query = eff_sql
+            can_rust = not eff_many and isinstance(eff_sql, str)
+            wire_params: tuple[Any, ...] | None = None
+            if can_rust:
+                if eff_params is params:
+                    wire_params = params
+                elif eff_params is None:
+                    wire_params = ()
+                elif isinstance(eff_params, (tuple, list)):
+                    try:
+                        wire_params = _resolve_wire_params(eff_params, conn)
+                    except Exception:
+                        wire_params = None
+                    if wire_params is None:
+                        can_rust = False
+                else:
+                    can_rust = False
+            if can_rust and wire_params is not None:
+                try:
+                    res = rust_executor(eff_sql, wire_params)
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
+                if res is not None:
+                    state[1] = "wire"
+                    state[2] = res
+                    if rowcount_fn is not None:
+                        span_cursor.rowcount = rowcount_fn(res)
+                    return None
+            if fallback_executor is not None:
+                fb_res = fallback_executor(eff_sql, eff_params, eff_many, span_cursor)
+                state[1] = "fallback"
+                state[2] = fb_res
+                return None
+            state[1] = "miss"
+            state[2] = None
+            return None
+
+        span_cursor = _DirectWireSpanCursor(conn, sql, _exec_direct)
+        wrapper = DirectWireCursorWrapper(span_cursor, conn)
+        if many:
+            wrapper_ret = wrapper.executemany(sql, params)
+        else:
+            wrapper_ret = wrapper.execute(sql, params)
+        if not state[0]:
+            return "short_circuit", wrapper_ret
+        return state[1], state[2]
+
     shim = _DirectWireCursorShim(conn, sql)
     context: dict[str, Any] = {"connection": conn, "cursor": shim}
-    state: list[Any] = [False, "short_circuit", None]
+    state = [False, "short_circuit", None]
 
     def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any, eff_context: Any) -> Any:
         state[0] = True
@@ -700,7 +911,13 @@ def run_with_execute_wrappers(
 
 def _get_unified_session_for_write(conn: Any) -> Any | None:
     conn = _unwrap_conn(conn)
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         return _get_unified_session_fast(conn)
     if not _is_unified_conn(conn):
         return None
@@ -733,7 +950,17 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
         conn.close_if_health_check_failed()
     if cdict.get("connection") is None:
         conn.ensure_connection()
-    if not conn.execute_wrappers and conn.needs_rollback:
+    if (
+        not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
+        )
+        and conn.needs_rollback
+    ):
         conn.validate_no_broken_transaction()
     session = cdict.get("_stochelo_rust_session")
     if session is None:
@@ -2212,7 +2439,13 @@ def try_execute_wire_select(
     if db_alias is None:
         db_alias = conn.alias if hasattr(conn, "alias") else qs.db
 
-    has_wrappers = bool(conn.execute_wrappers)
+    has_wrappers = bool(conn.execute_wrappers) or (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    )
 
     if (
         iterable_cls is ModelIterable
@@ -3339,7 +3572,13 @@ def try_execute_wire_count(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, 0
 
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         if unified_session is not None:
             try:
                 result = unified_session.exec_count(sql_str, resolved_params)
@@ -3425,7 +3664,13 @@ def try_execute_wire_exists(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, False
 
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         if unified_session is not None:
             try:
                 result = unified_session.exec_exists(sql_str, resolved_params)
@@ -3548,7 +3793,13 @@ def try_execute_wire_aggregate(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
 
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         if unified_session is not None:
             try:
                 result = unified_session.exec_aggregate(
@@ -3642,7 +3893,13 @@ def try_execute_wire_write(
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         return False, None
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         with conn.wrap_database_errors:
             result = session.exec_write(sql_str, resolved_params, returning_single)
         if result is None:
@@ -3742,7 +3999,13 @@ def try_execute_wire_write_returning(
     if ret_meta is None:
         return False, None
     coercions_b, custom_converters = ret_meta
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         with conn.wrap_database_errors:
             rows = session.exec_write_returning(sql_str, resolved_params, coercions_b)
         if rows is None:
@@ -3835,7 +4098,13 @@ def try_execute_wire_model_select(
         )
 
     can_native = can_hydrate_model_natively(schema)
-    has_wrappers = bool(conn.execute_wrappers)
+    has_wrappers = bool(conn.execute_wrappers) or (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    )
 
     def _hydrate_fb_models(fb_rows: list[tuple[Any, ...]]) -> list[Any]:
         bool_mask, fb_convs = resolve_column_converters(schema, cols_for_fb, conn)
@@ -4011,7 +4280,13 @@ def try_execute_wire_rows(
         _, coercions_b, custom_converters = cached_vals
         cols_for_fb = tuple(s.column for s in target_specs)
 
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         if unified_session is not None:
             try:
                 rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
@@ -4871,6 +5146,18 @@ def try_execute_wire_plan_models(
         return False, None
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
+        if (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        ) and _is_cursor_wrapper_instrumented():
+            uconn = _unwrap_conn(conn)
+            if is_supported_native_vendor(uconn) and not is_debug_or_logged(uconn):
+                is_empty, sql_str, params = exec_plan.compile_select(uconn.vendor)
+                if is_empty:
+                    return True, []
+                return try_execute_wire_model_select(
+                    uconn, schema, db_alias, sql_str, params, selected_specs=selected_specs
+                )
         return False, None
 
     is_sqlite = conn.vendor == "sqlite"
@@ -5265,7 +5552,13 @@ def try_execute_wire_values_list(
     if cached_vals is None or not cached_vals[0]:
         return False, None
     _, coercions_b, custom_converters = cached_vals
-    has_wrappers = bool(conn.execute_wrappers)
+    has_wrappers = bool(conn.execute_wrappers) or (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    )
 
     def _finish_fb(fb_rows: list[tuple[Any, ...]]) -> list[Any]:
         bool_mask, fb_convs = resolve_column_converters(schema, (target_spec.column,), conn)
@@ -5391,7 +5684,13 @@ def try_execute_wire_coerced_rows(
     if resolved_params is None:
         return False, None, False
 
-    if not conn.execute_wrappers:
+    if not conn.execute_wrappers and not (
+        (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        )
+        and _is_cursor_wrapper_instrumented()
+    ):
         if unified_session is not None:
             try:
                 rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)

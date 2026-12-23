@@ -140,3 +140,5 @@ import Stochelo.Wave19MigFlush
 import Stochelo.Wave19MigFlushProofs
 import Stochelo.Wave20SeqFlush
 import Stochelo.Wave20SeqFlushProofs
+import Stochelo.Wave22ProdReadiness
+import Stochelo.Wave22ProdReadinessProofs

@@ -13,7 +13,7 @@ import zoneinfo
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.backends.base.base import NO_DB_ALIAS, BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.postgresql.base import (
     DatabaseWrapper as DjangoPgDatabaseWrapper,
@@ -38,7 +38,15 @@ from stochelo._native import (
     RustPgSession,
     pg_needs_client_side_binding as _needs_pg_client_side_binding,
 )
+from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
+from stochelo.sync_pool import (
+    SyncPgPool,
+    close_sync_pools,
+    get_or_create_sync_pool,
+    parse_max_prepared_statements,
+    parse_sync_pool_config,
+)
 from stochelo.wire import record_server_side_cursor_fetch, register_fork_handler
 
 register_fork_handler()
@@ -1096,9 +1104,19 @@ class _NoopAdapters:
 
 
 class _RustPgDbapiConnection:
-    def __init__(self, session: RustPgSession, wrapper: "DatabaseWrapper") -> None:
+    def __init__(
+        self,
+        session: RustPgSession,
+        wrapper: "DatabaseWrapper",
+        *,
+        pool: SyncPgPool | None = None,
+    ) -> None:
         self._session = session
         self._wrapper = wrapper
+        self._pool = pool
+        self._pooled = pool is not None
+        self._closed = False
+        self._owner_pid = os.getpid()
         self.info = _RustPgConnInfo(session)
         try:
             from psycopg import adapt as _pg_adapt, adapters as _pg_adapters
@@ -1106,6 +1124,15 @@ class _RustPgDbapiConnection:
             self.adapters: Any = _pg_adapt.AdaptersMap(_pg_adapters)
         except Exception:
             self.adapters = _NoopAdapters()
+
+    @property
+    def closed(self) -> bool:
+        if self._closed:
+            return True
+        try:
+            return bool(self._session.is_closed())
+        except Exception:
+            return True
 
     @property
     def autocommit(self) -> bool:
@@ -1142,8 +1169,22 @@ class _RustPgDbapiConnection:
     def rollback(self) -> None:
         self._session.rollback()
 
-    def close(self) -> None:
-        self._session.close()
+    def close(self, *, discard: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is not None:
+            self._pool.release(self._session, discard=discard)
+        else:
+            self._session.close()
+
+    def __del__(self) -> None:
+        if not self._closed and self._pool is not None:
+            try:
+                if os.getpid() == self._owner_pid:
+                    self.close(discard=True)
+            except Exception:
+                pass
 
 
 class DatabaseWrapper(DjangoPgDatabaseWrapper):
@@ -1154,12 +1195,84 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
 
     def __init__(self, settings_dict, alias="default"):
         self._stochelo_rust_session: RustPgSession | None = None
+        self._stochelo_sync_pool: SyncPgPool | None = None
         super().__init__(settings_dict, alias=alias)
 
     @async_unsafe
     def connect(self):
         super().connect()
         send_parent_connection_created(self, DjangoPgDatabaseWrapper)
+
+    def _resolve_isolation_level(self, options: Mapping[str, Any]) -> str | None:
+        iso_sql: str | None = None
+        try:
+            isolation_level_value = options["isolation_level"]
+        except KeyError:
+            self.isolation_level = IsolationLevel.READ_COMMITTED
+        else:
+            try:
+                self.isolation_level = IsolationLevel(isolation_level_value)
+                iso_sql = _ISOLATION_LEVEL_SQL.get(self.isolation_level)
+            except ValueError as err:
+                raise ImproperlyConfigured(
+                    f"Invalid transaction isolation level {isolation_level_value} "
+                    f"specified. Use one of the psycopg.IsolationLevel values."
+                ) from err
+        return iso_sql
+
+    def get_connection_params(self):
+        conn_params = super().get_connection_params()
+        conn_params.pop("max_prepared_statements", None)
+        return conn_params
+
+    @property
+    def pool(self) -> SyncPgPool | None:
+        options = self.settings_dict.get("OPTIONS") or {}
+        pool_option = options.get("pool")
+        if self.alias == NO_DB_ALIAS or not pool_option:
+            return None
+        if self.settings_dict.get("CONN_MAX_AGE", 0) != 0:
+            raise ImproperlyConfigured(
+                "Pooling doesn't support persistent connections."
+            )
+        cached = self._stochelo_sync_pool
+        if cached is not None and not cached.closed and cached._owner_pid == os.getpid():
+            return cached
+        default_max_prepared = (
+            parse_max_prepared_statements(options["max_prepared_statements"])
+            if options.get("max_prepared_statements") is not None
+            else parse_max_prepared_statements(get_pg_max_prepared_statements())
+        )
+        pool_cfg = parse_sync_pool_config(
+            pool_option,
+            default_max_prepared_statements=default_max_prepared,
+        )
+        if pool_cfg is None:
+            return None
+        iso_sql = self._resolve_isolation_level(options)
+        prepare_threshold = _resolve_pg_prepare_threshold(options)
+        conn_params = self.get_connection_params()
+        dsn = self._build_rust_pg_dsn(conn_params)
+        pool = get_or_create_sync_pool(
+            alias=self.alias,
+            dsn=dsn,
+            isolation_level=iso_sql,
+            prepare_threshold=prepare_threshold,
+            config=pool_cfg,
+        )
+        self._stochelo_sync_pool = pool
+        return pool
+
+    def close_pool(self) -> None:
+        self._stochelo_sync_pool = None
+        close_sync_pools(alias=self.alias)
+
+    def init_connection_state(self):
+        BaseDatabaseWrapper.init_connection_state(self)
+        if self.connection is not None:
+            commit = self._configure_connection(self.connection)
+            if commit and not self.get_autocommit():
+                self.connection.commit()
 
     def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
         options = self.settings_dict.get("OPTIONS") or {}
@@ -1193,28 +1306,46 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
 
     @async_unsafe
     def get_new_connection(self, conn_params):
-        options = self.settings_dict["OPTIONS"]
-        iso_sql: str | None = None
-        try:
-            isolation_level_value = options["isolation_level"]
-        except KeyError:
-            self.isolation_level = IsolationLevel.READ_COMMITTED
-        else:
-            try:
-                self.isolation_level = IsolationLevel(isolation_level_value)
-                iso_sql = _ISOLATION_LEVEL_SQL.get(self.isolation_level)
-            except ValueError as err:
-                raise ImproperlyConfigured(
-                    f"Invalid transaction isolation level {isolation_level_value} "
-                    f"specified. Use one of the psycopg.IsolationLevel values."
-                ) from err
-
+        options = self.settings_dict.get("OPTIONS") or {}
+        iso_sql = self._resolve_isolation_level(options)
         prepare_threshold = _resolve_pg_prepare_threshold(options)
+        default_max_prepared = (
+            parse_max_prepared_statements(options["max_prepared_statements"])
+            if options.get("max_prepared_statements") is not None
+            else parse_max_prepared_statements(get_pg_max_prepared_statements())
+        )
+        pool_cfg = (
+            parse_sync_pool_config(
+                options.get("pool"),
+                default_max_prepared_statements=default_max_prepared,
+            )
+            if self.alias != NO_DB_ALIAS
+            else None
+        )
         dsn = self._build_rust_pg_dsn(conn_params)
+        if pool_cfg is not None:
+            if self.settings_dict.get("CONN_MAX_AGE", 0) != 0:
+                raise ImproperlyConfigured(
+                    "Pooling doesn't support persistent connections."
+                )
+            pool = get_or_create_sync_pool(
+                alias=self.alias,
+                dsn=dsn,
+                isolation_level=iso_sql,
+                prepare_threshold=prepare_threshold,
+                config=pool_cfg,
+            )
+            self._stochelo_sync_pool = pool
+            session = pool.acquire()
+            self._stochelo_rust_session = session
+            return _RustPgDbapiConnection(session, self, pool=pool)
+
+        self._stochelo_sync_pool = None
         session = RustPgSession(
             dsn,
             isolation_level=iso_sql,
             prepare_threshold=prepare_threshold,
+            max_prepared_statements=default_max_prepared,
         )
         self._stochelo_rust_session = session
         return _RustPgDbapiConnection(session, self)
@@ -1285,9 +1416,15 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             self._stochelo_rust_session = None
 
     def is_usable(self):
-        if self.connection is None or self._stochelo_rust_session is None:
+        if (
+            self.connection is None
+            or self._stochelo_rust_session is None
+            or getattr(self.connection, "_closed", False)
+        ):
             return False
         try:
+            if self._stochelo_rust_session.is_closed():
+                return False
             return bool(self._stochelo_rust_session.is_usable())
         except Exception:
             return False
