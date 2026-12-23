@@ -69,6 +69,90 @@ where
     buckets
 }
 
+/// Parses a strictly canonical base-10 `i64` string (`iv.to_string() == s`),
+/// rejecting leading zeros (except `"0"`), leading `+`, or whitespace.
+pub fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes == b"0" {
+        return Some(0);
+    }
+    let digits = if bytes[0] == b'-' {
+        if bytes.len() < 2 || !(b'1'..=b'9').contains(&bytes[1]) {
+            return None;
+        }
+        &bytes[1..]
+    } else {
+        if !(b'1'..=b'9').contains(&bytes[0]) {
+            return None;
+        }
+        bytes
+    };
+    if !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Partitions `(ct_id, fk_val)` pairs by `ct_id`, preserving first-seen `ct_id`
+/// order and deduplicating non-`None` `fk_val`s within each group.
+pub fn group_gfk_keys<CT, FK>(pairs: &[(Option<CT>, Option<FK>)]) -> Vec<(CT, Vec<FK>)>
+where
+    CT: Eq + Hash + Clone,
+    FK: Eq + Hash + Clone,
+{
+    let mut ct_index: HashMap<CT, usize> = HashMap::new();
+    let mut groups: Vec<(CT, HashSet<FK>, Vec<FK>)> = Vec::new();
+    for (ct_opt, fk_opt) in pairs {
+        if let (Some(ct), Some(fk)) = (ct_opt, fk_opt) {
+            let slot = if let Some(&idx) = ct_index.get(ct) {
+                idx
+            } else {
+                let idx = groups.len();
+                ct_index.insert(ct.clone(), idx);
+                groups.push((ct.clone(), HashSet::new(), Vec::new()));
+                idx
+            };
+            if groups[slot].1.insert(fk.clone()) {
+                groups[slot].2.push(fk.clone());
+            }
+        }
+    }
+    groups.into_iter().map(|(ct, _, fks)| (ct, fks)).collect()
+}
+
+/// Indexes `(ct_id, pk, target)` rows with first-seen semantics and resolves each
+/// parent's `(ct_id, fk)` pair to its matched target or `None`.
+pub fn resolve_gfk_attachments<CT, K, V>(
+    parents: &[(Option<CT>, Option<K>)],
+    targets: &[(CT, Option<K>, V)],
+) -> Vec<Option<V>>
+where
+    CT: Eq + Hash + Clone,
+    K: Eq + Hash + Clone,
+    V: Clone,
+{
+    let mut index: HashMap<CT, HashMap<K, V>> = HashMap::new();
+    for (ct, pk_opt, val) in targets {
+        if let Some(pk) = pk_opt {
+            index
+                .entry(ct.clone())
+                .or_default()
+                .entry(pk.clone())
+                .or_insert_with(|| val.clone());
+        }
+    }
+    parents
+        .iter()
+        .map(|(ct_opt, fk_opt)| match (ct_opt, fk_opt) {
+            (Some(ct), Some(fk)) => index.get(ct).and_then(|m| m.get(fk)).cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(feature = "python")]
 pub mod py_fast_prefetch {
     use std::collections::{HashMap, HashSet};
@@ -81,6 +165,7 @@ pub mod py_fast_prefetch {
     use pyo3::prelude::*;
     use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
+    use super::{parse_canonical_i64};
     use crate::NativeQueryPlan;
 
     #[inline]
@@ -1896,6 +1981,326 @@ pub mod py_fast_prefetch {
         )
     }
 
+    #[inline]
+    unsafe fn py_obj_to_utf8_string(
+        py: Python<'_>,
+        ptr: *mut ffi::PyObject,
+    ) -> PyResult<String> {
+        if let Some(sv) = unsafe { extract_exact_str(ptr) } {
+            return Ok(sv.to_owned());
+        }
+        let s_ptr = unsafe { ffi::PyObject_Str(ptr) };
+        if s_ptr.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let s_bound = unsafe { Bound::from_owned_ptr(py, s_ptr) };
+        let mut size: ffi::Py_ssize_t = 0;
+        let data = unsafe { ffi::PyUnicode_AsUTF8AndSize(s_bound.as_ptr(), &mut size) };
+        if data.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+        let out = std::str::from_utf8(slice)
+            .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 key: {e}")))?
+            .to_owned();
+        Ok(out)
+    }
+
+    /// Groups `parents` by `ct_attname` preserving first-seen `ct_id` order and
+    /// deduplicating non-`None` `fk_field` values within each group.
+    ///
+    /// Returns a list of `(ct_id, unique_fk_vals, sample_parent)` tuples.
+    /// When `ct_attname` is `None` on a parent, `fk_field` is not accessed
+    /// (preventing spurious deferred-field database queries).
+    #[pyfunction]
+    pub fn extract_gfk_groups<'py>(
+        py: Python<'py>,
+        parents: &Bound<'py, PyAny>,
+        ct_attname: &Bound<'py, PyString>,
+        fk_field: &Bound<'py, PyString>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let parents_list = collect_items_list(py, parents)?;
+        let n_parents = parents_list.len();
+        let out = PyList::empty(py);
+        if n_parents == 0 {
+            return Ok(out);
+        }
+
+        let ct_key = PyString::intern(py, ct_attname.to_str()?);
+        let fk_key = PyString::intern(py, fk_field.to_str()?);
+        let py_none_ptr = py.None().as_ptr();
+
+        let mut ct_index = FastKeyIndex::Empty;
+        let mut ct_objs: Vec<Py<PyAny>> = Vec::new();
+        let mut sample_parents: Vec<Py<PyAny>> = Vec::new();
+        let mut fk_sets: Vec<FastKeySet<'py>> = Vec::new();
+        let mut fk_lists: Vec<Bound<'py, PyList>> = Vec::new();
+
+        for idx in 0..n_parents {
+            let parent_ptr = unsafe { ffi::PyList_GET_ITEM(parents_list.as_ptr(), idx as isize) };
+            let ct_val = unsafe { get_instance_attr_owned(py, parent_ptr, ct_key.as_ptr())? };
+            if ct_val.as_ptr() == py_none_ptr {
+                continue;
+            }
+            let fk_val = unsafe { get_instance_attr_owned(py, parent_ptr, fk_key.as_ptr())? };
+            if fk_val.as_ptr() == py_none_ptr {
+                continue;
+            }
+            let (slot, is_new) =
+                ct_index.get_or_insert_slot(py, &ct_val, ct_objs.len(), 8)?;
+            if is_new {
+                ct_objs.push(ct_val.unbind());
+                unsafe { ffi::Py_INCREF(parent_ptr) };
+                sample_parents.push(unsafe { Bound::from_owned_ptr(py, parent_ptr) }.unbind());
+                fk_sets.push(FastKeySet::Empty);
+                fk_lists.push(PyList::empty(py));
+            }
+            let inserted =
+                fk_sets[slot].insert_and_check(py, &fk_val, &fk_lists[slot], n_parents)?;
+            if inserted {
+                fk_lists[slot].append(&fk_val)?;
+            }
+        }
+
+        for slot in 0..ct_objs.len() {
+            let tup = PyTuple::new(
+                py,
+                [
+                    ct_objs[slot].bind(py).as_any(),
+                    fk_lists[slot].as_any(),
+                    sample_parents[slot].bind(py).as_any(),
+                ],
+            )?;
+            out.append(tup)?;
+        }
+
+        Ok(out)
+    }
+
+    enum GfkTargetBucket {
+        Empty,
+        Int(HashMap<i64, Py<PyAny>>),
+        Str(HashMap<String, Py<PyAny>>),
+    }
+
+    impl GfkTargetBucket {
+        fn insert_target(
+            &mut self,
+            py: Python<'_>,
+            pk_val: &Bound<'_, PyAny>,
+            target_ptr: *mut ffi::PyObject,
+            cap_hint: usize,
+        ) -> PyResult<()> {
+            let pk_ptr = pk_val.as_ptr();
+            match self {
+                GfkTargetBucket::Empty => {
+                    if let Some(iv) = unsafe { extract_exact_i64(pk_ptr) } {
+                        let mut map = HashMap::with_capacity(cap_hint);
+                        unsafe { ffi::Py_INCREF(target_ptr) };
+                        let owned = unsafe { Bound::from_owned_ptr(py, target_ptr) }.unbind();
+                        map.insert(iv, owned);
+                        *self = GfkTargetBucket::Int(map);
+                    } else {
+                        let key_str = unsafe { py_obj_to_utf8_string(py, pk_ptr)? };
+                        let mut map = HashMap::with_capacity(cap_hint);
+                        unsafe { ffi::Py_INCREF(target_ptr) };
+                        let owned = unsafe { Bound::from_owned_ptr(py, target_ptr) }.unbind();
+                        map.insert(key_str, owned);
+                        *self = GfkTargetBucket::Str(map);
+                    }
+                    Ok(())
+                }
+                GfkTargetBucket::Int(map) => {
+                    if let Some(iv) = unsafe { extract_exact_i64(pk_ptr) } {
+                        map.entry(iv).or_insert_with(|| {
+                            unsafe { ffi::Py_INCREF(target_ptr) };
+                            unsafe { Bound::from_owned_ptr(py, target_ptr) }.unbind()
+                        });
+                        return Ok(());
+                    }
+                    let old_map = std::mem::take(map);
+                    let mut str_map: HashMap<String, Py<PyAny>> =
+                        HashMap::with_capacity(old_map.len() + 1);
+                    for (k, v) in old_map {
+                        str_map.insert(k.to_string(), v);
+                    }
+                    let key_str = unsafe { py_obj_to_utf8_string(py, pk_ptr)? };
+                    str_map.entry(key_str).or_insert_with(|| {
+                        unsafe { ffi::Py_INCREF(target_ptr) };
+                        unsafe { Bound::from_owned_ptr(py, target_ptr) }.unbind()
+                    });
+                    *self = GfkTargetBucket::Str(str_map);
+                    Ok(())
+                }
+                GfkTargetBucket::Str(map) => {
+                    let key_str = unsafe { py_obj_to_utf8_string(py, pk_ptr)? };
+                    map.entry(key_str).or_insert_with(|| {
+                        unsafe { ffi::Py_INCREF(target_ptr) };
+                        unsafe { Bound::from_owned_ptr(py, target_ptr) }.unbind()
+                    });
+                    Ok(())
+                }
+            }
+        }
+
+        fn lookup_target(
+            &self,
+            py: Python<'_>,
+            fk_val: &Bound<'_, PyAny>,
+        ) -> PyResult<Option<*mut ffi::PyObject>> {
+            let fk_ptr = fk_val.as_ptr();
+            match self {
+                GfkTargetBucket::Empty => Ok(None),
+                GfkTargetBucket::Int(map) => {
+                    if let Some(iv) = unsafe { extract_exact_i64(fk_ptr) } {
+                        return Ok(map.get(&iv).map(Py::as_ptr));
+                    }
+                    if let Some(sv) = unsafe { extract_exact_str(fk_ptr) } {
+                        return Ok(parse_canonical_i64(sv).and_then(|iv| map.get(&iv)).map(Py::as_ptr));
+                    }
+                    let s = unsafe { py_obj_to_utf8_string(py, fk_ptr)? };
+                    Ok(parse_canonical_i64(&s).and_then(|iv| map.get(&iv)).map(Py::as_ptr))
+                }
+                GfkTargetBucket::Str(map) => {
+                    if let Some(sv) = unsafe { extract_exact_str(fk_ptr) } {
+                        return Ok(map.get(sv).map(Py::as_ptr));
+                    }
+                    let s = unsafe { py_obj_to_utf8_string(py, fk_ptr)? };
+                    Ok(map.get(&s).map(Py::as_ptr))
+                }
+            }
+        }
+    }
+
+    /// Indexes multi-`ContentType` target objects by `(ct_id, pk)` and attaches matched
+    /// targets (or `None`) to every parent's `_state.fields_cache[field_name]` (or `to_attr`).
+    ///
+    /// `targets_by_ct` is an iterable of `(ct_id, pk_attname, target_objs)` triples.
+    #[pyfunction]
+    #[pyo3(signature = (
+        parents,
+        targets_by_ct,
+        ct_attname,
+        fk_field,
+        field_name,
+        to_attr=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_prefetch_gfk<'py>(
+        py: Python<'py>,
+        parents: &Bound<'py, PyAny>,
+        targets_by_ct: &Bound<'py, PyAny>,
+        ct_attname: &Bound<'py, PyString>,
+        fk_field: &Bound<'py, PyString>,
+        field_name: &Bound<'py, PyString>,
+        to_attr: Option<&Bound<'py, PyString>>,
+    ) -> PyResult<()> {
+        let parents_list = collect_items_list(py, parents)?;
+        let n_parents = parents_list.len();
+        if n_parents == 0 {
+            return Ok(());
+        }
+
+        let ct_key = PyString::intern(py, ct_attname.to_str()?);
+        let fk_key = PyString::intern(py, fk_field.to_str()?);
+        let field_name_key = PyString::intern(py, field_name.to_str()?);
+        let to_attr_key = match to_attr {
+            Some(s) => Some(PyString::intern(py, s.to_str()?)),
+            None => None,
+        };
+        let key_state = PyString::intern(py, "_state");
+        let key_fc = PyString::intern(py, "fields_cache");
+        let py_none = py.None();
+        let py_none_ptr = py_none.as_ptr();
+
+        let mut ct_index = FastKeyIndex::Empty;
+        let mut ct_buckets: Vec<GfkTargetBucket> = Vec::new();
+
+        for entry_res in targets_by_ct.try_iter()? {
+            let entry = entry_res?;
+            let (ct_obj, pk_attr_any, objs_any) = if let Ok(tup) = entry.cast::<PyTuple>() {
+                if tup.len() != 3 {
+                    return Err(PyValueError::new_err(
+                        "targets_by_ct items must be 3-tuples (ct_id, pk_attname, objs)",
+                    ));
+                }
+                (tup.get_item(0)?, tup.get_item(1)?, tup.get_item(2)?)
+            } else {
+                (entry.get_item(0)?, entry.get_item(1)?, entry.get_item(2)?)
+            };
+            if ct_obj.as_ptr() == py_none_ptr {
+                continue;
+            }
+            let pk_attr_str = pk_attr_any.cast::<PyString>()?;
+            let pk_key = PyString::intern(py, pk_attr_str.to_str()?);
+            let objs_list = collect_items_list(py, &objs_any)?;
+            let n_objs = objs_list.len();
+            if n_objs == 0 {
+                continue;
+            }
+            let (slot, is_new) =
+                ct_index.get_or_insert_slot(py, &ct_obj, ct_buckets.len(), 8)?;
+            if is_new {
+                ct_buckets.push(GfkTargetBucket::Empty);
+            }
+            let bucket = &mut ct_buckets[slot];
+            for j in 0..n_objs {
+                let t_ptr = unsafe { ffi::PyList_GET_ITEM(objs_list.as_ptr(), j as isize) };
+                let pk_val = unsafe { get_instance_attr_owned(py, t_ptr, pk_key.as_ptr())? };
+                if pk_val.as_ptr() == py_none_ptr {
+                    continue;
+                }
+                bucket.insert_target(py, &pk_val, t_ptr, n_objs)?;
+            }
+        }
+
+        let can_direct_to_attr = if let Some(ref ta) = to_attr_key {
+            let first = parents_list.get_item(0)?;
+            can_direct_set_to_attr(py, &first, ta)?
+        } else {
+            false
+        };
+
+        for idx in 0..n_parents {
+            let parent_ptr = unsafe { ffi::PyList_GET_ITEM(parents_list.as_ptr(), idx as isize) };
+            let ct_val = unsafe { get_instance_attr_owned(py, parent_ptr, ct_key.as_ptr())? };
+            let target_ptr: *mut ffi::PyObject = if ct_val.as_ptr() == py_none_ptr {
+                py_none_ptr
+            } else {
+                let fk_val = unsafe { get_instance_attr_owned(py, parent_ptr, fk_key.as_ptr())? };
+                if fk_val.as_ptr() == py_none_ptr {
+                    py_none_ptr
+                } else if let Some(slot) = ct_index.lookup(py, &ct_val)? {
+                    ct_buckets[slot]
+                        .lookup_target(py, &fk_val)?
+                        .unwrap_or(py_none_ptr)
+                } else {
+                    py_none_ptr
+                }
+            };
+
+            if let Some(ref ta) = to_attr_key {
+                unsafe {
+                    set_to_attr_val(py, parent_ptr, ta.as_ptr(), target_ptr, can_direct_to_attr)?;
+                }
+            } else {
+                unsafe {
+                    set_fields_cache_entry(
+                        py,
+                        parent_ptr,
+                        key_state.as_ptr(),
+                        key_fc.as_ptr(),
+                        field_name_key.as_ptr(),
+                        target_ptr,
+                        true,
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn register_fast_prefetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(extract_unique_nonnull_attr, m)?)?;
         m.add_function(wrap_pyfunction!(validate_fast_prefetch_keys, m)?)?;
@@ -1905,6 +2310,8 @@ pub mod py_fast_prefetch {
         m.add_function(wrap_pyfunction!(attach_prefetch_forward_fk, m)?)?;
         m.add_function(wrap_pyfunction!(attach_prefetch_reverse_o2o, m)?)?;
         m.add_function(wrap_pyfunction!(attach_prefetch_m2m, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_gfk_groups, m)?)?;
+        m.add_function(wrap_pyfunction!(attach_prefetch_gfk, m)?)?;
         Ok(())
     }
 }
@@ -1958,5 +2365,65 @@ mod tests {
         let buckets = group_m2m_pair_buckets(&children, &pairs);
         assert_eq!(buckets.get(&1), Some(&vec![202, 101, 202]));
         assert_eq!(buckets.get(&2), None);
+    }
+
+    #[test]
+    fn parse_canonical_i64_checks_strict_formatting() {
+        assert_eq!(parse_canonical_i64("0"), Some(0));
+        assert_eq!(parse_canonical_i64("42"), Some(42));
+        assert_eq!(parse_canonical_i64("-7"), Some(-7));
+        assert_eq!(parse_canonical_i64("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_canonical_i64("9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_canonical_i64(""), None);
+        assert_eq!(parse_canonical_i64("00"), None);
+        assert_eq!(parse_canonical_i64("042"), None);
+        assert_eq!(parse_canonical_i64("-0"), None);
+        assert_eq!(parse_canonical_i64("-042"), None);
+        assert_eq!(parse_canonical_i64("+42"), None);
+        assert_eq!(parse_canonical_i64(" 42"), None);
+        assert_eq!(parse_canonical_i64("not-an-int"), None);
+        assert_eq!(parse_canonical_i64("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn gfk_grouping_and_resolution_preserve_order_and_handle_missing() {
+        let parents = vec![
+            (Some(10), Some("1")),
+            (None, Some("1")),
+            (Some(20), Some("a")),
+            (Some(10), Some("1")),
+            (Some(10), None),
+            (Some(10), Some("2")),
+            (Some(30), Some("9")),
+            (Some(20), Some("missing")),
+        ];
+        let groups = group_gfk_keys(&parents);
+        assert_eq!(
+            groups,
+            vec![
+                (10, vec!["1", "2"]),
+                (20, vec!["a", "missing"]),
+                (30, vec!["9"]),
+            ]
+        );
+        let targets = vec![
+            (10, Some("1"), "book1"),
+            (10, Some("1"), "book1_dup"),
+            (20, Some("a"), "videoA"),
+        ];
+        let attached = resolve_gfk_attachments(&parents, &targets);
+        assert_eq!(
+            attached,
+            vec![
+                Some("book1"),
+                None,
+                Some("videoA"),
+                Some("book1"),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
     }
 }

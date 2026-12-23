@@ -872,7 +872,7 @@ def _run_prefetch_edge_cases_suite(stock_alias: str, test_alias: str) -> None:
     for q in native_queries:
         _compare_pair(stock_alias, test_alias, q, expect_native=True)
 
-    # GenericForeignKey prefetch must fall back cleanly with exact Django parity.
+    # GenericForeignKey + GenericPrefetch targeting MTI runs natively with exact Django parity.
     _compare_pair(
         stock_alias,
         test_alias,
@@ -882,8 +882,8 @@ def _run_prefetch_edge_cases_suite(stock_alias: str, test_alias: str) -> None:
                 GenericPrefetch("content_object", querysets=[W14Venue.objects.using(a)])
             )
         ],
-        expect_native=False,
-        expect_fallback=True,
+        expect_native=True,
+        expect_fallback=False,
     )
 
 

@@ -975,14 +975,15 @@ def test_sqlite_prefetch_related_objects_patch_lifecycle_and_transparent_fallbac
             models.prefetch_related_objects(mixed, "children")
         assert stochelo.get_telemetry().fallback_executions >= 1
 
-        # GenericForeignKey falls back cleanly
+        # GenericForeignKey runs natively with exact Django parity
         stochelo.reset_telemetry()
         nat_gfk = list(Pr26GenericLink.objects.using(alias).all())
         models.prefetch_related_objects(nat_gfk, "content_object")
         assert [g.content_object.name for g in nat_gfk] == [
             g.content_object.name for g in stock_gfk
         ]
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert stochelo.get_telemetry().native_executions >= 2
 
         # Custom ModelIterable queryset falls back cleanly
         stochelo.reset_telemetry()
