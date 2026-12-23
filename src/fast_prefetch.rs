@@ -837,17 +837,20 @@ pub mod py_fast_prefetch {
                     if qs_ptr.is_null() {
                         return Err(PyErr::fetch(py));
                     }
-                    let d_ptr = ffi::PyDict_Copy(tmpl.as_ptr());
+                    let d_ptr = ffi::PyObject_GenericGetDict(qs_ptr, ptr::null_mut());
                     if d_ptr.is_null() {
                         ffi::Py_DECREF(qs_ptr);
                         return Err(PyErr::fetch(py));
                     }
 
-                    let mut rc = ffi::PyDict_SetItem(
-                        d_ptr,
-                        key_result_cache.as_ptr(),
-                        bucket_list.as_ptr(),
-                    );
+                    let mut rc = ffi::PyDict_Update(d_ptr, tmpl.as_ptr());
+                    if rc == 0 {
+                        rc = ffi::PyDict_SetItem(
+                            d_ptr,
+                            key_result_cache.as_ptr(),
+                            bucket_list.as_ptr(),
+                        );
+                    }
                     if rc == 0 {
                         rc = ffi::PyDict_SetItem(
                             d_ptr,
@@ -1054,9 +1057,6 @@ pub mod py_fast_prefetch {
                         }
                     }
 
-                    if rc == 0 {
-                        rc = ffi::PyObject_GenericSetDict(qs_ptr, d_ptr, ptr::null_mut());
-                    }
                     ffi::Py_DECREF(d_ptr);
                     if rc < 0 {
                         ffi::Py_DECREF(qs_ptr);
