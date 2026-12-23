@@ -26,6 +26,7 @@ from stochelo._native import (
     apply_refresh_row,
     compile_bulk_update,
     compile_exact_lookup,
+    compile_multi_pk_update,
     compile_pg_unnest_upsert,
     compile_pk_update,
     compile_upsert,
@@ -201,30 +202,42 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     opts = model._meta
     concrete_cls = opts.concrete_model if opts.proxy else model
     concrete_opts = concrete_cls._meta
+    pk_specs = schema.pk_specs
     pk_attname = schema.pk_spec.attname
-    non_pk_fields = tuple(s for s in schema.concrete_fields if s.attname != pk_attname)
+    pk_attnames_set = {s.attname for s in pk_specs}
+    non_pk_fields = tuple(
+        s for s in schema.concrete_fields if s.attname not in pk_attnames_set and not s.is_generated
+    )
     non_pk_attnames = tuple(s.attname for s in non_pk_fields)
     non_pk_columns = tuple(s.column for s in non_pk_fields)
     non_pk_type_tags = tuple(s.fast_type_tag for s in non_pk_fields)
-    full_update_specs = non_pk_fields + (schema.pk_spec,)
-    full_update_attnames = non_pk_attnames + (pk_attname,)
-    full_update_type_tags = non_pk_type_tags + (schema.pk_spec.fast_type_tag,)
-    full_update_sql = (
-        compile_pk_update(schema.table, schema.pk_column, list(non_pk_columns))
-        if non_pk_columns
-        else ""
-    )
+    full_update_specs = non_pk_fields + pk_specs
+    full_update_attnames = non_pk_attnames + tuple(s.attname for s in pk_specs)
+    full_update_type_tags = non_pk_type_tags + tuple(s.fast_type_tag for s in pk_specs)
+    if non_pk_columns:
+        if schema.is_composite_pk:
+            full_update_sql = compile_multi_pk_update(
+                schema.table, [s.column for s in pk_specs], list(non_pk_columns), []
+            )
+        else:
+            full_update_sql = compile_pk_update(schema.table, schema.pk_column, list(non_pk_columns))
+    else:
+        full_update_sql = ""
     full_refresh_sql = compile_exact_lookup(
         schema.table,
         list(schema.columns),
-        [(schema.pk_column, False)],
+        [(s.column, False) for s in pk_specs],
         2,
         False,
     )
     all_fields_fast = all(s.fast_type_tag != 0 for s in schema.concrete_fields)
     sqlite_bool_mask = tuple(s.is_boolean for s in schema.concrete_fields)
     pg_bool_mask = tuple(False for _ in schema.concrete_fields)
-    pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
+    pk_has_default = (
+        all(f.has_default() or f.has_db_default() for f in concrete_opts.pk_fields)
+        if schema.is_composite_pk
+        else bool(opts.pk.has_default() or opts.pk.has_db_default())
+    )
     has_private_relations = any(getattr(f, "is_relation", False) for f in opts.private_fields)
     standard_save_internals = has_standard_save_internals(model)
     allowed_ret = schema.allowed_db_returning_field_objs
@@ -632,6 +645,8 @@ def prepare_bulk_create_now_group(
         ret_specs_list.append(schema.pk_spec)
     if want_now_returning:
         ret_specs_list.extend(returning_now_specs)
+        if schema.generated_fields:
+            ret_specs_list.extend(schema.generated_fields)
 
     return active_specs, frozenset(mixed_col_indices), tuple(ret_specs_list), row_values
 
@@ -767,14 +782,14 @@ def _resolve_upsert_deferred_specs(
         if entry not in schema.fields_by_lookup_name:
             return False, False, ()
     target_attnames = {schema.fields_by_lookup_name[n].attname for n in fields_set}
-    pk_att = schema.pk_spec.attname
+    pk_atts = {s.attname for s in schema.pk_specs}
     if is_defer:
         selected = tuple(
-            s for s in schema.concrete_fields if s.attname == pk_att or s.attname not in target_attnames
+            s for s in schema.concrete_fields if s.attname in pk_atts or s.attname not in target_attnames
         )
     else:
         selected = tuple(
-            s for s in schema.concrete_fields if s.attname == pk_att or s.attname in target_attnames
+            s for s in schema.concrete_fields if s.attname in pk_atts or s.attname in target_attnames
         )
     return True, len(selected) < len(schema.concrete_fields), selected
 
@@ -1081,6 +1096,8 @@ def native_bulk_update(
         schema = get_native_schema(qs.model)
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
+    if schema.is_composite_pk:
+        return _fallback("unsupported_write_option")
 
     if (
         plan is None
@@ -1286,6 +1303,8 @@ def native_bulk_create_with_conflicts(
         schema = get_native_schema(qs.model)
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
+    if schema.is_composite_pk:
+        return _fallback("unsupported_write_option")
 
     ok_bulk, reason = can_native_bulk_create(schema)
     if not ok_bulk:
@@ -1315,7 +1334,11 @@ def native_bulk_create_with_conflicts(
     prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
 
     for obj in objs_list:
-        if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
+        if schema.is_composite_pk:
+            for pks in schema.pk_specs:
+                if obj.__dict__.get(pks.attname) is None and pks.field.has_default():
+                    obj.__dict__[pks.attname] = pks.field.get_default()
+        elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
         if auto_fields:
             for spec in auto_fields:
@@ -1325,7 +1348,7 @@ def native_bulk_create_with_conflicts(
         else:
             objs_with_pk.append(obj)
 
-    if objs_without_pk and not schema.insert_columns_without_pk:
+    if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
         return _fallback("unsupported_write_option")
 
     if schema.file_fields:
@@ -1333,7 +1356,14 @@ def native_bulk_create_with_conflicts(
             commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
 
     has_non_unnest_field = any(
-        s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
+        s.is_json
+        or s.is_binary
+        or s.is_pg_array
+        or s.is_pg_range
+        or s.is_pg_hstore
+        or s.is_pg_search_vector
+        or s.is_generated
+        or s.is_custom_presave_ok
         for s in schema.concrete_fields
     )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
@@ -1348,7 +1378,7 @@ def native_bulk_create_with_conflicts(
     now_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if has_now_db_default_in_objs(objs_with_pk, schema):
+        if has_now_db_default_in_objs(objs_with_pk, schema) or schema.generated_fields:
             now_plan_with = prepare_bulk_create_now_group(
                 schema,
                 objs_with_pk,
@@ -1396,7 +1426,7 @@ def native_bulk_create_with_conflicts(
     now_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if has_now_db_default_in_objs(objs_without_pk, schema):
+        if has_now_db_default_in_objs(objs_without_pk, schema) or schema.generated_fields:
             now_plan_without = prepare_bulk_create_now_group(
                 schema,
                 objs_without_pk,
@@ -1638,6 +1668,22 @@ def _prepare_exact_lookup_kwargs(
     for key, val in kwargs.items():
         if "__" in key:
             return False, None, None
+        if schema.is_composite_pk and key == "pk":
+            if not isinstance(val, (tuple, list)) or len(val) != len(schema.pk_specs):
+                return False, None, None
+            for pks, pk_v in zip(schema.pk_specs, val):
+                if pks.column in seen_cols or not _lookup_class_is_standard(pks.field, "exact"):
+                    return False, None, None
+                seen_cols.add(pks.column)
+                if pk_v is None:
+                    terms.append((pks.column, True))
+                    continue
+                ok_p, prepped_p = _prep_scalar_value(pks, pk_v, "exact")
+                if not ok_p:
+                    return False, None, None
+                terms.append((pks.column, False))
+                params.append(prepped_p)
+            continue
         spec = schema.fields_by_lookup_name.get(key)
         if spec is None or spec.column in seen_cols:
             return False, None, None
@@ -2055,7 +2101,11 @@ def native_get_or_create(
         ok_lookup, filter_terms, filter_params = _prepare_exact_lookup_kwargs(schema, kwargs)
         if ok_lookup and filter_terms is not None and filter_params is not None:
             used_fast_lookup = True
-            if len(filter_terms) == 1 and filter_terms[0][0] == schema.pk_column:
+            if (
+                not schema.is_composite_pk
+                and len(filter_terms) == 1
+                and filter_terms[0][0] == schema.pk_column
+            ):
                 is_pk_fast = True
                 pk_fast_val = None if filter_terms[0][1] else filter_params[0]
             else:
@@ -2281,7 +2331,8 @@ def native_update_or_create(
         if ok_lookup and filter_terms is not None and filter_params is not None:
             used_fast_lookup = True
             if (
-                not use_for_update
+                not schema.is_composite_pk
+                and not use_for_update
                 and len(filter_terms) == 1
                 and filter_terms[0][0] == schema.pk_column
             ):
@@ -2433,7 +2484,8 @@ def native_update_or_create(
         if schema.file_fields:
             commit_uncommitted_file_fields(obj, update_specs, add=False)
 
-        upd_specs_all = tuple(update_specs) + (schema.pk_spec,)
+        pk_count = len(schema.pk_specs)
+        upd_specs_all = tuple(update_specs) + schema.pk_specs
         upd_attnames = tuple(s.attname for s in upd_specs_all)
         upd_tags = [s.fast_type_tag for s in upd_specs_all]
         pending_uoc_defaults: list[tuple[str, Any]] = []
@@ -2447,28 +2499,70 @@ def native_update_or_create(
             load_deferred=True,
             pending_defaults=pending_uoc_defaults,
         )
-        if upd_params is None or upd_params[-1] is None:
+        if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
             record_fallback_execution("unsupported_filter_or_value")
             with suppress_nested_fallback_telemetry():
                 orig_model_save(obj, using=db_alias, update_fields=uoc_names)
             return obj, False
 
+        gen_ret_specs: tuple[FieldSpec, ...] = ()
+        if schema.generated_fields and conn.features.can_return_rows_from_update:
+            upd_field_objs = frozenset(s.field for s in update_specs)
+            gen_ret_specs = tuple(
+                s
+                for s in schema.generated_fields
+                if s.field.referenced_fields.intersection(upd_field_objs)
+            )
         upd_cols = tuple(s.column for s in update_specs)
-        sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
-        wire_ok, wire_res = try_execute_wire_write(
-            conn, sql_upd, upd_params, returning_single=False
-        )
-        if wire_ok and wire_res is not None:
-            if not (wire_res[0] and wire_res[0] > 0):
-                raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+        if schema.is_composite_pk or gen_ret_specs:
+            sql_upd = compile_multi_pk_update(
+                schema.table,
+                [s.column for s in schema.pk_specs],
+                list(upd_cols),
+                [s.column for s in gen_ret_specs],
+            )
         else:
-            with conn.cursor() as cursor:
-                cursor.execute(sql_upd, upd_params)
-                if not (cursor.rowcount and cursor.rowcount > 0):
+            sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
+
+        gen_returned_vals: list[tuple[FieldSpec, Any]] = []
+        if gen_ret_specs:
+            wire_ok, wire_rows = try_execute_wire_write_returning(
+                conn, schema, gen_ret_specs, sql_upd, upd_params
+            )
+            if wire_ok and wire_rows is not None:
+                if not wire_rows:
                     raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+                gen_returned_vals = list(zip(gen_ret_specs, wire_rows[0]))
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_upd, upd_params)
+                    ret_row = cursor.fetchone()
+                if ret_row is None:
+                    raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+                conv_vals = _convert_returning_row(schema, gen_ret_specs, ret_row, conn)
+                gen_returned_vals = list(zip(gen_ret_specs, conv_vals))
+        else:
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, sql_upd, upd_params, returning_single=False
+            )
+            if wire_ok and wire_res is not None:
+                if not (wire_res[0] and wire_res[0] > 0):
+                    raise obj.NotUpdated("Save with update_fields did not affect any rows.")
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_upd, upd_params)
+                    if not (cursor.rowcount and cursor.rowcount > 0):
+                        raise obj.NotUpdated("Save with update_fields did not affect any rows.")
 
         for att, val in pending_uoc_defaults:
             obj.__dict__[att] = val
+        for rspec, rval in gen_returned_vals:
+            obj.__dict__[rspec.attname] = rval
+        if schema.generated_fields and not conn.features.can_return_rows_from_update:
+            upd_field_objs_clear = frozenset(s.field for s in update_specs)
+            for gspec in schema.generated_fields:
+                if gspec.field.referenced_fields.intersection(upd_field_objs_clear):
+                    obj.__dict__.pop(gspec.attname, None)
         obj._state.db = db_alias
         obj._state.adding = False
         record_native_execution(empty_short_circuit=False)
@@ -2778,12 +2872,13 @@ def native_model_save(
             )
     else:
         inst_dict = instance.__dict__
-        if (
-            not force_insert
-            and db_alias == instance._state.db
-            and inst_dict.get(pk_attname) is not None
-        ):
-            deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
+        pk_present = (
+            all(inst_dict.get(s.attname) is not None for s in schema.pk_specs)
+            if schema.is_composite_pk
+            else inst_dict.get(pk_attname) is not None
+        )
+        if not force_insert and db_alias == instance._state.db and pk_present:
+            deferred_fields = [s.attname for s in write_meta.non_pk_fields if s.attname not in inst_dict]
             if deferred_fields:
                 deferred_set = set(deferred_fields)
                 loaded_fields = [
@@ -2793,7 +2888,11 @@ def native_model_save(
                     update_fields_set = frozenset(loaded_fields)
 
     if not std_update_base_mgr:
-        pre_pk_set = instance.__dict__.get(pk_attname) is not None
+        pre_pk_set = (
+            all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
+            if schema.is_composite_pk
+            else instance.__dict__.get(pk_attname) is not None
+        )
         pre_eff_force_insert = force_insert or (
             not force_update and instance._state.adding and write_meta.pk_has_default
         )
@@ -2833,14 +2932,24 @@ def native_model_save(
                 using=db_alias,
             )
 
-    pk_val = instance.__dict__.get(pk_attname)
-    pk_set = pk_val is not None
-    if not pk_set:
-        auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
-        if auto_pk is not None:
-            setattr(instance, pk_attname, auto_pk)
-            pk_val = instance.__dict__.get(pk_attname)
-            pk_set = pk_val is not None
+    if schema.is_composite_pk:
+        pk_set = all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
+        if not pk_set:
+            auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
+            if auto_pk is not None and isinstance(auto_pk, tuple):
+                for pks, v_pk in zip(schema.pk_specs, auto_pk):
+                    if v_pk is not None and instance.__dict__.get(pks.attname) is None:
+                        setattr(instance, pks.attname, v_pk)
+                pk_set = all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
+    else:
+        pk_val = instance.__dict__.get(pk_attname)
+        pk_set = pk_val is not None
+        if not pk_set:
+            auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
+            if auto_pk is not None:
+                setattr(instance, pk_attname, auto_pk)
+                pk_val = instance.__dict__.get(pk_attname)
+                pk_set = pk_val is not None
 
     if not pk_set and (force_update or update_fields_set):
         raise ValueError("Cannot force an update in save() with no primary key.")
@@ -2858,11 +2967,14 @@ def native_model_save(
     if pk_set and not effective_force_insert:
         if not std_update_base_mgr:
             return _fallback_after_pre_save("custom_save_or_init")
+        pk_count = len(schema.pk_specs)
+        gen_ret_specs: tuple[FieldSpec, ...] = ()
         if update_fields_set is not None:
             plan_cache = write_meta.update_fields_plan_cache
-            cached_plan = plan_cache.get(update_fields_set)
+            cached_plan = None if (schema.generated_fields or schema.is_composite_pk) else plan_cache.get(update_fields_set)
             if cached_plan is not None:
                 upd_specs, upd_attnames, upd_tags, sql_upd, upd_all_fast = cached_plan
+                target_specs_t = upd_specs[:-pk_count]
             else:
                 target_specs = [
                     s
@@ -2871,21 +2983,37 @@ def native_model_save(
                 ]
                 if not target_specs:
                     return _fallback_after_pre_save("unsupported_write_option")
-                upd_specs = tuple(target_specs) + (schema.pk_spec,)
+                target_specs_t = tuple(target_specs)
+                upd_specs = target_specs_t + schema.pk_specs
                 upd_attnames = tuple(s.attname for s in upd_specs)
                 upd_tags = [s.fast_type_tag for s in upd_specs]
                 upd_all_fast = all(t != 0 for t in upd_tags)
-                sql_upd = _get_pk_update_sql(
-                    schema.table, schema.pk_column, tuple(s.column for s in target_specs)
-                )
-                if len(plan_cache) < 256:
-                    plan_cache[update_fields_set] = (
-                        upd_specs,
-                        upd_attnames,
-                        upd_tags,
-                        sql_upd,
-                        upd_all_fast,
+                if schema.generated_fields and conn.features.can_return_rows_from_update:
+                    upd_field_objs = frozenset(s.field for s in target_specs_t)
+                    gen_ret_specs = tuple(
+                        s
+                        for s in schema.generated_fields
+                        if s.field.referenced_fields.intersection(upd_field_objs)
                     )
+                if schema.is_composite_pk or gen_ret_specs:
+                    sql_upd = compile_multi_pk_update(
+                        schema.table,
+                        [s.column for s in schema.pk_specs],
+                        [s.column for s in target_specs_t],
+                        [s.column for s in gen_ret_specs],
+                    )
+                else:
+                    sql_upd = _get_pk_update_sql(
+                        schema.table, schema.pk_column, tuple(s.column for s in target_specs_t)
+                    )
+                    if not schema.generated_fields and len(plan_cache) < 256:
+                        plan_cache[update_fields_set] = (
+                            upd_specs,
+                            upd_attnames,
+                            upd_tags,
+                            sql_upd,
+                            upd_all_fast,
+                        )
             if schema.auto_now_fields:
                 for spec in schema.auto_now_fields:
                     if spec.name in update_fields_set or spec.attname in update_fields_set:
@@ -2896,14 +3024,30 @@ def native_model_save(
             if schema.auto_now_fields:
                 for spec in schema.auto_now_fields:
                     setattr(instance, spec.attname, compute_auto_now_value(spec))
+            target_specs_t = write_meta.non_pk_fields
             upd_specs = write_meta.full_update_specs
             upd_attnames = write_meta.full_update_attnames
             upd_tags = list(write_meta.full_update_type_tags)
             upd_all_fast = write_meta.all_fields_fast
-            sql_upd = write_meta.full_update_sql
+            if schema.generated_fields and conn.features.can_return_rows_from_update:
+                upd_field_objs = frozenset(s.field for s in target_specs_t)
+                gen_ret_specs = tuple(
+                    s
+                    for s in schema.generated_fields
+                    if s.field.referenced_fields.intersection(upd_field_objs)
+                )
+            if gen_ret_specs:
+                sql_upd = compile_multi_pk_update(
+                    schema.table,
+                    [s.column for s in schema.pk_specs],
+                    [s.column for s in target_specs_t],
+                    [s.column for s in gen_ret_specs],
+                )
+            else:
+                sql_upd = write_meta.full_update_sql
 
         if schema.file_fields:
-            commit_uncommitted_file_fields(instance, upd_specs[:-1], add=False)
+            commit_uncommitted_file_fields(instance, upd_specs[:-pk_count], add=False)
 
         pending_upd_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
@@ -2916,9 +3060,11 @@ def native_model_save(
             load_deferred=True,
             pending_defaults=pending_upd_defaults,
         )
-        if upd_params is None or upd_params[-1] is None:
+        if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
             if (
                 upd_params is None
+                and not schema.is_composite_pk
+                and not schema.generated_fields
                 and conn.features.can_return_rows_from_update
             ):
                 pk_raw = instance.__dict__.get(pk_attname)
@@ -3010,20 +3156,49 @@ def native_model_save(
                                         )
             return _fallback_after_pre_save("unsupported_filter_or_value")
 
+        gen_returned_vals: list[tuple[FieldSpec, Any]] = []
         with transaction.mark_for_rollback_on_error(using=db_alias):
-            wire_ok, wire_res = try_execute_wire_write(
-                conn, sql_upd, upd_params, returning_single=False
-            )
-            if wire_ok and wire_res is not None:
-                updated = bool(wire_res[0] and wire_res[0] > 0)
+            if gen_ret_specs:
+                wire_ok, wire_rows = try_execute_wire_write_returning(
+                    conn, schema, gen_ret_specs, sql_upd, upd_params
+                )
+                if wire_ok and wire_rows is not None:
+                    if wire_rows:
+                        updated = True
+                        gen_returned_vals = list(zip(gen_ret_specs, wire_rows[0]))
+                    else:
+                        updated = False
+                else:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_upd, upd_params)
+                        ret_row = cursor.fetchone()
+                    if ret_row is not None:
+                        updated = True
+                        conv_vals = _convert_returning_row(schema, gen_ret_specs, ret_row, conn)
+                        gen_returned_vals = list(zip(gen_ret_specs, conv_vals))
+                    else:
+                        updated = False
             else:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_upd, upd_params)
-                    updated = bool(cursor.rowcount and cursor.rowcount > 0)
+                wire_ok, wire_res = try_execute_wire_write(
+                    conn, sql_upd, upd_params, returning_single=False
+                )
+                if wire_ok and wire_res is not None:
+                    updated = bool(wire_res[0] and wire_res[0] > 0)
+                else:
+                    with conn.cursor() as cursor:
+                        cursor.execute(sql_upd, upd_params)
+                        updated = bool(cursor.rowcount and cursor.rowcount > 0)
 
         if updated:
             for att, val in pending_upd_defaults:
                 instance.__dict__[att] = val
+            for rspec, rval in gen_returned_vals:
+                instance.__dict__[rspec.attname] = rval
+            if schema.generated_fields and not conn.features.can_return_rows_from_update:
+                upd_field_objs_clear = frozenset(s.field for s in target_specs_t)
+                for gspec in schema.generated_fields:
+                    if gspec.field.referenced_fields.intersection(upd_field_objs_clear):
+                        instance.__dict__.pop(gspec.attname, None)
             instance._state.db = db_alias
             instance._state.adding = False
             record_native_execution(empty_short_circuit=False)
@@ -3064,11 +3239,12 @@ def native_model_save(
             )
 
         pending_ins_defaults: list[tuple[str, Any]] = []
-        if omitted_now_specs:
+        if omitted_now_specs or schema.generated_fields:
             if not conn.features.can_return_columns_from_insert:
                 return _fallback_after_pre_save("unsupported_vendor")
             omitted_attnames = {s.attname for s in omitted_now_specs}
             active_insert_specs = tuple(s for s in insert_specs if s.attname not in omitted_attnames)
+            ret_extra_specs = omitted_now_specs + schema.generated_fields
             if active_insert_specs:
                 active_attnames = tuple(s.attname for s in active_insert_specs)
                 active_tags = [s.fast_type_tag for s in active_insert_specs]
@@ -3089,7 +3265,7 @@ def native_model_save(
 
             with transaction.mark_for_rollback_on_error(using=db_alias):
                 returned_pairs = execute_single_insert_with_now_defaults(
-                    schema, conn, active_insert_specs, omitted_now_specs, ins_params, returning_pk
+                    schema, conn, active_insert_specs, ret_extra_specs, ins_params, returning_pk
                 )
                 for rspec, rval in returned_pairs:
                     instance.__dict__[rspec.attname] = rval
@@ -3202,12 +3378,17 @@ def native_model_refresh_from_db(
     write_meta = _get_write_meta(schema)
     use_fast_refresh = can_hydrate_model_natively(schema)
 
-    pk_val = instance.__dict__.get(schema.pk_spec.attname)
-    if pk_val is None:
-        return _fallback("unsupported_filter_or_value")
-    ok_pk, prepped_pk, _ = _prep_write_scalar(schema.pk_spec, pk_val)
-    if not ok_pk:
-        return _fallback("unsupported_filter_or_value")
+    pk_specs = schema.pk_specs
+    prepped_pks: list[Any] = []
+    for pks in pk_specs:
+        raw_pk = instance.__dict__.get(pks.attname)
+        if raw_pk is None:
+            return _fallback("unsupported_filter_or_value")
+        ok_pk, prepped_one, _ = _prep_write_scalar(pks, raw_pk)
+        if not ok_pk:
+            return _fallback("unsupported_filter_or_value")
+        prepped_pks.append(prepped_one)
+    prepped_pk = prepped_pks[0]
 
     db_alias = using or router.db_for_read(cls, instance=instance)
     conn = connections[db_alias]
@@ -3254,6 +3435,10 @@ def native_model_refresh_from_db(
             )
         wanted_attnames: set[str] = set()
         for fname in fields_set:
+            if schema.is_composite_pk and fname == "pk":
+                for pks in pk_specs:
+                    wanted_attnames.add(pks.attname)
+                continue
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
                 record_fallback_execution("unsupported_write_option")
@@ -3265,14 +3450,18 @@ def native_model_refresh_from_db(
             for fld in prefetched_hits:
                 prefetched_cache.pop(fld, None)
         if not use_fast_refresh:
-            wanted_attnames.add(schema.pk_spec.attname)
+            for pks in pk_specs:
+                wanted_attnames.add(pks.attname)
         target_specs = tuple(s for s in schema.concrete_fields if s.attname in wanted_attnames)
 
     is_full_refresh = fields is None and not deferred_fields
     target_attnames = schema.attnames if is_full_refresh else tuple(s.attname for s in target_specs)
-    wire_ok, wire_rows = try_execute_wire_get_pk_rows(
-        conn, schema, target_specs, prepped_pk, is_full=is_full_refresh
-    )
+    if schema.is_composite_pk:
+        wire_ok, wire_rows = False, None
+    else:
+        wire_ok, wire_rows = try_execute_wire_get_pk_rows(
+            conn, schema, target_specs, prepped_pk, is_full=is_full_refresh
+        )
     if wire_ok and wire_rows is not None:
         rows = wire_rows
         bool_mask = [False] * len(target_attnames)
@@ -3282,10 +3471,11 @@ def native_model_refresh_from_db(
             sql_str = write_meta.full_refresh_sql
         else:
             target_cols = tuple(s.column for s in target_specs)
+            pk_terms = tuple((s.column, False) for s in pk_specs)
             sql_str = _get_exact_lookup_sql(
-                schema.table, target_cols, ((schema.pk_column, False),), 2, False
+                schema.table, target_cols, pk_terms, 2, False
             )
-        exec_pk_params = resolve_db_params((prepped_pk,), conn)
+        exec_pk_params = resolve_db_params(tuple(prepped_pks), conn)
         wire_ok, wire_rows = try_execute_wire_rows(
             conn, schema, target_specs, sql_str, exec_pk_params, is_full=is_full_refresh
         )

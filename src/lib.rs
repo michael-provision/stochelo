@@ -50,10 +50,12 @@ pub(crate) mod py_bindings {
         find_sqlite_compile_error_in_agg, find_sqlite_compile_error_in_filter,
         find_sqlite_compile_error_in_plan, find_sqlite_compile_error_in_scalar,
         find_sqlite_compile_error_in_select_items, is_valid_collation_name,
-        is_valid_pg_array_type, is_valid_sql_func_name, visit_coverage_ext_expr_mut,
-        visit_coverage_ext_expr_params_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
-        CoverageExtFilter, DatePart, DateSourceKind, DateTruncKind, JsonLookupOp, MathFuncKind,
-        PgArrayOp, PgLiteralType, SqliteCompileError, TextFuncKind, TextLookupKind, TzSpec,
+        is_valid_pg_array_type, is_valid_pg_cast_type, is_valid_sql_func_name,
+        visit_coverage_ext_expr_mut, visit_coverage_ext_expr_params_mut,
+        visit_coverage_ext_filter_mut, CoverageExtExpr, CoverageExtFilter, DatePart,
+        DateSourceKind, DateTruncKind, JsonLookupOp, MathFuncKind, PgArrayOp, PgBinaryOpKind,
+        PgHStoreFuncKind, PgLiteralType, PgRangeFuncKind, PgSearchCombineOp, PgSearchQueryKind,
+        PgTrigramKind, SqliteCompileError, TextFuncKind, TextLookupKind, TupleCmpOp, TzSpec,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
@@ -285,6 +287,16 @@ pub(crate) mod py_bindings {
         }
     }
 
+    fn map_opaque_order_terms(terms: &mut [OrderTerm], map_idx: &impl Fn(usize) -> usize) {
+        for term in terms {
+            match &mut term.target {
+                OrderTarget::Expr(e) => map_opaque_scalar(e, map_idx),
+                OrderTarget::Agg(a) => map_opaque_agg(a, map_idx),
+                OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+            }
+        }
+    }
+
     fn map_opaque_agg(agg: &mut AggSpec, map_idx: &impl Fn(usize) -> usize) {
         match &mut agg.func {
             AggFunc::CountStar => {}
@@ -295,6 +307,35 @@ pub(crate) mod py_bindings {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => map_opaque_scalar(expr, map_idx),
+            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => map_opaque_scalar(expr, map_idx),
+            AggFunc::StringAgg {
+                expr,
+                delimiter,
+                order_by,
+                ..
+            } => {
+                map_opaque_scalar(expr, map_idx);
+                map_opaque_scalar(delimiter, map_idx);
+                map_opaque_order_terms(order_by, map_idx);
+            }
+            AggFunc::ArrayAgg {
+                expr,
+                order_by,
+                default_elems,
+                ..
+            } => {
+                map_opaque_scalar(expr, map_idx);
+                map_opaque_order_terms(order_by, map_idx);
+                if let Some(elems) = default_elems {
+                    for p in elems {
+                        map_opaque_param(p, map_idx);
+                    }
+                }
+            }
+            AggFunc::JSONBAgg { expr, order_by, .. } => {
+                map_opaque_scalar(expr, map_idx);
+                map_opaque_order_terms(order_by, map_idx);
+            }
         }
         if let Some(p) = &mut agg.default_val {
             map_opaque_param(p, map_idx);
@@ -1418,6 +1459,244 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (items, config=None, weight=None))]
+        fn pg_search_vector(
+            py: Python<'_>,
+            items: Vec<(PyRef<'_, Self>, bool)>,
+            config: Option<&Self>,
+            weight: Option<&Self>,
+        ) -> PyResult<Self> {
+            if items.is_empty() {
+                return Err(PyValueError::new_err("pg_search_vector requires at least one item"));
+            }
+            let mut opaque_values = Vec::new();
+            let mut parsed_items = Vec::with_capacity(items.len());
+            for (expr, cast_text) in items {
+                let mut cloned = expr.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                parsed_items.push((cloned.expr, cast_text));
+            }
+            let cfg_box = config.map(|c| {
+                let mut cloned = c.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                Box::new(cloned.expr)
+            });
+            let wt_box = weight.map(|w| {
+                let mut cloned = w.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                Box::new(cloned.expr)
+            });
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgSearchVector {
+                    items: parsed_items,
+                    config: cfg_box,
+                    weight: wt_box,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_search_vector_concat(py: Python<'_>, left: &Self, right: &Self) -> Self {
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgSearchVectorConcat {
+                    left: Box::new(l.expr),
+                    right: Box::new(r.expr),
+                })),
+                opaque_values: l.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (value, search_type="plain", config=None, invert=false))]
+        fn pg_search_query(
+            py: Python<'_>,
+            value: &Self,
+            search_type: &str,
+            config: Option<&Self>,
+            invert: bool,
+        ) -> PyResult<Self> {
+            let kind = PgSearchQueryKind::from_name(search_type).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported search_type: {search_type}"))
+            })?;
+            let mut opaque_values = Vec::new();
+            let cfg_box = config.map(|c| {
+                let mut cloned = c.clone_with_py(py);
+                let offset = opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, offset);
+                opaque_values.extend(cloned.opaque_values);
+                Box::new(cloned.expr)
+            });
+            let mut v = value.clone_with_py(py);
+            let offset = opaque_values.len();
+            rebase_opaque_scalar(&mut v.expr, offset);
+            opaque_values.extend(v.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgSearchQuery {
+                    value: Box::new(v.expr),
+                    config: cfg_box,
+                    kind,
+                    invert,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_search_query_combine(
+            py: Python<'_>,
+            left: &Self,
+            op: &str,
+            right: &Self,
+        ) -> PyResult<Self> {
+            let parsed_op = PgSearchCombineOp::from_name(op).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported search query op: {op}"))
+            })?;
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgSearchQueryCombine {
+                    left: Box::new(l.expr),
+                    op: parsed_op,
+                    right: Box::new(r.expr),
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (vector, query, weights=None, normalization=None, cover_density=false))]
+        fn pg_search_rank(
+            py: Python<'_>,
+            vector: &Self,
+            query: &Self,
+            weights: Option<Vec<f64>>,
+            normalization: Option<&Self>,
+            cover_density: bool,
+        ) -> PyResult<Self> {
+            if let Some(ws) = &weights
+                && (ws.len() != 4 || ws.iter().any(|w| !w.is_finite()))
+            {
+                return Err(PyValueError::new_err("weights must be 4 finite floats"));
+            }
+            let mut v = vector.clone_with_py(py);
+            let mut q = query.clone_with_py(py);
+            let off_q = v.opaque_values.len();
+            rebase_opaque_scalar(&mut q.expr, off_q);
+            v.opaque_values.extend(q.opaque_values);
+            let norm_box = normalization.map(|n| {
+                let mut cloned = n.clone_with_py(py);
+                let off_n = v.opaque_values.len();
+                rebase_opaque_scalar(&mut cloned.expr, off_n);
+                v.opaque_values.extend(cloned.opaque_values);
+                Box::new(cloned.expr)
+            });
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgSearchRank {
+                    vector: Box::new(v.expr),
+                    query: Box::new(q.expr),
+                    weights,
+                    normalization: norm_box,
+                    cover_density,
+                })),
+                opaque_values: v.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_trigram(py: Python<'_>, kind: &str, left: &Self, right: &Self) -> PyResult<Self> {
+            let parsed = PgTrigramKind::from_name(kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported trigram kind: {kind}"))
+            })?;
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgTrigram {
+                    kind: parsed,
+                    left: Box::new(l.expr),
+                    right: Box::new(r.expr),
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_hstore_key(py: Python<'_>, expr: &Self, key: String) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgHStoreKey {
+                    expr: Box::new(cloned.expr),
+                    key,
+                })),
+                opaque_values: cloned.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        fn pg_range_func(py: Python<'_>, kind: &str, expr: &Self) -> PyResult<Self> {
+            let parsed = PgRangeFuncKind::from_name(kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported range func: {kind}"))
+            })?;
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgRangeFunc {
+                    kind: parsed,
+                    expr: Box::new(cloned.expr),
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_hstore_func(py: Python<'_>, kind: &str, expr: &Self) -> PyResult<Self> {
+            let parsed = PgHStoreFuncKind::from_name(kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported hstore func: {kind}"))
+            })?;
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgHStoreFunc {
+                    kind: parsed,
+                    expr: Box::new(cloned.expr),
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn pg_cast_expr(py: Python<'_>, expr: &Self, pg_type: String) -> PyResult<Self> {
+            if !is_valid_pg_cast_type(&pg_type) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported pg cast type: {pg_type}"
+                )));
+            }
+            let cloned = expr.clone_with_py(py);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::PgCastExpr {
+                    expr: Box::new(cloned.expr),
+                    pg_type,
+                })),
+                opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
         fn from_agg(py: Python<'_>, agg: &NativeAgg) -> Self {
             let cloned = agg.clone_with_py(py);
             Self {
@@ -1487,7 +1766,8 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeAgg {
         #[staticmethod]
-        #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None))]
+        #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None, delimiter=None, order_by=None, default_pg_cast=None, default_elems=None))]
+        #[allow(clippy::too_many_arguments)]
         fn make(
             py: Python<'_>,
             alias: String,
@@ -1496,8 +1776,37 @@ pub(crate) mod py_bindings {
             distinct: bool,
             default_val: Option<&Bound<'_, PyAny>>,
             filter: Option<&NativeFilter>,
+            delimiter: Option<&NativeExpr>,
+            order_by: Option<Vec<(PyRef<'_, NativeExpr>, bool, Option<bool>)>>,
+            default_pg_cast: Option<String>,
+            default_elems: Option<Vec<Bound<'_, PyAny>>>,
         ) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
+            let parse_order = |ob: Option<Vec<(PyRef<'_, NativeExpr>, bool, Option<bool>)>>,
+                                   opaq: &mut Vec<Py<PyAny>>|
+             -> Vec<OrderTerm> {
+                let Some(items) = ob else {
+                    return Vec::new();
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for (e, descending, nulls_first) in items {
+                    let mut cloned = e.clone_with_py(py);
+                    let offset = opaq.len();
+                    rebase_opaque_scalar(&mut cloned.expr, offset);
+                    opaq.extend(cloned.opaque_values);
+                    let target = match cloned.expr {
+                        ScalarExpr::Col(c) => OrderTarget::Col(c),
+                        other => OrderTarget::Expr(other),
+                    };
+                    out.push(OrderTerm {
+                        target,
+                        descending,
+                        nulls_first,
+                    });
+                }
+                out
+            };
+
             let agg_func = match func {
                 "count_star" => AggFunc::CountStar,
                 "count" => {
@@ -1540,6 +1849,77 @@ pub(crate) mod py_bindings {
                     } else {
                         AggFunc::Avg(cloned.expr)
                     }
+                }
+                "string_agg" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("string_agg requires expr"))?;
+                    let d = delimiter
+                        .ok_or_else(|| PyValueError::new_err("string_agg requires delimiter"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    let mut cloned_d = d.clone_with_py(py);
+                    let off_d = opaque_values.len();
+                    rebase_opaque_scalar(&mut cloned_d.expr, off_d);
+                    opaque_values.extend(cloned_d.opaque_values);
+                    let parsed_ob = parse_order(order_by, &mut opaque_values);
+                    AggFunc::StringAgg {
+                        expr: Box::new(cloned_e.expr),
+                        delimiter: Box::new(cloned_d.expr),
+                        distinct,
+                        order_by: parsed_ob,
+                    }
+                }
+                "array_agg" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("array_agg requires expr"))?;
+                    if let Some(ref cast_ty) = default_pg_cast
+                        && !is_valid_pg_array_type(cast_ty)
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported array_agg default cast type: {cast_ty}"
+                        )));
+                    }
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    let parsed_ob = parse_order(order_by, &mut opaque_values);
+                    let parsed_def_elems = match default_elems {
+                        Some(items) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                out.push(py_to_sql_param(&item, &mut opaque_values)?);
+                            }
+                            Some(out)
+                        }
+                        None => None,
+                    };
+                    AggFunc::ArrayAgg {
+                        expr: Box::new(cloned_e.expr),
+                        distinct,
+                        order_by: parsed_ob,
+                        default_pg_cast,
+                        default_elems: parsed_def_elems,
+                    }
+                }
+                "jsonb_agg" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("jsonb_agg requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    let parsed_ob = parse_order(order_by, &mut opaque_values);
+                    AggFunc::JSONBAgg {
+                        expr: Box::new(cloned_e.expr),
+                        distinct,
+                        order_by: parsed_ob,
+                    }
+                }
+                "bool_and" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("bool_and requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    AggFunc::BoolAnd(Box::new(cloned_e.expr))
+                }
+                "bool_or" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("bool_or requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    AggFunc::BoolOr(Box::new(cloned_e.expr))
                 }
                 other => return Err(PyValueError::new_err(format!("unsupported agg: {other}"))),
             };
@@ -2322,6 +2702,169 @@ pub(crate) mod py_bindings {
                     rhs: r_param,
                 })),
                 opaque_values: a.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (lhs, op, elems, pg_array_type, guard_lhs_null=true))]
+        fn pg_array_expr_lookup(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            op: &str,
+            elems: Vec<Bound<'_, PyAny>>,
+            pg_array_type: String,
+            guard_lhs_null: bool,
+        ) -> PyResult<Self> {
+            let parsed_op = PgArrayOp::from_name(op)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported pg array op: {op}")))?;
+            if !is_valid_pg_array_type(&pg_array_type) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported pg array type: {pg_array_type}"
+                )));
+            }
+            let mut l = lhs.clone_with_py(py);
+            let mut params = Vec::with_capacity(elems.len());
+            for el in elems {
+                params.push(py_to_sql_param(&el, &mut l.opaque_values)?);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::PgArrayExprLookup {
+                    lhs: l.expr,
+                    op: parsed_op,
+                    elems: params,
+                    pg_array_type,
+                    guard_lhs_null,
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (vector, query, guard_lhs_null=true))]
+        fn pg_search_match(
+            py: Python<'_>,
+            vector: &NativeExpr,
+            query: &NativeExpr,
+            guard_lhs_null: bool,
+        ) -> Self {
+            let mut v = vector.clone_with_py(py);
+            let mut q = query.clone_with_py(py);
+            let off_q = v.opaque_values.len();
+            rebase_opaque_scalar(&mut q.expr, off_q);
+            v.opaque_values.extend(q.opaque_values);
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::PgSearchMatch {
+                    vector: v.expr,
+                    query: q.expr,
+                    guard_lhs_null,
+                })),
+                opaque_values: v.opaque_values,
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (lhs, op, rhs, rhs_cast=None, guard_lhs_null=true))]
+        fn pg_binary_op(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            op: &str,
+            rhs: &NativeExpr,
+            rhs_cast: Option<String>,
+            guard_lhs_null: bool,
+        ) -> PyResult<Self> {
+            let parsed_op = PgBinaryOpKind::from_name(op)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported pg binary op: {op}")))?;
+            if let Some(ref cast_ty) = rhs_cast
+                && !is_valid_pg_cast_type(cast_ty)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported pg cast type: {cast_ty}"
+                )));
+            }
+            let mut l = lhs.clone_with_py(py);
+            let mut r = rhs.clone_with_py(py);
+            let off_r = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, off_r);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::PgBinaryOp {
+                    lhs: l.expr,
+                    op: parsed_op,
+                    rhs: r.expr,
+                    rhs_cast,
+                    guard_lhs_null,
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (cols, op, vals, guard_null=true))]
+        fn tuple_cmp(
+            cols: Vec<(Option<String>, String)>,
+            op: &str,
+            vals: Vec<Bound<'_, PyAny>>,
+            guard_null: bool,
+        ) -> PyResult<Self> {
+            if cols.is_empty() || cols.len() != vals.len() {
+                return Err(PyValueError::new_err("tuple_cmp requires matching non-empty cols and vals"));
+            }
+            let parsed_op = TupleCmpOp::from_name(op)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported tuple cmp op: {op}")))?;
+            let lhs_cols = cols
+                .into_iter()
+                .map(|(join_key, col)| ColRef { join_key, col })
+                .collect();
+            let mut opaque_values = Vec::new();
+            let mut rhs_vals = Vec::with_capacity(vals.len());
+            for v in vals {
+                rhs_vals.push(py_to_sql_param(&v, &mut opaque_values)?);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::TupleCmp {
+                    lhs_cols,
+                    op: parsed_op,
+                    rhs_vals,
+                    guard_null,
+                })),
+                opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (cols, rows, guard_null=true))]
+        fn tuple_in(
+            cols: Vec<(Option<String>, String)>,
+            rows: Vec<Vec<Bound<'_, PyAny>>>,
+            guard_null: bool,
+        ) -> PyResult<Self> {
+            if cols.is_empty() {
+                return Err(PyValueError::new_err("tuple_in requires non-empty cols"));
+            }
+            let arity = cols.len();
+            let lhs_cols = cols
+                .into_iter()
+                .map(|(join_key, col)| ColRef { join_key, col })
+                .collect();
+            let mut opaque_values = Vec::new();
+            let mut parsed_rows = Vec::with_capacity(rows.len());
+            for row in rows {
+                if row.len() != arity {
+                    return Err(PyValueError::new_err("tuple_in row arity mismatch"));
+                }
+                let mut parsed_row = Vec::with_capacity(arity);
+                for v in row {
+                    parsed_row.push(py_to_sql_param(&v, &mut opaque_values)?);
+                }
+                parsed_rows.push(parsed_row);
+            }
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::TupleIn {
+                    lhs_cols,
+                    rows: parsed_rows,
+                    guard_null,
+                })),
+                opaque_values,
             })
         }
     }

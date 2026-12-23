@@ -221,6 +221,48 @@ pub fn compile_pk_update_sql(table: &str, pk_col: &str, update_cols: &[String]) 
     sql
 }
 
+pub fn compile_multi_pk_update_sql(
+    table: &str,
+    pk_cols: &[String],
+    update_cols: &[String],
+    returning_cols: &[String],
+) -> String {
+    if update_cols.is_empty() || pk_cols.is_empty() {
+        return String::new();
+    }
+    let mut sql = String::with_capacity(
+        64 + update_cols.len() * 20 + pk_cols.len() * 24 + returning_cols.len() * 20,
+    );
+    sql.push_str("UPDATE ");
+    quote_ident(&mut sql, table);
+    sql.push_str(" SET ");
+    for (idx, col) in update_cols.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        quote_ident(&mut sql, col);
+        sql.push_str(" = %s");
+    }
+    sql.push_str(" WHERE ");
+    for (idx, pk_col) in pk_cols.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(" AND ");
+        }
+        push_qual_col(&mut sql, table, pk_col);
+        sql.push_str(" = %s");
+    }
+    if !returning_cols.is_empty() {
+        sql.push_str(" RETURNING ");
+        for (idx, ret_col) in returning_cols.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            push_qual_col(&mut sql, table, ret_col);
+        }
+    }
+    sql
+}
+
 pub fn compile_exact_lookup_sql(
     table: &str,
     select_cols: &[String],
@@ -602,11 +644,24 @@ pub fn apply_refresh_row<'py>(
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (table, pk_cols, update_cols, returning_cols=vec![]))]
+fn compile_multi_pk_update(
+    table: &str,
+    pk_cols: Vec<String>,
+    update_cols: Vec<String>,
+    returning_cols: Vec<String>,
+) -> String {
+    compile_multi_pk_update_sql(&table, &pk_cols, &update_cols, &returning_cols)
+}
+
+#[cfg(feature = "python")]
 pub fn register_writes_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_bulk_update, m)?)?;
     m.add_function(wrap_pyfunction!(compile_upsert, m)?)?;
     m.add_function(wrap_pyfunction!(compile_pg_unnest_upsert, m)?)?;
     m.add_function(wrap_pyfunction!(compile_pk_update, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_multi_pk_update, m)?)?;
     m.add_function(wrap_pyfunction!(compile_exact_lookup, m)?)?;
     m.add_function(wrap_pyfunction!(extract_bulk_update_batches, m)?)?;
     m.add_function(wrap_pyfunction!(extract_instance_field_params, m)?)?;

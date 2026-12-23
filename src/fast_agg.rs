@@ -365,7 +365,9 @@ pub mod py_fast_agg {
                 && let Some((mut hops, target_meta, join_key, _)) =
                     ctx.resolve_hop_chain(&[f_name], allow_mv, false)?
             {
-                let pk_field = target_meta.get().pk_field();
+                let Some(pk_field) = target_meta.get().pk_field() else {
+                    return Ok(None);
+                };
                 let pk_col = pk_field.column.clone();
                 let kind = pk_field.value_kind();
                 let (eff_jk, eff_col) = maybe_trim_m2m_pk_hop(ctx.py, &mut hops, &join_key, &pk_col)?;
@@ -414,7 +416,9 @@ pub mod py_fast_agg {
             && let Some((mut hops, target_meta, join_key, _)) =
                 ctx.resolve_hop_chain(&parts, allow_mv, false)?
         {
-            let pk_field = target_meta.get().pk_field();
+            let Some(pk_field) = target_meta.get().pk_field() else {
+                return Ok(None);
+            };
             let pk_col = pk_field.column.clone();
             let kind = pk_field.value_kind();
             let (eff_jk, eff_col) = maybe_trim_m2m_pk_hop(ctx.py, &mut hops, &join_key, &pk_col)?;

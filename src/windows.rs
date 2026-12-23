@@ -361,6 +361,53 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
                 .fold((false, false, false), |acc, a| {
                     merge_flags(acc, scalar_window_flags(a))
                 }),
+            crate::coverage_ext::CoverageExtExpr::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                let mut acc = (false, false, false);
+                for (e, _) in items {
+                    acc = merge_flags(acc, scalar_window_flags(e));
+                }
+                if let Some(c) = config {
+                    acc = merge_flags(acc, scalar_window_flags(c));
+                }
+                if let Some(w) = weight {
+                    acc = merge_flags(acc, scalar_window_flags(w));
+                }
+                acc
+            }
+            crate::coverage_ext::CoverageExtExpr::PgSearchVectorConcat { left, right }
+            | crate::coverage_ext::CoverageExtExpr::PgSearchQueryCombine { left, right, .. }
+            | crate::coverage_ext::CoverageExtExpr::PgTrigram { left, right, .. } => {
+                merge_flags(scalar_window_flags(left), scalar_window_flags(right))
+            }
+            crate::coverage_ext::CoverageExtExpr::PgSearchQuery { value, config, .. } => {
+                let mut acc = scalar_window_flags(value);
+                if let Some(c) = config {
+                    acc = merge_flags(acc, scalar_window_flags(c));
+                }
+                acc
+            }
+            crate::coverage_ext::CoverageExtExpr::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => {
+                let mut acc = merge_flags(scalar_window_flags(vector), scalar_window_flags(query));
+                if let Some(n) = normalization {
+                    acc = merge_flags(acc, scalar_window_flags(n));
+                }
+                acc
+            }
+            crate::coverage_ext::CoverageExtExpr::PgHStoreKey { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::PgRangeFunc { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::PgHStoreFunc { expr, .. }
+            | crate::coverage_ext::CoverageExtExpr::PgCastExpr { expr, .. } => {
+                scalar_window_flags(expr)
+            }
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
         ScalarExpr::Neg(inner) => scalar_window_flags(inner),
@@ -385,6 +432,30 @@ pub fn agg_window_flags(agg: &AggSpec) -> (bool, bool, bool) {
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
         | AggFunc::AvgDistinct(expr) => scalar_window_flags(expr),
+        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => scalar_window_flags(expr),
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            order_by,
+            ..
+        } => {
+            let mut f = merge_flags(scalar_window_flags(expr), scalar_window_flags(delimiter));
+            for term in order_by {
+                if let OrderTarget::Expr(e) = &term.target {
+                    f = merge_flags(f, scalar_window_flags(e));
+                }
+            }
+            f
+        }
+        AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
+            let mut f = scalar_window_flags(expr);
+            for term in order_by {
+                if let OrderTarget::Expr(e) = &term.target {
+                    f = merge_flags(f, scalar_window_flags(e));
+                }
+            }
+            f
+        }
     };
     if let Some(f) = &agg.filter {
         acc = merge_flags(acc, filter_window_flags(f));
@@ -444,7 +515,18 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
             crate::coverage_ext::CoverageExtFilter::DecimalAggCmp { agg, .. } => {
                 agg_window_flags(agg)
             }
-            crate::coverage_ext::CoverageExtFilter::PgArrayLookup { .. } => (false, false, false),
+            crate::coverage_ext::CoverageExtFilter::PgArrayLookup { .. }
+            | crate::coverage_ext::CoverageExtFilter::TupleCmp { .. }
+            | crate::coverage_ext::CoverageExtFilter::TupleIn { .. } => (false, false, false),
+            crate::coverage_ext::CoverageExtFilter::PgSearchMatch { vector, query, .. } => {
+                merge_flags(scalar_window_flags(vector), scalar_window_flags(query))
+            }
+            crate::coverage_ext::CoverageExtFilter::PgBinaryOp { lhs, rhs, .. } => {
+                merge_flags(scalar_window_flags(lhs), scalar_window_flags(rhs))
+            }
+            crate::coverage_ext::CoverageExtFilter::PgArrayExprLookup { lhs, .. } => {
+                scalar_window_flags(lhs)
+            }
         },
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {
             (false, false, false)

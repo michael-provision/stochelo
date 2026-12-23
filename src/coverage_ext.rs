@@ -236,20 +236,39 @@ pub fn is_valid_collation_name(name: &str) -> bool {
 }
 
 pub fn is_valid_pg_array_type(ty: &str) -> bool {
+    let mut base = ty;
+    let mut dims = 0usize;
+    while let Some(stripped) = base.strip_suffix("[]") {
+        base = stripped;
+        dims += 1;
+    }
+    if dims == 0 || dims > 8 {
+        return false;
+    }
     if matches!(
-        ty,
-        "integer[]"
-            | "bigint[]"
-            | "smallint[]"
-            | "boolean[]"
-            | "double precision[]"
-            | "text[]"
-            | "uuid[]"
+        base,
+        "integer"
+            | "bigint"
+            | "smallint"
+            | "boolean"
+            | "double precision"
+            | "real"
+            | "float4"
+            | "numeric"
+            | "text"
+            | "uuid"
+            | "date"
+            | "time"
+            | "timestamp"
+            | "timestamp with time zone"
+            | "timestamptz"
+            | "json"
+            | "jsonb"
     ) {
         return true;
     }
-    if let Some(rest) = ty.strip_prefix("varchar(")
-        && let Some(digits) = rest.strip_suffix(")[]")
+    if let Some(rest) = base.strip_prefix("varchar(")
+        && let Some(digits) = rest.strip_suffix(')')
     {
         return !digits.is_empty()
             && digits.len() <= 9
@@ -257,6 +276,268 @@ pub fn is_valid_pg_array_type(ty: &str) -> bool {
             && digits.parse::<u32>().is_ok_and(|n| n > 0);
     }
     false
+}
+
+pub fn is_valid_pg_cast_type(ty: &str) -> bool {
+    if is_valid_pg_array_type(ty) {
+        return true;
+    }
+    matches!(
+        ty,
+        "int4range"
+            | "int8range"
+            | "numrange"
+            | "daterange"
+            | "tstzrange"
+            | "tsrange"
+            | "hstore"
+            | "smallint"
+            | "integer"
+            | "bigint"
+            | "double precision"
+            | "numeric"
+            | "text"
+            | "boolean"
+            | "date"
+            | "time"
+            | "timestamp"
+            | "timestamp with time zone"
+            | "timestamptz"
+            | "uuid"
+            | "json"
+            | "jsonb"
+            | "regconfig"
+            | "tsvector"
+            | "tsquery"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSearchQueryKind {
+    Plain,
+    Phrase,
+    Raw,
+    Websearch,
+}
+
+impl PgSearchQueryKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "plain" => Some(Self::Plain),
+            "phrase" => Some(Self::Phrase),
+            "raw" => Some(Self::Raw),
+            "websearch" => Some(Self::Websearch),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_func(self) -> &'static str {
+        match self {
+            Self::Plain => "plainto_tsquery",
+            Self::Phrase => "phraseto_tsquery",
+            Self::Raw => "to_tsquery",
+            Self::Websearch => "websearch_to_tsquery",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSearchCombineOp {
+    And,
+    Or,
+}
+
+impl PgSearchCombineOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "and" | "&&" => Some(Self::And),
+            "or" | "||" => Some(Self::Or),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_op(self) -> &'static str {
+        match self {
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgTrigramKind {
+    Similarity,
+    WordSimilarity,
+    StrictWordSimilarity,
+    Distance,
+    WordDistance,
+    StrictWordDistance,
+}
+
+impl PgTrigramKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "similarity" => Some(Self::Similarity),
+            "word_similarity" => Some(Self::WordSimilarity),
+            "strict_word_similarity" => Some(Self::StrictWordSimilarity),
+            "distance" => Some(Self::Distance),
+            "word_distance" => Some(Self::WordDistance),
+            "strict_word_distance" => Some(Self::StrictWordDistance),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgRangeFuncKind {
+    Lower,
+    Upper,
+    IsEmpty,
+    LowerInc,
+    UpperInc,
+    LowerInf,
+    UpperInf,
+}
+
+impl PgRangeFuncKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "startswith" | "lower" => Some(Self::Lower),
+            "endswith" | "upper" => Some(Self::Upper),
+            "isempty" => Some(Self::IsEmpty),
+            "lower_inc" => Some(Self::LowerInc),
+            "upper_inc" => Some(Self::UpperInc),
+            "lower_inf" => Some(Self::LowerInf),
+            "upper_inf" => Some(Self::UpperInf),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_func(self) -> &'static str {
+        match self {
+            Self::Lower => "LOWER",
+            Self::Upper => "UPPER",
+            Self::IsEmpty => "ISEMPTY",
+            Self::LowerInc => "LOWER_INC",
+            Self::UpperInc => "UPPER_INC",
+            Self::LowerInf => "LOWER_INF",
+            Self::UpperInf => "UPPER_INF",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgHStoreFuncKind {
+    AKeys,
+    AVals,
+}
+
+impl PgHStoreFuncKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "keys" | "akeys" => Some(Self::AKeys),
+            "values" | "avals" => Some(Self::AVals),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_func(self) -> &'static str {
+        match self {
+            Self::AKeys => "akeys",
+            Self::AVals => "avals",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgBinaryOpKind {
+    Contains,
+    ContainedBy,
+    Overlap,
+    FullyLt,
+    FullyGt,
+    NotLt,
+    NotGt,
+    AdjacentTo,
+    HasKey,
+    HasKeys,
+    HasAnyKeys,
+    TrigramSimilar,
+    TrigramWordSimilar,
+    TrigramStrictWordSimilar,
+}
+
+impl PgBinaryOpKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "contains" => Some(Self::Contains),
+            "contained_by" => Some(Self::ContainedBy),
+            "overlap" => Some(Self::Overlap),
+            "fully_lt" => Some(Self::FullyLt),
+            "fully_gt" => Some(Self::FullyGt),
+            "not_lt" => Some(Self::NotLt),
+            "not_gt" => Some(Self::NotGt),
+            "adjacent_to" => Some(Self::AdjacentTo),
+            "has_key" => Some(Self::HasKey),
+            "has_keys" => Some(Self::HasKeys),
+            "has_any_keys" => Some(Self::HasAnyKeys),
+            "trigram_similar" => Some(Self::TrigramSimilar),
+            "trigram_word_similar" => Some(Self::TrigramWordSimilar),
+            "trigram_strict_word_similar" => Some(Self::TrigramStrictWordSimilar),
+            _ => None,
+        }
+    }
+
+    pub fn as_pg_op(self) -> &'static str {
+        match self {
+            Self::Contains => "@>",
+            Self::ContainedBy => "<@",
+            Self::Overlap => "&&",
+            Self::FullyLt => "<<",
+            Self::FullyGt => ">>",
+            Self::NotLt => "&>",
+            Self::NotGt => "&<",
+            Self::AdjacentTo => "-|-",
+            Self::HasKey => "?",
+            Self::HasKeys => "?&",
+            Self::HasAnyKeys => "?|",
+            Self::TrigramSimilar => "%%",
+            Self::TrigramWordSimilar => "%%>",
+            Self::TrigramStrictWordSimilar => "%%>>",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TupleCmpOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl TupleCmpOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "exact" | "eq" => Some(Self::Eq),
+            "gt" => Some(Self::Gt),
+            "gte" => Some(Self::Gte),
+            "lt" => Some(Self::Lt),
+            "lte" => Some(Self::Lte),
+            _ => None,
+        }
+    }
+
+    pub fn as_sql_op(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +852,54 @@ pub enum CoverageExtExpr {
         function: String,
         args: Vec<ScalarExpr>,
     },
+    PgSearchVector {
+        items: Vec<(ScalarExpr, bool)>,
+        config: Option<Box<ScalarExpr>>,
+        weight: Option<Box<ScalarExpr>>,
+    },
+    PgSearchVectorConcat {
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
+    PgSearchQuery {
+        value: Box<ScalarExpr>,
+        config: Option<Box<ScalarExpr>>,
+        kind: PgSearchQueryKind,
+        invert: bool,
+    },
+    PgSearchQueryCombine {
+        left: Box<ScalarExpr>,
+        op: PgSearchCombineOp,
+        right: Box<ScalarExpr>,
+    },
+    PgSearchRank {
+        vector: Box<ScalarExpr>,
+        query: Box<ScalarExpr>,
+        weights: Option<Vec<f64>>,
+        normalization: Option<Box<ScalarExpr>>,
+        cover_density: bool,
+    },
+    PgTrigram {
+        kind: PgTrigramKind,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
+    PgHStoreKey {
+        expr: Box<ScalarExpr>,
+        key: String,
+    },
+    PgRangeFunc {
+        kind: PgRangeFuncKind,
+        expr: Box<ScalarExpr>,
+    },
+    PgHStoreFunc {
+        kind: PgHStoreFuncKind,
+        expr: Box<ScalarExpr>,
+    },
+    PgCastExpr {
+        expr: Box<ScalarExpr>,
+        pg_type: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -669,6 +998,36 @@ pub enum CoverageExtFilter {
         pg_array_type: String,
         guard_col_null: bool,
     },
+    PgArrayExprLookup {
+        lhs: ScalarExpr,
+        op: PgArrayOp,
+        elems: Vec<SqlParam>,
+        pg_array_type: String,
+        guard_lhs_null: bool,
+    },
+    PgSearchMatch {
+        vector: ScalarExpr,
+        query: ScalarExpr,
+        guard_lhs_null: bool,
+    },
+    PgBinaryOp {
+        lhs: ScalarExpr,
+        op: PgBinaryOpKind,
+        rhs: ScalarExpr,
+        rhs_cast: Option<String>,
+        guard_lhs_null: bool,
+    },
+    TupleCmp {
+        lhs_cols: Vec<ColRef>,
+        op: TupleCmpOp,
+        rhs_vals: Vec<SqlParam>,
+        guard_null: bool,
+    },
+    TupleIn {
+        lhs_cols: Vec<ColRef>,
+        rows: Vec<Vec<SqlParam>>,
+        guard_null: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -715,6 +1074,31 @@ pub enum CoverageExtSqlExpr {
         elems: Vec<SqlParam>,
         pg_array_type: String,
     },
+    PgArrayExprLookup {
+        lhs: ScalarExpr,
+        op: PgArrayOp,
+        elems: Vec<SqlParam>,
+        pg_array_type: String,
+    },
+    PgSearchMatch {
+        vector: ScalarExpr,
+        query: ScalarExpr,
+    },
+    PgBinaryOp {
+        lhs: ScalarExpr,
+        op: PgBinaryOpKind,
+        rhs: ScalarExpr,
+        rhs_cast: Option<String>,
+    },
+    TupleCmp {
+        lhs_cols: Vec<ColRef>,
+        op: TupleCmpOp,
+        rhs_vals: Vec<SqlParam>,
+    },
+    TupleIn {
+        lhs_cols: Vec<ColRef>,
+        rows: Vec<Vec<SqlParam>>,
+    },
 }
 
 impl CoverageExtExpr {
@@ -744,6 +1128,45 @@ impl CoverageExtExpr {
             | Self::GenericFunc { args, .. } => {
                 args.iter().map(|a| a.subquery_depth()).max().unwrap_or(0)
             }
+            Self::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                let mut d = items
+                    .iter()
+                    .map(|(e, _)| e.subquery_depth())
+                    .max()
+                    .unwrap_or(0);
+                if let Some(c) = config {
+                    d = d.max(c.subquery_depth());
+                }
+                if let Some(w) = weight {
+                    d = d.max(w.subquery_depth());
+                }
+                d
+            }
+            Self::PgSearchVectorConcat { left, right }
+            | Self::PgSearchQueryCombine { left, right, .. }
+            | Self::PgTrigram { left, right, .. } => {
+                left.subquery_depth().max(right.subquery_depth())
+            }
+            Self::PgSearchQuery { value, config, .. } => value
+                .subquery_depth()
+                .max(config.as_ref().map_or(0, |c| c.subquery_depth())),
+            Self::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => vector
+                .subquery_depth()
+                .max(query.subquery_depth())
+                .max(normalization.as_ref().map_or(0, |n| n.subquery_depth())),
+            Self::PgHStoreKey { expr, .. }
+            | Self::PgRangeFunc { expr, .. }
+            | Self::PgHStoreFunc { expr, .. }
+            | Self::PgCastExpr { expr, .. } => expr.subquery_depth(),
         }
     }
 
@@ -761,20 +1184,49 @@ impl CoverageExtExpr {
             | Self::Chr(expr)
             | Self::PgTypeCast { expr, .. }
             | Self::ArrayLen(expr)
-            | Self::Collate { expr, .. } => expr.contains_agg(),
+            | Self::Collate { expr, .. }
+            | Self::PgHStoreKey { expr, .. }
+            | Self::PgRangeFunc { expr, .. }
+            | Self::PgHStoreFunc { expr, .. }
+            | Self::PgCastExpr { expr, .. } => expr.contains_agg(),
             Self::Now => false,
             Self::Repeat { expr, number } => expr.contains_agg() || number.contains_agg(),
             Self::StrIndex { expr, substr } => expr.contains_agg() || substr.contains_agg(),
             Self::Mod { left, right, .. }
             | Self::Power { left, right }
             | Self::DurationArith { left, right, .. }
-            | Self::TemporalSub { left, right, .. } => {
+            | Self::TemporalSub { left, right, .. }
+            | Self::PgSearchVectorConcat { left, right }
+            | Self::PgSearchQueryCombine { left, right, .. }
+            | Self::PgTrigram { left, right, .. } => {
                 left.contains_agg() || right.contains_agg()
             }
             Self::BoolFilter(node) => node.contains_agg(),
             Self::MathFunc { args, .. }
             | Self::TextFunc { args, .. }
             | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_agg()),
+            Self::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                items.iter().any(|(e, _)| e.contains_agg())
+                    || config.as_ref().is_some_and(|c| c.contains_agg())
+                    || weight.as_ref().is_some_and(|w| w.contains_agg())
+            }
+            Self::PgSearchQuery { value, config, .. } => {
+                value.contains_agg() || config.as_ref().is_some_and(|c| c.contains_agg())
+            }
+            Self::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => {
+                vector.contains_agg()
+                    || query.contains_agg()
+                    || normalization.as_ref().is_some_and(|n| n.contains_agg())
+            }
         }
     }
 
@@ -788,7 +1240,11 @@ impl CoverageExtExpr {
             | Self::Chr(expr)
             | Self::PgTypeCast { expr, .. }
             | Self::ArrayLen(expr)
-            | Self::Collate { expr, .. } => expr.collect_ungrouped_col_refs(out),
+            | Self::Collate { expr, .. }
+            | Self::PgHStoreKey { expr, .. }
+            | Self::PgRangeFunc { expr, .. }
+            | Self::PgHStoreFunc { expr, .. }
+            | Self::PgCastExpr { expr, .. } => expr.collect_ungrouped_col_refs(out),
             Self::Now => {}
             Self::Repeat { expr, number } => {
                 expr.collect_ungrouped_col_refs(out);
@@ -801,7 +1257,10 @@ impl CoverageExtExpr {
             Self::Mod { left, right, .. }
             | Self::Power { left, right }
             | Self::DurationArith { left, right, .. }
-            | Self::TemporalSub { left, right, .. } => {
+            | Self::TemporalSub { left, right, .. }
+            | Self::PgSearchVectorConcat { left, right }
+            | Self::PgSearchQueryCombine { left, right, .. }
+            | Self::PgTrigram { left, right, .. } => {
                 left.collect_ungrouped_col_refs(out);
                 right.collect_ungrouped_col_refs(out);
             }
@@ -811,6 +1270,39 @@ impl CoverageExtExpr {
             | Self::GenericFunc { args, .. } => {
                 for a in args {
                     a.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                for (e, _) in items {
+                    e.collect_ungrouped_col_refs(out);
+                }
+                if let Some(c) = config {
+                    c.collect_ungrouped_col_refs(out);
+                }
+                if let Some(w) = weight {
+                    w.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::PgSearchQuery { value, config, .. } => {
+                value.collect_ungrouped_col_refs(out);
+                if let Some(c) = config {
+                    c.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => {
+                vector.collect_ungrouped_col_refs(out);
+                query.collect_ungrouped_col_refs(out);
+                if let Some(n) = normalization {
+                    n.collect_ungrouped_col_refs(out);
                 }
             }
         }
@@ -826,7 +1318,11 @@ impl CoverageExtExpr {
             | Self::Chr(expr)
             | Self::PgTypeCast { expr, .. }
             | Self::ArrayLen(expr)
-            | Self::Collate { expr, .. } => expr.contains_json_object(),
+            | Self::Collate { expr, .. }
+            | Self::PgHStoreKey { expr, .. }
+            | Self::PgRangeFunc { expr, .. }
+            | Self::PgHStoreFunc { expr, .. }
+            | Self::PgCastExpr { expr, .. } => expr.contains_json_object(),
             Self::Now => false,
             Self::Repeat { expr, number } => {
                 expr.contains_json_object() || number.contains_json_object()
@@ -837,13 +1333,41 @@ impl CoverageExtExpr {
             Self::Mod { left, right, .. }
             | Self::Power { left, right }
             | Self::DurationArith { left, right, .. }
-            | Self::TemporalSub { left, right, .. } => {
+            | Self::TemporalSub { left, right, .. }
+            | Self::PgSearchVectorConcat { left, right }
+            | Self::PgSearchQueryCombine { left, right, .. }
+            | Self::PgTrigram { left, right, .. } => {
                 left.contains_json_object() || right.contains_json_object()
             }
             Self::BoolFilter(node) => node.contains_json_object(),
             Self::MathFunc { args, .. }
             | Self::TextFunc { args, .. }
             | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_json_object()),
+            Self::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                items.iter().any(|(e, _)| e.contains_json_object())
+                    || config.as_ref().is_some_and(|c| c.contains_json_object())
+                    || weight.as_ref().is_some_and(|w| w.contains_json_object())
+            }
+            Self::PgSearchQuery { value, config, .. } => {
+                value.contains_json_object()
+                    || config.as_ref().is_some_and(|c| c.contains_json_object())
+            }
+            Self::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => {
+                vector.contains_json_object()
+                    || query.contains_json_object()
+                    || normalization
+                        .as_ref()
+                        .is_some_and(|n| n.contains_json_object())
+            }
         }
     }
 }
@@ -853,13 +1377,18 @@ impl CoverageExtFilter {
         match self {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
-            | Self::ExprTextLookup { lhs, .. } => lhs.subquery_depth(),
+            | Self::ExprTextLookup { lhs, .. }
+            | Self::PgArrayExprLookup { lhs, .. } => lhs.subquery_depth(),
             Self::ExprRangeExpr { lhs, lo, hi, .. } => lhs
                 .subquery_depth()
                 .max(lo.subquery_depth())
                 .max(hi.subquery_depth()),
-            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+            Self::ExprTextLookupExpr { lhs, rhs, .. }
+            | Self::PgBinaryOp { lhs, rhs, .. } => {
                 lhs.subquery_depth().max(rhs.subquery_depth())
+            }
+            Self::PgSearchMatch { vector, query, .. } => {
+                vector.subquery_depth().max(query.subquery_depth())
             }
             Self::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
@@ -868,7 +1397,7 @@ impl CoverageExtFilter {
                 _ => 0,
             },
             Self::DecimalAggCmp { agg, .. } => agg.subquery_depth(),
-            Self::PgArrayLookup { .. } => 0,
+            Self::PgArrayLookup { .. } | Self::TupleCmp { .. } | Self::TupleIn { .. } => 0,
         }
     }
 
@@ -880,12 +1409,15 @@ impl CoverageExtFilter {
         match self {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
-            | Self::ExprTextLookup { lhs, .. } => lhs.contains_agg(),
+            | Self::ExprTextLookup { lhs, .. }
+            | Self::PgArrayExprLookup { lhs, .. } => lhs.contains_agg(),
             Self::ExprRangeExpr { lhs, lo, hi, .. } => {
                 lhs.contains_agg() || lo.contains_agg() || hi.contains_agg()
             }
-            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
-                lhs.contains_agg() || rhs.contains_agg()
+            Self::ExprTextLookupExpr { lhs, rhs, .. }
+            | Self::PgBinaryOp { lhs, rhs, .. } => lhs.contains_agg() || rhs.contains_agg(),
+            Self::PgSearchMatch { vector, query, .. } => {
+                vector.contains_agg() || query.contains_agg()
             }
             Self::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
@@ -894,7 +1426,7 @@ impl CoverageExtFilter {
                 _ => false,
             },
             Self::DecimalAggCmp { .. } => true,
-            Self::PgArrayLookup { .. } => false,
+            Self::PgArrayLookup { .. } | Self::TupleCmp { .. } | Self::TupleIn { .. } => false,
         }
     }
 
@@ -902,15 +1434,21 @@ impl CoverageExtFilter {
         match self {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
-            | Self::ExprTextLookup { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
+            | Self::ExprTextLookup { lhs, .. }
+            | Self::PgArrayExprLookup { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
             Self::ExprRangeExpr { lhs, lo, hi, .. } => {
                 lhs.collect_ungrouped_col_refs(out);
                 lo.collect_ungrouped_col_refs(out);
                 hi.collect_ungrouped_col_refs(out);
             }
-            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+            Self::ExprTextLookupExpr { lhs, rhs, .. }
+            | Self::PgBinaryOp { lhs, rhs, .. } => {
                 lhs.collect_ungrouped_col_refs(out);
                 rhs.collect_ungrouped_col_refs(out);
+            }
+            Self::PgSearchMatch { vector, query, .. } => {
+                vector.collect_ungrouped_col_refs(out);
+                query.collect_ungrouped_col_refs(out);
             }
             Self::JsonLookup { col_ref, op, .. } => {
                 if !out.contains(col_ref) {
@@ -928,6 +1466,13 @@ impl CoverageExtFilter {
                     out.push(col_ref.clone());
                 }
             }
+            Self::TupleCmp { lhs_cols, .. } | Self::TupleIn { lhs_cols, .. } => {
+                for col_ref in lhs_cols {
+                    if !out.contains(col_ref) {
+                        out.push(col_ref.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -935,14 +1480,19 @@ impl CoverageExtFilter {
         match self {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
-            | Self::ExprTextLookup { lhs, .. } => lhs.contains_json_object(),
+            | Self::ExprTextLookup { lhs, .. }
+            | Self::PgArrayExprLookup { lhs, .. } => lhs.contains_json_object(),
             Self::ExprRangeExpr { lhs, lo, hi, .. } => {
                 lhs.contains_json_object()
                     || lo.contains_json_object()
                     || hi.contains_json_object()
             }
-            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+            Self::ExprTextLookupExpr { lhs, rhs, .. }
+            | Self::PgBinaryOp { lhs, rhs, .. } => {
                 lhs.contains_json_object() || rhs.contains_json_object()
+            }
+            Self::PgSearchMatch { vector, query, .. } => {
+                vector.contains_json_object() || query.contains_json_object()
             }
             Self::DecimalAggCmp { agg, .. } => agg.contains_json_object(),
             Self::JsonLookup { op, .. } => match op {
@@ -951,7 +1501,7 @@ impl CoverageExtFilter {
                 }
                 _ => false,
             },
-            Self::PgArrayLookup { .. } => false,
+            Self::PgArrayLookup { .. } | Self::TupleCmp { .. } | Self::TupleIn { .. } => false,
         }
     }
 }
@@ -1025,6 +1575,16 @@ pub fn coverage_ext_expr_can_be_null(
                 | FilterNode::Exists(_)
                 | FilterNode::Not(_)
         ),
+        CoverageExtExpr::PgSearchVector { .. }
+        | CoverageExtExpr::PgSearchVectorConcat { .. }
+        | CoverageExtExpr::PgSearchQuery { .. }
+        | CoverageExtExpr::PgSearchQueryCombine { .. }
+        | CoverageExtExpr::PgSearchRank { .. }
+        | CoverageExtExpr::PgTrigram { .. }
+        | CoverageExtExpr::PgHStoreKey { .. }
+        | CoverageExtExpr::PgRangeFunc { .. }
+        | CoverageExtExpr::PgHStoreFunc { .. } => true,
+        CoverageExtExpr::PgCastExpr { expr, .. } => scalar_expr_can_be_null(schema, joins, expr),
     }
 }
 
@@ -1077,6 +1637,19 @@ pub fn coverage_ext_filter_join_strict(flt: &CoverageExtFilter, fk_name: &str) -
         CoverageExtFilter::PgArrayLookup { col_ref, .. } => {
             col_ref.join_key.as_deref() == Some(fk_name)
         }
+        CoverageExtFilter::PgArrayExprLookup { lhs, .. }
+        | CoverageExtFilter::PgBinaryOp { lhs, .. } => {
+            scalar_direct_col_join_key(lhs) == Some(fk_name)
+        }
+        CoverageExtFilter::PgSearchMatch { vector, .. } => {
+            scalar_direct_col_join_key(vector) == Some(fk_name)
+        }
+        CoverageExtFilter::TupleCmp { lhs_cols, .. } => {
+            lhs_cols.iter().any(|c| c.join_key.as_deref() == Some(fk_name))
+        }
+        CoverageExtFilter::TupleIn { lhs_cols, rows, .. } => {
+            !rows.is_empty() && lhs_cols.iter().any(|c| c.join_key.as_deref() == Some(fk_name))
+        }
     }
 }
 
@@ -1119,6 +1692,25 @@ pub fn simplify_coverage_ext_filter(flt: CoverageExtFilter) -> FilterNode {
                         pg_params,
                     },
                     guard_col_null,
+                }))
+            }
+        }
+        CoverageExtFilter::TupleIn {
+            lhs_cols,
+            rows,
+            guard_null,
+        } => {
+            let valid_rows: Vec<Vec<SqlParam>> = rows
+                .into_iter()
+                .filter(|r| !r.iter().any(SqlParam::is_null))
+                .collect();
+            if valid_rows.is_empty() {
+                FilterNode::AlwaysFalse
+            } else {
+                FilterNode::CoverageExt(Box::new(CoverageExtFilter::TupleIn {
+                    lhs_cols,
+                    rows: valid_rows,
+                    guard_null,
                 }))
             }
         }
@@ -1327,6 +1919,111 @@ pub fn compile_coverage_ext_filter(
             } else {
                 base
             }
+        }
+        CoverageExtFilter::PgArrayExprLookup {
+            lhs,
+            op,
+            elems,
+            pg_array_type,
+            guard_lhs_null,
+        } => {
+            let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgArrayExprLookup {
+                lhs: lhs.clone(),
+                op: *op,
+                elems: elems.clone(),
+                pg_array_type: pg_array_type.clone(),
+            }));
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
+                SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
+            } else {
+                base
+            }
+        }
+        CoverageExtFilter::PgSearchMatch {
+            vector,
+            query,
+            guard_lhs_null,
+        } => {
+            let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgSearchMatch {
+                vector: vector.clone(),
+                query: query.clone(),
+            }));
+            if under_negation
+                && *guard_lhs_null
+                && scalar_expr_can_be_null(schema, joins, vector)
+            {
+                SqlExpr::And(
+                    Box::new(base),
+                    Box::new(SqlExpr::ScalarIsNotNull(vector.clone())),
+                )
+            } else {
+                base
+            }
+        }
+        CoverageExtFilter::PgBinaryOp {
+            lhs,
+            op,
+            rhs,
+            rhs_cast,
+            guard_lhs_null,
+        } => {
+            let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgBinaryOp {
+                lhs: lhs.clone(),
+                op: *op,
+                rhs: rhs.clone(),
+                rhs_cast: rhs_cast.clone(),
+            }));
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
+                SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
+            } else {
+                base
+            }
+        }
+        CoverageExtFilter::TupleCmp {
+            lhs_cols,
+            op,
+            rhs_vals,
+            guard_null,
+        } => {
+            let mut acc = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::TupleCmp {
+                lhs_cols: lhs_cols.clone(),
+                op: *op,
+                rhs_vals: rhs_vals.clone(),
+            }));
+            if under_negation && *guard_null {
+                for c in lhs_cols {
+                    if col_ref_effective_nullable(schema, joins, c) {
+                        acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(c.clone())));
+                    }
+                }
+            }
+            acc
+        }
+        CoverageExtFilter::TupleIn {
+            lhs_cols,
+            rows,
+            guard_null,
+        } => {
+            let valid_rows: Vec<Vec<SqlParam>> = rows
+                .iter()
+                .filter(|r| !r.iter().any(SqlParam::is_null))
+                .cloned()
+                .collect();
+            if valid_rows.is_empty() {
+                return SqlExpr::ConstFalse;
+            }
+            let mut acc = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::TupleIn {
+                lhs_cols: lhs_cols.clone(),
+                rows: valid_rows,
+            }));
+            if under_negation && *guard_null {
+                for c in lhs_cols {
+                    if col_ref_effective_nullable(schema, joins, c) {
+                        acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(c.clone())));
+                    }
+                }
+            }
+            acc
         }
     }
 }
@@ -2474,6 +3171,376 @@ pub(crate) fn render_coverage_ext_expr(
             }
             out.push(')');
         }
+        CoverageExtExpr::PgSearchVector {
+            items,
+            config,
+            weight,
+        } => {
+            if weight.is_some() {
+                out.push_str("setweight(");
+            }
+            out.push_str("to_tsvector(");
+            if let Some(cfg) = config {
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    cfg,
+                );
+                out.push_str("::regconfig, ");
+            }
+            for (idx, (item, cast_text)) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(" || ' ' || ");
+                }
+                out.push_str("COALESCE(");
+                if *cast_text {
+                    out.push_str("CAST(");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        item,
+                    );
+                    out.push_str(" AS text)");
+                } else {
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        item,
+                    );
+                }
+                out.push_str(", '')");
+            }
+            out.push(')');
+            if let Some(w) = weight {
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    w,
+                );
+                out.push(')');
+            }
+        }
+        CoverageExtExpr::PgSearchVectorConcat { left, right } => {
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                left,
+            );
+            out.push_str(" || ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                right,
+            );
+            out.push(')');
+        }
+        CoverageExtExpr::PgSearchQuery {
+            value,
+            config,
+            kind,
+            invert,
+        } => {
+            if *invert {
+                out.push_str("!!(");
+            }
+            out.push_str(kind.as_pg_func());
+            out.push('(');
+            if let Some(cfg) = config {
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    cfg,
+                );
+                out.push_str("::regconfig, ");
+            }
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                value,
+            );
+            out.push(')');
+            if *invert {
+                out.push(')');
+            }
+        }
+        CoverageExtExpr::PgSearchQueryCombine { left, op, right } => {
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                left,
+            );
+            out.push(' ');
+            out.push_str(op.as_pg_op());
+            out.push(' ');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                right,
+            );
+            out.push(')');
+        }
+        CoverageExtExpr::PgSearchRank {
+            vector,
+            query,
+            weights,
+            normalization,
+            cover_density,
+        } => {
+            out.push_str(if *cover_density {
+                "ts_rank_cd("
+            } else {
+                "ts_rank("
+            });
+            if let Some(ws) = weights {
+                out.push_str("ARRAY[");
+                for (idx, w) in ws.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("%s");
+                    params.push(SqlParam::Float(*w));
+                }
+                out.push_str("]::float4[], ");
+            }
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                vector,
+            );
+            out.push_str(", ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                query,
+            );
+            if let Some(norm) = normalization {
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    norm,
+                );
+            }
+            out.push(')');
+        }
+        CoverageExtExpr::PgTrigram { kind, left, right } => match kind {
+            PgTrigramKind::Similarity
+            | PgTrigramKind::WordSimilarity
+            | PgTrigramKind::StrictWordSimilarity => {
+                out.push_str(match kind {
+                    PgTrigramKind::Similarity => "SIMILARITY(",
+                    PgTrigramKind::WordSimilarity => "WORD_SIMILARITY(",
+                    PgTrigramKind::StrictWordSimilarity => "STRICT_WORD_SIMILARITY(",
+                    _ => unreachable!(),
+                });
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push(')');
+            }
+            PgTrigramKind::Distance
+            | PgTrigramKind::WordDistance
+            | PgTrigramKind::StrictWordDistance => {
+                out.push('(');
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(match kind {
+                    PgTrigramKind::Distance => " <-> ",
+                    PgTrigramKind::WordDistance => " <<-> ",
+                    PgTrigramKind::StrictWordDistance => " <<<-> ",
+                    _ => unreachable!(),
+                });
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push(')');
+            }
+        },
+        CoverageExtExpr::PgHStoreKey { expr: inner, key } => {
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str(" -> %s)");
+            params.push(SqlParam::Str(key.clone()));
+        }
+        CoverageExtExpr::PgRangeFunc { kind, expr: inner } => {
+            out.push_str(kind.as_pg_func());
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push(')');
+        }
+        CoverageExtExpr::PgHStoreFunc { kind, expr: inner } => {
+            out.push_str(kind.as_pg_func());
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push(')');
+        }
+        CoverageExtExpr::PgCastExpr {
+            expr: inner,
+            pg_type,
+        } => {
+            out.push('(');
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                inner,
+            );
+            out.push_str(")::");
+            out.push_str(pg_type);
+        }
     }
 }
 
@@ -3561,6 +4628,174 @@ pub(crate) fn render_coverage_ext_sql_expr(
                 out.push_str(pg_array_type);
             }
         }
+        CoverageExtSqlExpr::PgArrayExprLookup {
+            lhs,
+            op,
+            elems,
+            pg_array_type,
+        } => {
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                lhs,
+            );
+            out.push(' ');
+            out.push_str(op.as_pg_op());
+            out.push(' ');
+            if elems.is_empty() {
+                out.push_str("'{}'::");
+                out.push_str(pg_array_type);
+            } else {
+                out.push_str("ARRAY[");
+                for (idx, el) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if el.is_null() {
+                        out.push_str("NULL");
+                    } else {
+                        out.push_str("%s");
+                        params.push(el.clone());
+                    }
+                }
+                out.push_str("]::");
+                out.push_str(pg_array_type);
+            }
+        }
+        CoverageExtSqlExpr::PgSearchMatch { vector, query } => {
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                vector,
+            );
+            out.push_str(" @@ (");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                query,
+            );
+            out.push(')');
+        }
+        CoverageExtSqlExpr::PgBinaryOp {
+            lhs,
+            op,
+            rhs,
+            rhs_cast,
+        } => {
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                lhs,
+            );
+            out.push(' ');
+            out.push_str(op.as_pg_op());
+            out.push(' ');
+            if let Some(cast_ty) = rhs_cast {
+                out.push('(');
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    rhs,
+                );
+                out.push_str(")::");
+                out.push_str(cast_ty);
+            } else {
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    rhs,
+                );
+            }
+        }
+        CoverageExtSqlExpr::TupleCmp {
+            lhs_cols,
+            op,
+            rhs_vals,
+        } => {
+            out.push('(');
+            for (idx, c) in lhs_cols.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                push_col_ref(out, base_qualifier, joins, c);
+            }
+            out.push_str(") ");
+            out.push_str(op.as_sql_op());
+            out.push_str(" (");
+            for (idx, v) in rhs_vals.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if v.is_null() {
+                    out.push_str("NULL");
+                } else {
+                    out.push_str("%s");
+                    params.push(v.clone());
+                }
+            }
+            out.push(')');
+        }
+        CoverageExtSqlExpr::TupleIn { lhs_cols, rows } => {
+            out.push('(');
+            for (idx, c) in lhs_cols.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                push_col_ref(out, base_qualifier, joins, c);
+            }
+            out.push_str(") IN (");
+            for (r_idx, row) in rows.iter().enumerate() {
+                if r_idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('(');
+                for (c_idx, v) in row.iter().enumerate() {
+                    if c_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("%s");
+                    params.push(v.clone());
+                }
+                out.push(')');
+            }
+            out.push(')');
+        }
     }
 }
 
@@ -3603,6 +4838,49 @@ pub fn visit_coverage_ext_expr_mut(
                 on_scalar(arg);
             }
         }
+        CoverageExtExpr::PgSearchVector {
+            items,
+            config,
+            weight,
+        } => {
+            for (e, _) in items {
+                on_scalar(e);
+            }
+            if let Some(c) = config {
+                on_scalar(c);
+            }
+            if let Some(w) = weight {
+                on_scalar(w);
+            }
+        }
+        CoverageExtExpr::PgSearchVectorConcat { left, right }
+        | CoverageExtExpr::PgSearchQueryCombine { left, right, .. }
+        | CoverageExtExpr::PgTrigram { left, right, .. } => {
+            on_scalar(left);
+            on_scalar(right);
+        }
+        CoverageExtExpr::PgSearchQuery { value, config, .. } => {
+            on_scalar(value);
+            if let Some(c) = config {
+                on_scalar(c);
+            }
+        }
+        CoverageExtExpr::PgSearchRank {
+            vector,
+            query,
+            normalization,
+            ..
+        } => {
+            on_scalar(vector);
+            on_scalar(query);
+            if let Some(n) = normalization {
+                on_scalar(n);
+            }
+        }
+        CoverageExtExpr::PgHStoreKey { expr, .. }
+        | CoverageExtExpr::PgRangeFunc { expr, .. }
+        | CoverageExtExpr::PgHStoreFunc { expr, .. }
+        | CoverageExtExpr::PgCastExpr { expr, .. } => on_scalar(expr),
     }
 }
 
@@ -3697,6 +4975,32 @@ pub fn visit_coverage_ext_filter_mut(
                 on_param(el);
             }
         }
+        CoverageExtFilter::PgArrayExprLookup { lhs, elems, .. } => {
+            on_scalar(lhs);
+            for el in elems {
+                on_param(el);
+            }
+        }
+        CoverageExtFilter::PgSearchMatch { vector, query, .. } => {
+            on_scalar(vector);
+            on_scalar(query);
+        }
+        CoverageExtFilter::PgBinaryOp { lhs, rhs, .. } => {
+            on_scalar(lhs);
+            on_scalar(rhs);
+        }
+        CoverageExtFilter::TupleCmp { rhs_vals, .. } => {
+            for v in rhs_vals {
+                on_param(v);
+            }
+        }
+        CoverageExtFilter::TupleIn { rows, .. } => {
+            for row in rows {
+                for v in row {
+                    on_param(v);
+                }
+            }
+        }
     }
 }
 
@@ -3743,6 +5047,43 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
             | CoverageExtExpr::GenericFunc { args, .. } => args
                 .iter()
                 .find_map(find_sqlite_compile_error_in_scalar),
+            CoverageExtExpr::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => items
+                .iter()
+                .find_map(|(e, _)| find_sqlite_compile_error_in_scalar(e))
+                .or_else(|| config.as_deref().and_then(find_sqlite_compile_error_in_scalar))
+                .or_else(|| weight.as_deref().and_then(find_sqlite_compile_error_in_scalar)),
+            CoverageExtExpr::PgSearchVectorConcat { left, right }
+            | CoverageExtExpr::PgSearchQueryCombine { left, right, .. }
+            | CoverageExtExpr::PgTrigram { left, right, .. } => {
+                find_sqlite_compile_error_in_scalar(left)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(right))
+            }
+            CoverageExtExpr::PgSearchQuery { value, config, .. } => {
+                find_sqlite_compile_error_in_scalar(value)
+                    .or_else(|| config.as_deref().and_then(find_sqlite_compile_error_in_scalar))
+            }
+            CoverageExtExpr::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => find_sqlite_compile_error_in_scalar(vector)
+                .or_else(|| find_sqlite_compile_error_in_scalar(query))
+                .or_else(|| {
+                    normalization
+                        .as_deref()
+                        .and_then(find_sqlite_compile_error_in_scalar)
+                }),
+            CoverageExtExpr::PgHStoreKey { expr, .. }
+            | CoverageExtExpr::PgRangeFunc { expr, .. }
+            | CoverageExtExpr::PgHStoreFunc { expr, .. }
+            | CoverageExtExpr::PgCastExpr { expr, .. } => {
+                find_sqlite_compile_error_in_scalar(expr)
+            }
         },
         ScalarExpr::BinOp { left, right, .. } => find_sqlite_compile_error_in_scalar(left)
             .or_else(|| find_sqlite_compile_error_in_scalar(right)),
@@ -3821,6 +5162,30 @@ pub fn find_sqlite_compile_error_in_agg(agg: &AggSpec) -> Option<SqliteCompileEr
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
         | AggFunc::AvgDistinct(expr) => find_sqlite_compile_error_in_scalar(expr),
+        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => find_sqlite_compile_error_in_scalar(expr),
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            order_by,
+            ..
+        } => find_sqlite_compile_error_in_scalar(expr)
+            .or_else(|| find_sqlite_compile_error_in_scalar(delimiter))
+            .or_else(|| {
+                order_by.iter().find_map(|t| match &t.target {
+                    OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
+                    OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                })
+            }),
+        AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
+            find_sqlite_compile_error_in_scalar(expr).or_else(|| {
+                order_by.iter().find_map(|t| match &t.target {
+                    OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
+                    OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                })
+            })
+        }
     };
     func_err.or_else(|| {
         agg.filter
@@ -3856,7 +5221,20 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
                     .or_else(|| find_sqlite_compile_error_in_scalar(rhs))
             }
             CoverageExtFilter::DecimalAggCmp { agg, .. } => find_sqlite_compile_error_in_agg(agg),
-            CoverageExtFilter::PgArrayLookup { .. } => None,
+            CoverageExtFilter::PgArrayLookup { .. }
+            | CoverageExtFilter::TupleCmp { .. }
+            | CoverageExtFilter::TupleIn { .. } => None,
+            CoverageExtFilter::PgArrayExprLookup { lhs, .. } => {
+                find_sqlite_compile_error_in_scalar(lhs)
+            }
+            CoverageExtFilter::PgSearchMatch { vector, query, .. } => {
+                find_sqlite_compile_error_in_scalar(vector)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(query))
+            }
+            CoverageExtFilter::PgBinaryOp { lhs, rhs, .. } => {
+                find_sqlite_compile_error_in_scalar(lhs)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(rhs))
+            }
         },
         FilterNode::ExprCmp { lhs, rhs, .. } => find_sqlite_compile_error_in_scalar(lhs)
             .or_else(|| rhs.as_ref().and_then(find_sqlite_compile_error_in_scalar)),

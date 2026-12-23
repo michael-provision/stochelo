@@ -125,14 +125,127 @@ try:
     from django.contrib.postgres.fields.array import (
         ArrayContainedBy as _ArrayContainedBy,
         ArrayContains as _ArrayContains,
+        ArrayField as _ArrayField,
         ArrayLenTransform as _ArrayLenTransform,
         ArrayOverlap as _ArrayOverlap,
     )
+    from django.contrib.postgres.fields.hstore import (
+        HStoreField as _HStoreField,
+        KeyTransform as _HStoreKeyTransform,
+        KeyTransformFactory as _HStoreKeyTransformFactory,
+        KeysTransform as _HStoreKeysTransform,
+        ValuesTransform as _HStoreValuesTransform,
+    )
+    from django.contrib.postgres.fields.ranges import (
+        AdjacentToLookup as _RangeAdjacentTo,
+        BigIntegerRangeField as _BigIntegerRangeField,
+        DateRangeField as _DateRangeField,
+        DateTimeRangeContains as _DateTimeRangeContains,
+        DateTimeRangeField as _DateTimeRangeField,
+        DecimalRangeField as _DecimalRangeField,
+        FullGreaterThan as _RangeFullyGt,
+        FullyLessThan as _RangeFullyLt,
+        IntegerRangeField as _IntegerRangeField,
+        IsEmpty as _RangeIsEmpty,
+        LowerInclusive as _RangeLowerInc,
+        LowerInfinite as _RangeLowerInf,
+        NotGreaterThan as _RangeNotGt,
+        NotLessThan as _RangeNotLt,
+        RangeContainedBy as _RangeContainedBy,
+        RangeContains as _RangeContains,
+        RangeEndsWith as _RangeEndsWith,
+        RangeField as _RangeField,
+        RangeStartsWith as _RangeStartsWith,
+        UpperInclusive as _RangeUpperInc,
+        UpperInfinite as _RangeUpperInf,
+    )
+    from django.contrib.postgres.lookups import (
+        ContainedBy as _PgContainedBy,
+        DataContains as _PgDataContains,
+        HasAnyKeys as _PgHasAnyKeys,
+        HasKey as _PgHasKey,
+        HasKeys as _PgHasKeys,
+        Overlap as _PgOverlap,
+        SearchLookup as _PgSearchLookup,
+        TrigramSimilar as _PgTrigramSimilar,
+        TrigramStrictWordSimilar as _PgTrigramStrictWordSimilar,
+        TrigramWordSimilar as _PgTrigramWordSimilar,
+    )
+    from django.contrib.postgres.search import (
+        CombinedSearchQuery as _CombinedSearchQuery,
+        CombinedSearchVector as _CombinedSearchVector,
+        SearchConfig as _SearchConfig,
+        SearchQuery as _SearchQuery,
+        SearchRank as _SearchRank,
+        SearchVector as _SearchVector,
+        SearchVectorExact as _SearchVectorExact,
+        SearchVectorField as _SearchVectorField,
+        TrigramDistance as _TrigramDistance,
+        TrigramSimilarity as _TrigramSimilarity,
+        TrigramStrictWordDistance as _TrigramStrictWordDistance,
+        TrigramStrictWordSimilarity as _TrigramStrictWordSimilarity,
+        TrigramWordDistance as _TrigramWordDistance,
+        TrigramWordSimilarity as _TrigramWordSimilarity,
+    )
+    from django.db.backends.postgresql.psycopg_any import Range as _PgRange
+    from django.db.models.functions import Cast as _DjangoCast
 except Exception:
     _ArrayContainedBy = None
     _ArrayContains = None
+    _ArrayField = None
     _ArrayLenTransform = None
     _ArrayOverlap = None
+    _HStoreField = None
+    _HStoreKeyTransform = None
+    _HStoreKeyTransformFactory = None
+    _HStoreKeysTransform = None
+    _HStoreValuesTransform = None
+    _RangeAdjacentTo = None
+    _BigIntegerRangeField = None
+    _DateRangeField = None
+    _DateTimeRangeField = None
+    _DecimalRangeField = None
+    _RangeFullyGt = None
+    _RangeFullyLt = None
+    _IntegerRangeField = None
+    _RangeIsEmpty = None
+    _RangeLowerInc = None
+    _RangeLowerInf = None
+    _RangeNotGt = None
+    _RangeNotLt = None
+    _RangeContainedBy = None
+    _RangeContains = None
+    _RangeEndsWith = None
+    _RangeField = None
+    _RangeStartsWith = None
+    _RangeUpperInc = None
+    _RangeUpperInf = None
+    _PgContainedBy = None
+    _PgDataContains = None
+    _PgHasAnyKeys = None
+    _PgHasKey = None
+    _PgHasKeys = None
+    _PgOverlap = None
+    _PgSearchLookup = None
+    _PgTrigramSimilar = None
+    _PgTrigramStrictWordSimilar = None
+    _PgTrigramWordSimilar = None
+    _CombinedSearchQuery = None
+    _CombinedSearchVector = None
+    _SearchConfig = None
+    _SearchQuery = None
+    _SearchRank = None
+    _SearchVector = None
+    _SearchVectorExact = None
+    _SearchVectorField = None
+    _TrigramDistance = None
+    _TrigramSimilarity = None
+    _TrigramStrictWordDistance = None
+    _TrigramStrictWordSimilarity = None
+    _TrigramWordDistance = None
+    _TrigramWordSimilarity = None
+    _PgRange = None
+    _DjangoCast = None
 
 from stochelo._native import (
     NativeExpr,
@@ -235,6 +348,61 @@ _JSON_KEY_TEXT_LOOKUP_CLASSES: dict[str, type] = {
 }
 _VALID_SQL_FUNC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VALID_COLLATION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PG_TRIGRAM_EXPR_MAP: dict[type, str] = {
+    cls: name
+    for cls, name in (
+        (_TrigramSimilarity, "similarity"),
+        (_TrigramWordSimilarity, "word_similarity"),
+        (_TrigramStrictWordSimilarity, "strict_word_similarity"),
+        (_TrigramDistance, "distance"),
+        (_TrigramWordDistance, "word_distance"),
+        (_TrigramStrictWordDistance, "strict_word_distance"),
+    )
+    if cls is not None
+}
+_PG_SEARCH_QUERY_FUNC_MAP: dict[str, str] = {
+    "plainto_tsquery": "plain",
+    "phraseto_tsquery": "phrase",
+    "to_tsquery": "raw",
+    "websearch_to_tsquery": "websearch",
+}
+_PG_RANGE_BOOL_TRANSFORM_MAP: dict[type, str] = {
+    cls: name
+    for cls, name in (
+        (_RangeIsEmpty, "isempty"),
+        (_RangeLowerInc, "lower_inc"),
+        (_RangeLowerInf, "lower_inf"),
+        (_RangeUpperInc, "upper_inc"),
+        (_RangeUpperInf, "upper_inf"),
+    )
+    if cls is not None
+}
+_PG_RANGE_BOUND_TRANSFORM_MAP: dict[type, str] = {
+    cls: name
+    for cls, name in (
+        (_RangeStartsWith, "startswith"),
+        (_RangeEndsWith, "endswith"),
+    )
+    if cls is not None
+}
+_PG_CONTRIB_EXPR_TYPES = tuple(
+    cls
+    for cls in (
+        _ArrayLenTransform,
+        _SearchVector,
+        _CombinedSearchVector,
+        _SearchQuery,
+        _CombinedSearchQuery,
+        _SearchRank,
+        *_PG_TRIGRAM_EXPR_MAP.keys(),
+        *_PG_RANGE_BOOL_TRANSFORM_MAP.keys(),
+        *_PG_RANGE_BOUND_TRANSFORM_MAP.keys(),
+        _HStoreKeyTransform,
+        _HStoreKeysTransform,
+        _HStoreValuesTransform,
+    )
+    if cls is not None
+)
 _SLICE12_EXPR_TYPES = (
     *EXTRACT_FUNC_MAP.keys(),
     Extract,
@@ -260,7 +428,7 @@ _SLICE12_EXPR_TYPES = (
     Ord,
     *_UNARY_HASH_TEXT_MAP.keys(),
     Collate,
-    *((_ArrayLenTransform,) if _ArrayLenTransform is not None else ()),
+    *_PG_CONTRIB_EXPR_TYPES,
 )
 _SUPPORTED_STD_TRANSFORMS = frozenset(
     {
@@ -1635,6 +1803,605 @@ def build_slice12_scalar_expr(
             None,
         )
 
+    if _SearchVector is not None and expr_type is _SearchVector:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != _SearchVector.template
+            or expr.function != _SearchVector.function
+        ):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs:
+            return None, "has_annotations_or_expressions"
+        vec_items: list[tuple[NativeExpr, bool]] = []
+        sub_metas: list[Any] = []
+        for sub_e in src_exprs:
+            sm, sr = bridge.build_native_scalar_expr(
+                schema,
+                sub_e,
+                annotations,
+                required_joins,
+                allow_other_col=True,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if sr is not None or sm is None:
+                return None, sr or "has_annotations_or_expressions"
+            cast_text = sm.value_kind != "str"
+            vec_items.append((sm.native_expr, cast_text))
+            sub_metas.append(sm)
+        cfg_native: NativeExpr | None = None
+        raw_cfg = getattr(expr, "config", None)
+        if raw_cfg is not None:
+            cfg_inner = raw_cfg.config if (_SearchConfig is not None and isinstance(raw_cfg, _SearchConfig)) else raw_cfg
+            cfg_meta, cfg_reason = bridge.build_native_scalar_expr(
+                schema,
+                cfg_inner,
+                annotations,
+                required_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if cfg_reason is not None or cfg_meta is None or cfg_meta.value_kind != "str":
+                return None, cfg_reason or "has_annotations_or_expressions"
+            cfg_native = cfg_meta.native_expr
+            sub_metas.append(cfg_meta)
+        wt_native: NativeExpr | None = None
+        raw_wt = getattr(expr, "weight", None)
+        if raw_wt is not None:
+            wt_meta, wt_reason = bridge.build_native_scalar_expr(
+                schema,
+                raw_wt,
+                annotations,
+                required_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if wt_reason is not None or wt_meta is None or wt_meta.value_kind != "str":
+                return None, wt_reason or "has_annotations_or_expressions"
+            wt_native = wt_meta.native_expr
+            sub_metas.append(wt_meta)
+        has_agg = any(m.contains_agg for m in sub_metas)
+        hw, he, hb = bridge._merge_win_flags(*sub_metas)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        ungrouped_sv: tuple[Any, ...] = ()
+        for m in sub_metas:
+            ungrouped_sv = ungrouped_sv + m.ungrouped_col_refs
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_search_vector(vec_items, cfg_native, wt_native),
+                value_kind="search_vector",
+                is_col=False,
+                nullable=False,
+                coerce_kind=None,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=ungrouped_sv,
+                pg_search_config=raw_cfg,
+            ),
+            None,
+        )
+
+    if _CombinedSearchVector is not None and expr_type is _CombinedSearchVector:
+        if getattr(expr, "connector", None) != _CombinedSearchVector.ADD:
+            return None, "has_annotations_or_expressions"
+        l_meta, l_r = bridge.build_native_scalar_expr(
+            schema,
+            expr.lhs,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if l_r is not None or l_meta is None or l_meta.value_kind != "search_vector":
+            return None, l_r or "has_annotations_or_expressions"
+        r_meta, r_r = bridge.build_native_scalar_expr(
+            schema,
+            expr.rhs,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if r_r is not None or r_meta is None or r_meta.value_kind != "search_vector":
+            return None, r_r or "has_annotations_or_expressions"
+        has_agg = l_meta.contains_agg or r_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(l_meta, r_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_search_vector_concat(l_meta.native_expr, r_meta.native_expr),
+                value_kind="search_vector",
+                is_col=False,
+                nullable=l_meta.nullable or r_meta.nullable,
+                coerce_kind=None,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=l_meta.ungrouped_col_refs + r_meta.ungrouped_col_refs,
+                pg_search_config=getattr(expr, "config", None),
+            ),
+            None,
+        )
+
+    if _SearchQuery is not None and expr_type is _SearchQuery:
+        if getattr(expr, "extra", None) or expr.template != _SearchQuery.template:
+            return None, "has_annotations_or_expressions"
+        search_type = _PG_SEARCH_QUERY_FUNC_MAP.get(getattr(expr, "function", ""))
+        if search_type is None:
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs:
+            return None, "has_annotations_or_expressions"
+        raw_cfg = getattr(expr, "config", None)
+        cfg_native = None
+        sub_metas = []
+        if raw_cfg is not None:
+            if len(src_exprs) != 2:
+                return None, "has_annotations_or_expressions"
+            cfg_inner = src_exprs[0].config if (_SearchConfig is not None and isinstance(src_exprs[0], _SearchConfig)) else src_exprs[0]
+            cfg_meta, cfg_r = bridge.build_native_scalar_expr(
+                schema,
+                cfg_inner,
+                annotations,
+                required_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if cfg_r is not None or cfg_meta is None or cfg_meta.value_kind != "str":
+                return None, cfg_r or "has_annotations_or_expressions"
+            cfg_native = cfg_meta.native_expr
+            sub_metas.append(cfg_meta)
+            val_raw = src_exprs[1]
+        else:
+            if len(src_exprs) != 1:
+                return None, "has_annotations_or_expressions"
+            val_raw = src_exprs[0]
+        val_meta, val_r = bridge.build_native_scalar_expr(
+            schema,
+            val_raw,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if val_r is not None or val_meta is None or val_meta.value_kind != "str":
+            return None, val_r or "has_annotations_or_expressions"
+        sub_metas.append(val_meta)
+        has_agg = any(m.contains_agg for m in sub_metas)
+        hw, he, hb = bridge._merge_win_flags(*sub_metas)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        ungrouped_sq: tuple[Any, ...] = ()
+        for m in sub_metas:
+            ungrouped_sq = ungrouped_sq + m.ungrouped_col_refs
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_search_query(
+                    val_meta.native_expr, search_type, cfg_native, bool(getattr(expr, "invert", False))
+                ),
+                value_kind="search_query",
+                is_col=False,
+                nullable=val_meta.nullable,
+                coerce_kind=None,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=ungrouped_sq,
+                pg_search_config=raw_cfg,
+            ),
+            None,
+        )
+
+    if _CombinedSearchQuery is not None and expr_type is _CombinedSearchQuery:
+        conn_op = getattr(expr, "connector", None)
+        if conn_op == _CombinedSearchQuery.BITAND:
+            op_name = "and"
+        elif conn_op == _CombinedSearchQuery.BITOR:
+            op_name = "or"
+        else:
+            return None, "has_annotations_or_expressions"
+        l_meta, l_r = bridge.build_native_scalar_expr(
+            schema,
+            expr.lhs,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if l_r is not None or l_meta is None or l_meta.value_kind != "search_query":
+            return None, l_r or "has_annotations_or_expressions"
+        r_meta, r_r = bridge.build_native_scalar_expr(
+            schema,
+            expr.rhs,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if r_r is not None or r_meta is None or r_meta.value_kind != "search_query":
+            return None, r_r or "has_annotations_or_expressions"
+        has_agg = l_meta.contains_agg or r_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(l_meta, r_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_search_query_combine(
+                    l_meta.native_expr, op_name, r_meta.native_expr
+                ),
+                value_kind="search_query",
+                is_col=False,
+                nullable=l_meta.nullable or r_meta.nullable,
+                coerce_kind=None,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=l_meta.ungrouped_col_refs + r_meta.ungrouped_col_refs,
+                pg_search_config=getattr(expr, "config", None),
+            ),
+            None,
+        )
+
+    if _SearchRank is not None and expr_type is _SearchRank:
+        if getattr(expr, "extra", None) or expr.template != _SearchRank.template:
+            return None, "has_annotations_or_expressions"
+        fn = getattr(expr, "function", None)
+        if fn == "ts_rank":
+            cover_density = False
+        elif fn == "ts_rank_cd":
+            cover_density = True
+        else:
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) < 2 or len(src_exprs) > 4:
+            return None, "has_annotations_or_expressions"
+        weights_list: list[float] | None = None
+        idx = 0
+        if (
+            _DjangoCast is not None
+            and _ArrayField is not None
+            and type(src_exprs[0]) is _DjangoCast
+            and isinstance(getattr(src_exprs[0], "output_field", None), _ArrayField)
+        ):
+            w_srcs = getattr(src_exprs[0], "source_expressions", None)
+            if not w_srcs or len(w_srcs) != 1 or type(w_srcs[0]) is not Value:
+                return None, "has_annotations_or_expressions"
+            raw_ws = w_srcs[0].value
+            if not isinstance(raw_ws, (list, tuple)) or len(raw_ws) != 4:
+                return None, "has_annotations_or_expressions"
+            parsed_ws: list[float] = []
+            for w_el in raw_ws:
+                if type(w_el) is bool or not isinstance(w_el, (int, float)):
+                    return None, "has_annotations_or_expressions"
+                fw = float(w_el)
+                if not math.isfinite(fw):
+                    return None, "has_annotations_or_expressions"
+                parsed_ws.append(fw)
+            weights_list = parsed_ws
+            idx = 1
+        if len(src_exprs) - idx not in (2, 3):
+            return None, "has_annotations_or_expressions"
+        vec_meta, vec_r = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[idx],
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if vec_r is not None or vec_meta is None or vec_meta.value_kind != "search_vector":
+            return None, vec_r or "has_annotations_or_expressions"
+        qry_meta, qry_r = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[idx + 1],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if qry_r is not None or qry_meta is None or qry_meta.value_kind != "search_query":
+            return None, qry_r or "has_annotations_or_expressions"
+        sub_metas = [vec_meta, qry_meta]
+        norm_native: NativeExpr | None = None
+        if len(src_exprs) - idx == 3:
+            norm_meta, norm_r = bridge.build_native_scalar_expr(
+                schema,
+                src_exprs[idx + 2],
+                annotations,
+                required_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if norm_r is not None or norm_meta is None or norm_meta.value_kind != "int":
+                return None, norm_r or "has_annotations_or_expressions"
+            norm_native = norm_meta.native_expr
+            sub_metas.append(norm_meta)
+        has_agg = any(m.contains_agg for m in sub_metas)
+        hw, he, hb = bridge._merge_win_flags(*sub_metas)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        ungrouped_rk: tuple[Any, ...] = ()
+        for m in sub_metas:
+            ungrouped_rk = ungrouped_rk + m.ungrouped_col_refs
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_search_rank(
+                    vec_meta.native_expr,
+                    qry_meta.native_expr,
+                    weights_list,
+                    norm_native,
+                    cover_density,
+                ),
+                value_kind="float",
+                is_col=False,
+                nullable=True,
+                coerce_kind="float",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=ungrouped_rk,
+            ),
+            None,
+        )
+
+    if expr_type in _PG_TRIGRAM_EXPR_MAP:
+        tri_kind = _PG_TRIGRAM_EXPR_MAP[expr_type]
+        if getattr(expr, "extra", None) or expr.template != expr_type.template:
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 2:
+            return None, "has_annotations_or_expressions"
+        l_meta, l_r = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if l_r is not None or l_meta is None or l_meta.value_kind not in ("str", "null"):
+            return None, l_r or "has_annotations_or_expressions"
+        r_meta, r_r = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[1],
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if r_r is not None or r_meta is None or r_meta.value_kind not in ("str", "null"):
+            return None, r_r or "has_annotations_or_expressions"
+        has_agg = l_meta.contains_agg or r_meta.contains_agg
+        hw, he, hb = bridge._merge_win_flags(l_meta, r_meta)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_trigram(tri_kind, l_meta.native_expr, r_meta.native_expr),
+                value_kind="float",
+                is_col=False,
+                nullable=True,
+                coerce_kind="float",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=l_meta.ungrouped_col_refs + r_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type in _PG_RANGE_BOOL_TRANSFORM_MAP:
+        rf_kind = _PG_RANGE_BOOL_TRANSFORM_MAP[expr_type]
+        if getattr(expr, "extra", None):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind != "pg_range":
+            return None, reason or "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_range_func(rf_kind, arg_meta.native_expr),
+                value_kind="bool",
+                is_col=False,
+                nullable=arg_meta.nullable,
+                coerce_kind="bool",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if expr_type in _PG_RANGE_BOUND_TRANSFORM_MAP:
+        rf_kind = _PG_RANGE_BOUND_TRANSFORM_MAP[expr_type]
+        if getattr(expr, "extra", None):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind != "pg_range":
+            return None, reason or "has_annotations_or_expressions"
+        base_kind = _range_base_kind_from_meta(schema, arg_meta, required_joins)
+        if base_kind is None:
+            return None, "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_range_func(rf_kind, arg_meta.native_expr),
+                value_kind=base_kind,
+                is_col=False,
+                nullable=True,
+                coerce_kind=base_kind,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if _HStoreKeyTransform is not None and expr_type is _HStoreKeyTransform:
+        if getattr(expr, "extra", None):
+            return None, "has_annotations_or_expressions"
+        key_name = getattr(expr, "key_name", None)
+        if not isinstance(key_name, str):
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            expr.lhs,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind != "pg_hstore":
+            return None, reason or "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_hstore_key(arg_meta.native_expr, key_name),
+                value_kind="str",
+                is_col=False,
+                nullable=True,
+                coerce_kind=None,
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if (
+        (_HStoreKeysTransform is not None and expr_type is _HStoreKeysTransform)
+        or (_HStoreValuesTransform is not None and expr_type is _HStoreValuesTransform)
+    ):
+        hs_kind = "keys" if expr_type is _HStoreKeysTransform else "values"
+        if getattr(expr, "extra", None):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs or len(src_exprs) != 1:
+            return None, "has_annotations_or_expressions"
+        arg_meta, reason = bridge.build_native_scalar_expr(
+            schema,
+            src_exprs[0],
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+        if reason is not None or arg_meta is None or arg_meta.value_kind != "pg_hstore":
+            return None, reason or "has_annotations_or_expressions"
+        hw, he, hb = bridge._merge_win_flags(arg_meta)
+        if hw and arg_meta.contains_agg:
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.pg_hstore_func(hs_kind, arg_meta.native_expr),
+                value_kind="pg_array",
+                is_col=False,
+                nullable=arg_meta.nullable,
+                coerce_kind="array",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=arg_meta.contains_agg,
+                ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
     if _is_generic_standard_func(expr):
         extra = getattr(expr, "extra", None) or {}
         fn_name = extra.get("function", getattr(expr, "function", None))
@@ -2487,7 +3254,12 @@ def build_json_path_filter(
     return NativeFilter.json_exact(spec.column, path, jstr, is_dt, pg_val, join_key), None
 
 
-def _pg_array_cast_type(base_field: models.Field) -> str | None:
+def _pg_array_cast_type(base_field: models.Field, _depth: int = 0) -> str | None:
+    if _depth > 7:
+        return None
+    if _ArrayField is not None and isinstance(base_field, _ArrayField):
+        inner = _pg_array_cast_type(base_field.base_field, _depth + 1)
+        return f"{inner}[]" if inner is not None else None
     ft = type(base_field)
     if ft in (models.SmallIntegerField, models.PositiveSmallIntegerField):
         return "smallint[]"
@@ -2499,10 +3271,18 @@ def _pg_array_cast_type(base_field: models.Field) -> str | None:
         return "boolean[]"
     if ft is models.FloatField:
         return "double precision[]"
+    if ft is models.DecimalField:
+        return "numeric[]"
     if ft is models.TextField:
         return "text[]"
     if ft is models.UUIDField:
         return "uuid[]"
+    if ft is models.DateField:
+        return "date[]"
+    if ft is models.DateTimeField:
+        return "timestamp with time zone[]" if settings.USE_TZ else "timestamp[]"
+    if ft is models.TimeField:
+        return "time[]"
     if isinstance(
         base_field,
         (
@@ -2520,13 +3300,129 @@ def _pg_array_cast_type(base_field: models.Field) -> str | None:
     return None
 
 
+def prep_pg_array_value(
+    base_spec: Any,
+    value: Any,
+    *,
+    uuid_as_str: bool = False,
+    _depth: int = 0,
+) -> tuple[bool, list[Any] | None]:
+    if _depth > 8 or not isinstance(value, (list, tuple)):
+        return False, None
+    elems: list[Any] = []
+    if base_spec.is_pg_array:
+        inner_base = base_spec.array_base_spec
+        if inner_base is None:
+            return False, None
+        expected_len: int | None = None
+        for el in value:
+            if el is None:
+                return False, None
+            ok_sub, sub_elems = prep_pg_array_value(
+                inner_base, el, uuid_as_str=uuid_as_str, _depth=_depth + 1
+            )
+            if not ok_sub or sub_elems is None:
+                return False, None
+            if expected_len is None:
+                expected_len = len(sub_elems)
+            elif len(sub_elems) != expected_len:
+                return False, None
+            elems.append(sub_elems)
+        return True, elems
+
+    for el in value:
+        if el is None:
+            elems.append(None)
+            continue
+        if isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            return False, None
+        if base_spec.is_fast_int:
+            iv: int | None = None
+            if type(el) is int or (isinstance(el, int) and not isinstance(el, bool)):
+                iv = int(el)
+            elif isinstance(el, str):
+                try:
+                    iv = int(el)
+                except ValueError:
+                    return False, None
+            else:
+                return False, None
+            if not (_I64_MIN <= iv <= _I64_MAX):
+                return False, None
+            if base_spec.int_min is not None and iv < base_spec.int_min:
+                return False, None
+            if base_spec.int_max is not None and iv > base_spec.int_max:
+                return False, None
+            elems.append(iv)
+        elif base_spec.is_fast_str:
+            if type(el) is str:
+                elems.append(el)
+            elif isinstance(el, str):
+                elems.append(str(el))
+            elif isinstance(el, uuid.UUID) or type(el) is int:
+                elems.append(str(el))
+            else:
+                return False, None
+        elif base_spec.is_boolean:
+            if type(el) is not bool:
+                return False, None
+            elems.append(el)
+        elif base_spec.is_fast_float:
+            if type(el) is float and math.isfinite(el):
+                elems.append(el)
+            elif (
+                type(el) is int or (isinstance(el, int) and not isinstance(el, bool))
+            ) and math.isfinite(float(el)):
+                elems.append(float(el))
+            else:
+                return False, None
+        elif base_spec.is_uuid:
+            if isinstance(el, uuid.UUID):
+                elems.append(str(el) if uuid_as_str else el)
+            elif isinstance(el, str):
+                try:
+                    u = uuid.UUID(el)
+                except (ValueError, AttributeError):
+                    return False, None
+                elems.append(str(u) if uuid_as_str else u)
+            else:
+                return False, None
+        else:
+            return False, None
+    return True, elems
+
+
 def build_pg_array_filter(
     spec: Any,
     lookup_name: str,
     value: Any,
     join_key: str | None,
 ) -> tuple[NativeFilter | None, str | None]:
-    if not spec.is_pg_array or lookup_name not in ("contains", "contained_by", "overlap"):
+    if not spec.is_pg_array:
+        return None, "has_unsupported_lookup"
+    if lookup_name == "exact":
+        if value is None:
+            return NativeFilter.atom(spec.column, "exact", None, join_key), None
+        base_spec = spec.array_base_spec
+        if base_spec is None:
+            return None, "has_unsupported_lookup"
+        pg_array_type = _pg_array_cast_type(spec.field.base_field)
+        if pg_array_type is None:
+            return None, "has_unsupported_lookup"
+        ok_arr, elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
+        if not ok_arr or elems is None:
+            return None, "has_unsupported_lookup"
+        return (
+            NativeFilter.expr_cmp(
+                NativeExpr.col(spec.column, join_key),
+                "exact",
+                NativeExpr.pg_cast_expr(NativeExpr.lit(elems), pg_array_type),
+                guard_lhs_null=True,
+                guard_rhs_null=False,
+            ),
+            None,
+        )
+    if lookup_name not in ("contains", "contained_by", "overlap"):
         return None, "has_unsupported_lookup"
     expected_map = {
         "contains": _ArrayContains,
@@ -2544,69 +3440,1077 @@ def build_pg_array_filter(
     pg_array_type = _pg_array_cast_type(spec.field.base_field)
     if pg_array_type is None:
         return None, "has_unsupported_lookup"
-    elems: list[Any] = []
-    for el in value:
-        if el is None:
-            elems.append(None)
-            continue
-        if isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
-            return None, "has_annotations_or_expressions"
-        if base_spec.is_fast_int:
-            iv: int | None = None
-            if type(el) is int or (isinstance(el, int) and not isinstance(el, bool)):
-                iv = int(el)
-            elif isinstance(el, str):
-                try:
-                    iv = int(el)
-                except ValueError:
-                    return None, "has_unsupported_lookup"
-            else:
-                return None, "has_unsupported_lookup"
-            if not (_I64_MIN <= iv <= _I64_MAX):
-                return None, "has_unsupported_lookup"
-            if base_spec.int_min is not None and iv < base_spec.int_min:
-                return None, "has_unsupported_lookup"
-            if base_spec.int_max is not None and iv > base_spec.int_max:
-                return None, "has_unsupported_lookup"
-            elems.append(iv)
-        elif base_spec.is_fast_str:
-            if type(el) is str:
-                elems.append(el)
-            elif isinstance(el, str):
-                elems.append(str(el))
-            elif isinstance(el, uuid.UUID) or type(el) is int:
-                elems.append(str(el))
-            else:
-                return None, "has_unsupported_lookup"
-        elif base_spec.is_boolean:
-            if type(el) is not bool:
-                return None, "has_unsupported_lookup"
-            elems.append(el)
-        elif base_spec.is_fast_float:
-            if type(el) is float and math.isfinite(el):
-                elems.append(el)
-            elif (
-                type(el) is int or (isinstance(el, int) and not isinstance(el, bool))
-            ) and math.isfinite(float(el)):
-                elems.append(float(el))
-            else:
-                return None, "has_unsupported_lookup"
-        elif base_spec.is_uuid:
-            if isinstance(el, uuid.UUID):
-                elems.append(str(el))
-            elif isinstance(el, str):
-                try:
-                    elems.append(str(uuid.UUID(el)))
-                except (ValueError, AttributeError):
-                    return None, "has_unsupported_lookup"
-            else:
-                return None, "has_unsupported_lookup"
-        else:
+    if getattr(spec, "array_ndim", 1) >= 2:
+        ok_arr, elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
+        if not ok_arr or elems is None:
             return None, "has_unsupported_lookup"
+        return (
+            NativeFilter.pg_binary_op(
+                NativeExpr.col(spec.column, join_key),
+                lookup_name,
+                NativeExpr.lit(elems),
+                pg_array_type,
+                True,
+            ),
+            None,
+        )
+    ok_arr, elems = prep_pg_array_value(base_spec, value, uuid_as_str=True)
+    if not ok_arr or elems is None:
+        return None, "has_unsupported_lookup"
     return (
         NativeFilter.pg_array_lookup(spec.column, lookup_name, elems, pg_array_type, join_key),
         None,
     )
+
+
+def _range_base_kind_from_meta(
+    schema: Any,
+    arg_meta: Any,
+    required_joins: dict[str, Any],
+) -> str | None:
+    if not arg_meta.is_col or arg_meta.col_ref is None:
+        return None
+    jk, col = arg_meta.col_ref
+    if jk is None:
+        spec = schema.fields_by_column.get(col)
+    elif jk in required_joins:
+        spec = required_joins[jk].target_schema.fields_by_column.get(col)
+    else:
+        spec = None
+    if spec is None or not spec.is_pg_range:
+        return None
+    return _pg_range_base_kind(spec.field)
+
+
+def _pg_range_db_type(field: models.Field) -> str | None:
+    ft = type(field)
+    if ft is _IntegerRangeField:
+        return "int4range"
+    if ft is _BigIntegerRangeField:
+        return "int8range"
+    if ft is _DecimalRangeField:
+        return "numrange"
+    if ft is _DateRangeField:
+        return "daterange"
+    if ft is _DateTimeRangeField:
+        return "tstzrange"
+    return None
+
+
+def _pg_range_base_cast_type(field: models.Field) -> str | None:
+    ft = type(field)
+    if ft is _IntegerRangeField:
+        return "integer"
+    if ft is _BigIntegerRangeField:
+        return "bigint"
+    if ft is _DecimalRangeField:
+        return "numeric"
+    if ft is _DateRangeField:
+        return "date"
+    if ft is _DateTimeRangeField:
+        return "timestamp with time zone" if settings.USE_TZ else "timestamp"
+    return None
+
+
+def _pg_range_base_kind(field: models.Field) -> str | None:
+    ft = type(field)
+    if ft in (_IntegerRangeField, _BigIntegerRangeField):
+        return "int"
+    if ft is _DecimalRangeField:
+        return "decimal"
+    if ft is _DateRangeField:
+        return "date"
+    if ft is _DateTimeRangeField:
+        return "datetime"
+    return None
+
+
+def _validate_range_bound(field: models.Field, val: Any) -> tuple[bool, Any]:
+    if val is None:
+        return True, None
+    if isinstance(val, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+        return False, None
+    ft = type(field)
+    if ft in (_IntegerRangeField, _BigIntegerRangeField):
+        if type(val) is int or (isinstance(val, int) and not isinstance(val, bool)):
+            iv = int(val)
+            if ft is _IntegerRangeField and not (-(1 << 31) <= iv <= (1 << 31) - 1):
+                return False, None
+            if not (_I64_MIN <= iv <= _I64_MAX):
+                return False, None
+            return True, iv
+        return False, None
+    if ft is _DecimalRangeField:
+        if isinstance(val, Decimal) and val.is_finite():
+            return True, val
+        if type(val) is int and _I64_MIN <= val <= _I64_MAX:
+            return True, Decimal(val)
+        if type(val) is float and math.isfinite(val):
+            return True, Decimal(str(val))
+        return False, None
+    if ft is _DateRangeField:
+        if type(val) is datetime.date:
+            return True, val
+        return False, None
+    if ft is _DateTimeRangeField:
+        if type(val) is datetime.datetime:
+            if settings.USE_TZ and timezone.is_naive(val):
+                return False, None
+            if not settings.USE_TZ and timezone.is_aware(val):
+                return False, None
+            return True, val
+        return False, None
+    return False, None
+
+
+def prep_pg_range_value(field: models.Field, value: Any) -> tuple[bool, Any]:
+    if _PgRange is None or _RangeField is None:
+        return False, None
+    if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+        return False, None
+    if isinstance(value, (list, tuple)):
+        if len(value) != 2:
+            return False, None
+        rng = field.get_prep_value(value)
+    elif isinstance(value, _PgRange):
+        rng = value
+    else:
+        return False, None
+    if not isinstance(rng, _PgRange):
+        return False, None
+    if rng.isempty:
+        return True, rng
+    ok_lo, lo_v = _validate_range_bound(field, rng.lower)
+    ok_hi, hi_v = _validate_range_bound(field, rng.upper)
+    if not (ok_lo and ok_hi):
+        return False, None
+    if lo_v is rng.lower and hi_v is rng.upper:
+        return True, rng
+    return True, _PgRange(lo_v, hi_v, bounds=rng._bounds)
+
+
+def prep_pg_hstore_value(value: Any) -> tuple[bool, dict[str, str | None] | None]:
+    if not isinstance(value, dict):
+        return False, None
+    out: dict[str, str | None] = {}
+    for k, v in value.items():
+        if isinstance(k, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            return False, None
+        if isinstance(v, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            return False, None
+        if v is not None and not isinstance(v, (str, int, float, bool, Decimal, uuid.UUID)):
+            return False, None
+        out[str(k)] = None if v is None else str(v)
+    return True, out
+
+
+def _build_pg_search_config_expr(
+    bridge: Any,
+    schema: Any,
+    raw_cfg: Any,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeExpr | None, str | None]:
+    if raw_cfg is None:
+        return None, None
+    cfg_inner = (
+        raw_cfg.config
+        if (_SearchConfig is not None and isinstance(raw_cfg, _SearchConfig))
+        else raw_cfg
+    )
+    if isinstance(cfg_inner, str):
+        return NativeExpr.lit(cfg_inner), None
+    cfg_meta, cfg_r = bridge.build_native_scalar_expr(
+        schema,
+        cfg_inner,
+        annotations,
+        required_joins,
+        allow_other_col=False,
+        allow_multi_valued=False,
+        outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
+    )
+    if cfg_r is not None or cfg_meta is None or cfg_meta.value_kind != "str":
+        return None, cfg_r or "has_annotations_or_expressions"
+    return cfg_meta.native_expr, None
+
+
+def build_pg_search_lookup(
+    bridge: Any,
+    schema: Any,
+    lhs_expr: NativeExpr,
+    lhs_kind: str,
+    lhs_config: Any,
+    lookup_name: str,
+    value: Any,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+    *,
+    field: models.Field | None = None,
+    guard_lhs_null: bool = True,
+) -> tuple[NativeFilter | None, str | None]:
+    if _SearchQuery is None:
+        return None, "has_unsupported_lookup"
+    if lookup_name == "search":
+        if lhs_kind == "str":
+            if field is None or field.get_lookup("search") is not _PgSearchLookup:
+                return None, "has_unsupported_lookup"
+            rhs_cfg = getattr(value, "config", None)
+            cfg_expr, cfg_r = _build_pg_search_config_expr(
+                bridge, schema, rhs_cfg, annotations, required_joins, outer_ctx, subquery_dbs
+            )
+            if cfg_r is not None:
+                return None, cfg_r
+            vec_expr = NativeExpr.pg_search_vector([(lhs_expr, False)], cfg_expr, None)
+            eff_lhs_cfg = rhs_cfg
+        elif lhs_kind == "search_vector":
+            vec_expr = lhs_expr
+            eff_lhs_cfg = lhs_config
+        else:
+            return None, "has_unsupported_lookup"
+    elif lookup_name == "exact" and lhs_kind == "search_vector":
+        if value is None:
+            return (
+                NativeFilter.expr_cmp(
+                    lhs_expr, "isnull_true", None, guard_lhs_null=False, guard_rhs_null=False
+                ),
+                None,
+            )
+        vec_expr = lhs_expr
+        eff_lhs_cfg = lhs_config
+    else:
+        return None, "has_unsupported_lookup"
+
+    if isinstance(value, (_SearchQuery, _CombinedSearchQuery)):
+        qry_meta, qry_r = bridge.build_native_scalar_expr(
+            schema,
+            value,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if qry_r is not None or qry_meta is None or qry_meta.value_kind != "search_query":
+            return None, qry_r or "has_annotations_or_expressions"
+        qry_expr = qry_meta.native_expr
+    elif isinstance(value, str):
+        cfg_expr, cfg_r = _build_pg_search_config_expr(
+            bridge, schema, eff_lhs_cfg, annotations, required_joins, outer_ctx, subquery_dbs
+        )
+        if cfg_r is not None:
+            return None, cfg_r
+        qry_expr = NativeExpr.pg_search_query(NativeExpr.lit(str(value)), "plain", cfg_expr, False)
+    elif isinstance(value, (BaseExpression, Combinable)):
+        rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+            schema,
+            value,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if rhs_r is not None or rhs_meta is None:
+            return None, rhs_r or "has_annotations_or_expressions"
+        if rhs_meta.value_kind == "search_query":
+            qry_expr = rhs_meta.native_expr
+        elif rhs_meta.value_kind == "str":
+            cfg_expr, cfg_r = _build_pg_search_config_expr(
+                bridge, schema, eff_lhs_cfg, annotations, required_joins, outer_ctx, subquery_dbs
+            )
+            if cfg_r is not None:
+                return None, cfg_r
+            qry_expr = NativeExpr.pg_search_query(rhs_meta.native_expr, "plain", cfg_expr, False)
+        else:
+            return None, "has_annotations_or_expressions"
+    else:
+        return None, "has_unsupported_lookup"
+
+    return NativeFilter.pg_search_match(vec_expr, qry_expr, guard_lhs_null=guard_lhs_null), None
+
+
+def build_pg_trigram_lookup(
+    bridge: Any,
+    schema: Any,
+    spec: Any,
+    lookup_name: str,
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    expected_map = {
+        "trigram_similar": _PgTrigramSimilar,
+        "trigram_word_similar": _PgTrigramWordSimilar,
+        "trigram_strict_word_similar": _PgTrigramStrictWordSimilar,
+    }
+    expected_cls = expected_map.get(lookup_name)
+    if expected_cls is None or spec.field.get_lookup(lookup_name) is not expected_cls:
+        return None, "has_unsupported_lookup"
+    if isinstance(value, str):
+        rhs_expr = NativeExpr.lit(str(value))
+    elif isinstance(value, (BaseExpression, Combinable)):
+        rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+            schema,
+            value,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "str":
+            return None, rhs_r or "has_annotations_or_expressions"
+        rhs_expr = rhs_meta.native_expr
+    else:
+        return None, "has_unsupported_lookup"
+    return (
+        NativeFilter.pg_binary_op(
+            NativeExpr.col(spec.column, join_key), lookup_name, rhs_expr, None, True
+        ),
+        None,
+    )
+
+
+def build_pg_range_filter(
+    bridge: Any,
+    schema: Any,
+    spec: Any,
+    segments: list[str],
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if not spec.is_pg_range or not segments:
+        return None, "has_unsupported_lookup"
+    field = spec.field
+    range_db_type = _pg_range_db_type(field)
+    base_cast_type = _pg_range_base_cast_type(field)
+    base_kind = _pg_range_base_kind(field)
+    if range_db_type is None or base_cast_type is None or base_kind is None:
+        return None, "has_unsupported_lookup"
+
+    col_expr = NativeExpr.col(spec.column, join_key)
+    first = segments[0]
+
+    if len(segments) == 1:
+        if first == "isnull":
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            return NativeFilter.atom(spec.column, "isnull", value, join_key), None
+        if first == "exact":
+            if value is None:
+                return NativeFilter.atom(spec.column, "exact", None, join_key), None
+            if isinstance(value, (BaseExpression, Combinable)):
+                rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+                    schema,
+                    value,
+                    annotations,
+                    required_joins,
+                    allow_other_col=True,
+                    allow_multi_valued=False,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
+                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_range":
+                    return None, rhs_r or "has_annotations_or_expressions"
+                return (
+                    NativeFilter.expr_cmp(
+                        col_expr,
+                        "exact",
+                        rhs_meta.native_expr,
+                        guard_lhs_null=True,
+                        guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+                    ),
+                    None,
+                )
+            ok_r, prepped_r = prep_pg_range_value(field, value)
+            if not ok_r:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.expr_cmp(
+                    col_expr,
+                    "exact",
+                    NativeExpr.pg_cast_expr(NativeExpr.lit(prepped_r), range_db_type),
+                    guard_lhs_null=True,
+                    guard_rhs_null=False,
+                ),
+                None,
+            )
+        if first == "contains":
+            if field.get_lookup("contains") not in (_RangeContains, _DateTimeRangeContains):
+                return None, "has_unsupported_lookup"
+            if isinstance(value, (BaseExpression, Combinable)):
+                rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+                    schema,
+                    value,
+                    annotations,
+                    required_joins,
+                    allow_other_col=True,
+                    allow_multi_valued=False,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
+                if rhs_r is not None or rhs_meta is None:
+                    return None, rhs_r or "has_annotations_or_expressions"
+                if rhs_meta.value_kind == "pg_range":
+                    return (
+                        NativeFilter.pg_binary_op(col_expr, "contains", rhs_meta.native_expr, None, True),
+                        None,
+                    )
+                if bridge._kinds_comparable(base_kind, rhs_meta.value_kind):
+                    return (
+                        NativeFilter.pg_binary_op(
+                            col_expr, "contains", rhs_meta.native_expr, base_cast_type, True
+                        ),
+                        None,
+                    )
+                return None, "has_annotations_or_expressions"
+            if isinstance(value, (list, tuple, _PgRange)):
+                ok_r, prepped_r = prep_pg_range_value(field, value)
+                if not ok_r:
+                    return None, "has_unsupported_lookup"
+                return (
+                    NativeFilter.pg_binary_op(
+                        col_expr, "contains", NativeExpr.lit(prepped_r), range_db_type, True
+                    ),
+                    None,
+                )
+            ok_s, prepped_s = bridge._prep_kind_value(base_kind, value)
+            if not ok_s:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.pg_binary_op(
+                    col_expr, "contains", NativeExpr.lit(prepped_s), base_cast_type, True
+                ),
+                None,
+            )
+        range_op_classes = {
+            "contained_by": _PgContainedBy,
+            "overlap": _PgOverlap,
+            "fully_lt": _RangeFullyLt,
+            "fully_gt": _RangeFullyGt,
+            "not_lt": _RangeNotLt,
+            "not_gt": _RangeNotGt,
+            "adjacent_to": _RangeAdjacentTo,
+        }
+        if first in range_op_classes:
+            if field.get_lookup(first) is not range_op_classes[first]:
+                return None, "has_unsupported_lookup"
+            if isinstance(value, (BaseExpression, Combinable)):
+                rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+                    schema,
+                    value,
+                    annotations,
+                    required_joins,
+                    allow_other_col=True,
+                    allow_multi_valued=False,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
+                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_range":
+                    return None, rhs_r or "has_annotations_or_expressions"
+                return (
+                    NativeFilter.pg_binary_op(col_expr, first, rhs_meta.native_expr, None, True),
+                    None,
+                )
+            ok_r, prepped_r = prep_pg_range_value(field, value)
+            if not ok_r:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.pg_binary_op(
+                    col_expr, first, NativeExpr.lit(prepped_r), range_db_type, True
+                ),
+                None,
+            )
+
+    if first in ("isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf"):
+        term = segments[1] if len(segments) == 2 else ("exact" if len(segments) == 1 else None)
+        if term is None:
+            return None, "has_unsupported_lookup"
+        fn_expr = NativeExpr.pg_range_func(first, col_expr)
+        if term == "isnull":
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.expr_cmp(
+                    fn_expr,
+                    "isnull_true" if value else "isnull_false",
+                    None,
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                ),
+                None,
+            )
+        if term == "exact":
+            if value is None:
+                return (
+                    NativeFilter.expr_cmp(
+                        fn_expr, "isnull_true", None, guard_lhs_null=False, guard_rhs_null=False
+                    ),
+                    None,
+                )
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.expr_cmp(
+                    fn_expr,
+                    "exact",
+                    NativeExpr.pg_type_cast(NativeExpr.lit(value), "boolean"),
+                    guard_lhs_null=True,
+                    guard_rhs_null=False,
+                ),
+                None,
+            )
+        return None, "has_unsupported_lookup"
+
+    if first in ("startswith", "endswith"):
+        fn_expr = NativeExpr.pg_range_func(first, col_expr)
+        tail = segments[1:]
+        if not tail:
+            tail = ["exact"]
+        if len(tail) == 1 and tail[0] in _TERMINAL_LOOKUPS:
+            return _build_expr_terminal_filter(
+                bridge,
+                schema,
+                fn_expr,
+                base_kind,
+                tail[0],
+                value,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+                subquery_dbs,
+                guard_lhs_null=True,
+            )
+        return build_transform_chain_filter(
+            bridge,
+            schema,
+            None,
+            fn_expr,
+            base_kind,
+            field.base_field,
+            True,
+            tail,
+            value,
+            join_key,
+            annotations,
+            required_joins,
+            under_negation,
+            outer_ctx,
+            guard_lhs_null=True,
+            subquery_dbs=subquery_dbs,
+        )
+
+    return None, "has_unsupported_lookup"
+
+
+def build_pg_scalar_range_contained_by(
+    spec: Any,
+    value: Any,
+    join_key: str | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if _RangeContainedBy is None or _RangeField is None:
+        return None, "has_unsupported_lookup"
+    if spec.field.get_lookup("contained_by") is not _RangeContainedBy:
+        return None, "has_unsupported_lookup"
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
+    if getattr(target, "generated", False):
+        target = getattr(target, "output_field", target)
+    ft = type(target)
+    if ft in (models.SmallIntegerField, models.PositiveSmallIntegerField):
+        lhs_cast, rhs_cast, synth_rf = "integer", "int4range", _IntegerRangeField()
+    elif ft in (models.IntegerField, models.PositiveIntegerField):
+        lhs_cast, rhs_cast, synth_rf = None, "int4range", _IntegerRangeField()
+    elif ft in (models.BigIntegerField, models.PositiveBigIntegerField):
+        lhs_cast, rhs_cast, synth_rf = None, "int8range", _BigIntegerRangeField()
+    elif ft is models.FloatField:
+        lhs_cast, rhs_cast, synth_rf = "numeric", "numrange", _DecimalRangeField()
+    elif ft is models.DecimalField:
+        lhs_cast, rhs_cast, synth_rf = None, "numrange", _DecimalRangeField()
+    elif ft is models.DateField:
+        lhs_cast, rhs_cast, synth_rf = None, "daterange", _DateRangeField()
+    elif ft is models.DateTimeField:
+        lhs_cast, rhs_cast, synth_rf = None, "tstzrange", _DateTimeRangeField()
+    else:
+        return None, "has_unsupported_lookup"
+    ok_r, prepped_r = prep_pg_range_value(synth_rf, value)
+    if not ok_r:
+        return None, "has_unsupported_lookup"
+    lhs_expr = NativeExpr.col(spec.column, join_key)
+    if lhs_cast is not None:
+        lhs_expr = NativeExpr.pg_cast_expr(lhs_expr, lhs_cast)
+    return (
+        NativeFilter.pg_binary_op(
+            lhs_expr, "contained_by", NativeExpr.lit(prepped_r), rhs_cast, True
+        ),
+        None,
+    )
+
+
+def _build_expr_terminal_filter(
+    bridge: Any,
+    schema: Any,
+    lhs_expr: NativeExpr,
+    cur_kind: str,
+    terminal_lookup: str,
+    value: Any,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+    *,
+    guard_lhs_null: bool = True,
+) -> tuple[NativeFilter | None, str | None]:
+    if terminal_lookup == "isnull":
+        if type(value) is not bool:
+            return None, "has_unsupported_lookup"
+        return (
+            NativeFilter.expr_cmp(
+                lhs_expr,
+                "isnull_true" if value else "isnull_false",
+                None,
+                guard_lhs_null=False,
+                guard_rhs_null=False,
+            ),
+            None,
+        )
+    if terminal_lookup == "exact" and value is None:
+        return (
+            NativeFilter.expr_cmp(
+                lhs_expr, "isnull_true", None, guard_lhs_null=False, guard_rhs_null=False
+            ),
+            None,
+        )
+    if isinstance(value, (BaseExpression, Combinable)):
+        if terminal_lookup not in bridge.EXPR_CMP_LOOKUPS or isinstance(value, QuerySet):
+            return None, "has_annotations_or_expressions"
+        rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+            schema,
+            value,
+            annotations,
+            required_joins,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if (
+            rhs_r is not None
+            or rhs_meta is None
+            or rhs_meta.contains_window
+            or rhs_meta.value_kind == "null"
+            or not bridge._kinds_comparable(cur_kind, rhs_meta.value_kind)
+        ):
+            return None, rhs_r or "has_annotations_or_expressions"
+        return (
+            NativeFilter.expr_cmp(
+                lhs_expr,
+                terminal_lookup,
+                rhs_meta.native_expr,
+                guard_lhs_null=guard_lhs_null,
+                guard_rhs_null=(bridge._rhs_needs_null_guard(rhs_meta) if guard_lhs_null else False),
+            ),
+            None,
+        )
+    if terminal_lookup in bridge.EXPR_CMP_LOOKUPS:
+        if value is None:
+            return None, "has_unsupported_lookup"
+        ok, prepped = bridge._prep_kind_value(cur_kind, value)
+        if not ok:
+            return None, "has_unsupported_lookup"
+        rhs_lit = NativeExpr.lit(prepped)
+        if cur_kind == "decimal":
+            rhs_lit = NativeExpr.cast_numeric(rhs_lit)
+        return (
+            NativeFilter.expr_cmp(
+                lhs_expr,
+                terminal_lookup,
+                rhs_lit,
+                guard_lhs_null=guard_lhs_null,
+                guard_rhs_null=False,
+            ),
+            None,
+        )
+    if terminal_lookup == "in":
+        if cur_kind == "decimal" or not bridge.is_supported_in_iterable(value):
+            return None, "has_unsupported_lookup"
+        items: list[Any] = []
+        for el in value:
+            if el is None:
+                items.append(None)
+                continue
+            ok, prepped = bridge._prep_kind_value(cur_kind, el)
+            if not ok:
+                return None, "has_unsupported_lookup"
+            items.append(prepped)
+        return NativeFilter.expr_in_list(lhs_expr, items, guard_lhs_null=guard_lhs_null), None
+    if terminal_lookup == "range":
+        if cur_kind == "decimal" or not isinstance(value, (list, tuple)) or len(value) != 2:
+            return None, "has_unsupported_lookup"
+        lo_raw, hi_raw = value
+        if lo_raw is None or hi_raw is None:
+            return None, "has_unsupported_lookup"
+        ok_lo, lo = bridge._prep_kind_value(cur_kind, lo_raw)
+        ok_hi, hi = bridge._prep_kind_value(cur_kind, hi_raw)
+        if not (ok_lo and ok_hi):
+            return None, "has_unsupported_lookup"
+        return NativeFilter.expr_range(lhs_expr, lo, hi, guard_lhs_null=guard_lhs_null), None
+    if terminal_lookup in bridge.TEXT_LOOKUPS:
+        if cur_kind != "str":
+            return None, "has_unsupported_lookup"
+        if type(value) is str:
+            val_str = value
+        elif isinstance(value, str):
+            val_str = str(value)
+        elif isinstance(value, uuid.UUID) or type(value) is int:
+            val_str = str(value)
+        else:
+            return None, "has_unsupported_lookup"
+        return (
+            NativeFilter.expr_text_lookup(
+                lhs_expr, terminal_lookup, val_str, guard_lhs_null=guard_lhs_null
+            ),
+            None,
+        )
+    return None, "has_unsupported_lookup"
+
+
+def build_pg_hstore_filter(
+    bridge: Any,
+    schema: Any,
+    spec: Any,
+    segments: list[str],
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if not spec.is_pg_hstore or not segments:
+        return None, "has_unsupported_lookup"
+    field = spec.field
+    col_expr = NativeExpr.col(spec.column, join_key)
+    first = segments[0]
+
+    if len(segments) == 1:
+        if first == "isnull":
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            return NativeFilter.atom(spec.column, "isnull", value, join_key), None
+        if first == "exact":
+            if value is None:
+                return NativeFilter.atom(spec.column, "exact", None, join_key), None
+            if isinstance(value, (BaseExpression, Combinable)):
+                rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+                    schema,
+                    value,
+                    annotations,
+                    required_joins,
+                    allow_other_col=True,
+                    allow_multi_valued=False,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
+                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_hstore":
+                    return None, rhs_r or "has_annotations_or_expressions"
+                return (
+                    NativeFilter.expr_cmp(
+                        col_expr,
+                        "exact",
+                        rhs_meta.native_expr,
+                        guard_lhs_null=True,
+                        guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+                    ),
+                    None,
+                )
+            ok_h, prepped_h = prep_pg_hstore_value(value)
+            if not ok_h:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.expr_cmp(
+                    col_expr,
+                    "exact",
+                    NativeExpr.pg_cast_expr(NativeExpr.lit(prepped_h), "hstore"),
+                    guard_lhs_null=True,
+                    guard_rhs_null=False,
+                ),
+                None,
+            )
+        if first in ("contains", "contained_by"):
+            expected_cls = _PgDataContains if first == "contains" else _PgContainedBy
+            if field.get_lookup(first) is not expected_cls:
+                return None, "has_unsupported_lookup"
+            if isinstance(value, (BaseExpression, Combinable)):
+                rhs_meta, rhs_r = bridge.build_native_scalar_expr(
+                    schema,
+                    value,
+                    annotations,
+                    required_joins,
+                    allow_other_col=True,
+                    allow_multi_valued=False,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
+                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_hstore":
+                    return None, rhs_r or "has_annotations_or_expressions"
+                return (
+                    NativeFilter.pg_binary_op(col_expr, first, rhs_meta.native_expr, None, True),
+                    None,
+                )
+            ok_h, prepped_h = prep_pg_hstore_value(value)
+            if not ok_h:
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.pg_binary_op(
+                    col_expr, first, NativeExpr.lit(prepped_h), "hstore", True
+                ),
+                None,
+            )
+        if first == "has_key":
+            if field.get_lookup("has_key") is not _PgHasKey or not isinstance(value, str):
+                return None, "has_unsupported_lookup"
+            return (
+                NativeFilter.pg_binary_op(
+                    col_expr, "has_key", NativeExpr.lit(str(value)), None, True
+                ),
+                None,
+            )
+        if first in ("has_keys", "has_any_keys"):
+            expected_cls = _PgHasKeys if first == "has_keys" else _PgHasAnyKeys
+            if field.get_lookup(first) is not expected_cls:
+                return None, "has_unsupported_lookup"
+            if not isinstance(value, (list, tuple, set, frozenset, KeysView, ValuesView)):
+                return None, "has_unsupported_lookup"
+            keys_list: list[str] = []
+            for item in value:
+                if isinstance(item, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+                    return None, "has_annotations_or_expressions"
+                keys_list.append(str(item))
+            return (
+                NativeFilter.pg_binary_op(
+                    col_expr, first, NativeExpr.lit(keys_list), "text[]", True
+                ),
+                None,
+            )
+
+    if first in ("keys", "values"):
+        expected_tf = _HStoreKeysTransform if first == "keys" else _HStoreValuesTransform
+        if field.get_transform(first) is not expected_tf:
+            return None, "has_unsupported_lookup"
+        arr_expr = NativeExpr.pg_hstore_func(first, col_expr)
+        tail = segments[1:]
+        if not tail:
+            tail = ["exact"]
+        if len(tail) == 1:
+            term = tail[0]
+            if term == "isnull":
+                if type(value) is not bool:
+                    return None, "has_unsupported_lookup"
+                return (
+                    NativeFilter.expr_cmp(
+                        arr_expr,
+                        "isnull_true" if value else "isnull_false",
+                        None,
+                        guard_lhs_null=False,
+                        guard_rhs_null=False,
+                    ),
+                    None,
+                )
+            if term == "exact":
+                if value is None:
+                    return (
+                        NativeFilter.expr_cmp(
+                            arr_expr, "isnull_true", None, guard_lhs_null=False, guard_rhs_null=False
+                        ),
+                        None,
+                    )
+                if not isinstance(value, (list, tuple)):
+                    return None, "has_unsupported_lookup"
+                str_elems = [None if el is None else str(el) for el in value]
+                return (
+                    NativeFilter.expr_cmp(
+                        arr_expr,
+                        "exact",
+                        NativeExpr.pg_cast_expr(NativeExpr.lit(str_elems), "text[]"),
+                        guard_lhs_null=True,
+                        guard_rhs_null=False,
+                    ),
+                    None,
+                )
+            if term in ("contains", "contained_by", "overlap"):
+                if not isinstance(value, (list, tuple)):
+                    return None, "has_unsupported_lookup"
+                str_elems = [None if el is None else str(el) for el in value]
+                return (
+                    NativeFilter.pg_array_expr_lookup(
+                        arr_expr, term, str_elems, "text[]", guard_lhs_null=True
+                    ),
+                    None,
+                )
+        if _ArrayField is not None:
+            return build_transform_chain_filter(
+                bridge,
+                schema,
+                None,
+                arr_expr,
+                "pg_array",
+                _ArrayField(models.TextField()),
+                True,
+                tail,
+                value,
+                join_key,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+                guard_lhs_null=True,
+                subquery_dbs=subquery_dbs,
+            )
+        return None, "has_unsupported_lookup"
+
+    # Key access transform: data__foo="bar", data__foo__icontains="ba", data__foo__isnull=True
+    tf = field.get_transform(first)
+    if _HStoreKeyTransformFactory is None or not isinstance(tf, _HStoreKeyTransformFactory):
+        return None, "has_unsupported_lookup"
+    key_expr = NativeExpr.pg_hstore_key(col_expr, first)
+    tail = segments[1:]
+    if not tail:
+        return _build_expr_terminal_filter(
+            bridge,
+            schema,
+            key_expr,
+            "str",
+            "exact",
+            value,
+            annotations,
+            required_joins,
+            under_negation,
+            outer_ctx,
+            subquery_dbs,
+            guard_lhs_null=True,
+        )
+    if len(tail) == 1 and tail[0] in _TERMINAL_LOOKUPS:
+        return _build_expr_terminal_filter(
+            bridge,
+            schema,
+            key_expr,
+            "str",
+            tail[0],
+            value,
+            annotations,
+            required_joins,
+            under_negation,
+            outer_ctx,
+            subquery_dbs,
+            guard_lhs_null=True,
+        )
+    return build_transform_chain_filter(
+        bridge,
+        schema,
+        None,
+        key_expr,
+        "str",
+        _SYNTH_CHAR_FIELD,
+        True,
+        tail,
+        value,
+        join_key,
+        annotations,
+        required_joins,
+        under_negation,
+        outer_ctx,
+        guard_lhs_null=True,
+        subquery_dbs=subquery_dbs,
+    )
+
+
+def build_composite_pk_filter(
+    bridge: Any,
+    schema: Any,
+    lookup_name: str,
+    value: Any,
+    join_key: str | None,
+    under_negation: bool,
+) -> tuple[NativeFilter | None, str | None]:
+    if not schema.is_composite_pk or not schema.pk_specs:
+        return None, "has_unsupported_lookup"
+    from stochelo.schema import resolve_mti_join_key
+
+    pk_specs = schema.pk_specs
+    cols = [(resolve_mti_join_key(join_key, s.parent_join_key), s.column) for s in pk_specs]
+
+    if lookup_name == "isnull":
+        if isinstance(value, (tuple, list)) and len(value) == 1:
+            value = value[0]
+        if type(value) is not bool:
+            return None, "has_unsupported_lookup"
+        atoms = [NativeFilter.atom(col, "isnull", value, jk) for jk, col in cols]
+        combined = atoms[0]
+        for atom in atoms[1:]:
+            combined = (
+                NativeFilter.combine_or(combined, atom)
+                if value
+                else NativeFilter.combine_and(combined, atom)
+            )
+        return combined, None
+
+    if lookup_name in ("exact", "gt", "gte", "lt", "lte"):
+        if not isinstance(value, (tuple, list)) or len(value) != len(pk_specs):
+            return None, "has_unsupported_lookup"
+        prepped_vals: list[Any] = []
+        for sp, raw_v in zip(pk_specs, value):
+            if raw_v is None:
+                prepped_vals.append(None)
+                continue
+            ok_v, pv = bridge._prep_scalar_value(sp, raw_v, lookup_name)
+            if not ok_v:
+                return None, "has_unsupported_lookup"
+            prepped_vals.append(pv)
+        return NativeFilter.tuple_cmp(cols, lookup_name, prepped_vals, guard_null=True), None
+
+    if lookup_name == "in":
+        if isinstance(value, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if not isinstance(value, (tuple, list)):
+            return None, "has_unsupported_lookup"
+        prepped_rows: list[list[Any]] = []
+        arity = len(pk_specs)
+        for row in value:
+            if not isinstance(row, (tuple, list)) or len(row) != arity:
+                return None, "has_unsupported_lookup"
+            p_row: list[Any] = []
+            for sp, raw_v in zip(pk_specs, row):
+                if raw_v is None:
+                    p_row.append(None)
+                    continue
+                ok_v, pv = bridge._prep_scalar_value(sp, raw_v, "in")
+                if not ok_v:
+                    return None, "has_unsupported_lookup"
+                p_row.append(pv)
+            prepped_rows.append(p_row)
+        return NativeFilter.tuple_in(cols, prepped_rows, guard_null=True), None
+
+    return None, "has_unsupported_lookup"
 
 
 def _mti_level_supports_native_create(

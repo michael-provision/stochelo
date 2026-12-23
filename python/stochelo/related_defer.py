@@ -14,9 +14,14 @@ def _build_only_select_mask(
 ) -> dict[Any, dict[Any, Any]]:
     if select_mask is None:
         select_mask = {}
-    select_mask[opts.pk] = {}
+    for pk_f in opts.pk_fields:
+        select_mask[pk_f] = {}
     for field_name, field_mask in mask.items():
         field = opts.get_field(field_name)
+        if getattr(opts, "is_composite_pk", False) and field is opts.pk:
+            for pk_f in opts.pk_fields:
+                select_mask.setdefault(pk_f, {})
+            continue
         field_select_mask = select_mask.setdefault(field, {})
         if field_mask:
             if not field.is_relation:
@@ -36,7 +41,8 @@ def _build_defer_select_mask(
 ) -> dict[Any, dict[Any, Any]] | None:
     if select_mask is None:
         select_mask = {}
-    select_mask[opts.pk] = {}
+    for pk_f in opts.pk_fields:
+        select_mask[pk_f] = {}
     for field in opts.concrete_fields + opts.related_objects:
         field_mask = mask.pop(field.name, None)
         field_att_mask = None
@@ -169,7 +175,8 @@ def resolve_deferred_projection(
         )
 
     base_specs = tuple(s for s in schema.concrete_fields if s.field in select_mask)
-    if not any(s.attname == schema.pk_spec.attname for s in base_specs):
+    base_attnames = {s.attname for s in base_specs}
+    if any(pks.attname not in base_attnames for pks in schema.pk_specs):
         return False, None, None
 
     mask_by_join_key: dict[str, dict[Any, Any]] = {}
@@ -211,7 +218,8 @@ def resolve_deferred_projection(
             rel_specs_by_key[jk] = t_schema.concrete_fields
         else:
             t_specs = tuple(s for s in t_schema.concrete_fields if s.field in rel_mask)
-            if not any(s.attname == t_schema.pk_spec.attname for s in t_specs):
+            t_attnames = {s.attname for s in t_specs}
+            if any(pks.attname not in t_attnames for pks in t_schema.pk_specs):
                 return False, None, None
             rel_specs_by_key[jk] = t_specs
 

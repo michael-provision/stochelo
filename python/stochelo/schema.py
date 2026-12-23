@@ -63,6 +63,50 @@ _PgArrayField = (
     else None
 )
 
+try:
+    from django.contrib.postgres.fields.ranges import (
+        BigIntegerRangeField as _PgBigIntegerRangeField,
+        DateRangeField as _PgDateRangeField,
+        DateTimeRangeField as _PgDateTimeRangeField,
+        DecimalRangeField as _PgDecimalRangeField,
+        IntegerRangeField as _PgIntegerRangeField,
+        RangeField as _PgRangeField,
+    )
+except Exception:
+    _PgRangeField = None
+    _PgIntegerRangeField = None
+    _PgBigIntegerRangeField = None
+    _PgDecimalRangeField = None
+    _PgDateRangeField = None
+    _PgDateTimeRangeField = None
+
+_PG_STANDARD_RANGE_FIELD_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        _PgIntegerRangeField,
+        _PgBigIntegerRangeField,
+        _PgDecimalRangeField,
+        _PgDateRangeField,
+        _PgDateTimeRangeField,
+    )
+    if t is not None
+)
+
+try:
+    from django.contrib.postgres.fields.hstore import HStoreField as _PgHStoreField
+except Exception:
+    _PgHStoreField = None
+
+try:
+    from django.contrib.postgres.search import SearchVectorField as _PgSearchVectorField
+except Exception:
+    _PgSearchVectorField = None
+
+try:
+    from django.db.models.fields.composite import CompositePrimaryKey as _CompositePrimaryKey
+except Exception:
+    _CompositePrimaryKey = None
+
 STANDARD_LOOKUP_CLASSES: dict[str, type] = {
     "exact": django_lookups.Exact,
     "iexact": django_lookups.IExact,
@@ -147,6 +191,11 @@ class FieldSpec:
     is_file: bool = False
     is_pg_array: bool = False
     array_base_spec: "FieldSpec | None" = None
+    array_ndim: int = 0
+    is_pg_range: bool = False
+    is_pg_hstore: bool = False
+    is_pg_search_vector: bool = False
+    is_generated: bool = False
     is_rich: bool = False
     is_custom_presave_ok: bool = False
     int_min: int | None = None
@@ -354,6 +403,11 @@ class ModelNativeSchema:
     now_db_default_fields: tuple[FieldSpec, ...] = ()
     now_db_default_field_objs: frozenset[Any] = frozenset()
     file_fields: tuple[FieldSpec, ...] = ()
+    generated_fields: tuple[FieldSpec, ...] = ()
+    generated_field_objs: frozenset[Any] = frozenset()
+    is_composite_pk: bool = False
+    pk_specs: tuple[FieldSpec, ...] = ()
+    pk_indices: tuple[int, ...] = ()
     allowed_db_returning_field_objs: frozenset[Any] = frozenset()
     has_custom_descriptor: bool = False
     all_fields_with_pk_fast: bool = False
@@ -582,6 +636,11 @@ def _resolve_default_ordering(
                     )
                 continue
 
+            if raw_name == "pk" and base_schema.is_composite_pk:
+                for pspec in base_schema.pk_specs:
+                    default_ordering.append((pspec.parent_join_key, pspec.column, descending))
+                continue
+
             order_spec = base_schema.fields_by_lookup_name.get(raw_name)
             if order_spec is None:
                 return _fail()
@@ -716,7 +775,11 @@ def _is_standard_field_class(field: models.Field) -> bool:
     return type(field).__module__.startswith("django.db.models.fields")
 
 
-def _is_supported_pg_array_base_field(base_field: models.Field) -> bool:
+def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) -> bool:
+    if depth >= 8:
+        return False
+    if _PgArrayField is not None and type(base_field) is _PgArrayField:
+        return _is_standard_pg_array_field(base_field, depth + 1)
     if not _is_standard_field_class(base_field):
         return False
     if isinstance(base_field, (models.ForeignKey, models.AutoField)):
@@ -739,7 +802,7 @@ def _is_supported_pg_array_base_field(base_field: models.Field) -> bool:
     )
 
 
-def _is_standard_pg_array_field(field: models.Field) -> bool:
+def _is_standard_pg_array_field(field: models.Field, depth: int = 0) -> bool:
     if _PgArrayField is None or type(field) is not _PgArrayField:
         return False
     if hasattr(field, "from_db_value"):
@@ -747,7 +810,31 @@ def _is_standard_pg_array_field(field: models.Field) -> bool:
     if type(field).pre_save is not models.Field.pre_save:
         return False
     base = getattr(field, "base_field", None)
-    return isinstance(base, models.Field) and _is_supported_pg_array_base_field(base)
+    return isinstance(base, models.Field) and _is_supported_pg_array_base_field(base, depth)
+
+
+def _is_standard_pg_range_field(field: models.Field) -> bool:
+    if not _PG_STANDARD_RANGE_FIELD_TYPES or type(field) not in _PG_STANDARD_RANGE_FIELD_TYPES:
+        return False
+    if hasattr(field, "from_db_value"):
+        return False
+    return type(field).pre_save is models.Field.pre_save
+
+
+def _is_standard_pg_hstore_field(field: models.Field) -> bool:
+    if _PgHStoreField is None or type(field) is not _PgHStoreField:
+        return False
+    if hasattr(field, "from_db_value"):
+        return False
+    return type(field).pre_save is models.Field.pre_save
+
+
+def _is_standard_pg_search_vector_field(field: models.Field) -> bool:
+    if _PgSearchVectorField is None or type(field) is not _PgSearchVectorField:
+        return False
+    if hasattr(field, "from_db_value"):
+        return False
+    return type(field).pre_save is models.Field.pre_save
 
 
 def _has_custom_placeholder(field: models.Field) -> bool:
@@ -759,6 +846,11 @@ def _has_custom_placeholder(field: models.Field) -> bool:
     )
     if pg_array_gp is not None and gp is pg_array_gp:
         return not _is_standard_pg_array_field(field)
+    pg_range_gp = (
+        getattr(_PgRangeField, "get_placeholder", None) if _PgRangeField is not None else None
+    )
+    if pg_range_gp is not None and gp is pg_range_gp:
+        return not _is_standard_pg_range_field(field)
     return gp is not models.BinaryField.get_placeholder
 
 
@@ -791,6 +883,16 @@ def _normalize_const_pg_array(base_field: models.Field, value: Any) -> tuple[boo
     if not isinstance(value, (list, tuple)):
         return False, None
     out: list[Any] = []
+    if _PgArrayField is not None and type(base_field) is _PgArrayField:
+        for el in value:
+            if el is None:
+                out.append(None)
+            else:
+                ok_sub, norm_sub = _normalize_const_pg_array(base_field.base_field, el)
+                if not ok_sub or norm_sub is None:
+                    return False, None
+                out.append(norm_sub)
+        return True, out
     if isinstance(base_field, models.BooleanField):
         for el in value:
             if el is None:
@@ -1000,6 +1102,11 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         if not _is_standard_field_class(target):
             fk_chain_std = False
         target = target.target_field
+    is_generated = bool(getattr(field, "generated", False))
+    if is_generated:
+        gen_out = getattr(field, "output_field", None)
+        if isinstance(gen_out, models.Field):
+            target = gen_out
     std = _is_standard_field_class(target) and fk_chain_std
     is_bool = isinstance(target, models.BooleanField)
     is_fast_int = not is_bool and isinstance(target, FAST_INT_FIELD_TYPES) and std
@@ -1019,6 +1126,10 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     )
     is_pg_array = (not is_fk) and _is_standard_pg_array_field(target)
     array_base_spec = _build_field_spec(target.base_field) if is_pg_array else None
+    array_ndim = (1 + array_base_spec.array_ndim) if (is_pg_array and array_base_spec is not None) else (1 if is_pg_array else 0)
+    is_pg_range = (not is_fk) and _is_standard_pg_range_field(target)
+    is_pg_hstore = (not is_fk) and _is_standard_pg_hstore_field(target)
+    is_pg_search_vector = (not is_fk) and _is_standard_pg_search_vector_field(target)
     is_rich = (
         is_decimal
         or is_date
@@ -1031,16 +1142,22 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         or is_duration
         or is_file
         or is_pg_array
+        or is_pg_range
+        or is_pg_hstore
+        or is_pg_search_vector
     )
     is_custom_presave_ok = (
         not std
         and not is_file
         and not is_pg_array
+        and not is_pg_range
+        and not is_pg_hstore
+        and not is_pg_search_vector
         and not isinstance(field, models.FileField)
         and not isinstance(target, models.FileField)
         and not isinstance(field, models.AutoField)
         and not isinstance(target, models.AutoField)
-        and not getattr(field, "generated", False)
+        and not is_generated
         and not _has_custom_placeholder(field)
         and not _has_custom_placeholder(target)
         and type(field).pre_save is models.Field.pre_save
@@ -1091,6 +1208,11 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_file=is_file,
         is_pg_array=is_pg_array,
         array_base_spec=array_base_spec,
+        array_ndim=array_ndim,
+        is_pg_range=is_pg_range,
+        is_pg_hstore=is_pg_hstore,
+        is_pg_search_vector=is_pg_search_vector,
+        is_generated=is_generated,
         is_rich=is_rich,
         is_custom_presave_ok=is_custom_presave_ok,
         int_min=int_min,
@@ -1328,7 +1450,7 @@ def has_standard_manager(model: type[models.Model]) -> bool:
 
 def _field_supports_native_insert(field: models.Field) -> bool:
     if getattr(field, "generated", False):
-        return False
+        return True
     if _has_custom_placeholder(field):
         return False
     if getattr(field, "db_default", models.NOT_PROVIDED) is not models.NOT_PROVIDED:
@@ -1386,7 +1508,16 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         parent_joins, parent_join_key_by_model = mti_info
         is_mti = True
     pk = meta.pk
-    if pk is None or getattr(meta, "is_composite_pk", False) or getattr(pk, "column", None) is None:
+    if pk is None:
+        return None
+    is_composite_pk = bool(getattr(meta, "is_composite_pk", False))
+    if is_composite_pk:
+        if is_mti:
+            return None
+        pk_fields_meta = getattr(meta, "pk_fields", None)
+        if not pk_fields_meta or len(pk_fields_meta) < 2:
+            return None
+    elif getattr(pk, "column", None) is None:
         return None
 
     specs: list[FieldSpec] = []
@@ -1433,19 +1564,40 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                     is_parent_link=is_plink,
                 )
 
-    pk_spec = by_lookup.get(pk.name)
-    if pk_spec is None or pk_spec.parent_join_key is not None:
-        return None
-    pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
-    by_lookup["pk"] = pk_spec
+    if is_composite_pk:
+        pk_specs_list: list[FieldSpec] = []
+        pk_indices_list: list[int] = []
+        for pk_f in meta.pk_fields:
+            ps = by_lookup.get(pk_f.name)
+            if ps is None or ps.parent_join_key is not None:
+                return None
+            pk_specs_list.append(ps)
+            pk_indices_list.append(next(i for i, s in enumerate(specs) if s.attname == ps.attname))
+        pk_specs = tuple(pk_specs_list)
+        pk_indices = tuple(pk_indices_list)
+        pk_spec = pk_specs[0]
+        pk_index = pk_indices[0]
+        pk_is_auto = False
+    else:
+        pk_spec = by_lookup.get(pk.name)
+        if pk_spec is None or pk_spec.parent_join_key is not None:
+            return None
+        pk_index = next(i for i, s in enumerate(specs) if s.attname == pk_spec.attname)
+        pk_specs = (pk_spec,)
+        pk_indices = (pk_index,)
+        by_lookup["pk"] = pk_spec
+        pk_is_auto = isinstance(pk, models.AutoField)
 
-    pk_is_auto = isinstance(pk, models.AutoField)
+    generated_fields = tuple(spec for spec in specs if spec.is_generated)
+    generated_field_objs = frozenset(spec.field for spec in generated_fields)
     standard_insert_fields = (not is_mti) and meta.order_with_respect_to is None and all(
         _field_supports_native_insert(spec.field) for spec in specs
     )
-    insert_fields_with_pk = tuple(specs)
+    insert_fields_with_pk = tuple(spec for spec in specs if not spec.is_generated)
     insert_fields_without_pk = tuple(
-        spec for spec in specs if not (pk_is_auto and spec.column == pk_spec.column)
+        spec
+        for spec in specs
+        if not spec.is_generated and not (pk_is_auto and spec.column == pk_spec.column)
     )
     insert_columns_with_pk = tuple(spec.column for spec in insert_fields_with_pk)
     insert_columns_without_pk = tuple(spec.column for spec in insert_fields_without_pk)
@@ -1485,6 +1637,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     allowed_db_returning_field_objs = (
         const_db_default_field_objs
         | now_db_default_field_objs
+        | generated_field_objs
         | frozenset(
             spec.field
             for spec in specs
@@ -1492,7 +1645,10 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         )
     )
     has_custom_descriptor = (
-        type(pk).get_pk_value_on_save is not models.Field.get_pk_value_on_save
+        (
+            not is_composite_pk
+            and type(pk).get_pk_value_on_save is not models.Field.get_pk_value_on_save
+        )
         or any(
             spec.is_custom_presave_ok
             and (desc := getattr(model, spec.attname, None)) is not None
@@ -1512,7 +1668,18 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     )
     has_tz_sensitive_field = any(
         spec.is_datetime
-        or (not _is_standard_field_class(spec.field) and not spec.is_pg_array)
+        or (
+            _PgDateTimeRangeField is not None
+            and type(spec.field) is _PgDateTimeRangeField
+        )
+        or (
+            not _is_standard_field_class(spec.field)
+            and not spec.is_pg_array
+            and not spec.is_pg_range
+            and not spec.is_pg_hstore
+            and not spec.is_pg_search_vector
+            and not spec.is_generated
+        )
         or (spec.is_foreign_key and not _is_standard_field_class(spec.field.target_field))
         for spec in specs
     )
@@ -1562,6 +1729,11 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         now_db_default_fields=now_db_default_fields,
         now_db_default_field_objs=now_db_default_field_objs,
         file_fields=file_fields,
+        generated_fields=generated_fields,
+        generated_field_objs=generated_field_objs,
+        is_composite_pk=is_composite_pk,
+        pk_specs=pk_specs,
+        pk_indices=pk_indices,
         allowed_db_returning_field_objs=allowed_db_returning_field_objs,
         has_custom_descriptor=has_custom_descriptor,
         all_fields_with_pk_fast=all_fields_with_pk_fast,
@@ -2473,6 +2645,8 @@ def _make_deepcopy_callable(template: Any) -> Any:
 def _build_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta | None:
     if (
         schema.is_mti
+        or schema.is_composite_pk
+        or schema.generated_fields
         or not schema.standard_model_methods
         or not schema.standard_insert_fields
         or schema.has_custom_descriptor
@@ -2692,6 +2866,8 @@ _FAST_SAVE_UNSET = object()
 def _build_fast_save_meta(schema: ModelNativeSchema) -> NativeFastSaveMeta | None:
     if (
         schema.is_mti
+        or schema.is_composite_pk
+        or schema.generated_fields
         or not schema.standard_insert_fields
         or schema.has_custom_descriptor
         or schema.file_fields

@@ -168,7 +168,14 @@ pub fn scalar_expr_can_be_null(
         }
         ScalarExpr::Agg(agg) => {
             let is_non_null = matches!(agg.func, AggFunc::CountStar | AggFunc::Count { .. })
-                || agg.default_val.as_ref().is_some_and(|v| !v.is_null());
+                || agg.default_val.as_ref().is_some_and(|v| !v.is_null())
+                || matches!(
+                    agg.func,
+                    AggFunc::ArrayAgg {
+                        default_elems: Some(_),
+                        ..
+                    }
+                );
             !is_non_null
         }
         ScalarExpr::Neg(inner) => scalar_expr_can_be_null(schema, joins, inner),
@@ -1130,7 +1137,14 @@ pub(crate) fn render_agg_expr_ctx(
     subq_counter: &mut usize,
     agg: &AggSpec,
 ) {
-    let has_default = agg.default_val.is_some();
+    let has_array_default = matches!(
+        &agg.func,
+        AggFunc::ArrayAgg {
+            default_elems: Some(_),
+            ..
+        }
+    );
+    let has_default = agg.default_val.is_some() || has_array_default;
     if has_default {
         out.push_str("COALESCE(");
     }
@@ -1241,6 +1255,167 @@ pub(crate) fn render_agg_expr_ctx(
             );
             out.push(')');
         }
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            distinct,
+            order_by,
+        } => {
+            out.push_str(if *distinct {
+                "STRING_AGG(DISTINCT "
+            } else {
+                "STRING_AGG("
+            });
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push_str(", ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                delimiter,
+            );
+            if !order_by.is_empty() {
+                push_order_by_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    order_by,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            out.push(')');
+        }
+        AggFunc::ArrayAgg {
+            expr,
+            distinct,
+            order_by,
+            ..
+        } => {
+            out.push_str(if *distinct {
+                "ARRAY_AGG(DISTINCT "
+            } else {
+                "ARRAY_AGG("
+            });
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            if !order_by.is_empty() {
+                push_order_by_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    order_by,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            out.push(')');
+        }
+        AggFunc::JSONBAgg {
+            expr,
+            distinct,
+            order_by,
+        } => {
+            out.push_str(if *distinct {
+                "JSONB_AGG(DISTINCT "
+            } else {
+                "JSONB_AGG("
+            });
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            if !order_by.is_empty() {
+                push_order_by_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    order_by,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            out.push(')');
+        }
+        AggFunc::BoolAnd(expr) => {
+            out.push_str("BOOL_AND(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BoolOr(expr) => {
+            out.push_str("BOOL_OR(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
     }
     if let Some(filter_box) = &agg.filter {
         let simplified = filter_box.as_ref().clone().simplify();
@@ -1261,10 +1436,42 @@ pub(crate) fn render_agg_expr_ctx(
             out.push(')');
         }
     }
-    if let Some(def_val) = &agg.default_val {
+    if let AggFunc::ArrayAgg {
+        default_pg_cast,
+        default_elems: Some(elems),
+        ..
+    } = &agg.func
+    {
+        out.push_str(", ");
+        if elems.is_empty() {
+            out.push_str("'{}'");
+        } else {
+            out.push_str("ARRAY[");
+            for (idx, el) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if el.is_null() {
+                    out.push_str("NULL");
+                } else {
+                    out.push_str("%s");
+                    params.push(el.clone());
+                }
+            }
+            out.push(']');
+        }
+        if let Some(cast_ty) = default_pg_cast {
+            out.push_str("::");
+            out.push_str(cast_ty);
+        }
+        out.push(')');
+    } else if let Some(def_val) = &agg.default_val {
         out.push_str(", ");
         if def_val.is_null() {
             out.push_str("NULL");
+        } else if matches!(agg.func, AggFunc::JSONBAgg { .. }) && dialect == Dialect::Postgres {
+            out.push_str("(%s)::jsonb");
+            params.push(def_val.clone());
         } else {
             out.push_str("%s");
             params.push(def_val.clone());

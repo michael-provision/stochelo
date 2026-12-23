@@ -335,7 +335,6 @@ pub mod py_fast_filter {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use pyo3::exceptions::PyValueError;
     use pyo3::intern;
     use pyo3::prelude::*;
     use pyo3::types::{
@@ -603,7 +602,7 @@ pub mod py_fast_filter {
         pub field_metas: Vec<FastFieldMeta>,
         pub field_indices: HashMap<String, usize>,
         pub field_indices_by_col: HashMap<String, usize>,
-        pub pk_field_idx: usize,
+        pub pk_field_idx: Option<usize>,
         pub forward_fks: HashMap<String, FastFkMeta>,
         pub reverse_fks: HashMap<String, FastReverseFkMeta>,
         pub m2m_rels: HashMap<String, FastM2mMeta>,
@@ -741,9 +740,7 @@ pub mod py_fast_filter {
                 });
             }
 
-            let pk_field_idx = *field_indices
-                .get("pk")
-                .ok_or_else(|| PyValueError::new_err("missing pk entry in field_indices"))?;
+            let pk_field_idx = field_indices.get("pk").copied();
 
             let mut forward_fks = HashMap::with_capacity(forward_fk_specs.len());
             for tup in forward_fk_specs {
@@ -1033,8 +1030,8 @@ pub mod py_fast_filter {
         }
 
         #[inline]
-        pub fn pk_field(&self) -> &FastFieldMeta {
-            &self.field_metas[self.pk_field_idx]
+        pub fn pk_field(&self) -> Option<&FastFieldMeta> {
+            self.pk_field_idx.map(|idx| &self.field_metas[idx])
         }
 
         #[inline]
@@ -1686,7 +1683,9 @@ pub mod py_fast_filter {
             target_meta: &RustSchemaMeta,
             raw_val: &Bound<'py, PyAny>,
         ) -> PyResult<Option<SqlParam>> {
-            let pk_field = target_meta.pk_field();
+            let Some(pk_field) = target_meta.pk_field() else {
+                return Ok(None);
+            };
             let raw_vt = raw_val.get_type_ptr() as usize;
             let owned_unwrapped: Bound<'py, PyAny>;
             let val: &Bound<'py, PyAny> = if raw_vt != self.types.int_type_addr
@@ -2599,7 +2598,12 @@ pub mod py_fast_filter {
                         };
                         tf
                     }
-                    None => inner_rm_ref.pk_field(),
+                    None => {
+                        let Some(tf) = inner_rm_ref.pk_field() else {
+                            return Ok(AtomCompileResult::Fallback);
+                        };
+                        tf
+                    }
                 };
                 if !kinds_comparable(lhs_kind, target_field.value_kind()) {
                     return Ok(AtomCompileResult::Fallback);
@@ -2989,7 +2993,9 @@ pub mod py_fast_filter {
             hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
         ) -> PyResult<AtomCompileResult<'py>> {
-            let pk_field = target_meta.pk_field();
+            let Some(pk_field) = target_meta.pk_field() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
             let vt_addr = val.get_type_ptr() as usize;
 
             match lookup_name {
