@@ -5,8 +5,9 @@ use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use postgres::types::{private::BytesMut, to_sql_checked, FromSql, IsNull, Kind, ToSql, Type};
-use postgres::{Client, Config, NoTls, Row as PgRow, Statement as PgStatement};
+use postgres::types::{private::BytesMut, to_sql_checked, Format, FromSql, IsNull, Kind, ToSql, Type};
+use postgres::{Client, Row as PgRow, Statement as PgStatement};
+use crate::pg_tls::connect_sync_postgres;
 use rusqlite::types::{ToSqlOutput as SqliteToSqlOutput, ValueRef as SqliteValueRef};
 use rusqlite::{
     params_from_iter, Connection as SqliteConnection, OpenFlags, ToSql as SqliteToSql,
@@ -894,7 +895,7 @@ pub(crate) fn encode_pg_numeric_str(s: &str, out: &mut BytesMut) -> Result<(), S
     Ok(())
 }
 
-fn encode_pg_numeric_vec(s: &str) -> Result<Vec<u8>, WireError> {
+pub(crate) fn encode_pg_numeric_vec(s: &str) -> Result<Vec<u8>, WireError> {
     let mut buf = BytesMut::new();
     encode_pg_numeric_str(s, &mut buf).map_err(|_| WireError::UnsupportedParam)?;
     Ok(buf.to_vec())
@@ -1610,6 +1611,252 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
     Ok(item)
 }
 
+pub(crate) fn should_prepare_for_hits(prepare_threshold: Option<usize>, hits: usize) -> bool {
+    match prepare_threshold {
+        None => false,
+        Some(k) => hits >= k,
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn parse_prepare_threshold(raw: Option<i64>) -> Result<Option<usize>, &'static str> {
+    match raw {
+        None => Ok(None),
+        Some(n) if n >= 0 => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| "prepare_threshold out of range"),
+        Some(_) => Err("prepare_threshold must be None or a non-negative integer"),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum PgUnnamedParam {
+    Null,
+    Bool(bool),
+    Int2(i16),
+    Int4(i32),
+    Int8(i64),
+    Float8(f64),
+    UntypedText(String),
+    Bytes(Vec<u8>),
+    Uuid([u8; 16]),
+    Numeric(Vec<u8>),
+    Date(i32),
+    Time(i64),
+    #[cfg(feature = "python")]
+    Timetz(i64, i32),
+    Timestamp(i64),
+    Interval(i64, i32, i32),
+    Json(String),
+    Jsonb(String),
+    Array {
+        elem_oid: u32,
+        elems: Vec<Option<Vec<u8>>>,
+    },
+}
+
+impl ToSql for PgUnnamedParam {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
+        match self {
+            Self::Null => Ok(IsNull::Yes),
+            Self::Bool(b) => ToSql::to_sql(b, ty, out),
+            Self::Int2(v) => ToSql::to_sql(v, ty, out),
+            Self::Int4(v) => ToSql::to_sql(v, ty, out),
+            Self::Int8(v) => ToSql::to_sql(v, ty, out),
+            Self::Float8(v) => ToSql::to_sql(v, ty, out),
+            Self::UntypedText(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Bytes(b) => ToSql::to_sql(b, ty, out),
+            Self::Uuid(raw) => {
+                out.extend_from_slice(raw);
+                Ok(IsNull::No)
+            }
+            Self::Numeric(raw) => {
+                out.extend_from_slice(raw);
+                Ok(IsNull::No)
+            }
+            Self::Date(days) => {
+                out.extend_from_slice(&days.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Time(us) => {
+                out.extend_from_slice(&us.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            #[cfg(feature = "python")]
+            Self::Timetz(us, zone_secs) => {
+                out.extend_from_slice(&us.to_be_bytes());
+                out.extend_from_slice(&zone_secs.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Timestamp(us) => {
+                out.extend_from_slice(&us.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Interval(us, days, months) => {
+                out.extend_from_slice(&us.to_be_bytes());
+                out.extend_from_slice(&days.to_be_bytes());
+                out.extend_from_slice(&months.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Json(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Jsonb(s) => {
+                out.extend_from_slice(&[1u8]);
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Array { elem_oid, elems } => {
+                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        match self {
+            Self::UntypedText(_) => Format::Text,
+            _ => Format::Binary,
+        }
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
+}
+
+pub(crate) fn encode_wire_params_unnamed(
+    params: &[WireParam],
+) -> Result<Vec<(PgUnnamedParam, Type)>, WireError> {
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        let pair = match p {
+            WireParam::Null => (PgUnnamedParam::Null, pg_type_from_hint_oid(0)),
+            WireParam::Bool(b) => (PgUnnamedParam::Bool(*b), Type::BOOL),
+            WireParam::Int(n) => {
+                if let Ok(v) = i16::try_from(*n) {
+                    (PgUnnamedParam::Int2(v), Type::INT2)
+                } else if let Ok(v) = i32::try_from(*n) {
+                    (PgUnnamedParam::Int4(v), Type::INT4)
+                } else {
+                    (PgUnnamedParam::Int8(*n), Type::INT8)
+                }
+            }
+            WireParam::Float(f) => (PgUnnamedParam::Float8(*f), Type::FLOAT8),
+            WireParam::Str(s) => (PgUnnamedParam::UntypedText(s.clone()), pg_type_from_hint_oid(0)),
+            WireParam::Bytes(b) => (PgUnnamedParam::Bytes(b.clone()), Type::BYTEA),
+            WireParam::Uuid(raw) => (PgUnnamedParam::Uuid(*raw), Type::UUID),
+            WireParam::Decimal(s) => (
+                PgUnnamedParam::Numeric(encode_pg_numeric_vec(s)?),
+                Type::NUMERIC,
+            ),
+            WireParam::Date { pg_days, .. } => (PgUnnamedParam::Date(*pg_days), Type::DATE),
+            WireParam::Time { micros, .. } => (PgUnnamedParam::Time(*micros), Type::TIME),
+            WireParam::DateTime {
+                pg_micros, aware, ..
+            } => (
+                PgUnnamedParam::Timestamp(*pg_micros),
+                if *aware {
+                    Type::TIMESTAMPTZ
+                } else {
+                    Type::TIMESTAMP
+                },
+            ),
+            WireParam::Duration { days, micros } => {
+                (PgUnnamedParam::Interval(*micros, *days, 0), Type::INTERVAL)
+            }
+            WireParam::Json(s) => (PgUnnamedParam::Json(s.clone()), Type::JSON),
+            WireParam::Jsonb(s) => (PgUnnamedParam::Jsonb(s.clone()), Type::JSONB),
+            WireParam::Array(items) => {
+                if infer_wire_param_oid(p) == Type::INT8_ARRAY.oid() {
+                    let mut elems = Vec::with_capacity(items.len());
+                    for el in items {
+                        match el {
+                            WireParam::Null => elems.push(None),
+                            WireParam::Int(n) => elems.push(Some(n.to_be_bytes().to_vec())),
+                            _ => return Err(WireError::UnsupportedParam),
+                        }
+                    }
+                    (
+                        PgUnnamedParam::Array {
+                            elem_oid: Type::INT8.oid(),
+                            elems,
+                        },
+                        Type::INT8_ARRAY,
+                    )
+                } else {
+                    let lit = format_pg_array_text_literal_wire(items)?;
+                    (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
+                }
+            }
+        };
+        out.push(pair);
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_wire_params_untyped_text(
+    params: &[WireParam],
+) -> Result<Vec<(PgUnnamedParam, Type)>, WireError> {
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        let pair = match p {
+            WireParam::Null => (PgUnnamedParam::Null, pg_type_from_hint_oid(0)),
+            WireParam::Bool(b) => (
+                PgUnnamedParam::UntypedText(if *b { "true" } else { "false" }.to_owned()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Int(n) => (
+                PgUnnamedParam::UntypedText(n.to_string()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Float(f) => (
+                PgUnnamedParam::UntypedText(f.to_string()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Str(s) => (PgUnnamedParam::UntypedText(s.clone()), pg_type_from_hint_oid(0)),
+            WireParam::Bytes(b) => (PgUnnamedParam::Bytes(b.clone()), Type::BYTEA),
+            WireParam::Uuid(raw) => (
+                PgUnnamedParam::UntypedText(format_uuid_hyphenated(raw)),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Decimal(s) => (
+                PgUnnamedParam::UntypedText(s.clone()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Date { iso, .. }
+            | WireParam::Time { iso, .. }
+            | WireParam::DateTime { iso, .. } => (
+                PgUnnamedParam::UntypedText(iso.clone()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Duration { days, micros } => {
+                (PgUnnamedParam::Interval(*micros, *days, 0), Type::INTERVAL)
+            }
+            WireParam::Json(s) | WireParam::Jsonb(s) => (
+                PgUnnamedParam::UntypedText(s.clone()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::Array(items) => {
+                let lit = format_pg_array_text_literal_wire(items)?;
+                (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
+            }
+        };
+        out.push(pair);
+    }
+    Ok(out)
+}
+
 pub(crate) fn bind_pg_params(
     params: &[WireParam],
     expected_types: &[Type],
@@ -1725,14 +1972,14 @@ struct PgConnEntry {
     client: Client,
     stmts: PgStmtMap,
     total_stmts: usize,
+    prepare_threshold: Option<usize>,
+    hit_counts: HashMap<(String, Vec<u32>), usize>,
 }
 
 impl PgConnEntry {
-    fn connect(dsn: &str) -> Result<Self, WireError> {
-        let cfg = Config::from_str(dsn).map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
-        let mut client = cfg
-            .connect(NoTls)
-            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+    fn connect(dsn: &str, prepare_threshold: Option<usize>) -> Result<Self, WireError> {
+        let mut client =
+            connect_sync_postgres(dsn).map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         client
             .batch_execute("SET TIME ZONE 'UTC'")
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
@@ -1740,7 +1987,74 @@ impl PgConnEntry {
             client,
             stmts: HashMap::new(),
             total_stmts: 0,
+            prepare_threshold,
+            hit_counts: HashMap::new(),
         })
+    }
+
+    fn has_cached(&self, django_sql: &str, param_oids: &[u32]) -> bool {
+        self.stmts
+            .get(django_sql)
+            .is_some_and(|variants| variants.iter().any(|(oids, _, _)| oids.as_slice() == param_oids))
+    }
+
+    fn should_prepare(&self, django_sql: &str, param_oids: &[u32]) -> bool {
+        if self.has_cached(django_sql, param_oids) {
+            return true;
+        }
+        let hits = self
+            .hit_counts
+            .get(&(django_sql.to_owned(), param_oids.to_vec()))
+            .copied()
+            .unwrap_or(0);
+        should_prepare_for_hits(self.prepare_threshold, hits)
+    }
+
+    fn record_hit(&mut self, django_sql: &str, param_oids: &[u32]) {
+        if self.prepare_threshold.is_none() {
+            return;
+        }
+        if self.hit_counts.len() >= MAX_CACHED_STMTS {
+            self.hit_counts.clear();
+        }
+        let key = (django_sql.to_owned(), param_oids.to_vec());
+        let counter = self.hit_counts.entry(key).or_insert(0);
+        *counter = counter.saturating_add(1);
+    }
+
+    fn query_unnamed(
+        client: &mut Client,
+        django_sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, WireError> {
+        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        if count != params.len() {
+            return Err(WireError::ParamCountMismatch);
+        }
+        if params.is_empty() {
+            return client
+                .query_typed(&pg_sql, &[])
+                .map_err(|e| WireError::QueryFailed(e.to_string()));
+        }
+        let encoded = encode_wire_params_unnamed(params)?;
+        let typed_refs: Vec<(&(dyn ToSql + Sync), Type)> = encoded
+            .iter()
+            .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+            .collect();
+        match client.query_typed(&pg_sql, &typed_refs) {
+            Ok(rows) => Ok(rows),
+            Err(e) if is_pg_prepare_type_mismatch(&e) => {
+                let fallback = encode_wire_params_untyped_text(params)?;
+                let fb_refs: Vec<(&(dyn ToSql + Sync), Type)> = fallback
+                    .iter()
+                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                    .collect();
+                client
+                    .query_typed(&pg_sql, &fb_refs)
+                    .map_err(|err| WireError::QueryFailed(err.to_string()))
+            }
+            Err(e) => Err(WireError::QueryFailed(e.to_string())),
+        }
     }
 
     fn get_or_prepare<'a>(
@@ -1787,7 +2101,7 @@ impl PgConnEntry {
 #[derive(Default)]
 pub struct WireConnectionPool {
     sqlite: HashMap<String, SqliteConnEntry>,
-    postgres: HashMap<String, PgConnEntry>,
+    postgres: HashMap<(String, Option<usize>), PgConnEntry>,
 }
 
 impl WireConnectionPool {
@@ -1843,28 +2157,63 @@ impl WireConnectionPool {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
+        self.query_postgres_rows_with_threshold(dsn, Some(0), django_sql, params)
+    }
+
+    pub fn query_postgres_rows_with_threshold(
+        &mut self,
+        dsn: &str,
+        prepare_threshold: Option<usize>,
+        django_sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, WireError> {
+        let pool_key = (dsn.to_owned(), prepare_threshold);
         for attempt in 0..2 {
-            let needs_connect = match self.postgres.get(dsn) {
+            let needs_connect = match self.postgres.get(&pool_key) {
                 Some(entry) => entry.client.is_closed(),
                 None => true,
             };
             if needs_connect {
-                self.postgres.remove(dsn);
-                let entry = PgConnEntry::connect(dsn)?;
-                self.postgres.insert(dsn.to_owned(), entry);
+                self.postgres.remove(&pool_key);
+                let entry = PgConnEntry::connect(dsn, prepare_threshold)?;
+                self.postgres.insert(pool_key.clone(), entry);
             }
+            let param_oids = infer_wire_param_oids(params);
+            let use_prepared = self
+                .postgres
+                .get(&pool_key)
+                .expect("inserted")
+                .should_prepare(django_sql, &param_oids);
+
+            if !use_prepared {
+                let entry = self.postgres.get_mut(&pool_key).expect("inserted");
+                match PgConnEntry::query_unnamed(&mut entry.client, django_sql, params) {
+                    Ok(rows) => {
+                        entry.record_hit(django_sql, &param_oids);
+                        return Ok(rows);
+                    }
+                    Err(WireError::ParamCountMismatch) => return Err(WireError::ParamCountMismatch),
+                    Err(WireError::UnsupportedParam) => return Err(WireError::UnsupportedParam),
+                    Err(_) if attempt == 0 => {
+                        self.postgres.remove(&pool_key);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
             let PgConnEntry {
                 client,
                 stmts,
                 total_stmts,
-            } = self.postgres.get_mut(dsn).expect("inserted");
-            let param_oids = infer_wire_param_oids(params);
+                ..
+            } = self.postgres.get_mut(&pool_key).expect("inserted");
             let prep_res =
                 PgConnEntry::get_or_prepare(client, stmts, total_stmts, django_sql, &param_oids);
             let (_, stmt, expected_params) = match prep_res {
                 Ok(entry) => entry,
                 Err(WireError::QueryFailed(_)) if attempt == 0 => {
-                    self.postgres.remove(dsn);
+                    self.postgres.remove(&pool_key);
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1878,7 +2227,7 @@ impl WireConnectionPool {
             match client.query(stmt, &param_refs) {
                 Ok(rows) => return Ok(rows),
                 Err(_) if attempt == 0 => {
-                    self.postgres.remove(dsn);
+                    self.postgres.remove(&pool_key);
                 }
                 Err(e) => return Err(WireError::QueryFailed(e.to_string())),
             }
@@ -1916,7 +2265,8 @@ pub mod py_wire {
     use super::{
         close_all_wire_connections, days_from_civil, decimal_quantize_places,
         decode_pg_binary_array_1d, format_pg_inet, format_uuid_hex, format_uuid_hyphenated,
-        is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time, parse_uuid_bytes,
+        is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
+        parse_uuid_bytes,
         pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu, rewrite_django_sql,
         ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect, WireError,
         WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
@@ -3704,6 +4054,7 @@ pub mod py_wire {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vendor, target, sql, params, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, prepare_threshold=Some(0)))]
     pub fn wire_exec_models<'py>(
         py: Python<'py>,
         vendor: &str,
@@ -3716,10 +4067,12 @@ pub mod py_wire {
         attnames: &Bound<'py, PyTuple>,
         col_coercions: &[u8],
         use_inline_setattr: bool,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -3793,7 +4146,12 @@ pub mod py_wire {
                 Ok(Some(result))
             }
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -3994,6 +4352,7 @@ pub mod py_wire {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vendor, target, sql, params, model_cls, state_cls, db_alias, base_attnames, base_coercions, base_use_inline, relations, prepare_threshold=Some(0)))]
     pub fn wire_exec_models_with_relations<'py>(
         py: Python<'py>,
         vendor: &str,
@@ -4007,10 +4366,12 @@ pub mod py_wire {
         base_coercions: &[u8],
         base_use_inline: bool,
         relations: &Bound<'py, PyList>,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4127,7 +4488,12 @@ pub mod py_wire {
                 Ok(Some(result))
             }
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -4177,6 +4543,7 @@ pub mod py_wire {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vendor, target, sql, params, field_names, col_coercions, prepare_threshold=Some(0)))]
     pub fn wire_exec_values<'py>(
         py: Python<'py>,
         vendor: &str,
@@ -4185,10 +4552,12 @@ pub mod py_wire {
         params: &Bound<'py, PyTuple>,
         field_names: &Bound<'py, PyTuple>,
         col_coercions: &[u8],
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4236,7 +4605,12 @@ pub mod py_wire {
                 Ok(())
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -4264,6 +4638,7 @@ pub mod py_wire {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vendor, target, sql, params, col_coercions, flat, prepare_threshold=Some(0)))]
     pub fn wire_exec_values_list<'py>(
         py: Python<'py>,
         vendor: &str,
@@ -4272,10 +4647,12 @@ pub mod py_wire {
         params: &Bound<'py, PyTuple>,
         col_coercions: &[u8],
         flat: bool,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4324,7 +4701,12 @@ pub mod py_wire {
                 Ok(())
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -4351,15 +4733,18 @@ pub mod py_wire {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (vendor, target, sql, params, prepare_threshold=Some(0)))]
     pub fn wire_exec_count(
         vendor: &str,
         target: &str,
         sql: &str,
         params: &Bound<'_, PyTuple>,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<i64>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4385,7 +4770,12 @@ pub mod py_wire {
                 }
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -4420,15 +4810,18 @@ pub mod py_wire {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (vendor, target, sql, params, prepare_threshold=Some(0)))]
     pub fn wire_exec_exists(
         vendor: &str,
         target: &str,
         sql: &str,
         params: &Bound<'_, PyTuple>,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<bool>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4444,7 +4837,12 @@ pub mod py_wire {
                     .is_some();
                 Ok(hit)
             }),
-            WireDialect::Postgres => match pool.query_postgres_rows(target, sql, &wire_params) {
+            WireDialect::Postgres => match pool.query_postgres_rows_with_threshold(
+                target,
+                prep_thresh,
+                sql,
+                &wire_params,
+            ) {
                 Ok(pg_rows) => Ok(!pg_rows.is_empty()),
                 Err(e) => Err(e),
             },
@@ -4455,6 +4853,7 @@ pub mod py_wire {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vendor, target, sql, params, aliases, col_coercions, empty_defaults, prepare_threshold=Some(0)))]
     pub fn wire_exec_aggregate<'py>(
         py: Python<'py>,
         vendor: &str,
@@ -4464,10 +4863,12 @@ pub mod py_wire {
         aliases: &Bound<'py, PyTuple>,
         col_coercions: &[u8],
         empty_defaults: &Bound<'py, PyTuple>,
+        prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(dialect) = WireDialect::from_vendor(vendor) else {
             return Ok(None);
         };
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
@@ -4529,7 +4930,12 @@ pub mod py_wire {
                 fill_from_row(first.map(|r| r as &dyn WireRow))
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows(target, sql, &wire_params) {
+                let pg_rows = match pool.query_postgres_rows_with_threshold(
+                    target,
+                    prep_thresh,
+                    sql,
+                    &wire_params,
+                ) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -5231,5 +5637,53 @@ mod tests {
             bind_pg_params(&[WireParam::Int(7)], &[domain_ty]).unwrap(),
             vec![PgBoundParam::Int4(7)]
         );
+    }
+
+    #[test]
+    fn pg_unnamed_params_and_prepare_threshold_policy() {
+        assert!(!should_prepare_for_hits(None, 0));
+        assert!(!should_prepare_for_hits(None, 100));
+        assert!(should_prepare_for_hits(Some(0), 0));
+        assert!(!should_prepare_for_hits(Some(3), 0));
+        assert!(!should_prepare_for_hits(Some(3), 2));
+        assert!(should_prepare_for_hits(Some(3), 3));
+        assert!(should_prepare_for_hits(Some(3), 4));
+
+        assert_eq!(parse_prepare_threshold(None), Ok(None));
+        assert_eq!(parse_prepare_threshold(Some(0)), Ok(Some(0)));
+        assert_eq!(parse_prepare_threshold(Some(5)), Ok(Some(5)));
+        assert!(parse_prepare_threshold(Some(-1)).is_err());
+
+        let params = vec![
+            WireParam::Null,
+            WireParam::Bool(true),
+            WireParam::Int(7),
+            WireParam::Int(100_000),
+            WireParam::Int(5_000_000_000),
+            WireParam::Float(1.5),
+            WireParam::Str("hello".to_string()),
+            WireParam::Bytes(vec![1, 2, 3]),
+            WireParam::Array(vec![WireParam::Int(1), WireParam::Int(2)]),
+            WireParam::Array(vec![WireParam::Int(5_000_000_000)]),
+        ];
+        let encoded = encode_wire_params_unnamed(&params).unwrap();
+        assert_eq!(encoded.len(), params.len());
+        assert_eq!(encoded[0].1.oid(), 0);
+        assert_eq!(encoded[1].1, Type::BOOL);
+        assert_eq!(encoded[2].1, Type::INT2);
+        assert_eq!(encoded[3].1, Type::INT4);
+        assert_eq!(encoded[4].1, Type::INT8);
+        assert_eq!(encoded[5].1, Type::FLOAT8);
+        assert_eq!(encoded[6].1.oid(), 0);
+        assert!(matches!(encoded[6].0.encode_format(&encoded[6].1), Format::Text));
+        assert_eq!(encoded[7].1, Type::BYTEA);
+        assert_eq!(encoded[8].1.oid(), 0);
+        assert!(matches!(encoded[8].0.encode_format(&encoded[8].1), Format::Text));
+        assert_eq!(encoded[9].1, Type::INT8_ARRAY);
+
+        let untyped = encode_wire_params_untyped_text(&params).unwrap();
+        assert_eq!(untyped.len(), params.len());
+        assert_eq!(untyped[2].1.oid(), 0);
+        assert!(matches!(untyped[2].0.encode_format(&untyped[2].1), Format::Text));
     }
 }

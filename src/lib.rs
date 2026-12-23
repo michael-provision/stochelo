@@ -7,6 +7,7 @@ pub mod fast_filter;
 pub mod fast_json;
 pub mod hydrate;
 pub mod ir;
+pub mod pg_tls;
 pub mod plan_exec;
 pub mod router;
 pub mod windows;
