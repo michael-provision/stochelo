@@ -48,9 +48,9 @@ pub(crate) mod py_bindings {
         find_sqlite_compile_error_in_plan, find_sqlite_compile_error_in_scalar,
         find_sqlite_compile_error_in_select_items, is_valid_collation_name,
         is_valid_pg_array_type, is_valid_sql_func_name, visit_coverage_ext_expr_mut,
-        visit_coverage_ext_filter_mut, CoverageExtExpr, CoverageExtFilter, DatePart,
-        DateSourceKind, DateTruncKind, JsonLookupOp, MathFuncKind, PgArrayOp, PgLiteralType,
-        SqliteCompileError, TextFuncKind, TextLookupKind,
+        visit_coverage_ext_expr_params_mut, visit_coverage_ext_filter_mut, CoverageExtExpr,
+        CoverageExtFilter, DatePart, DateSourceKind, DateTruncKind, JsonLookupOp, MathFuncKind,
+        PgArrayOp, PgLiteralType, SqliteCompileError, TextFuncKind, TextLookupKind, TzSpec,
     };
     use crate::hydrate::{
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
@@ -270,6 +270,7 @@ pub(crate) mod py_bindings {
                     &mut |e| map_opaque_scalar(e, map_idx),
                     &mut |f| map_opaque_node(f, map_idx),
                 );
+                visit_coverage_ext_expr_params_mut(ext, &mut |p| map_opaque_param(p, map_idx));
             }
             ScalarExpr::Agg(agg) => map_opaque_agg(agg, map_idx),
             ScalarExpr::Neg(inner) => map_opaque_scalar(inner, map_idx),
@@ -985,59 +986,94 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (part, source_kind, expr, use_utc_tz=false))]
+        #[pyo3(signature = (part, source_kind, expr, use_utc_tz=false, tz_params=None))]
         fn date_extract(
             py: Python<'_>,
             part: &str,
             source_kind: &str,
             expr: &Self,
             use_utc_tz: bool,
+            tz_params: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>,
         ) -> PyResult<Self> {
             let p = DatePart::from_name(part)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported date part: {part}")))?;
             let sk = DateSourceKind::from_name(source_kind).ok_or_else(|| {
                 PyValueError::new_err(format!("unsupported date source kind: {source_kind}"))
             })?;
-            let cloned = expr.clone_with_py(py);
+            let mut cloned = expr.clone_with_py(py);
+            let tz = match tz_params {
+                Some((sq_tz, sq_conn, pg_tz)) => TzSpec::Dynamic {
+                    sqlite_tz: py_to_sql_param(&sq_tz, &mut cloned.opaque_values)?,
+                    sqlite_conn_tz: py_to_sql_param(&sq_conn, &mut cloned.opaque_values)?,
+                    pg_tz: py_to_sql_param(&pg_tz, &mut cloned.opaque_values)?,
+                },
+                None => TzSpec::from_use_utc(use_utc_tz),
+            };
             Ok(Self {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateExtract {
                     part: p,
                     source_kind: sk,
                     expr: Box::new(cloned.expr),
-                    use_utc_tz,
+                    tz,
                 })),
                 opaque_values: cloned.opaque_values,
             })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (expr, use_utc_tz=false))]
-        fn trunc_date(py: Python<'_>, expr: &Self, use_utc_tz: bool) -> Self {
-            let cloned = expr.clone_with_py(py);
-            Self {
+        #[pyo3(signature = (expr, use_utc_tz=false, tz_params=None))]
+        fn trunc_date(
+            py: Python<'_>,
+            expr: &Self,
+            use_utc_tz: bool,
+            tz_params: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut cloned = expr.clone_with_py(py);
+            let tz = match tz_params {
+                Some((sq_tz, sq_conn, pg_tz)) => TzSpec::Dynamic {
+                    sqlite_tz: py_to_sql_param(&sq_tz, &mut cloned.opaque_values)?,
+                    sqlite_conn_tz: py_to_sql_param(&sq_conn, &mut cloned.opaque_values)?,
+                    pg_tz: py_to_sql_param(&pg_tz, &mut cloned.opaque_values)?,
+                },
+                None => TzSpec::from_use_utc(use_utc_tz),
+            };
+            Ok(Self {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncDate {
                     expr: Box::new(cloned.expr),
-                    use_utc_tz,
+                    tz,
                 })),
                 opaque_values: cloned.opaque_values,
-            }
+            })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (expr, use_utc_tz=false))]
-        fn trunc_time(py: Python<'_>, expr: &Self, use_utc_tz: bool) -> Self {
-            let cloned = expr.clone_with_py(py);
-            Self {
+        #[pyo3(signature = (expr, use_utc_tz=false, tz_params=None))]
+        fn trunc_time(
+            py: Python<'_>,
+            expr: &Self,
+            use_utc_tz: bool,
+            tz_params: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut cloned = expr.clone_with_py(py);
+            let tz = match tz_params {
+                Some((sq_tz, sq_conn, pg_tz)) => TzSpec::Dynamic {
+                    sqlite_tz: py_to_sql_param(&sq_tz, &mut cloned.opaque_values)?,
+                    sqlite_conn_tz: py_to_sql_param(&sq_conn, &mut cloned.opaque_values)?,
+                    pg_tz: py_to_sql_param(&pg_tz, &mut cloned.opaque_values)?,
+                },
+                None => TzSpec::from_use_utc(use_utc_tz),
+            };
+            Ok(Self {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncTime {
                     expr: Box::new(cloned.expr),
-                    use_utc_tz,
+                    tz,
                 })),
                 opaque_values: cloned.opaque_values,
-            }
+            })
         }
 
         #[staticmethod]
-        #[pyo3(signature = (kind, source_kind, output_kind, expr, use_utc_tz=false))]
+        #[pyo3(signature = (kind, source_kind, output_kind, expr, use_utc_tz=false, tz_params=None))]
         fn date_trunc(
             py: Python<'_>,
             kind: &str,
@@ -1045,6 +1081,7 @@ pub(crate) mod py_bindings {
             output_kind: &str,
             expr: &Self,
             use_utc_tz: bool,
+            tz_params: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>,
         ) -> PyResult<Self> {
             let k = DateTruncKind::from_name(kind).ok_or_else(|| {
                 PyValueError::new_err(format!("unsupported date trunc kind: {kind}"))
@@ -1055,16 +1092,72 @@ pub(crate) mod py_bindings {
             let ok = DateSourceKind::from_name(output_kind).ok_or_else(|| {
                 PyValueError::new_err(format!("unsupported date output kind: {output_kind}"))
             })?;
-            let cloned = expr.clone_with_py(py);
+            let mut cloned = expr.clone_with_py(py);
+            let tz = match tz_params {
+                Some((sq_tz, sq_conn, pg_tz)) => TzSpec::Dynamic {
+                    sqlite_tz: py_to_sql_param(&sq_tz, &mut cloned.opaque_values)?,
+                    sqlite_conn_tz: py_to_sql_param(&sq_conn, &mut cloned.opaque_values)?,
+                    pg_tz: py_to_sql_param(&pg_tz, &mut cloned.opaque_values)?,
+                },
+                None => TzSpec::from_use_utc(use_utc_tz),
+            };
             Ok(Self {
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateTrunc {
                     kind: k,
                     source_kind: sk,
                     output_kind: ok,
                     expr: Box::new(cloned.expr),
-                    use_utc_tz,
+                    tz,
                 })),
                 opaque_values: cloned.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn duration_arith(py: Python<'_>, op: &str, left: &Self, right: &Self) -> PyResult<Self> {
+            let arith = match op {
+                "+" => ArithOp::Add,
+                "-" => ArithOp::Sub,
+                "*" => ArithOp::Mul,
+                "/" => ArithOp::Div,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported duration arith op: {other}"
+                    )))
+                }
+            };
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DurationArith {
+                    op: arith,
+                    left: Box::new(l.expr),
+                    right: Box::new(r.expr),
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        fn temporal_sub(py: Python<'_>, kind: &str, left: &Self, right: &Self) -> PyResult<Self> {
+            let dk = DateSourceKind::from_name(kind).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported temporal sub kind: {kind}"))
+            })?;
+            let mut l = left.clone_with_py(py);
+            let mut r = right.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TemporalSub {
+                    kind: dk,
+                    left: Box::new(l.expr),
+                    right: Box::new(r.expr),
+                })),
+                opaque_values: l.opaque_values,
             })
         }
 
@@ -2119,13 +2212,14 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (lhs, op, pattern, guard_lhs_null=true))]
+        #[pyo3(signature = (lhs, op, pattern, guard_lhs_null=true, strip_hyphens_sqlite=false))]
         fn expr_text_lookup(
             py: Python<'_>,
             lhs: &NativeExpr,
             op: &str,
             pattern: String,
             guard_lhs_null: bool,
+            strip_hyphens_sqlite: bool,
         ) -> PyResult<Self> {
             let kind = TextLookupKind::from_name(op).ok_or_else(|| {
                 PyValueError::new_err(format!("unsupported text lookup op: {op}"))
@@ -2137,9 +2231,71 @@ pub(crate) mod py_bindings {
                     op: kind,
                     pattern,
                     guard_lhs_null,
+                    strip_hyphens_sqlite,
                 })),
                 opaque_values: l.opaque_values,
             })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (lhs, op, rhs, guard_lhs_null=true, guard_rhs_null=false, strip_hyphens_sqlite=false))]
+        fn expr_text_lookup_expr(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            op: &str,
+            rhs: &NativeExpr,
+            guard_lhs_null: bool,
+            guard_rhs_null: bool,
+            strip_hyphens_sqlite: bool,
+        ) -> PyResult<Self> {
+            let kind = TextLookupKind::from_name(op).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported text lookup op: {op}"))
+            })?;
+            let mut l = lhs.clone_with_py(py);
+            let mut r = rhs.clone_with_py(py);
+            let offset = l.opaque_values.len();
+            rebase_opaque_scalar(&mut r.expr, offset);
+            l.opaque_values.extend(r.opaque_values);
+            Ok(Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprTextLookupExpr {
+                    lhs: l.expr,
+                    op: kind,
+                    rhs: r.expr,
+                    guard_lhs_null,
+                    guard_rhs_null,
+                    strip_hyphens_sqlite,
+                })),
+                opaque_values: l.opaque_values,
+            })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (lhs, lo, hi, guard_lhs_null=true))]
+        fn expr_range_expr(
+            py: Python<'_>,
+            lhs: &NativeExpr,
+            lo: &NativeExpr,
+            hi: &NativeExpr,
+            guard_lhs_null: bool,
+        ) -> Self {
+            let mut l = lhs.clone_with_py(py);
+            let mut lo_c = lo.clone_with_py(py);
+            let off1 = l.opaque_values.len();
+            rebase_opaque_scalar(&mut lo_c.expr, off1);
+            l.opaque_values.extend(lo_c.opaque_values);
+            let mut hi_c = hi.clone_with_py(py);
+            let off2 = l.opaque_values.len();
+            rebase_opaque_scalar(&mut hi_c.expr, off2);
+            l.opaque_values.extend(hi_c.opaque_values);
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::ExprRangeExpr {
+                    lhs: l.expr,
+                    lo: lo_c.expr,
+                    hi: hi_c.expr,
+                    guard_lhs_null,
+                })),
+                opaque_values: l.opaque_values,
+            }
         }
 
         #[staticmethod]

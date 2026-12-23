@@ -2011,6 +2011,21 @@ pub mod py_wire {
     static CACHED_JSON_DECODE_ERROR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_UTC_TZ: PyOnceLock<Py<PyTzInfo>> = PyOnceLock::new();
+    static CACHED_TIMEDELTA_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+    #[inline]
+    fn get_cached_timedelta_cls<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_TIMEDELTA_CLS
+            .get_or_try_init(py, || {
+                py.import("datetime")
+                    .and_then(|m| m.getattr("timedelta"))
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
 
     #[inline]
     pub(crate) fn get_cached_uuid_cls<'py>(
@@ -2326,6 +2341,22 @@ pub mod py_wire {
             let td = PyDelta::new(py, d, s, u, false).map_err(|_| WireError::CoercionFailed)?;
             Ok(OwnedPyPtr::from_bound(td))
         }
+
+        #[inline]
+        fn timedelta_from_float(
+            &mut self,
+            py: Python<'py>,
+            micros: f64,
+        ) -> Result<OwnedPyPtr, WireError> {
+            if !micros.is_finite() {
+                return Err(WireError::CoercionFailed);
+            }
+            let td_cls = get_cached_timedelta_cls(py)?;
+            let obj = td_cls
+                .call1((0i64, 0i64, micros))
+                .map_err(|_| WireError::CoercionFailed)?;
+            Ok(OwnedPyPtr::from_bound(obj))
+        }
     }
 
     #[inline]
@@ -2402,6 +2433,7 @@ pub mod py_wire {
                 }
                 COERCE_STR => py_float_to_str(py, f),
                 COERCE_DECIMAL => cache.decimal_from_float(py, f, None),
+                COERCE_DURATION => cache.timedelta_from_float(py, f),
                 tag if decimal_quantize_places(tag).is_some() => {
                     cache.decimal_from_float(py, f, decimal_quantize_places(tag))
                 }
@@ -2446,46 +2478,61 @@ pub mod py_wire {
                     cache.uuid_from_bytes(py, &raw)
                 }
                 COERCE_DATE => {
-                    let (y, m, d) = parse_iso_date(s).ok_or(WireError::CoercionFailed)?;
-                    cache.date_from_ymd(py, y, m, d)
+                    if let Some((y, m, d)) = parse_iso_date(s) {
+                        cache.date_from_ymd(py, y, m, d)
+                    } else if let Some(dt) = parse_iso_datetime(s) {
+                        cache.date_from_ymd(py, dt.year, dt.month, dt.day)
+                    } else {
+                        Err(WireError::CoercionFailed)
+                    }
                 }
                 COERCE_TIME => {
                     let (h, m, sec, us) = parse_iso_time(s).ok_or(WireError::CoercionFailed)?;
                     cache.time_from_hmsu(py, h, m, sec, us)
                 }
                 COERCE_DATETIME_NAIVE => {
-                    let dt = parse_iso_datetime(s).ok_or(WireError::CoercionFailed)?;
-                    if dt.offset_secs.is_some() {
-                        return Err(WireError::CoercionFailed);
+                    if let Some(dt) = parse_iso_datetime(s) {
+                        if dt.offset_secs.is_some() {
+                            return Err(WireError::CoercionFailed);
+                        }
+                        cache.datetime_from_parts(
+                            py,
+                            dt.year,
+                            dt.month,
+                            dt.day,
+                            dt.hour,
+                            dt.minute,
+                            dt.second,
+                            dt.microsecond,
+                            false,
+                        )
+                    } else if let Some((y, m, d)) = parse_iso_date(s) {
+                        cache.datetime_from_parts(py, y, m, d, 0, 0, 0, 0, false)
+                    } else {
+                        Err(WireError::CoercionFailed)
                     }
-                    cache.datetime_from_parts(
-                        py,
-                        dt.year,
-                        dt.month,
-                        dt.day,
-                        dt.hour,
-                        dt.minute,
-                        dt.second,
-                        dt.microsecond,
-                        false,
-                    )
                 }
                 COERCE_DATETIME_UTC => {
-                    let dt = parse_iso_datetime(s).ok_or(WireError::CoercionFailed)?;
-                    if !matches!(dt.offset_secs, None | Some(0)) {
-                        return Err(WireError::CoercionFailed);
+                    if let Some(dt) = parse_iso_datetime(s) {
+                        if !matches!(dt.offset_secs, None | Some(0)) {
+                            return Err(WireError::CoercionFailed);
+                        }
+                        cache.datetime_from_parts(
+                            py,
+                            dt.year,
+                            dt.month,
+                            dt.day,
+                            dt.hour,
+                            dt.minute,
+                            dt.second,
+                            dt.microsecond,
+                            true,
+                        )
+                    } else if let Some((y, m, d)) = parse_iso_date(s) {
+                        cache.datetime_from_parts(py, y, m, d, 0, 0, 0, 0, true)
+                    } else {
+                        Err(WireError::CoercionFailed)
                     }
-                    cache.datetime_from_parts(
-                        py,
-                        dt.year,
-                        dt.month,
-                        dt.day,
-                        dt.hour,
-                        dt.minute,
-                        dt.second,
-                        dt.microsecond,
-                        true,
-                    )
                 }
                 COERCE_DECIMAL => cache.decimal_from_str(py, s, None),
                 tag if decimal_quantize_places(tag).is_some() => {
@@ -2792,7 +2839,10 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) if raw.0.len() == 8 => match coercion {
-                            COERCE_NONE | COERCE_DATETIME_NAIVE => {
+                            COERCE_NONE
+                            | COERCE_DATE
+                            | COERCE_DATETIME_NAIVE
+                            | COERCE_DATETIME_UTC => {
                                 let us = i64::from_be_bytes(
                                     raw.0.try_into().map_err(|_| WireError::CoercionFailed)?,
                                 );

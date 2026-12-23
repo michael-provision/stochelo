@@ -4,8 +4,8 @@ use crate::compiler::{
     scalar_expr_can_be_null, OuterCtx, SqlExpr,
 };
 use crate::ir::{
-    AggFunc, AggSpec, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinKind, JoinSpec,
-    OrderTarget, OrderTerm, ScalarExpr, SelectItem, SqlParam, SubqueryPlan, TableSchema,
+    AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinKind,
+    JoinSpec, OrderTarget, OrderTerm, ScalarExpr, SelectItem, SqlParam, SubqueryPlan, TableSchema,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +175,7 @@ pub enum PgLiteralType {
     Timestamp,
     Time,
     Uuid,
+    Interval,
 }
 
 impl PgLiteralType {
@@ -190,6 +191,7 @@ impl PgLiteralType {
             "timestamp" => Some(Self::Timestamp),
             "time" => Some(Self::Time),
             "uuid" => Some(Self::Uuid),
+            "interval" => Some(Self::Interval),
             _ => None,
         }
     }
@@ -206,6 +208,7 @@ impl PgLiteralType {
             Self::Timestamp => "timestamp",
             Self::Time => "time",
             Self::Uuid => "uuid",
+            Self::Interval => "interval",
         }
     }
 }
@@ -470,27 +473,58 @@ impl SqliteCompileError {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum TzSpec {
+    None,
+    Utc,
+    Dynamic {
+        sqlite_tz: SqlParam,
+        sqlite_conn_tz: SqlParam,
+        pg_tz: SqlParam,
+    },
+}
+
+impl TzSpec {
+    pub fn from_use_utc(use_utc: bool) -> Self {
+        if use_utc {
+            Self::Utc
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum CoverageExtExpr {
     DateExtract {
         part: DatePart,
         source_kind: DateSourceKind,
         expr: Box<ScalarExpr>,
-        use_utc_tz: bool,
+        tz: TzSpec,
     },
     TruncDate {
         expr: Box<ScalarExpr>,
-        use_utc_tz: bool,
+        tz: TzSpec,
     },
     TruncTime {
         expr: Box<ScalarExpr>,
-        use_utc_tz: bool,
+        tz: TzSpec,
     },
     DateTrunc {
         kind: DateTruncKind,
         source_kind: DateSourceKind,
         output_kind: DateSourceKind,
         expr: Box<ScalarExpr>,
-        use_utc_tz: bool,
+        tz: TzSpec,
+    },
+    DurationArith {
+        op: ArithOp,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
+    TemporalSub {
+        kind: DateSourceKind,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
     },
     Now,
     Repeat {
@@ -596,11 +630,26 @@ pub enum CoverageExtFilter {
         hi: SqlParam,
         guard_lhs_null: bool,
     },
+    ExprRangeExpr {
+        lhs: ScalarExpr,
+        lo: ScalarExpr,
+        hi: ScalarExpr,
+        guard_lhs_null: bool,
+    },
     ExprTextLookup {
         lhs: ScalarExpr,
         op: TextLookupKind,
         pattern: String,
         guard_lhs_null: bool,
+        strip_hyphens_sqlite: bool,
+    },
+    ExprTextLookupExpr {
+        lhs: ScalarExpr,
+        op: TextLookupKind,
+        rhs: ScalarExpr,
+        guard_lhs_null: bool,
+        guard_rhs_null: bool,
+        strip_hyphens_sqlite: bool,
     },
     JsonLookup {
         col_ref: ColRef,
@@ -633,10 +682,22 @@ pub enum CoverageExtSqlExpr {
         lo: SqlParam,
         hi: SqlParam,
     },
+    ExprRangeExpr {
+        lhs: ScalarExpr,
+        lo: ScalarExpr,
+        hi: ScalarExpr,
+    },
     ExprTextLookup {
         lhs: ScalarExpr,
         op: TextLookupKind,
         pattern: String,
+        strip_hyphens_sqlite: bool,
+    },
+    ExprTextLookupExpr {
+        lhs: ScalarExpr,
+        op: TextLookupKind,
+        rhs: ScalarExpr,
+        strip_hyphens_sqlite: bool,
     },
     JsonLookup {
         col_ref: ColRef,
@@ -671,7 +732,10 @@ impl CoverageExtExpr {
             Self::Now => 0,
             Self::Repeat { expr, number } => expr.subquery_depth().max(number.subquery_depth()),
             Self::StrIndex { expr, substr } => expr.subquery_depth().max(substr.subquery_depth()),
-            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+            Self::Mod { left, right, .. }
+            | Self::Power { left, right }
+            | Self::DurationArith { left, right, .. }
+            | Self::TemporalSub { left, right, .. } => {
                 left.subquery_depth().max(right.subquery_depth())
             }
             Self::BoolFilter(node) => node.subquery_depth(),
@@ -701,7 +765,10 @@ impl CoverageExtExpr {
             Self::Now => false,
             Self::Repeat { expr, number } => expr.contains_agg() || number.contains_agg(),
             Self::StrIndex { expr, substr } => expr.contains_agg() || substr.contains_agg(),
-            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+            Self::Mod { left, right, .. }
+            | Self::Power { left, right }
+            | Self::DurationArith { left, right, .. }
+            | Self::TemporalSub { left, right, .. } => {
                 left.contains_agg() || right.contains_agg()
             }
             Self::BoolFilter(node) => node.contains_agg(),
@@ -731,7 +798,10 @@ impl CoverageExtExpr {
                 expr.collect_ungrouped_col_refs(out);
                 substr.collect_ungrouped_col_refs(out);
             }
-            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+            Self::Mod { left, right, .. }
+            | Self::Power { left, right }
+            | Self::DurationArith { left, right, .. }
+            | Self::TemporalSub { left, right, .. } => {
                 left.collect_ungrouped_col_refs(out);
                 right.collect_ungrouped_col_refs(out);
             }
@@ -764,7 +834,10 @@ impl CoverageExtExpr {
             Self::StrIndex { expr, substr } => {
                 expr.contains_json_object() || substr.contains_json_object()
             }
-            Self::Mod { left, right, .. } | Self::Power { left, right } => {
+            Self::Mod { left, right, .. }
+            | Self::Power { left, right }
+            | Self::DurationArith { left, right, .. }
+            | Self::TemporalSub { left, right, .. } => {
                 left.contains_json_object() || right.contains_json_object()
             }
             Self::BoolFilter(node) => node.contains_json_object(),
@@ -781,6 +854,13 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.subquery_depth(),
+            Self::ExprRangeExpr { lhs, lo, hi, .. } => lhs
+                .subquery_depth()
+                .max(lo.subquery_depth())
+                .max(hi.subquery_depth()),
+            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+                lhs.subquery_depth().max(rhs.subquery_depth())
+            }
             Self::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
                     rhs.subquery_depth()
@@ -801,6 +881,12 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.contains_agg(),
+            Self::ExprRangeExpr { lhs, lo, hi, .. } => {
+                lhs.contains_agg() || lo.contains_agg() || hi.contains_agg()
+            }
+            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+                lhs.contains_agg() || rhs.contains_agg()
+            }
             Self::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
                     rhs.contains_agg()
@@ -817,6 +903,15 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
+            Self::ExprRangeExpr { lhs, lo, hi, .. } => {
+                lhs.collect_ungrouped_col_refs(out);
+                lo.collect_ungrouped_col_refs(out);
+                hi.collect_ungrouped_col_refs(out);
+            }
+            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+                lhs.collect_ungrouped_col_refs(out);
+                rhs.collect_ungrouped_col_refs(out);
+            }
             Self::JsonLookup { col_ref, op, .. } => {
                 if !out.contains(col_ref) {
                     out.push(col_ref.clone());
@@ -841,6 +936,14 @@ impl CoverageExtFilter {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
             | Self::ExprTextLookup { lhs, .. } => lhs.contains_json_object(),
+            Self::ExprRangeExpr { lhs, lo, hi, .. } => {
+                lhs.contains_json_object()
+                    || lo.contains_json_object()
+                    || hi.contains_json_object()
+            }
+            Self::ExprTextLookupExpr { lhs, rhs, .. } => {
+                lhs.contains_json_object() || rhs.contains_json_object()
+            }
             Self::DecimalAggCmp { agg, .. } => agg.contains_json_object(),
             Self::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
@@ -876,6 +979,15 @@ pub fn coverage_ext_expr_can_be_null(
         CoverageExtExpr::StrIndex { expr, substr } => {
             scalar_expr_can_be_null(schema, joins, expr)
                 || scalar_expr_can_be_null(schema, joins, substr)
+        }
+        CoverageExtExpr::DurationArith { op, left, right } => {
+            matches!(op, ArithOp::Div)
+                || scalar_expr_can_be_null(schema, joins, left)
+                || scalar_expr_can_be_null(schema, joins, right)
+        }
+        CoverageExtExpr::TemporalSub { left, right, .. } => {
+            scalar_expr_can_be_null(schema, joins, left)
+                || scalar_expr_can_be_null(schema, joins, right)
         }
         CoverageExtExpr::Mod { .. }
         | CoverageExtExpr::Power { .. }
@@ -953,7 +1065,9 @@ pub fn coverage_ext_filter_join_strict(flt: &CoverageExtFilter, fk_name: &str) -
                 && scalar_direct_col_join_key(lhs) == Some(fk_name)
         }
         CoverageExtFilter::ExprRange { lhs, .. }
-        | CoverageExtFilter::ExprTextLookup { lhs, .. } => {
+        | CoverageExtFilter::ExprRangeExpr { lhs, .. }
+        | CoverageExtFilter::ExprTextLookup { lhs, .. }
+        | CoverageExtFilter::ExprTextLookupExpr { lhs, .. } => {
             scalar_direct_col_join_key(lhs) == Some(fk_name)
         }
         CoverageExtFilter::JsonLookup { col_ref, op, .. } => {
@@ -1055,22 +1169,65 @@ pub fn compile_coverage_ext_filter(
                 base
             }
         }
+        CoverageExtFilter::ExprRangeExpr {
+            lhs,
+            lo,
+            hi,
+            guard_lhs_null,
+        } => {
+            let mut expr = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::ExprRangeExpr {
+                lhs: lhs.clone(),
+                lo: lo.clone(),
+                hi: hi.clone(),
+            }));
+            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
+                expr = SqlExpr::And(Box::new(expr), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())));
+            }
+            expr
+        }
         CoverageExtFilter::ExprTextLookup {
             lhs,
             op,
             pattern,
             guard_lhs_null,
+            strip_hyphens_sqlite,
         } => {
             let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::ExprTextLookup {
                 lhs: lhs.clone(),
                 op: *op,
                 pattern: pattern.clone(),
+                strip_hyphens_sqlite: *strip_hyphens_sqlite,
             }));
             if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
                 SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
             } else {
                 base
             }
+        }
+        CoverageExtFilter::ExprTextLookupExpr {
+            lhs,
+            op,
+            rhs,
+            guard_lhs_null,
+            guard_rhs_null,
+            strip_hyphens_sqlite,
+        } => {
+            let mut expr =
+                SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::ExprTextLookupExpr {
+                    lhs: lhs.clone(),
+                    op: *op,
+                    rhs: rhs.clone(),
+                    strip_hyphens_sqlite: *strip_hyphens_sqlite,
+                }));
+            if under_negation {
+                if *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
+                    expr = SqlExpr::And(Box::new(expr), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())));
+                }
+                if *guard_rhs_null && scalar_expr_can_be_null(schema, joins, rhs) {
+                    expr = SqlExpr::And(Box::new(expr), Box::new(SqlExpr::ScalarIsNotNull(rhs.clone())));
+                }
+            }
+            expr
         }
         CoverageExtFilter::JsonLookup {
             col_ref,
@@ -1334,7 +1491,7 @@ fn render_pg_tz_expr(
     outer_ctx: Option<OuterCtx<'_>>,
     subq_counter: &mut usize,
     inner: &ScalarExpr,
-    apply_utc_tz: bool,
+    tz: &TzSpec,
 ) {
     render_scalar_expr_ctx(
         out,
@@ -1347,9 +1504,88 @@ fn render_pg_tz_expr(
         subq_counter,
         inner,
     );
-    if apply_utc_tz {
-        out.push_str(" AT TIME ZONE %s");
-        params.push(SqlParam::Str("UTC".to_string()));
+    match tz {
+        TzSpec::None => {}
+        TzSpec::Utc => {
+            out.push_str(" AT TIME ZONE %s");
+            params.push(SqlParam::Str("UTC".to_string()));
+        }
+        TzSpec::Dynamic { pg_tz, .. } => {
+            out.push_str(" AT TIME ZONE %s");
+            params.push(pg_tz.clone());
+        }
+    }
+}
+
+fn push_sqlite_tz_args(out: &mut String, params: &mut Vec<SqlParam>, tz: &TzSpec) {
+    out.push_str(", %s, %s)");
+    match tz {
+        TzSpec::None | TzSpec::Utc => {
+            params.push(SqlParam::Null);
+            params.push(SqlParam::Null);
+        }
+        TzSpec::Dynamic {
+            sqlite_tz,
+            sqlite_conn_tz,
+            ..
+        } => {
+            params.push(sqlite_tz.clone());
+            params.push(sqlite_conn_tz.clone());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_lookup_rhs_expr(
+    out: &mut String,
+    params: &mut Vec<SqlParam>,
+    dialect: Dialect,
+    schema: &TableSchema,
+    base_qualifier: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    outer_ctx: Option<OuterCtx<'_>>,
+    subq_counter: &mut usize,
+    rhs: &ScalarExpr,
+    strip_hyphens_sqlite: bool,
+    escape_like_chars: bool,
+) {
+    if escape_like_chars {
+        out.push_str("REPLACE(REPLACE(REPLACE(");
+    }
+    let do_strip = dialect == Dialect::Sqlite && strip_hyphens_sqlite;
+    if do_strip {
+        out.push_str("REPLACE(");
+    }
+    if dialect == Dialect::Postgres {
+        out.push('(');
+    }
+    render_scalar_expr_ctx(
+        out,
+        params,
+        dialect,
+        schema,
+        base_qualifier,
+        joins,
+        outer_ctx,
+        subq_counter,
+        rhs,
+    );
+    if dialect == Dialect::Postgres {
+        out.push_str(")::text");
+    }
+    if do_strip {
+        out.push_str(", %s, %s)");
+        params.push(SqlParam::Str("-".to_string()));
+        params.push(SqlParam::Str(String::new()));
+    }
+    if escape_like_chars {
+        out.push_str(", %s, %s), %s, %s), %s, %s)");
+        params.push(SqlParam::Str("\\".to_string()));
+        params.push(SqlParam::Str("\\\\".to_string()));
+        params.push(SqlParam::Str("%".to_string()));
+        params.push(SqlParam::Str("\\%".to_string()));
+        params.push(SqlParam::Str("_".to_string()));
+        params.push(SqlParam::Str("\\_".to_string()));
     }
 }
 
@@ -1370,7 +1606,7 @@ pub(crate) fn render_coverage_ext_expr(
             part,
             source_kind,
             expr: inner,
-            use_utc_tz,
+            tz,
         } => match dialect {
             Dialect::Sqlite => match source_kind {
                 DateSourceKind::Date => {
@@ -1403,9 +1639,7 @@ pub(crate) fn render_coverage_ext_expr(
                         subq_counter,
                         inner,
                     );
-                    out.push_str(", %s, %s)");
-                    params.push(SqlParam::Null);
-                    params.push(SqlParam::Null);
+                    push_sqlite_tz_args(out, params, tz);
                 }
                 DateSourceKind::Time => {
                     out.push_str("django_time_extract(%s, ");
@@ -1425,7 +1659,11 @@ pub(crate) fn render_coverage_ext_expr(
                 }
             },
             Dialect::Postgres => {
-                let apply_utc = *source_kind == DateSourceKind::DateTime && *use_utc_tz;
+                let eff_tz = if *source_kind == DateSourceKind::DateTime {
+                    tz
+                } else {
+                    &TzSpec::None
+                };
                 if matches!(source_kind, DateSourceKind::DateTime | DateSourceKind::Time)
                     && *part == DatePart::Second
                 {
@@ -1441,7 +1679,7 @@ pub(crate) fn render_coverage_ext_expr(
                         outer_ctx,
                         subq_counter,
                         inner,
-                        apply_utc,
+                        eff_tz,
                     );
                     out.push_str("))");
                 } else if *part == DatePart::WeekDay {
@@ -1456,7 +1694,7 @@ pub(crate) fn render_coverage_ext_expr(
                         outer_ctx,
                         subq_counter,
                         inner,
-                        apply_utc,
+                        eff_tz,
                     );
                     out.push_str(") + 1)");
                 } else {
@@ -1473,16 +1711,13 @@ pub(crate) fn render_coverage_ext_expr(
                         outer_ctx,
                         subq_counter,
                         inner,
-                        apply_utc,
+                        eff_tz,
                     );
                     out.push(')');
                 }
             }
         },
-        CoverageExtExpr::TruncDate {
-            expr: inner,
-            use_utc_tz,
-        } => match dialect {
+        CoverageExtExpr::TruncDate { expr: inner, tz } => match dialect {
             Dialect::Sqlite => {
                 out.push_str("django_datetime_cast_date(");
                 render_scalar_expr_ctx(
@@ -1496,9 +1731,7 @@ pub(crate) fn render_coverage_ext_expr(
                     subq_counter,
                     inner,
                 );
-                out.push_str(", %s, %s)");
-                params.push(SqlParam::Null);
-                params.push(SqlParam::Null);
+                push_sqlite_tz_args(out, params, tz);
             }
             Dialect::Postgres => {
                 out.push('(');
@@ -1512,15 +1745,12 @@ pub(crate) fn render_coverage_ext_expr(
                     outer_ctx,
                     subq_counter,
                     inner,
-                    *use_utc_tz,
+                    tz,
                 );
                 out.push_str(")::date");
             }
         },
-        CoverageExtExpr::TruncTime {
-            expr: inner,
-            use_utc_tz,
-        } => match dialect {
+        CoverageExtExpr::TruncTime { expr: inner, tz } => match dialect {
             Dialect::Sqlite => {
                 out.push_str("django_datetime_cast_time(");
                 render_scalar_expr_ctx(
@@ -1534,9 +1764,7 @@ pub(crate) fn render_coverage_ext_expr(
                     subq_counter,
                     inner,
                 );
-                out.push_str(", %s, %s)");
-                params.push(SqlParam::Null);
-                params.push(SqlParam::Null);
+                push_sqlite_tz_args(out, params, tz);
             }
             Dialect::Postgres => {
                 out.push('(');
@@ -1550,7 +1778,7 @@ pub(crate) fn render_coverage_ext_expr(
                     outer_ctx,
                     subq_counter,
                     inner,
-                    *use_utc_tz,
+                    tz,
                 );
                 out.push_str(")::time");
             }
@@ -1560,7 +1788,7 @@ pub(crate) fn render_coverage_ext_expr(
             source_kind,
             output_kind,
             expr: inner,
-            use_utc_tz,
+            tz,
         } => match dialect {
             Dialect::Sqlite => {
                 out.push_str(match output_kind {
@@ -1580,33 +1808,56 @@ pub(crate) fn render_coverage_ext_expr(
                     subq_counter,
                     inner,
                 );
-                out.push_str(", %s, %s)");
-                params.push(SqlParam::Null);
-                params.push(SqlParam::Null);
+                let eff_tz = if *source_kind == DateSourceKind::DateTime {
+                    tz
+                } else {
+                    &TzSpec::None
+                };
+                push_sqlite_tz_args(out, params, eff_tz);
             }
             Dialect::Postgres => {
-                let apply_utc = *source_kind == DateSourceKind::DateTime && *use_utc_tz;
+                let eff_tz = if *source_kind == DateSourceKind::DateTime {
+                    tz
+                } else {
+                    &TzSpec::None
+                };
                 match output_kind {
-                    DateSourceKind::DateTime => {
-                        out.push_str("DATE_TRUNC(%s, ");
-                        params.push(SqlParam::Str(kind.as_sql_name().to_string()));
-                        render_scalar_expr_ctx(
-                            out,
-                            params,
-                            dialect,
-                            schema,
-                            base_qualifier,
-                            joins,
-                            outer_ctx,
-                            subq_counter,
-                            inner,
-                        );
-                        if apply_utc {
-                            out.push_str(", %s");
+                    DateSourceKind::DateTime => match eff_tz {
+                        TzSpec::Utc => {
+                            out.push_str("DATE_TRUNC(%s, ");
+                            params.push(SqlParam::Str(kind.as_sql_name().to_string()));
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                inner,
+                            );
+                            out.push_str(", %s)");
                             params.push(SqlParam::Str("UTC".to_string()));
                         }
-                        out.push(')');
-                    }
+                        TzSpec::None | TzSpec::Dynamic { .. } => {
+                            out.push_str("DATE_TRUNC(%s, ");
+                            params.push(SqlParam::Str(kind.as_sql_name().to_string()));
+                            render_pg_tz_expr(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                inner,
+                                eff_tz,
+                            );
+                            out.push(')');
+                        }
+                    },
                     DateSourceKind::Date => {
                         out.push_str("(DATE_TRUNC(%s, ");
                         params.push(SqlParam::Str(kind.as_sql_name().to_string()));
@@ -1620,7 +1871,7 @@ pub(crate) fn render_coverage_ext_expr(
                             outer_ctx,
                             subq_counter,
                             inner,
-                            apply_utc,
+                            eff_tz,
                         );
                         out.push_str("))::date");
                     }
@@ -1637,12 +1888,171 @@ pub(crate) fn render_coverage_ext_expr(
                             outer_ctx,
                             subq_counter,
                             inner,
-                            apply_utc,
+                            eff_tz,
                         );
                         out.push_str("))::time");
                     }
                 }
             }
+        },
+        CoverageExtExpr::DurationArith { op, left, right } => match dialect {
+            Dialect::Sqlite => {
+                let op_ch = match op {
+                    ArithOp::Add => "+",
+                    ArithOp::Sub => "-",
+                    ArithOp::Mul => "*",
+                    ArithOp::Div => "/",
+                    _ => "+",
+                };
+                out.push_str("(django_format_dtdelta('");
+                out.push_str(op_ch);
+                out.push_str("', ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push_str("))");
+            }
+            Dialect::Postgres => {
+                out.push('(');
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(match op {
+                    ArithOp::Add => " + ",
+                    ArithOp::Sub => " - ",
+                    ArithOp::Mul => " * ",
+                    ArithOp::Div => " / ",
+                    _ => " + ",
+                });
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push(')');
+            }
+        },
+        CoverageExtExpr::TemporalSub { kind, left, right } => match dialect {
+            Dialect::Sqlite => {
+                out.push_str(match kind {
+                    DateSourceKind::Time => "django_time_diff(",
+                    DateSourceKind::Date | DateSourceKind::DateTime => "django_timestamp_diff(",
+                });
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    left,
+                );
+                out.push_str(", ");
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    right,
+                );
+                out.push(')');
+            }
+            Dialect::Postgres => match kind {
+                DateSourceKind::Date => {
+                    out.push_str("(interval '1 day' * (");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        left,
+                    );
+                    out.push_str(" - ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        right,
+                    );
+                    out.push_str("))");
+                }
+                DateSourceKind::DateTime | DateSourceKind::Time => {
+                    out.push('(');
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        left,
+                    );
+                    out.push_str(" - ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        right,
+                    );
+                    out.push(')');
+                }
+            },
         },
         CoverageExtExpr::Now => match dialect {
             Dialect::Sqlite => {
@@ -2118,7 +2528,231 @@ pub(crate) fn render_coverage_ext_sql_expr(
             params.push(lo.clone());
             params.push(hi.clone());
         }
-        CoverageExtSqlExpr::ExprTextLookup { lhs, op, pattern } => match op {
+        CoverageExtSqlExpr::ExprRangeExpr { lhs, lo, hi } => {
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                lhs,
+            );
+            out.push_str(" BETWEEN ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                lo,
+            );
+            out.push_str(" AND ");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                hi,
+            );
+        }
+        CoverageExtSqlExpr::ExprTextLookup {
+            lhs,
+            op,
+            pattern,
+            strip_hyphens_sqlite,
+        } => {
+            let eff_pat_owned: String;
+            let eff_pat: &str = if dialect == Dialect::Sqlite && *strip_hyphens_sqlite {
+                eff_pat_owned = pattern.replace('-', "");
+                &eff_pat_owned
+            } else {
+                pattern.as_str()
+            };
+            match op {
+                TextLookupKind::IExact => match dialect {
+                    Dialect::Sqlite => {
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(" LIKE %s ESCAPE '\\'");
+                        params.push(SqlParam::Str(escape_like(eff_pat)));
+                    }
+                    Dialect::Postgres => {
+                        out.push_str("UPPER((");
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(")::text) = UPPER(%s)");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                },
+                TextLookupKind::Contains
+                | TextLookupKind::IContains
+                | TextLookupKind::StartsWith
+                | TextLookupKind::IStartsWith
+                | TextLookupKind::EndsWith
+                | TextLookupKind::IEndsWith => {
+                    let (like_pat, case_sensitive) = match op {
+                        TextLookupKind::Contains => (format!("%{}%", escape_like(eff_pat)), true),
+                        TextLookupKind::IContains => (format!("%{}%", escape_like(eff_pat)), false),
+                        TextLookupKind::StartsWith => (format!("{}%", escape_like(eff_pat)), true),
+                        TextLookupKind::IStartsWith => {
+                            (format!("{}%", escape_like(eff_pat)), false)
+                        }
+                        TextLookupKind::EndsWith => (format!("%{}", escape_like(eff_pat)), true),
+                        TextLookupKind::IEndsWith => (format!("%{}", escape_like(eff_pat)), false),
+                        _ => unreachable!(),
+                    };
+                    match (dialect, case_sensitive) {
+                        (Dialect::Sqlite, _) => {
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                lhs,
+                            );
+                            out.push_str(" LIKE %s ESCAPE '\\'");
+                            params.push(SqlParam::Str(like_pat));
+                        }
+                        (Dialect::Postgres, true) => {
+                            out.push('(');
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                lhs,
+                            );
+                            out.push_str(")::text LIKE %s");
+                            params.push(SqlParam::Str(like_pat));
+                        }
+                        (Dialect::Postgres, false) => {
+                            out.push_str("UPPER((");
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                lhs,
+                            );
+                            out.push_str(")::text) LIKE UPPER(%s)");
+                            params.push(SqlParam::Str(like_pat));
+                        }
+                    }
+                }
+                TextLookupKind::Regex => match dialect {
+                    Dialect::Sqlite => {
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(" REGEXP %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                    Dialect::Postgres => {
+                        out.push('(');
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(")::text ~ %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                },
+                TextLookupKind::IRegex => match dialect {
+                    Dialect::Sqlite => {
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(" REGEXP '(?i)' || %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                    Dialect::Postgres => {
+                        out.push('(');
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            lhs,
+                        );
+                        out.push_str(")::text ~* %s");
+                        params.push(SqlParam::Str(pattern.clone()));
+                    }
+                },
+            }
+        }
+        CoverageExtSqlExpr::ExprTextLookupExpr {
+            lhs,
+            op,
+            rhs,
+            strip_hyphens_sqlite,
+        } => match op {
             TextLookupKind::IExact => match dialect {
                 Dialect::Sqlite => {
                     render_scalar_expr_ctx(
@@ -2132,8 +2766,21 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(" LIKE %s ESCAPE '\\'");
-                    params.push(SqlParam::Str(escape_like(pattern)));
+                    out.push_str(" LIKE ");
+                    render_text_lookup_rhs_expr(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                        *strip_hyphens_sqlite,
+                        false,
+                    );
+                    out.push_str(" ESCAPE '\\'");
                 }
                 Dialect::Postgres => {
                     out.push_str("UPPER((");
@@ -2148,8 +2795,19 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(")::text) = UPPER(%s)");
-                    params.push(SqlParam::Str(pattern.clone()));
+                    out.push_str(")::text) = UPPER((");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                    out.push_str(")::text)");
                 }
             },
             TextLookupKind::Contains
@@ -2158,17 +2816,17 @@ pub(crate) fn render_coverage_ext_sql_expr(
             | TextLookupKind::IStartsWith
             | TextLookupKind::EndsWith
             | TextLookupKind::IEndsWith => {
-                let (like_pat, case_sensitive) = match op {
-                    TextLookupKind::Contains => (format!("%{}%", escape_like(pattern)), true),
-                    TextLookupKind::IContains => (format!("%{}%", escape_like(pattern)), false),
-                    TextLookupKind::StartsWith => (format!("{}%", escape_like(pattern)), true),
-                    TextLookupKind::IStartsWith => (format!("{}%", escape_like(pattern)), false),
-                    TextLookupKind::EndsWith => (format!("%{}", escape_like(pattern)), true),
-                    TextLookupKind::IEndsWith => (format!("%{}", escape_like(pattern)), false),
+                let (has_prefix, has_suffix, case_insensitive) = match op {
+                    TextLookupKind::Contains => (true, true, false),
+                    TextLookupKind::IContains => (true, true, true),
+                    TextLookupKind::StartsWith => (false, true, false),
+                    TextLookupKind::IStartsWith => (false, true, true),
+                    TextLookupKind::EndsWith => (true, false, false),
+                    TextLookupKind::IEndsWith => (true, false, true),
                     _ => unreachable!(),
                 };
-                match (dialect, case_sensitive) {
-                    (Dialect::Sqlite, _) => {
+                match dialect {
+                    Dialect::Sqlite => {
                         render_scalar_expr_ctx(
                             out,
                             params,
@@ -2180,41 +2838,69 @@ pub(crate) fn render_coverage_ext_sql_expr(
                             subq_counter,
                             lhs,
                         );
-                        out.push_str(" LIKE %s ESCAPE '\\'");
-                        params.push(SqlParam::Str(like_pat));
+                        out.push_str(" LIKE ");
                     }
-                    (Dialect::Postgres, true) => {
-                        out.push('(');
-                        render_scalar_expr_ctx(
-                            out,
-                            params,
-                            dialect,
-                            schema,
-                            base_qualifier,
-                            joins,
-                            outer_ctx,
-                            subq_counter,
-                            lhs,
-                        );
-                        out.push_str(")::text LIKE %s");
-                        params.push(SqlParam::Str(like_pat));
+                    Dialect::Postgres => {
+                        if case_insensitive {
+                            out.push_str("UPPER((");
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                lhs,
+                            );
+                            out.push_str(")::text) LIKE ");
+                        } else {
+                            out.push('(');
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                lhs,
+                            );
+                            out.push_str(")::text LIKE ");
+                        }
                     }
-                    (Dialect::Postgres, false) => {
-                        out.push_str("UPPER((");
-                        render_scalar_expr_ctx(
-                            out,
-                            params,
-                            dialect,
-                            schema,
-                            base_qualifier,
-                            joins,
-                            outer_ctx,
-                            subq_counter,
-                            lhs,
-                        );
-                        out.push_str(")::text) LIKE UPPER(%s)");
-                        params.push(SqlParam::Str(like_pat));
-                    }
+                }
+                if has_prefix {
+                    out.push_str("%s || ");
+                    params.push(SqlParam::Str("%".to_string()));
+                }
+                if case_insensitive {
+                    out.push_str("UPPER(");
+                }
+                render_text_lookup_rhs_expr(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    rhs,
+                    *strip_hyphens_sqlite,
+                    true,
+                );
+                if case_insensitive {
+                    out.push(')');
+                }
+                if has_suffix {
+                    out.push_str(" || %s");
+                    params.push(SqlParam::Str("%".to_string()));
+                }
+                if dialect == Dialect::Sqlite {
+                    out.push_str(" ESCAPE '\\'");
                 }
             }
             TextLookupKind::Regex => match dialect {
@@ -2230,8 +2916,18 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(" REGEXP %s");
-                    params.push(SqlParam::Str(pattern.clone()));
+                    out.push_str(" REGEXP ");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
                 }
                 Dialect::Postgres => {
                     out.push('(');
@@ -2246,8 +2942,19 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(")::text ~ %s");
-                    params.push(SqlParam::Str(pattern.clone()));
+                    out.push_str(")::text ~ (");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                    out.push_str(")::text");
                 }
             },
             TextLookupKind::IRegex => match dialect {
@@ -2263,8 +2970,19 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(" REGEXP '(?i)' || %s");
-                    params.push(SqlParam::Str(pattern.clone()));
+                    out.push_str(" REGEXP %s || ");
+                    params.push(SqlParam::Str("(?i)".to_string()));
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
                 }
                 Dialect::Postgres => {
                     out.push('(');
@@ -2279,8 +2997,19 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         lhs,
                     );
-                    out.push_str(")::text ~* %s");
-                    params.push(SqlParam::Str(pattern.clone()));
+                    out.push_str(")::text ~* (");
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        rhs,
+                    );
+                    out.push_str(")::text");
                 }
             },
         },
@@ -2859,7 +3588,10 @@ pub fn visit_coverage_ext_expr_mut(
             on_scalar(expr);
             on_scalar(substr);
         }
-        CoverageExtExpr::Mod { left, right, .. } | CoverageExtExpr::Power { left, right } => {
+        CoverageExtExpr::Mod { left, right, .. }
+        | CoverageExtExpr::Power { left, right }
+        | CoverageExtExpr::DurationArith { left, right, .. }
+        | CoverageExtExpr::TemporalSub { left, right, .. } => {
             on_scalar(left);
             on_scalar(right);
         }
@@ -2871,6 +3603,30 @@ pub fn visit_coverage_ext_expr_mut(
                 on_scalar(arg);
             }
         }
+    }
+}
+
+pub fn visit_coverage_ext_expr_params_mut(
+    expr: &mut CoverageExtExpr,
+    on_param: &mut impl FnMut(&mut SqlParam),
+) {
+    match expr {
+        CoverageExtExpr::DateExtract { tz, .. }
+        | CoverageExtExpr::TruncDate { tz, .. }
+        | CoverageExtExpr::TruncTime { tz, .. }
+        | CoverageExtExpr::DateTrunc { tz, .. } => {
+            if let TzSpec::Dynamic {
+                sqlite_tz,
+                sqlite_conn_tz,
+                pg_tz,
+            } = tz
+            {
+                on_param(sqlite_tz);
+                on_param(sqlite_conn_tz);
+                on_param(pg_tz);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2892,8 +3648,17 @@ pub fn visit_coverage_ext_filter_mut(
             on_param(lo);
             on_param(hi);
         }
+        CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => {
+            on_scalar(lhs);
+            on_scalar(lo);
+            on_scalar(hi);
+        }
         CoverageExtFilter::ExprTextLookup { lhs, .. } => {
             on_scalar(lhs);
+        }
+        CoverageExtFilter::ExprTextLookupExpr { lhs, rhs, .. } => {
+            on_scalar(lhs);
+            on_scalar(rhs);
         }
         CoverageExtFilter::JsonLookup { op, .. } => match op {
             JsonLookupOp::Exact { pg_param, .. }
@@ -2965,7 +3730,10 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
                 find_sqlite_compile_error_in_scalar(expr)
                     .or_else(|| find_sqlite_compile_error_in_scalar(substr))
             }
-            CoverageExtExpr::Mod { left, right, .. } | CoverageExtExpr::Power { left, right } => {
+            CoverageExtExpr::Mod { left, right, .. }
+            | CoverageExtExpr::Power { left, right }
+            | CoverageExtExpr::DurationArith { left, right, .. }
+            | CoverageExtExpr::TemporalSub { left, right, .. } => {
                 find_sqlite_compile_error_in_scalar(left)
                     .or_else(|| find_sqlite_compile_error_in_scalar(right))
             }
@@ -3077,6 +3845,15 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
             | CoverageExtFilter::ExprRange { lhs, .. }
             | CoverageExtFilter::ExprTextLookup { lhs, .. } => {
                 find_sqlite_compile_error_in_scalar(lhs)
+            }
+            CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => {
+                find_sqlite_compile_error_in_scalar(lhs)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(lo))
+                    .or_else(|| find_sqlite_compile_error_in_scalar(hi))
+            }
+            CoverageExtFilter::ExprTextLookupExpr { lhs, rhs, .. } => {
+                find_sqlite_compile_error_in_scalar(lhs)
+                    .or_else(|| find_sqlite_compile_error_in_scalar(rhs))
             }
             CoverageExtFilter::DecimalAggCmp { agg, .. } => find_sqlite_compile_error_in_agg(agg),
             CoverageExtFilter::PgArrayLookup { .. } => None,
@@ -3204,7 +3981,7 @@ mod tests {
                     part: DatePart::Year,
                     source_kind: DateSourceKind::Date,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("d"))),
-                    use_utc_tz: false,
+                    tz: TzSpec::None,
                 })),
             },
             SelectItem::Expr {
@@ -3213,14 +3990,14 @@ mod tests {
                     part: DatePart::Second,
                     source_kind: DateSourceKind::DateTime,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("dt"))),
-                    use_utc_tz: false,
+                    tz: TzSpec::None,
                 })),
             },
             SelectItem::Expr {
                 alias: "td".to_string(),
                 expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TruncDate {
                     expr: Box::new(ScalarExpr::Col(ColRef::base("dt"))),
-                    use_utc_tz: false,
+                    tz: TzSpec::None,
                 })),
             },
         ];
@@ -3572,7 +4349,7 @@ mod tests {
                 part: DatePart::Year,
                 source_kind: DateSourceKind::Date,
                 expr: Box::new(ScalarExpr::Col(ColRef::base("d"))),
-                use_utc_tz: false,
+                tz: TzSpec::None,
             })),
             values: vec![],
             guard_lhs_null: true,
@@ -3769,7 +4546,7 @@ mod tests {
                     source_kind: DateSourceKind::Date,
                     output_kind: DateSourceKind::Date,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("d"))),
-                    use_utc_tz: false,
+                    tz: TzSpec::None,
                 })),
             },
             SelectItem::Expr {
@@ -3779,7 +4556,7 @@ mod tests {
                     source_kind: DateSourceKind::DateTime,
                     output_kind: DateSourceKind::DateTime,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("dt"))),
-                    use_utc_tz: true,
+                    tz: TzSpec::Utc,
                 })),
             },
             SelectItem::Expr {
@@ -3788,7 +4565,7 @@ mod tests {
                     part: DatePart::WeekDay,
                     source_kind: DateSourceKind::Date,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("d"))),
-                    use_utc_tz: false,
+                    tz: TzSpec::None,
                 })),
             },
             SelectItem::Expr {
@@ -3797,7 +4574,7 @@ mod tests {
                     part: DatePart::IsoYear,
                     source_kind: DateSourceKind::DateTime,
                     expr: Box::new(ScalarExpr::Col(ColRef::base("dt"))),
-                    use_utc_tz: true,
+                    tz: TzSpec::Utc,
                 })),
             },
             SelectItem::Expr {
@@ -3928,6 +4705,7 @@ mod tests {
                 op: TextLookupKind::StartsWith,
                 pattern: "pre_".to_string(),
                 guard_lhs_null: true,
+                strip_hyphens_sqlite: false,
             },
         ))));
 
@@ -4449,5 +5227,147 @@ mod tests {
         assert!(pg
             .sql
             .contains("json_array_length(\"events\".\"payload\") AS \"gen_v\""));
+    }
+
+    #[test]
+    fn wave14_duration_temporal_tz_and_expr_lookups_sqlite_and_pg() {
+        let schema = sample_schema();
+        let items = vec![
+            SelectItem::Expr {
+                alias: "dt_plus".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DurationArith {
+                    op: ArithOp::Add,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("created_at"))),
+                    right: Box::new(ScalarExpr::CoverageExt(Box::new(
+                        CoverageExtExpr::PgTypeCast {
+                            expr: Box::new(ScalarExpr::Lit(SqlParam::Int(3_600_000_000))),
+                            pg_type: PgLiteralType::Interval,
+                        },
+                    ))),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "d_diff".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TemporalSub {
+                    kind: DateSourceKind::Date,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("event_date"))),
+                    right: Box::new(ScalarExpr::Col(ColRef::base("event_date"))),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "t_diff".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::TemporalSub {
+                    kind: DateSourceKind::Time,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("event_time"))),
+                    right: Box::new(ScalarExpr::Col(ColRef::base("event_time"))),
+                })),
+            },
+            SelectItem::Expr {
+                alias: "melb_yr".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateTrunc {
+                    kind: DateTruncKind::Year,
+                    source_kind: DateSourceKind::DateTime,
+                    output_kind: DateSourceKind::DateTime,
+                    expr: Box::new(ScalarExpr::Col(ColRef::base("created_at"))),
+                    tz: TzSpec::Dynamic {
+                        sqlite_tz: SqlParam::Str("Australia/Melbourne".to_string()),
+                        sqlite_conn_tz: SqlParam::Str("UTC".to_string()),
+                        pg_tz: SqlParam::Str("Australia/Melbourne".to_string()),
+                    },
+                })),
+            },
+        ];
+
+        let flt = FilterNode::And(
+            Box::new(FilterNode::CoverageExt(Box::new(
+                CoverageExtFilter::ExprTextLookup {
+                    lhs: ScalarExpr::Col(ColRef::base("name")),
+                    op: TextLookupKind::IContains,
+                    pattern: "550e-8400".to_string(),
+                    guard_lhs_null: true,
+                    strip_hyphens_sqlite: true,
+                },
+            ))),
+            Box::new(FilterNode::And(
+                Box::new(FilterNode::CoverageExt(Box::new(
+                    CoverageExtFilter::ExprTextLookupExpr {
+                        lhs: ScalarExpr::Col(ColRef::base("name")),
+                        op: TextLookupKind::Contains,
+                        rhs: ScalarExpr::Col(ColRef::base("payload")),
+                        guard_lhs_null: true,
+                        guard_rhs_null: false,
+                        strip_hyphens_sqlite: true,
+                    },
+                ))),
+                Box::new(FilterNode::CoverageExt(Box::new(
+                    CoverageExtFilter::ExprRangeExpr {
+                        lhs: ScalarExpr::Col(ColRef::base("amt")),
+                        lo: ScalarExpr::Lit(SqlParam::Int(1)),
+                        hi: ScalarExpr::Col(ColRef::base("amt")),
+                        guard_lhs_null: true,
+                    },
+                ))),
+            )),
+        );
+
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq
+            .sql
+            .contains("(django_format_dtdelta('+', \"events\".\"created_at\", %s)) AS \"dt_plus\""));
+        assert!(sq
+            .sql
+            .contains("django_timestamp_diff(\"events\".\"event_date\", \"events\".\"event_date\") AS \"d_diff\""));
+        assert!(sq
+            .sql
+            .contains("django_time_diff(\"events\".\"event_time\", \"events\".\"event_time\") AS \"t_diff\""));
+        assert!(sq
+            .sql
+            .contains("django_datetime_trunc(%s, \"events\".\"created_at\", %s, %s) AS \"melb_yr\""));
+        assert!(sq.params.contains(&SqlParam::Str("%550e8400%".to_string())));
+        assert!(sq.sql.contains("REPLACE("));
+        assert!(sq.sql.contains(" BETWEEN %s AND \"events\".\"amt\""));
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg
+            .sql
+            .contains("(\"events\".\"created_at\" + (%s)::interval) AS \"dt_plus\""));
+        assert!(pg
+            .sql
+            .contains("(interval '1 day' * (\"events\".\"event_date\" - \"events\".\"event_date\")) AS \"d_diff\""));
+        assert!(pg
+            .sql
+            .contains("(\"events\".\"event_time\" - \"events\".\"event_time\") AS \"t_diff\""));
+        assert!(pg
+            .sql
+            .contains("DATE_TRUNC(%s, \"events\".\"created_at\" AT TIME ZONE %s) AS \"melb_yr\""));
+        assert!(pg.sql.contains("UPPER("));
+        assert!(pg.params.contains(&SqlParam::Str("%550e-8400%".to_string())));
+        assert!(pg.sql.contains(" BETWEEN %s AND \"events\".\"amt\""));
     }
 }

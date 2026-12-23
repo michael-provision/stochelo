@@ -2169,7 +2169,12 @@ def _apply_native_annotate(
                 filter_annotations=merged_annotations,
                 filtered_relations=merged_filtered_relations,
             )
-            if reason is not None or scalar_meta is None or scalar_meta.value_kind == "null":
+            if (
+                reason is not None
+                or scalar_meta is None
+                or scalar_meta.value_kind == "null"
+                or scalar_meta.needs_output_field
+            ):
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
                     next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
@@ -3777,7 +3782,9 @@ def _resolve_items_converters(
                 bool_mask.append(True)
             else:
                 bool_mask.append(False)
-                if scalar_meta.coerce_kind in ("int", "float", "str", "json", "json_key") or (
+                if isinstance(scalar_meta.coerce_kind, tuple):
+                    coercions.append((idx, scalar_meta.coerce_kind))
+                elif scalar_meta.coerce_kind in ("int", "float", "str", "json", "json_key") or (
                     scalar_meta.coerce_kind in RICH_VALUE_KINDS
                 ):
                     coercions.append((idx, scalar_meta.coerce_kind))
@@ -4458,25 +4465,17 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            if (
-                bool(deferred[0])
-                and plan_check.has_group_by()
-                and any(k != "col" for k, _ in self._native_group_by)
-            ):
+            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                schema,
+                deferred,
+                select_related_keys,
+                joins_by_key,
+                select_related_restricted=self._native_select_related_restricted,
+                filtered_relations=self._native_filtered_relations,
+            )
+            if not ok_def:
                 ok = False
                 reason = "has_unsupported_lookup"
-            else:
-                ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-                    schema,
-                    deferred,
-                    select_related_keys,
-                    joins_by_key,
-                    select_related_restricted=self._native_select_related_restricted,
-                    filtered_relations=self._native_filtered_relations,
-                )
-                if not ok_def:
-                    ok = False
-                    reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -4707,9 +4706,6 @@ def _patched_count(self: QuerySet) -> int:
         if is_def_cnt or (selected_annotations_cnt and not plan.has_group_by()):
             schema_cnt = self._native_schema
             if is_def_cnt:
-                if plan.has_group_by() and any(k != "col" for k, _ in self._native_group_by):
-                    record_fallback_execution("has_unsupported_lookup")
-                    return _ORIG_METHODS["count"](self)
                 ok_def_cnt, base_specs_cnt, _ = _resolve_deferred_projection(
                     schema_cnt,
                     deferred_cnt,
@@ -4733,11 +4729,34 @@ def _patched_count(self: QuerySet) -> int:
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
             if is_def_cnt and plan.has_group_by():
                 mti_keys_cnt = frozenset(s.parent_join_key for s in schema_cnt.concrete_fields)
-                full_group_cnt = list(col_refs_cnt)
-                for k_g, p_g in self._native_group_by:
-                    if k_g == "col" and p_g[0] not in mti_keys_cnt and p_g not in full_group_cnt:
-                        full_group_cnt.append(p_g)
-                exec_plan = exec_plan.with_group_by(full_group_cnt)
+                if any(k == "expr" for k, _ in self._native_group_by):
+                    full_group_items_cnt: list[tuple[str, Any]] = [
+                        ("col", ref) for ref in col_refs_cnt
+                    ]
+                    seen_cnt_cols = set(col_refs_cnt)
+                    for k_g, p_g in self._native_group_by:
+                        if k_g == "expr":
+                            full_group_items_cnt.append((k_g, p_g))
+                        elif (
+                            k_g == "col"
+                            and p_g[0] not in mti_keys_cnt
+                            and p_g not in seen_cnt_cols
+                        ):
+                            seen_cnt_cols.add(p_g)
+                            full_group_items_cnt.append(("col", p_g))
+                    exec_plan = exec_plan.with_group_by_items(
+                        _group_by_items_to_rust(full_group_items_cnt)
+                    )
+                else:
+                    full_group_cnt = list(col_refs_cnt)
+                    for k_g, p_g in self._native_group_by:
+                        if (
+                            k_g == "col"
+                            and p_g[0] not in mti_keys_cnt
+                            and p_g not in full_group_cnt
+                        ):
+                            full_group_cnt.append(p_g)
+                    exec_plan = exec_plan.with_group_by(full_group_cnt)
     if (
         (plan.is_sliced() or plan.has_distinct_on())
         and (
@@ -6390,12 +6409,24 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    update_annotations = self._native_annotations
+    has_blocking_annotations = bool(
+        update_annotations
+        and any(
+            ann.is_agg
+            or ann.uses_joins
+            or ann.scalar is None
+            or ann.scalar.contains_agg
+            or ann.scalar.contains_window
+            for ann in update_annotations.values()
+        )
+    )
     if (
         schema.is_mti
         or plan.is_distinct()
         or plan.has_distinct_on()
         or plan.has_group_by()
-        or self._native_annotations
+        or has_blocking_annotations
         or self._native_has_outer_ref
     ):
         if not _is_nested_fallback():
@@ -6416,7 +6447,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         return 0
 
     assign_subquery_dbs: set[str] = set()
-    assignments, reason = prepare_update_assignments(schema, kwargs, subquery_dbs=assign_subquery_dbs)
+    assignments, reason = prepare_update_assignments(
+        schema,
+        kwargs,
+        subquery_dbs=assign_subquery_dbs,
+        annotations=update_annotations,
+    )
     if reason is not None or assignments is None:
         if not _is_nested_fallback():
             record_fallback_execution(reason or "unsupported_filter_or_value")

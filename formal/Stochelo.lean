@@ -110,3 +110,5 @@ import Stochelo.Wave13JsonFuncMti
 import Stochelo.Wave13JsonFuncMtiProofs
 import Stochelo.Wave14QueryProxyBitwiseUnion
 import Stochelo.Wave14QueryProxyBitwiseUnionProofs
+import Stochelo.Wave14TemporalKtSliced
+import Stochelo.Wave14TemporalKtSlicedProofs
