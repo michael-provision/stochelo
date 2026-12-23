@@ -148,6 +148,8 @@ class WireTelemetrySnapshot:
     fallback_reasons: dict[str, int] = field(default_factory=dict)
     pipelined_batches: int = 0
     pipelined_queries: int = 0
+    server_side_cursor_fetches: int = 0
+    copy_bulk_inserts: int = 0
 
 
 class _WireTelemetryStore:
@@ -159,6 +161,8 @@ class _WireTelemetryStore:
         self._reasons: Counter[str] = Counter()
         self._pipelined_batches = 0
         self._pipelined_queries = 0
+        self._server_side_cursor_fetches = 0
+        self._copy_bulk_inserts = 0
 
     def record_execution(self) -> None:
         self._exec_inc()
@@ -169,6 +173,15 @@ class _WireTelemetryStore:
         with self._lock:
             self._pipelined_batches += 1
             self._pipelined_queries += query_count
+
+    def record_server_side_cursor_fetch(self) -> None:
+        with self._lock:
+            self._server_side_cursor_fetches += 1
+
+    def record_copy_bulk_insert(self) -> None:
+        self._exec_inc()
+        with self._lock:
+            self._copy_bulk_inserts += 1
 
     def record_fallback(self, reason: str) -> None:
         with self._lock:
@@ -183,6 +196,8 @@ class _WireTelemetryStore:
                 fallback_reasons=dict(self._reasons),
                 pipelined_batches=self._pipelined_batches,
                 pipelined_queries=self._pipelined_queries,
+                server_side_cursor_fetches=self._server_side_cursor_fetches,
+                copy_bulk_inserts=self._copy_bulk_inserts,
             )
 
     def reset(self) -> None:
@@ -195,6 +210,8 @@ class _WireTelemetryStore:
             self._reasons.clear()
             self._pipelined_batches = 0
             self._pipelined_queries = 0
+            self._server_side_cursor_fetches = 0
+            self._copy_bulk_inserts = 0
 
 
 _WIRE_TELEMETRY = _WireTelemetryStore()
@@ -254,6 +271,14 @@ def close_direct_connections() -> None:
 
 def record_external_wire_execution() -> None:
     _WIRE_EXEC_INC()
+
+
+def record_server_side_cursor_fetch() -> None:
+    _WIRE_TELEMETRY.record_server_side_cursor_fetch()
+
+
+def record_copy_bulk_insert() -> None:
+    _WIRE_TELEMETRY.record_copy_bulk_insert()
 
 
 def get_wire_telemetry() -> WireTelemetrySnapshot:

@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import re
+import threading
 from typing import Any, Iterator
 import uuid
 
@@ -3219,6 +3220,190 @@ def _stream_native_iterator(
 
     effective_chunk_size = 2000 if chunk_size is None else chunk_size
     use_chunked_fetch = not conn.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
+
+    if (
+        use_chunked_fetch
+        and conn.vendor == "postgresql"
+        and conn.features.can_use_chunked_reads
+        and not coercions
+        and iterable_cls is not NamedValuesListIterable
+    ):
+        from stochelo import wire as _wire
+
+        if _wire.is_direct_driver_enabled() and _wire._is_unified_conn(conn):
+            session = _wire._get_unified_session_fast(conn)
+            if session is not None:
+                wire_params = _wire._resolve_wire_params(params, conn)
+                if wire_params is not None:
+                    direct_mode: str | None = None
+                    direct_coercions_b: bytes | None = None
+                    direct_use_inline = False
+                    direct_rel_payload: list[Any] | None = None
+                    direct_base_attnames: tuple[str, ...] = base_attnames
+
+                    if (
+                        iterable_cls is ModelIterable
+                        and not selected_annotations
+                        and not select_related_keys
+                        and not is_deferred_active
+                        and use_rust_hydrate
+                    ):
+                        eligible, c_b, u_inl, c_convs = _wire._get_model_wire_meta_hybrid(
+                            schema, conn
+                        )
+                        if eligible and not c_convs:
+                            direct_mode = "models"
+                            direct_coercions_b = c_b
+                            direct_use_inline = u_inl
+                            direct_base_attnames = schema.attnames
+                    elif (
+                        iterable_cls is ModelIterable
+                        and rel_offsets
+                        and not ann_aliases
+                        and not is_deferred_active
+                        and use_rust_hydrate
+                    ):
+                        sr_meta = _wire._get_select_related_wire_meta(schema, rel_offsets, conn)
+                        if sr_meta is not None:
+                            (
+                                sr_eligible,
+                                _all_c_b,
+                                b_c_b,
+                                b_u_inl,
+                                rel_templates,
+                                sr_convs,
+                            ) = sr_meta
+                            if sr_eligible and not sr_convs:
+                                direct_mode = "models_rel"
+                                direct_coercions_b = b_c_b
+                                direct_use_inline = b_u_inl
+                                direct_base_attnames = schema.attnames
+                                direct_rel_payload = [
+                                    (
+                                        cache_name,
+                                        rel_offsets[idx][1].target_schema.model,
+                                        t_attnames,
+                                        t_coercions_b,
+                                        col_start,
+                                        pk_col_offset,
+                                        reverse_cache_name,
+                                        parent_rel_idx,
+                                        t_use_inline,
+                                    )
+                                    for idx, (
+                                        cache_name,
+                                        t_attnames,
+                                        t_coercions_b,
+                                        col_start,
+                                        pk_col_offset,
+                                        reverse_cache_name,
+                                        parent_rel_idx,
+                                        t_use_inline,
+                                    ) in enumerate(rel_templates)
+                                ]
+                    elif (
+                        iterable_cls in (ValuesIterable, ValuesListIterable, FlatValuesListIterable)
+                        and exec_items
+                    ):
+                        v_eligible, v_c_b, v_convs = _wire._get_items_wire_coercions_hybrid(
+                            schema, exec_items, joins_by_key, conn
+                        )
+                        if v_eligible and not v_convs:
+                            direct_coercions_b = v_c_b
+                            if iterable_cls is ValuesIterable:
+                                direct_mode = "values"
+                            elif iterable_cls is FlatValuesListIterable:
+                                direct_mode = "values_list_flat"
+                            else:
+                                direct_mode = "values_list"
+
+                    if direct_mode is not None and direct_coercions_b is not None:
+                        conn._named_cursor_idx += 1
+                        curs_name = (
+                            f"_stochelo_curs_{threading.get_ident()}_{conn._named_cursor_idx}"
+                        )
+                        with_hold = bool(session.autocommit)
+                        with conn.wrap_database_errors:
+                            session.declare_server_cursor(
+                                curs_name,
+                                sql_str,
+                                wire_params,
+                                None,
+                                None,
+                                with_hold=with_hold,
+                                scrollable=False,
+                            )
+                        record_native_execution(empty_short_circuit=False)
+                        _wire.record_external_wire_execution()
+                        try:
+                            while True:
+                                with conn.wrap_database_errors:
+                                    if direct_mode == "models":
+                                        batch = session.fetch_server_cursor_models(
+                                            curs_name,
+                                            effective_chunk_size,
+                                            model_cls,
+                                            ModelState,
+                                            db_alias,
+                                            direct_base_attnames,
+                                            direct_coercions_b,
+                                            direct_use_inline,
+                                        )
+                                    elif direct_mode == "models_rel":
+                                        assert direct_rel_payload is not None
+                                        batch = session.fetch_server_cursor_models_with_relations(
+                                            curs_name,
+                                            effective_chunk_size,
+                                            model_cls,
+                                            ModelState,
+                                            db_alias,
+                                            direct_base_attnames,
+                                            direct_coercions_b,
+                                            direct_use_inline,
+                                            direct_rel_payload,
+                                        )
+                                    elif direct_mode == "values":
+                                        batch = session.fetch_server_cursor_values(
+                                            curs_name,
+                                            effective_chunk_size,
+                                            select_keys,
+                                            direct_coercions_b,
+                                        )
+                                    elif direct_mode == "values_list_flat":
+                                        batch = session.fetch_server_cursor_values_list(
+                                            curs_name,
+                                            effective_chunk_size,
+                                            direct_coercions_b,
+                                            True,
+                                        )
+                                    else:
+                                        batch = session.fetch_server_cursor_values_list(
+                                            curs_name,
+                                            effective_chunk_size,
+                                            direct_coercions_b,
+                                            False,
+                                        )
+                                _wire.record_server_side_cursor_fetch()
+                                if not batch:
+                                    break
+                                if iterable_cls is ModelIterable:
+                                    if qs._known_related_objects:
+                                        patch_mod._apply_known_related_objects(qs, batch)
+                                    if prefetch_lookups:
+                                        patch_mod.run_native_prefetch_related(
+                                            batch, prefetch_lookups, db_alias
+                                        )
+                                yield from batch
+                                if len(batch) < effective_chunk_size:
+                                    break
+                        finally:
+                            try:
+                                with conn.wrap_database_errors:
+                                    session.close_server_cursor(curs_name, with_hold=with_hold)
+                            except Exception:
+                                pass
+                        return
+
     cursor = conn.chunked_cursor() if use_chunked_fetch else conn.cursor()
     try:
         cursor.execute(sql_str, patch_mod.resolve_db_params(params, conn))

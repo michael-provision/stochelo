@@ -29,7 +29,7 @@ from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustPgSession
-from stochelo.wire import register_fork_handler
+from stochelo.wire import record_server_side_cursor_fetch, register_fork_handler
 
 register_fork_handler()
 
@@ -399,6 +399,267 @@ class _RustPgDbapiCursor:
         self.close()
 
 
+class _RustPgServerSideCursor:
+    arraysize = 1
+    itersize = 2000
+
+    def __init__(
+        self,
+        conn: "_RustPgDbapiConnection",
+        wrapper: "DatabaseWrapper",
+        *,
+        name: str,
+        scrollable: bool | None = None,
+        withhold: bool = False,
+    ) -> None:
+        self.connection = conn
+        self._session: RustPgSession = conn._session
+        self._wrapper = wrapper
+        self.name: str = name
+        self.scrollable: bool | None = scrollable
+        self.withhold: bool = bool(withhold)
+        self.arraysize: int = 1
+        self.itersize: int = 2000
+        self.rowcount: int = -1
+        self._col_meta: list[tuple[Any, ...]] | None = None
+        self._description_cache: tuple[Column, ...] | None = None
+        self._last_sql: str | None = None
+        self._last_params: Any = None
+        self._last_query_cache: str | None = None
+        self._declared: bool = False
+        self._exhausted: bool = False
+        self._closed: bool = False
+        self._iter_buf: list[tuple[Any, ...]] = []
+        self._iter_idx: int = 0
+
+    def _check_open(self) -> None:
+        if self._closed:
+            import psycopg
+
+            raise psycopg.InterfaceError("the cursor is closed")
+
+    def _resolve_tz(self) -> tuple[bool, zoneinfo.ZoneInfo | Any]:
+        use_tz = bool(settings.USE_TZ)
+        tz = (
+            self._wrapper.timezone
+            if use_tz
+            else _resolve_session_zoneinfo(self._wrapper.timezone_name)
+        )
+        return use_tz, tz
+
+    @property
+    def description(self) -> tuple[Column, ...] | None:
+        if (
+            self._description_cache is None
+            and self._col_meta is None
+            and self._declared
+            and not self._closed
+        ):
+            use_tz, tz = self._resolve_tz()
+            _, col_meta = self._session.fetch_server_cursor(
+                self.name, 0, use_tz=use_tz, tz=tz
+            )
+            self._col_meta = col_meta
+        if self._description_cache is None and self._col_meta is not None:
+            self._description_cache = tuple(
+                Column(name, oid, dsize, isize, prec, scale, None)
+                for name, oid, dsize, isize, prec, scale in self._col_meta
+            )
+        return self._description_cache
+
+    @description.setter
+    def description(self, value: tuple[Column, ...] | None) -> None:
+        self._col_meta = None
+        self._description_cache = value
+
+    @property
+    def last_query(self) -> str | None:
+        if self._last_query_cache is None and self._last_sql is not None:
+            self._last_query_cache = _compose_pg_sql(self._last_sql, self._last_params)
+        return self._last_query_cache
+
+    @property
+    def query(self) -> bytes | None:
+        q = self.last_query
+        return q.encode("utf-8") if q is not None else None
+
+    def execute(self, query: Any, params: Any = None) -> "_RustPgServerSideCursor":
+        self._check_open()
+        if self._declared:
+            self._session.close_server_cursor(self.name, with_hold=self.withhold)
+            self._declared = False
+        self._exhausted = False
+        self._iter_buf = []
+        self._iter_idx = 0
+        self._col_meta = None
+        self._description_cache = None
+
+        sql_str = str(query)
+        exec_params = params
+        if params is not None and isinstance(params, Mapping):
+            sql_str, exec_params = _convert_named_pg_params(sql_str, params)
+
+        self._last_sql = sql_str
+        self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
+        self._last_query_cache = None
+
+        _, tz = self._resolve_tz()
+        self._session.declare_server_cursor(
+            self.name,
+            sql_str,
+            exec_params,
+            None,
+            tz,
+            with_hold=self.withhold,
+            scrollable=self.scrollable,
+        )
+        self._declared = True
+        self.rowcount = -1
+        return self
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        self._check_open()
+        if not self._declared:
+            return []
+        n = self.itersize if size is None else size
+        if n <= 0:
+            return []
+
+        out: list[tuple[Any, ...]] = []
+        if self._iter_idx < len(self._iter_buf):
+            take = min(n, len(self._iter_buf) - self._iter_idx)
+            out.extend(self._iter_buf[self._iter_idx : self._iter_idx + take])
+            self._iter_idx += take
+            if self._iter_idx >= len(self._iter_buf):
+                self._iter_buf = []
+                self._iter_idx = 0
+
+        remaining = n - len(out)
+        if remaining > 0 and not self._exhausted:
+            use_tz, tz = self._resolve_tz()
+            rows, col_meta = self._session.fetch_server_cursor(
+                self.name, remaining, use_tz=use_tz, tz=tz
+            )
+            record_server_side_cursor_fetch()
+            if col_meta is not None and self._col_meta is None:
+                self._col_meta = col_meta
+                self._description_cache = None
+            if len(rows) < remaining:
+                self._exhausted = True
+            if out:
+                out.extend(rows)
+            else:
+                out = rows
+
+        self.rowcount = len(out)
+        return out
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        self._check_open()
+        if not self._declared:
+            return None
+        if self._iter_idx < len(self._iter_buf):
+            row = self._iter_buf[self._iter_idx]
+            self._iter_idx += 1
+            if self._iter_idx >= len(self._iter_buf):
+                self._iter_buf = []
+                self._iter_idx = 0
+            self.rowcount = 1
+            return row
+        if self._exhausted:
+            self.rowcount = 0
+            return None
+        use_tz, tz = self._resolve_tz()
+        rows, col_meta = self._session.fetch_server_cursor(
+            self.name, 1, use_tz=use_tz, tz=tz
+        )
+        record_server_side_cursor_fetch()
+        if col_meta is not None and self._col_meta is None:
+            self._col_meta = col_meta
+            self._description_cache = None
+        if not rows:
+            self._exhausted = True
+            self.rowcount = 0
+            return None
+        self.rowcount = 1
+        return rows[0]
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        self._check_open()
+        if not self._declared:
+            return []
+        out: list[tuple[Any, ...]] = []
+        if self._iter_idx < len(self._iter_buf):
+            out.extend(self._iter_buf[self._iter_idx :])
+            self._iter_buf = []
+            self._iter_idx = 0
+        batch_size = max(int(self.itersize), 2000)
+        while not self._exhausted:
+            chunk = self.fetchmany(batch_size)
+            if not chunk:
+                break
+            out.extend(chunk)
+        self.rowcount = len(out)
+        return out
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._iter_buf = []
+        self._iter_idx = 0
+        if self._declared:
+            self._declared = False
+            self._session.close_server_cursor(self.name, with_hold=self.withhold)
+
+    def __del__(self) -> None:
+        if not self._closed and self._declared:
+            try:
+                if self._wrapper._thread_ident == _thread.get_ident():
+                    self.close()
+            except Exception:
+                pass
+
+    def __iter__(self):
+        self._check_open()
+        return self
+
+    def __next__(self):
+        self._check_open()
+        if self._iter_idx < len(self._iter_buf):
+            row = self._iter_buf[self._iter_idx]
+            self._iter_idx += 1
+            if self._iter_idx >= len(self._iter_buf):
+                self._iter_buf = []
+                self._iter_idx = 0
+            return row
+        if not self._declared or self._exhausted:
+            raise StopIteration
+        step = max(int(self.itersize), 1)
+        use_tz, tz = self._resolve_tz()
+        rows, col_meta = self._session.fetch_server_cursor(
+            self.name, step, use_tz=use_tz, tz=tz
+        )
+        record_server_side_cursor_fetch()
+        if col_meta is not None and self._col_meta is None:
+            self._col_meta = col_meta
+            self._description_cache = None
+        if not rows:
+            self._exhausted = True
+            raise StopIteration
+        if len(rows) < step:
+            self._exhausted = True
+        self._iter_buf = rows
+        self._iter_idx = 1
+        return rows[0]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
 class _RustPgDbapiConnection:
     def __init__(self, session: RustPgSession, wrapper: "DatabaseWrapper") -> None:
         self._session = session
@@ -417,7 +678,21 @@ class _RustPgDbapiConnection:
     def in_transaction(self) -> bool:
         return self._session.in_transaction
 
-    def cursor(self, name: str | None = None, **kwargs: Any) -> _RustPgDbapiCursor:
+    def cursor(
+        self,
+        name: str | None = None,
+        scrollable: bool | None = None,
+        withhold: bool = False,
+        **kwargs: Any,
+    ) -> _RustPgDbapiCursor | _RustPgServerSideCursor:
+        if name:
+            return _RustPgServerSideCursor(
+                self,
+                self._wrapper,
+                name=name,
+                scrollable=scrollable,
+                withhold=withhold,
+            )
         return _RustPgDbapiCursor(self, self._wrapper)
 
     def commit(self) -> None:
@@ -505,6 +780,12 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         ):
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
+        if name and not self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"):
+            return self.connection.cursor(
+                name=name,
+                scrollable=False,
+                withhold=self.connection.autocommit,
+            )
         return _RustPgDbapiCursor(self.connection, self)
 
     def _fast_control_session(self) -> RustPgSession | None:

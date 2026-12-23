@@ -124,3 +124,5 @@ import Stochelo.Wave16ForkPoolAsync
 import Stochelo.Wave16ForkPoolAsyncProofs
 import Stochelo.Wave16FastPrefetch
 import Stochelo.Wave16FastPrefetchProofs
+import Stochelo.Wave16StreamingCopy
+import Stochelo.Wave16StreamingCopyProofs

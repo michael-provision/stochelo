@@ -82,6 +82,11 @@ from stochelo.telemetry import (
 )
 from stochelo.wire import (
     LazyCursor,
+    _get_unified_session_fast,
+    _is_unified_conn,
+    is_direct_driver_enabled,
+    record_copy_bulk_insert,
+    record_external_wire_execution,
     try_execute_wire_get_pk,
     try_execute_wire_get_pk_rows,
     try_execute_wire_model_select,
@@ -90,6 +95,375 @@ from stochelo.wire import (
     try_execute_wire_write,
     try_execute_wire_write_returning,
 )
+
+try:
+    from django.contrib.postgres.fields.array import ArrayField as _PgBulkArrayField
+except Exception:
+    _PgBulkArrayField = None
+
+_PG_COL_INT2 = 1
+_PG_COL_INT4 = 2
+_PG_COL_INT8 = 3
+_PG_COL_FLOAT4 = 4
+_PG_COL_FLOAT8 = 5
+_PG_COL_BOOL = 6
+_PG_COL_TEXT = 7
+_PG_COL_VARCHAR = 8
+_PG_COL_BYTEA = 9
+_PG_COL_UUID = 10
+_PG_COL_DATE = 11
+_PG_COL_TIMESTAMP = 12
+_PG_COL_TIMESTAMPTZ = 13
+_PG_COL_TIME = 14
+_PG_COL_INTERVAL = 15
+_PG_COL_NUMERIC = 16
+_PG_COL_JSON = 17
+_PG_COL_JSONB = 18
+_PG_COL_INET = 19
+_PG_COL_CIDR = 20
+_PG_COL_ARRAY_1D = 21
+
+_PG_BULK_MIN_COPY_ROWS = 8
+
+_PG_BULK_SCALAR_FIELD_TAGS: dict[type, int] = {
+    models.SmallAutoField: _PG_COL_INT2,
+    models.SmallIntegerField: _PG_COL_INT2,
+    models.PositiveSmallIntegerField: _PG_COL_INT2,
+    models.AutoField: _PG_COL_INT4,
+    models.IntegerField: _PG_COL_INT4,
+    models.PositiveIntegerField: _PG_COL_INT4,
+    models.BigAutoField: _PG_COL_INT8,
+    models.BigIntegerField: _PG_COL_INT8,
+    models.PositiveBigIntegerField: _PG_COL_INT8,
+    models.FloatField: _PG_COL_FLOAT8,
+    models.BooleanField: _PG_COL_BOOL,
+    models.TextField: _PG_COL_TEXT,
+    models.CharField: _PG_COL_VARCHAR,
+    models.SlugField: _PG_COL_VARCHAR,
+    models.EmailField: _PG_COL_VARCHAR,
+    models.URLField: _PG_COL_VARCHAR,
+    models.BinaryField: _PG_COL_BYTEA,
+    models.UUIDField: _PG_COL_UUID,
+    models.DateField: _PG_COL_DATE,
+    models.DateTimeField: _PG_COL_TIMESTAMPTZ,
+    models.TimeField: _PG_COL_TIME,
+    models.DurationField: _PG_COL_INTERVAL,
+    models.DecimalField: _PG_COL_NUMERIC,
+    models.JSONField: _PG_COL_JSONB,
+    models.GenericIPAddressField: _PG_COL_INET,
+}
+
+
+def _quote_pg_ident(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def _resolve_pg_bulk_col_spec(
+    field: Any, *, allow_array: bool
+) -> tuple[int, int] | None:
+    target = field.target_field if isinstance(field, models.ForeignKey) else field
+    target_cls = type(target)
+    scalar_tag = _PG_BULK_SCALAR_FIELD_TAGS.get(target_cls)
+    if scalar_tag is not None:
+        if target_cls is models.JSONField and getattr(target, "encoder", None) is not None:
+            return None
+        if target_cls is models.GenericIPAddressField and getattr(target, "unpack_ipv4", False):
+            return None
+        if not allow_array and getattr(target, "db_collation", None):
+            return None
+        return (scalar_tag, 0)
+    if (
+        allow_array
+        and _PgBulkArrayField is not None
+        and target_cls is _PgBulkArrayField
+    ):
+        base_field = getattr(target, "base_field", None)
+        if base_field is None:
+            return None
+        base_cls = type(base_field)
+        base_tag = _PG_BULK_SCALAR_FIELD_TAGS.get(base_cls)
+        if base_tag is None:
+            return None
+        if base_cls is models.JSONField and getattr(base_field, "encoder", None) is not None:
+            return None
+        if base_cls is models.GenericIPAddressField and getattr(base_field, "unpack_ipv4", False):
+            return None
+        return (_PG_COL_ARRAY_1D, base_tag)
+    return None
+
+
+@dataclass(frozen=True)
+class _PgBulkPlanMeta:
+    eligible_copy: bool
+    eligible_unnest: bool
+    has_fk_or_private_rel: bool
+    has_auto_now: bool
+    has_db_default: bool
+    has_file_fields: bool
+    copy_sql: str
+    copy_attnames: tuple[str, ...]
+    copy_col_specs: list[tuple[int, int]]
+    copy_pk_col_idx: int
+    unnest_sql: str
+    unnest_attnames: tuple[str, ...]
+    unnest_col_specs: list[tuple[int, int]]
+    pk_attname: str
+
+
+def _get_pg_bulk_plan_meta(schema: ModelNativeSchema, conn: Any) -> _PgBulkPlanMeta:
+    cached: _PgBulkPlanMeta | None = schema.__dict__.get("_pg_bulk_plan_meta")
+    if cached is not None:
+        return cached
+
+    opts = schema.model._meta
+    has_fk = any(s.is_foreign_key for s in schema.concrete_fields)
+    has_priv_rel = any(
+        f.is_relation and hasattr(f, "fk_field") for f in opts.private_fields
+    )
+    has_auto_now = bool(schema.auto_now_or_add_fields)
+    has_db_default = bool(schema.const_db_default_fields or schema.now_db_default_fields)
+    has_file = bool(schema.file_fields)
+    has_custom_presave = any(s.is_custom_presave_ok for s in schema.concrete_fields)
+
+    base_ok = not schema.is_mti and not has_file and not has_custom_presave and not has_db_default
+
+    copy_specs: list[tuple[int, int]] = []
+    eligible_copy = base_ok and bool(schema.insert_fields_with_pk)
+    copy_pk_col_idx = -1
+    if eligible_copy:
+        for idx, s in enumerate(schema.insert_fields_with_pk):
+            if s.attname == schema.pk_spec.attname:
+                copy_pk_col_idx = idx
+            cs = _resolve_pg_bulk_col_spec(s.field, allow_array=True)
+            if cs is None:
+                eligible_copy = False
+                copy_specs = []
+                break
+            copy_specs.append(cs)
+    if eligible_copy and copy_pk_col_idx < 0:
+        eligible_copy = False
+
+    copy_sql = ""
+    if eligible_copy:
+        cols_sql = ", ".join(_quote_pg_ident(c) for c in schema.insert_columns_with_pk)
+        copy_sql = f"COPY {_quote_pg_ident(schema.table)} ({cols_sql}) FROM STDIN (FORMAT BINARY)"
+
+    unnest_specs: list[tuple[int, int]] = []
+    eligible_unnest = (
+        base_ok
+        and schema.pk_is_auto
+        and bool(schema.insert_fields_without_pk)
+        and type(schema.pk_spec.field)
+        in (models.SmallAutoField, models.AutoField, models.BigAutoField)
+    )
+    unnest_sql = ""
+    if eligible_unnest:
+        cast_types: list[str] = []
+        for s in schema.insert_fields_without_pk:
+            cs = _resolve_pg_bulk_col_spec(s.field, allow_array=False)
+            if cs is None:
+                eligible_unnest = False
+                unnest_specs = []
+                break
+            unnest_specs.append(cs)
+            target = s.field.target_field if s.is_foreign_key else s.field
+            cast_types.append(target.cast_db_type(conn))
+        if eligible_unnest:
+            table_q = _quote_pg_ident(schema.table)
+            cols_sql = ", ".join(_quote_pg_ident(c) for c in schema.insert_columns_without_pk)
+            unnest_args = ", ".join(
+                f"${idx + 1}::{ct}[]" for idx, ct in enumerate(cast_types)
+            )
+            ret_col = f"{table_q}.{_quote_pg_ident(schema.pk_column)}"
+            unnest_sql = (
+                f"INSERT INTO {table_q} ({cols_sql}) "
+                f"SELECT * FROM UNNEST({unnest_args}) RETURNING {ret_col}"
+            )
+
+    meta = _PgBulkPlanMeta(
+        eligible_copy=eligible_copy,
+        eligible_unnest=eligible_unnest,
+        has_fk_or_private_rel=has_fk or has_priv_rel,
+        has_auto_now=has_auto_now,
+        has_db_default=has_db_default,
+        has_file_fields=has_file,
+        copy_sql=copy_sql,
+        copy_attnames=schema.insert_attnames_with_pk,
+        copy_col_specs=copy_specs,
+        copy_pk_col_idx=copy_pk_col_idx,
+        unnest_sql=unnest_sql,
+        unnest_attnames=schema.insert_attnames_without_pk,
+        unnest_col_specs=unnest_specs,
+        pk_attname=schema.pk_spec.attname,
+    )
+    schema.__dict__["_pg_bulk_plan_meta"] = meta
+    return meta
+
+
+def _resolve_use_tz_fast() -> bool:
+    wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    return bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
+
+
+def try_pg_direct_bulk_create_all(
+    conn: Any,
+    schema: ModelNativeSchema,
+    model_cls: type,
+    objs_list: list[Any],
+    db_alias: str,
+    batch_size: int | None,
+) -> bool:
+    if (
+        conn.vendor != "postgresql"
+        or not is_direct_driver_enabled()
+        or not _is_unified_conn(conn)
+    ):
+        return False
+    n = len(objs_list)
+    if n < 2:
+        return False
+    if batch_size is not None and batch_size < n:
+        return False
+
+    meta = _get_pg_bulk_plan_meta(schema, conn)
+    if meta.has_fk_or_private_rel or meta.has_auto_now or meta.has_db_default or meta.has_file_fields:
+        return False
+
+    session = _get_unified_session_fast(conn)
+    if session is None:
+        return False
+
+    use_tz = _resolve_use_tz_fast()
+    if not schema.pk_is_auto:
+        if not meta.eligible_copy or n < _PG_BULK_MIN_COPY_ROWS:
+            return False
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            with conn.wrap_database_errors:
+                ok = session.exec_fast_bulk_copy(
+                    meta.copy_sql,
+                    meta.copy_attnames,
+                    meta.copy_col_specs,
+                    objs_list,
+                    0,
+                    n,
+                    db_alias,
+                    use_tz,
+                    model_cls,
+                    meta.copy_pk_col_idx,
+                )
+        if not ok:
+            return False
+        record_copy_bulk_insert()
+        record_native_execution(empty_short_circuit=False)
+        return True
+
+    if not meta.eligible_unnest:
+        return False
+    with transaction.mark_for_rollback_on_error(using=db_alias):
+        with conn.wrap_database_errors:
+            ok = session.exec_fast_bulk_insert_unnest(
+                meta.unnest_sql,
+                meta.unnest_attnames,
+                meta.unnest_col_specs,
+                meta.pk_attname,
+                objs_list,
+                0,
+                n,
+                db_alias,
+                use_tz,
+                model_cls,
+                True,
+            )
+    if not ok:
+        return False
+    record_external_wire_execution()
+    record_native_execution(empty_short_circuit=False)
+    return True
+
+
+def try_pg_copy_bulk_group(
+    conn: Any,
+    schema: ModelNativeSchema,
+    objs_with_pk: list[Any],
+    db_alias: str,
+    step_with_pk: int,
+) -> bool:
+    if (
+        conn.vendor != "postgresql"
+        or not is_direct_driver_enabled()
+        or not _is_unified_conn(conn)
+    ):
+        return False
+    n = len(objs_with_pk)
+    if n < _PG_BULK_MIN_COPY_ROWS or step_with_pk < n:
+        return False
+    meta = _get_pg_bulk_plan_meta(schema, conn)
+    if not meta.eligible_copy:
+        return False
+    session = _get_unified_session_fast(conn)
+    if session is None:
+        return False
+    use_tz = _resolve_use_tz_fast()
+    with conn.wrap_database_errors:
+        ok = session.exec_fast_bulk_copy(
+            meta.copy_sql,
+            meta.copy_attnames,
+            meta.copy_col_specs,
+            objs_with_pk,
+            0,
+            n,
+            db_alias,
+            use_tz,
+            None,
+            None,
+        )
+    if not ok:
+        return False
+    record_copy_bulk_insert()
+    return True
+
+
+def try_pg_unnest_bulk_group(
+    conn: Any,
+    schema: ModelNativeSchema,
+    objs_without_pk: list[Any],
+    db_alias: str,
+    step_without_pk: int,
+) -> bool:
+    if (
+        conn.vendor != "postgresql"
+        or not is_direct_driver_enabled()
+        or not _is_unified_conn(conn)
+    ):
+        return False
+    n = len(objs_without_pk)
+    if n < 2 or step_without_pk < n:
+        return False
+    meta = _get_pg_bulk_plan_meta(schema, conn)
+    if not meta.eligible_unnest:
+        return False
+    session = _get_unified_session_fast(conn)
+    if session is None:
+        return False
+    use_tz = _resolve_use_tz_fast()
+    with conn.wrap_database_errors:
+        ok = session.exec_fast_bulk_insert_unnest(
+            meta.unnest_sql,
+            meta.unnest_attnames,
+            meta.unnest_col_specs,
+            meta.pk_attname,
+            objs_without_pk,
+            0,
+            n,
+            db_alias,
+            use_tz,
+            None,
+            False,
+        )
+    if not ok:
+        return False
+    record_external_wire_execution()
+    return True
 
 SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 _OBJ_GETATTR = object.__getattribute__
