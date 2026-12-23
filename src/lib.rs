@@ -8,6 +8,7 @@ pub mod fast_json;
 pub mod fast_save;
 pub mod hydrate;
 pub mod ir;
+pub mod pg_copy;
 pub mod pg_tls;
 pub mod plan_cache;
 pub mod plan_exec;

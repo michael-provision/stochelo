@@ -197,6 +197,9 @@ from stochelo.upserts import (
     prepare_bulk_create_now_group,
     suppress_nested_fallback_telemetry,
     try_fast_create_instance_and_params,
+    try_pg_copy_bulk_group,
+    try_pg_direct_bulk_create_all,
+    try_pg_unnest_bulk_group,
 )
 from stochelo.async_wire import (
     patched_aaggregate_impl,
@@ -6301,6 +6304,15 @@ def _patched_bulk_create(
         )
 
     model_cls = self.model
+    if (
+        not ignore_conflicts
+        and conn.vendor == "postgresql"
+        and try_pg_direct_bulk_create_all(
+            conn, schema, model_cls, objs_list, db_alias, batch_size
+        )
+    ):
+        return objs_list
+
     pk_attname = schema.pk_spec.attname
     objs_with_pk: list[Any] = []
     objs_without_pk: list[Any] = []
@@ -6336,6 +6348,20 @@ def _patched_bulk_create(
     if schema.file_fields:
         for obj in objs_list:
             commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
+
+    if not ignore_conflicts and conn.vendor == "postgresql" and not schema.file_fields:
+        if objs_with_pk and not objs_without_pk and not has_now_db_default_in_objs(objs_with_pk, schema):
+            step_single = batch_size if batch_size is not None else len(objs_with_pk)
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                if try_pg_copy_bulk_group(conn, schema, objs_with_pk, db_alias, step_single):
+                    record_native_execution(empty_short_circuit=False)
+                    return objs_list
+        elif objs_without_pk and not objs_with_pk and not has_now_db_default_in_objs(objs_without_pk, schema):
+            step_single = batch_size if batch_size is not None else len(objs_without_pk)
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                if try_pg_unnest_bulk_group(conn, schema, objs_without_pk, db_alias, step_single):
+                    record_native_execution(empty_short_circuit=False)
+                    return objs_list
 
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
@@ -6491,6 +6517,10 @@ def _patched_bulk_create(
                 unique_cols=[],
                 update_cols=[],
             )
+        elif objs_with_pk and not ignore_conflicts and try_pg_copy_bulk_group(
+            conn, schema, objs_with_pk, db_alias, step_with_pk
+        ):
+            pass
         elif objs_with_pk and params_with_pk is not None:
             cols = list(schema.insert_columns_with_pk)
             col_count = len(cols)
@@ -6541,6 +6571,10 @@ def _patched_bulk_create(
                 unique_cols=[],
                 update_cols=[],
             )
+        elif objs_without_pk and not ignore_conflicts and try_pg_unnest_bulk_group(
+            conn, schema, objs_without_pk, db_alias, step_without_pk
+        ):
+            pass
         elif objs_without_pk and params_without_pk is not None:
             cols = list(schema.insert_columns_without_pk)
             col_count = len(cols)
