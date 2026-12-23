@@ -38,6 +38,7 @@ from stochelo._native import (
     hydrate_single_model,
 )
 from stochelo.oplog import _OPS_EMPTY, _has_op_not_in, _has_ops
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.bridge import (
     DeferredDbPrep,
     _is_valid_json_value,
@@ -1063,8 +1064,8 @@ def native_bulk_update(
 
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        and getattr(qs, "_query", None) is None
         and getattr(qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(qs)
     ):
         _neg, _f_args, _f_kwargs = qs._deferred_filter
         qs._deferred_filter = None
@@ -1079,7 +1080,7 @@ def native_bulk_update(
 
     if (
         plan is None
-        or getattr(qs, "_query", None) is not None
+        or has_non_shadow_query(qs)
         or getattr(qs, "_native_combinator_plan", None) is not None
         or getattr(qs, "_deferred_filter", None) is not None
         or plan.has_joins()
@@ -1956,8 +1957,8 @@ def native_get_or_create(
 ) -> tuple[Any, bool]:
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        and getattr(qs, "_query", None) is None
         and getattr(qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(qs)
     ):
         _neg, _f_args, _f_kwargs = qs._deferred_filter
         qs._deferred_filter = None
@@ -1975,7 +1976,7 @@ def native_get_or_create(
         plan is None
         or schema is None
         or schema.is_mti
-        or getattr(qs, "_query", None) is not None
+        or has_non_shadow_query(qs)
         or getattr(qs, "_native_combinator_plan", None) is not None
     ):
         return _fallback(
@@ -2162,8 +2163,8 @@ def native_update_or_create(
 
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        and getattr(qs, "_query", None) is None
         and getattr(qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(qs)
     ):
         _neg, _f_args, _f_kwargs = qs._deferred_filter
         qs._deferred_filter = None
@@ -2183,7 +2184,7 @@ def native_update_or_create(
         plan is None
         or schema is None
         or schema.is_mti
-        or getattr(qs, "_query", None) is not None
+        or has_non_shadow_query(qs)
         or getattr(qs, "_native_combinator_plan", None) is not None
     ):
         return _fallback(

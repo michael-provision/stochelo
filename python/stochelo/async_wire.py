@@ -26,6 +26,7 @@ from stochelo._native import (
     async_wire_exec_values_list,
 )
 from stochelo.bridge import attach_default_ordering_joins
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.schema import JoinEdge, ModelNativeSchema, can_hydrate_model_natively
 from stochelo.telemetry import record_native_execution
 from stochelo.wire import (
@@ -188,12 +189,14 @@ def _to_rust_select_items(items: tuple[tuple[str, Any], ...]) -> list[tuple[str,
 def _flush_async_deferred_filter(qs: QuerySet) -> None:
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        and getattr(qs, "_query", None) is None
         and getattr(qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(qs)
     ):
         _neg, _f_args, _f_kwargs = qs._deferred_filter
         qs._deferred_filter = None
         qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+    elif getattr(qs, "_query", None) is not None:
+        has_non_shadow_query(qs)
 
 
 async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:

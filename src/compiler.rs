@@ -47,6 +47,10 @@ pub enum SqlExpr {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    CombinatorSubquery {
+        col_ref: ColRef,
+        subplan: Box<crate::combinators::CombinatorPlan>,
+    },
     ExprInSubquery {
         lhs: ScalarExpr,
         subq: Box<SubqueryPlan>,
@@ -281,6 +285,17 @@ pub fn compile_filter(
             let base = SqlExpr::InSubquery {
                 col_ref: col_ref.clone(),
                 subq: subq.clone(),
+            };
+            if under_negation && col_ref_effective_nullable(schema, joins, col_ref) {
+                SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())))
+            } else {
+                base
+            }
+        }
+        FilterNode::CombinatorSubquery { col_ref, subplan } => {
+            let base = SqlExpr::CombinatorSubquery {
+                col_ref: col_ref.clone(),
+                subplan: subplan.clone(),
             };
             if under_negation && col_ref_effective_nullable(schema, joins, col_ref) {
                 SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())))
@@ -1556,6 +1571,29 @@ pub(crate) fn render_expr_ctx(
                     false,
                 );
                 out.push(')');
+            }
+        }
+        SqlExpr::CombinatorSubquery { col_ref, subplan } => {
+            match crate::combinators::compile_combinator_select(subplan, dialect) {
+                Ok(compiled) if compiled.empty_result_set => {
+                    out.push_str("1 = 0");
+                }
+                Ok(compiled) => {
+                    push_col_ref(out, base_qualifier, joins, col_ref);
+                    out.push_str(" IN (");
+                    if dialect == Dialect::Sqlite && subplan.has_order_or_slice() {
+                        out.push_str("SELECT \"col1\" FROM (");
+                        out.push_str(&compiled.sql);
+                        out.push_str(") subquery");
+                    } else {
+                        out.push_str(&compiled.sql);
+                    }
+                    out.push(')');
+                    params.extend(compiled.params);
+                }
+                Err(_) => {
+                    out.push_str("1 = 0");
+                }
             }
         }
         SqlExpr::ExprInSubquery { lhs, subq } => {

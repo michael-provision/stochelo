@@ -431,6 +431,8 @@ pub enum SqliteCompileError {
     JsonContainsUnsupported,
     JsonContainedByUnsupported,
     NegativeRoundPrecision,
+    LimitInCompoundSubquery,
+    OrderByInCompoundSubquery,
 }
 
 impl SqliteCompileError {
@@ -443,6 +445,12 @@ impl SqliteCompileError {
                 "contained_by lookup is not supported on this database backend."
             }
             Self::NegativeRoundPrecision => "SQLite does not support negative precision.",
+            Self::LimitInCompoundSubquery => {
+                "LIMIT/OFFSET not allowed in subqueries of compound statements."
+            }
+            Self::OrderByInCompoundSubquery => {
+                "ORDER BY not allowed in subqueries of compound statements."
+            }
         }
     }
 
@@ -450,6 +458,13 @@ impl SqliteCompileError {
         matches!(
             self,
             Self::JsonContainsUnsupported | Self::JsonContainedByUnsupported
+        )
+    }
+
+    pub fn is_database_error(self) -> bool {
+        matches!(
+            self,
+            Self::LimitInCompoundSubquery | Self::OrderByInCompoundSubquery
         )
     }
 }
@@ -3071,6 +3086,27 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
         FilterNode::AggCmp { agg, .. } => find_sqlite_compile_error_in_agg(agg),
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
             find_sqlite_compile_error_in_subquery(subq)
+        }
+        FilterNode::CombinatorSubquery { subplan, .. } => {
+            if let Err(err) =
+                crate::combinators::validate_combinator_dialect(subplan, Dialect::Sqlite)
+            {
+                return Some(match err {
+                    crate::combinators::CombinatorCompileError::LimitInCompoundSubquery => {
+                        SqliteCompileError::LimitInCompoundSubquery
+                    }
+                    crate::combinators::CombinatorCompileError::OrderByInCompoundSubquery => {
+                        SqliteCompileError::OrderByInCompoundSubquery
+                    }
+                });
+            }
+            let mut found = None;
+            subplan.visit_subqueries(&mut |subq| {
+                if found.is_none() {
+                    found = find_sqlite_compile_error_in_subquery(subq);
+                }
+            });
+            found
         }
         FilterNode::ExprInSubquery { lhs, subq, .. } => find_sqlite_compile_error_in_scalar(lhs)
             .or_else(|| find_sqlite_compile_error_in_subquery(subq)),
