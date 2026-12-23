@@ -197,6 +197,20 @@ pub fn m2m_through_join_key(join_key: &str) -> String {
     s
 }
 
+pub fn resolve_mti_join_key(
+    base_join_key: Option<&str>,
+    field_parent_join_key: Option<&str>,
+) -> Option<String> {
+    match (base_join_key, field_parent_join_key) {
+        (_, None) => base_join_key.map(str::to_owned),
+        (None, Some(fp)) => Some(fp.to_owned()),
+        (Some(base), Some(fp)) => {
+            let suffix = fp.strip_prefix("__mti_").unwrap_or(fp);
+            Some(format!("{base}__ptr_{suffix}"))
+        }
+    }
+}
+
 pub fn scalar_contains_outer_ref(expr: &ScalarExpr) -> bool {
     match expr {
         ScalarExpr::OuterCol { .. } | ScalarExpr::OuterExpr { .. } => true,
@@ -331,7 +345,7 @@ pub mod py_fast_filter {
         bind_outer_cols_in_filter, build_local_nullable_map, build_related_name_set,
         distinct_order_compatible_with_col, fold_filter_nodes, is_prohibited_filter_kwarg,
         kinds_comparable, lookup_allowed_by_mask, m2m_through_join_key, mv_hop_allowed_with_sticky,
-        MvJoinSig, StdLookup, FIELD_FLAG_BINARY, FIELD_FLAG_DATE, FIELD_FLAG_DATETIME,
+        resolve_mti_join_key, MvJoinSig, StdLookup, FIELD_FLAG_BINARY, FIELD_FLAG_DATE, FIELD_FLAG_DATETIME,
         FIELD_FLAG_DECIMAL, FIELD_FLAG_FILE, FIELD_FLAG_FK, FIELD_FLAG_JSON, FIELD_FLAG_NULLABLE,
         FIELD_FLAG_PG_ARRAY, FIELD_FLAG_TIME, FIELD_FLAG_UUID, MASK_HAS_WINDOW,
         MASK_OUTER_REF_DEFERRED, VAL_KIND_BOOL, VAL_KIND_DATE, VAL_KIND_DATETIME, VAL_KIND_DECIMAL,
@@ -567,10 +581,23 @@ pub mod py_fast_filter {
         pub cached_target: Mutex<Option<CachedTargetMeta>>,
     }
 
+    pub struct FastMtiParentEdge {
+        pub depth: usize,
+        pub left_col: String,
+        pub right_col: String,
+        pub target_table: String,
+        pub cache_name: String,
+        pub target_model: Py<PyAny>,
+        pub target_model_dict: Py<PyAny>,
+        pub target_model_meta: Py<PyAny>,
+        pub cached_target: Mutex<Option<CachedTargetMeta>>,
+    }
+
     #[pyclass(frozen)]
     pub struct RustSchemaMeta {
         pub table: String,
         pub is_mti: bool,
+        pub parent_joins: Vec<FastMtiParentEdge>,
         pub local_nullable_by_col: HashMap<String, bool>,
         pub field_metas: Vec<FastFieldMeta>,
         pub field_indices: HashMap<String, usize>,
@@ -595,6 +622,25 @@ pub mod py_fast_filter {
     impl RustSchemaMeta {
         #[new]
         #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (
+            table,
+            is_mti,
+            local_cols,
+            field_specs,
+            field_indices,
+            forward_fk_specs,
+            reverse_fk_specs,
+            m2m_rel_specs,
+            model,
+            model_meta_dict,
+            expected_rel_objs,
+            expected_m2m_fields,
+            pk_attname,
+            join_edge_cls,
+            get_target_schema_fn,
+            django_settings,
+            mti_parent_specs=None,
+        ))]
         fn new(
             py: Python<'_>,
             table: String,
@@ -613,6 +659,7 @@ pub mod py_fast_filter {
             join_edge_cls: Py<PyAny>,
             get_target_schema_fn: Py<PyAny>,
             django_settings: Py<PyAny>,
+            mti_parent_specs: Option<Vec<Bound<'_, PyTuple>>>,
         ) -> PyResult<Self> {
             let local_nullable_by_col = build_local_nullable_map(local_cols);
             let mut field_metas = Vec::with_capacity(field_specs.len());
@@ -806,9 +853,36 @@ pub mod py_fast_filter {
                 );
             }
 
+            let mut parent_joins = Vec::new();
+            if let Some(specs) = mti_parent_specs {
+                parent_joins.reserve(specs.len());
+                for tup in specs {
+                    let depth: usize = tup.get_item(0)?.extract()?;
+                    let left_col: String = tup.get_item(1)?.extract()?;
+                    let right_col: String = tup.get_item(2)?.extract()?;
+                    let target_table: String = tup.get_item(3)?.extract()?;
+                    let cache_name: String = tup.get_item(4)?.extract()?;
+                    let target_model = tup.get_item(5)?.unbind();
+                    let target_model_dict = tup.get_item(6)?.unbind();
+                    let target_model_meta = tup.get_item(7)?.unbind();
+                    parent_joins.push(FastMtiParentEdge {
+                        depth,
+                        left_col,
+                        right_col,
+                        target_table,
+                        cache_name,
+                        target_model,
+                        target_model_dict,
+                        target_model_meta,
+                        cached_target: Mutex::new(None),
+                    });
+                }
+            }
+
             Ok(Self {
                 table,
                 is_mti,
+                parent_joins,
                 local_nullable_by_col,
                 field_metas,
                 field_indices,
@@ -1016,6 +1090,7 @@ pub mod py_fast_filter {
         pub(crate) right_col: String,
         pub(crate) nullable: bool,
         pub(crate) is_multi_valued: bool,
+        pub(crate) is_mti_parent: bool,
         pub(crate) cache_name: String,
         pub(crate) reverse_cache_name: Option<String>,
         pub(crate) target_schema: Bound<'py, PyAny>,
@@ -1025,6 +1100,7 @@ pub mod py_fast_filter {
     pub(crate) struct PendingJoin<'py> {
         pub(crate) join_spec: JoinSpec,
         pub(crate) is_multi_valued: bool,
+        pub(crate) is_mti_parent: bool,
         pub(crate) cache_name: String,
         pub(crate) reverse_cache_name: Option<String>,
         pub(crate) target_schema: Bound<'py, PyAny>,
@@ -1173,7 +1249,9 @@ pub mod py_fast_filter {
                 && ordering_entry_valid(py, entry_tup, target_model_meta)?
             {
                 let rm_ref = cached_rm.get();
-                if !rm_ref.is_mti && rm_ref.check_relations_fresh(py) {
+                if (!rm_ref.is_mti || !rm_ref.parent_joins.is_empty())
+                    && rm_ref.check_relations_fresh(py)
+                {
                     return Ok(Some((cached_schema.into_bound(py), cached_rm)));
                 }
             }
@@ -1194,7 +1272,9 @@ pub mod py_fast_filter {
                 && let Ok(rm_bound) = rm_any.cast::<RustSchemaMeta>()
             {
                 let rm_ref = rm_bound.get();
-                if !rm_ref.is_mti && rm_ref.check_relations_fresh(py) {
+                if (!rm_ref.is_mti || !rm_ref.parent_joins.is_empty())
+                    && rm_ref.check_relations_fresh(py)
+                {
                     let rm_py = rm_bound.clone().unbind();
                     if let Ok(mut guard) = cache_slot.lock() {
                         *guard = Some(CachedTargetMeta {
@@ -1219,7 +1299,7 @@ pub mod py_fast_filter {
         let schema_obj = pair.get_item(0)?;
         let rm_item = pair.get_item(1)?;
         let rm_bound = rm_item.cast::<RustSchemaMeta>()?;
-        if rm_bound.get().is_mti {
+        if rm_bound.get().is_mti && rm_bound.get().parent_joins.is_empty() {
             return Ok(None);
         }
         let rm_py = rm_bound.clone().unbind();
@@ -1698,11 +1778,58 @@ pub mod py_fast_filter {
                 self.pending_joins.push(PendingJoin {
                     join_spec,
                     is_multi_valued: hop.is_multi_valued,
+                    is_mti_parent: hop.is_mti_parent,
                     cache_name: hop.cache_name,
                     reverse_cache_name: hop.reverse_cache_name,
                     target_schema: hop.target_schema,
                 });
             }
+        }
+
+        fn append_mti_parent_hops(
+            &self,
+            target_meta: &RustSchemaMeta,
+            target_join_key: &str,
+            path_is_left: bool,
+            hops: &mut Vec<ResolvedHop<'py>>,
+        ) -> PyResult<bool> {
+            if !target_meta.is_mti {
+                return Ok(true);
+            }
+            if target_meta.parent_joins.is_empty() {
+                return Ok(false);
+            }
+            let mut prev_key = target_join_key.to_owned();
+            for p_edge in &target_meta.parent_joins {
+                let Some((p_schema, p_rust_meta)) = resolve_model_target(
+                    self.py,
+                    self.base_schema,
+                    &p_edge.target_model,
+                    &p_edge.target_model_dict,
+                    &p_edge.target_model_meta,
+                    &p_edge.cached_target,
+                )?
+                else {
+                    return Ok(false);
+                };
+                let ptr_key = format!("{target_join_key}__ptr_{}", p_edge.depth);
+                hops.push(ResolvedHop {
+                    join_key: ptr_key.clone(),
+                    parent_join_key: Some(prev_key),
+                    left_col: p_edge.left_col.clone(),
+                    target_table: p_edge.target_table.clone(),
+                    right_col: p_edge.right_col.clone(),
+                    nullable: path_is_left,
+                    is_multi_valued: false,
+                    is_mti_parent: true,
+                    cache_name: p_edge.cache_name.clone(),
+                    reverse_cache_name: None,
+                    target_schema: p_schema,
+                    target_rust_meta: p_rust_meta,
+                });
+                prev_key = ptr_key;
+            }
+            Ok(true)
         }
 
         fn check_mv_hop_allowed(
@@ -1754,6 +1881,12 @@ pub mod py_fast_filter {
                     else {
                         return Ok(None);
                     };
+                    let target_ref = target_rust_meta.get();
+                    if target_ref.is_mti
+                        && !target_ref.local_nullable_by_col.contains_key(&fk.target_join_col)
+                    {
+                        return Ok(None);
+                    }
                     let next_key = match &cur_join_key {
                         None => seg.to_owned(),
                         Some(prev) => {
@@ -1764,23 +1897,33 @@ pub mod py_fast_filter {
                             s
                         }
                     };
-                    let edge_parent_key = match &cur_join_key {
-                        None => fk.parent_join_key.clone(),
-                        Some(prev) => Some(prev.clone()),
-                    };
+                    let edge_parent_key =
+                        resolve_mti_join_key(cur_join_key.as_deref(), fk.parent_join_key.as_deref());
                     hops.push(ResolvedHop {
                         join_key: next_key.clone(),
                         parent_join_key: edge_parent_key,
                         left_col: fk.fk_col.clone(),
-                        target_table: target_rust_meta.get().table.clone(),
+                        target_table: target_ref.table.clone(),
                         right_col: fk.target_join_col.clone(),
                         nullable: fk.nullable,
                         is_multi_valued: false,
+                        is_mti_parent: false,
                         cache_name: fk.fk_name.clone(),
                         reverse_cache_name: fk.reverse_cache_name.clone(),
                         target_schema,
                         target_rust_meta: target_rust_meta.clone_ref(self.py),
                     });
+                    if target_ref.is_mti {
+                        let path_is_left = hops.iter().any(|h| h.nullable);
+                        if !self.append_mti_parent_hops(
+                            target_ref,
+                            &next_key,
+                            path_is_left,
+                            &mut hops,
+                        )? {
+                            return Ok(None);
+                        }
+                    }
                     owned_cur_meta = Some(target_rust_meta);
                     cur_join_key = Some(next_key);
                     last_is_rev_or_m2m = false;
@@ -1803,10 +1946,8 @@ pub mod py_fast_filter {
                             s
                         }
                     };
-                    let edge_parent_key = match &cur_join_key {
-                        None => rev.source_join_key.clone(),
-                        Some(prev) => Some(prev.clone()),
-                    };
+                    let edge_parent_key =
+                        resolve_mti_join_key(cur_join_key.as_deref(), rev.source_join_key.as_deref());
                     let Some((target_schema, target_rust_meta)) = resolve_model_target(
                         self.py,
                         self.base_schema,
@@ -1818,7 +1959,13 @@ pub mod py_fast_filter {
                     else {
                         return Ok(None);
                     };
-                    let target_table = target_rust_meta.get().table.clone();
+                    let target_ref = target_rust_meta.get();
+                    if target_ref.is_mti
+                        && !target_ref.local_nullable_by_col.contains_key(&rev.target_fk_col)
+                    {
+                        return Ok(None);
+                    }
+                    let target_table = target_ref.table.clone();
                     if is_mv {
                         let sig = MvJoinSig {
                             join_key: next_key.clone(),
@@ -1839,11 +1986,17 @@ pub mod py_fast_filter {
                         right_col: rev.target_fk_col.clone(),
                         nullable: true,
                         is_multi_valued: is_mv,
+                        is_mti_parent: false,
                         cache_name: rev.cache_name.clone(),
                         reverse_cache_name: rev.reverse_cache_name.clone(),
                         target_schema,
                         target_rust_meta: target_rust_meta.clone_ref(self.py),
                     });
+                    if target_ref.is_mti
+                        && !self.append_mti_parent_hops(target_ref, &next_key, true, &mut hops)?
+                    {
+                        return Ok(None);
+                    }
                     owned_cur_meta = Some(target_rust_meta);
                     cur_join_key = Some(next_key);
                     last_is_rev_or_m2m = true;
@@ -1862,10 +2015,8 @@ pub mod py_fast_filter {
                         }
                     };
                     let through_key = m2m_through_join_key(&next_key);
-                    let edge_parent_key = match &cur_join_key {
-                        None => m2m.source_join_key.clone(),
-                        Some(prev) => Some(prev.clone()),
-                    };
+                    let edge_parent_key =
+                        resolve_mti_join_key(cur_join_key.as_deref(), m2m.source_join_key.as_deref());
                     let Some((through_schema, through_rust_meta)) = resolve_model_target(
                         self.py,
                         self.base_schema,
@@ -1877,6 +2028,9 @@ pub mod py_fast_filter {
                     else {
                         return Ok(None);
                     };
+                    if through_rust_meta.get().is_mti {
+                        return Ok(None);
+                    }
                     let through_table = through_rust_meta.get().table.clone();
                     let sig = MvJoinSig {
                         join_key: through_key.clone(),
@@ -1899,7 +2053,13 @@ pub mod py_fast_filter {
                     else {
                         return Ok(None);
                     };
-                    let target_table = target_rust_meta.get().table.clone();
+                    let target_ref = target_rust_meta.get();
+                    if target_ref.is_mti
+                        && !target_ref.local_nullable_by_col.contains_key(&m2m.target_pk_col)
+                    {
+                        return Ok(None);
+                    }
+                    let target_table = target_ref.table.clone();
                     hops.push(ResolvedHop {
                         join_key: through_key.clone(),
                         parent_join_key: edge_parent_key,
@@ -1908,6 +2068,7 @@ pub mod py_fast_filter {
                         right_col: m2m.through_local_col.clone(),
                         nullable: true,
                         is_multi_valued: true,
+                        is_mti_parent: false,
                         cache_name: through_key.clone(),
                         reverse_cache_name: None,
                         target_schema: through_schema,
@@ -1921,11 +2082,17 @@ pub mod py_fast_filter {
                         right_col: m2m.target_pk_col.clone(),
                         nullable: true,
                         is_multi_valued: false,
+                        is_mti_parent: false,
                         cache_name: m2m.cache_name.clone(),
                         reverse_cache_name: None,
                         target_schema,
                         target_rust_meta: target_rust_meta.clone_ref(self.py),
                     });
+                    if target_ref.is_mti
+                        && !self.append_mti_parent_hops(target_ref, &next_key, true, &mut hops)?
+                    {
+                        return Ok(None);
+                    }
                     owned_cur_meta = Some(target_rust_meta);
                     cur_join_key = Some(next_key);
                     last_is_rev_or_m2m = true;
@@ -1971,6 +2138,12 @@ pub mod py_fast_filter {
                 else {
                     return Ok(None);
                 };
+                let target_ref = target_rust_meta.get();
+                if target_ref.is_mti
+                    && !target_ref.local_nullable_by_col.contains_key(&fk.target_join_col)
+                {
+                    return Ok(None);
+                }
                 let next_key = match &cur_join_key {
                     None => seg.to_owned(),
                     Some(prev) => {
@@ -1981,23 +2154,33 @@ pub mod py_fast_filter {
                         s
                     }
                 };
-                let edge_parent_key = match &cur_join_key {
-                    None => fk.parent_join_key.clone(),
-                    Some(prev) => Some(prev.clone()),
-                };
+                let edge_parent_key =
+                    resolve_mti_join_key(cur_join_key.as_deref(), fk.parent_join_key.as_deref());
                 hops.push(ResolvedHop {
                     join_key: next_key.clone(),
                     parent_join_key: edge_parent_key,
                     left_col: fk.fk_col.clone(),
-                    target_table: target_rust_meta.get().table.clone(),
+                    target_table: target_ref.table.clone(),
                     right_col: fk.target_join_col.clone(),
                     nullable: fk.nullable,
                     is_multi_valued: false,
+                    is_mti_parent: false,
                     cache_name: fk.fk_name.clone(),
                     reverse_cache_name: fk.reverse_cache_name.clone(),
                     target_schema,
                     target_rust_meta: target_rust_meta.clone_ref(self.py),
                 });
+                if target_ref.is_mti {
+                    let path_is_left = hops.iter().any(|h| h.nullable);
+                    if !self.append_mti_parent_hops(
+                        target_ref,
+                        &next_key,
+                        path_is_left,
+                        &mut hops,
+                    )? {
+                        return Ok(None);
+                    }
+                }
                 owned_cur_meta = Some(target_rust_meta);
                 cur_join_key = Some(next_key);
             }
@@ -2084,14 +2267,20 @@ pub mod py_fast_filter {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 let last_hop = rhs_hops.last().unwrap();
-                let is_trimmed_fk = rhs_field.column == last_hop.right_col;
+                let is_trimmed_fk = rhs_field.parent_join_key.is_none()
+                    && !last_hop.is_mti_parent
+                    && rhs_field.column == last_hop.right_col;
                 let guard_rhs_null = if is_trimmed_fk {
                     last_hop.nullable
                 } else {
                     rhs_field.nullable
                 };
+                let eff_rhs_jk = resolve_mti_join_key(
+                    Some(&rhs_join_key),
+                    rhs_field.parent_join_key.as_deref(),
+                );
                 let rhs_col_ref = ColRef {
-                    join_key: Some(rhs_join_key),
+                    join_key: eff_rhs_jk,
                     col: rhs_field.column.clone(),
                 };
                 self.commit_hops(hops);
@@ -3070,8 +3259,11 @@ pub mod py_fast_filter {
                         &fk.cached_target,
                     )? {
                         let target_ref = target_rust_meta.get();
-                        if let Some(target_field) = target_ref.get_field(part1) {
-                            let hop = ResolvedHop {
+                        if (!target_ref.is_mti
+                            || target_ref.local_nullable_by_col.contains_key(&fk.target_join_col))
+                            && let Some(target_field) = target_ref.get_field(part1)
+                        {
+                            let mut hops = vec![ResolvedHop {
                                 join_key: part0.to_owned(),
                                 parent_join_key: fk.parent_join_key.clone(),
                                 left_col: fk.fk_col.clone(),
@@ -3079,20 +3271,34 @@ pub mod py_fast_filter {
                                 right_col: fk.target_join_col.clone(),
                                 nullable: fk.nullable,
                                 is_multi_valued: false,
+                                is_mti_parent: false,
                                 cache_name: fk.fk_name.clone(),
                                 reverse_cache_name: fk.reverse_cache_name.clone(),
                                 target_schema,
                                 target_rust_meta: target_rust_meta.clone_ref(self.py),
-                            };
-                            return self.build_atom_from_resolved(
-                                target_ref,
-                                target_field,
-                                part1,
-                                StdLookup::Exact,
-                                Some(part0.to_owned()),
-                                vec![hop],
-                                val,
-                            );
+                            }];
+                            if !target_ref.is_mti
+                                || self.append_mti_parent_hops(
+                                    target_ref,
+                                    part0,
+                                    fk.nullable,
+                                    &mut hops,
+                                )?
+                            {
+                                let eff_jk = resolve_mti_join_key(
+                                    Some(part0),
+                                    target_field.parent_join_key.as_deref(),
+                                );
+                                return self.build_atom_from_resolved(
+                                    target_ref,
+                                    target_field,
+                                    part1,
+                                    StdLookup::Exact,
+                                    eff_jk,
+                                    hops,
+                                    val,
+                                );
+                            }
                         }
                     }
                     if let Some(local_field) = self.base_schema.get_field(part0)
@@ -3136,12 +3342,16 @@ pub mod py_fast_filter {
                 let target_ref = target_meta.get();
                 let last = parts[n - 1];
                 if let Some(target_field) = target_ref.get_field(last) {
+                    let eff_jk = resolve_mti_join_key(
+                        Some(&join_key),
+                        target_field.parent_join_key.as_deref(),
+                    );
                     return self.build_atom_from_resolved(
                         target_ref,
                         target_field,
                         last,
                         StdLookup::Exact,
-                        Some(join_key),
+                        eff_jk,
                         hops,
                         val,
                     );
@@ -3169,12 +3379,16 @@ pub mod py_fast_filter {
                     && !(field.is_fk && field.fk_related_field_names.contains(last))
                     && let Some(lookup) = StdLookup::from_name(last)
                 {
+                    let eff_jk = resolve_mti_join_key(
+                        Some(&join_key),
+                        field.parent_join_key.as_deref(),
+                    );
                     return self.build_atom_from_resolved(
                         target_ref,
                         field,
                         penult,
                         lookup,
-                        Some(join_key),
+                        eff_jk,
                         hops,
                         val,
                     );
@@ -3348,7 +3562,8 @@ pub mod py_fast_filter {
             let edge_cls = self.base_schema.join_edge_cls.bind(self.py);
             for pj in &self.pending_joins {
                 let jk = &pj.join_spec.fk_name;
-                if let Some(cached_any) = cache.get_item(jk)?
+                if !pj.is_mti_parent
+                    && let Some(cached_any) = cache.get_item(jk)?
                     && let Ok(cached_pair) = cached_any.cast::<PyTuple>()
                     && cached_pair.len() == 2
                     && cached_pair.get_item(0)?.is(&pj.target_schema)
@@ -3366,12 +3581,15 @@ pub mod py_fast_filter {
                     pj.is_multi_valued,
                     pj.cache_name.as_str(),
                     pj.reverse_cache_name.as_deref(),
+                    pj.is_mti_parent,
                 ))?;
-                if cache.len() >= JOIN_EDGE_CACHE_MAX {
-                    cache.clear();
+                if !pj.is_mti_parent {
+                    if cache.len() >= JOIN_EDGE_CACHE_MAX {
+                        cache.clear();
+                    }
+                    let pair = PyTuple::new(self.py, [pj.target_schema.as_any(), edge.as_any()])?;
+                    cache.set_item(jk, pair)?;
                 }
-                let pair = PyTuple::new(self.py, [pj.target_schema.as_any(), edge.as_any()])?;
-                cache.set_item(jk, pair)?;
                 out.set_item(jk, edge)?;
             }
             Ok(Some(out))
@@ -3916,6 +4134,54 @@ mod tests {
             true,
             false,
             false
+        ));
+    }
+
+    #[test]
+    fn test_resolve_mti_join_key_mapping() {
+        assert_eq!(resolve_mti_join_key(None, None), None);
+        assert_eq!(
+            resolve_mti_join_key(None, Some("__mti_0")),
+            Some("__mti_0".to_owned())
+        );
+        assert_eq!(
+            resolve_mti_join_key(Some("venue"), None),
+            Some("venue".to_owned())
+        );
+        assert_eq!(
+            resolve_mti_join_key(Some("venue"), Some("__mti_0")),
+            Some("venue__ptr_0".to_owned())
+        );
+        assert_eq!(
+            resolve_mti_join_key(Some("booking__hall"), Some("__mti_1")),
+            Some("booking__hall__ptr_1".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_self_m2m_forward_reverse_distinct_sigs() {
+        let rev_friends = MvJoinSig {
+            join_key: m2m_through_join_key("friends_rel_+"),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_person_friends".to_owned(),
+            right_col: "to_person_id".to_owned(),
+        };
+        let fwd_friends = MvJoinSig {
+            join_key: m2m_through_join_key("friends"),
+            parent_join_key: None,
+            left_col: "id".to_owned(),
+            target_table: "app_person_friends".to_owned(),
+            right_col: "from_person_id".to_owned(),
+        };
+        assert!(!mv_sig_pair_overlaps(&rev_friends, &fwd_friends));
+        assert!(mv_hop_allowed_with_sticky(
+            &fwd_friends,
+            &[rev_friends.clone()],
+            &[rev_friends],
+            true,
+            false,
+            false,
         ));
     }
 }

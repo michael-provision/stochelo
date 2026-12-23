@@ -1799,6 +1799,9 @@ def try_execute_wire_select(
             _WIRE_EXEC_INC()
             return True, result
 
+    if not exec_items:
+        return False, None
+
     v_eligible, coercions_b, v_convs = _get_items_wire_coercions_hybrid(
         schema, exec_items, joins_by_key, conn
     )

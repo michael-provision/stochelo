@@ -149,9 +149,11 @@ from stochelo.schema import (
     get_native_schema,
     get_rust_schema_meta,
     hydrate_models_from_db,
+    logical_parent_join_key,
     resolve_colref_converters,
     resolve_const_db_default,
     resolve_field_converter,
+    resolve_mti_join_key,
 )
 from stochelo.related_defer import (
     resolve_deferred_projection as _resolve_related_deferred_projection,
@@ -490,14 +492,21 @@ def _init_native_qs_shell(
 def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
     if qs._query is not None:
         qs._native_plan = None
-        if qs._native_fallback_reason is None:
+        if qs._native_fallback_reason is None or (
+            qs._native_fallback_reason == "direct_query_access"
+            and reason != "direct_query_access"
+        ):
             qs._native_fallback_reason = reason
+        if qs._native_fallback_reason != "direct_query_access":
+            qs._query._stochelo_fallback_reason = qs._native_fallback_reason
         return qs._query
 
     if qs._native_combinator_plan is not None:
         return materialize_combinator_query(qs, reason)
 
     django_query = sql.Query(qs.model)
+    if reason != "direct_query_access":
+        django_query._stochelo_fallback_reason = reason
     qs._query = django_query
     ops = qs._native_ops
     qs._native_plan = None
@@ -975,7 +984,9 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
 
     _ORIG_METHODS["__init__"](self, model=model, query=query, using=using, hints=hints)
     self._native_fallback_reason = (
-        "model_inheritance_or_proxy" if query is None and model is not None else "direct_query_access"
+        "model_inheritance_or_proxy"
+        if query is None and model is not None
+        else (getattr(query, "_stochelo_fallback_reason", None) or "direct_query_access")
     )
 
 
@@ -989,7 +1000,9 @@ def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
     self._native_plan = None
     self._native_ops = _OPS_EMPTY
     clear_combinator_attrs(self)
-    self._native_fallback_reason = "direct_query_access"
+    self._native_fallback_reason = (
+        getattr(value, "_stochelo_fallback_reason", None) or "direct_query_access"
+    )
     _ORIG_METHODS["query"].fset(self, value)
 
 
@@ -1019,6 +1032,10 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
         qs._native_plan is not None
         or qs._native_combinator_plan is not None
         or qs._query is None
+        or (
+            qs._native_fallback_reason is not None
+            and qs._native_fallback_reason != "direct_query_access"
+        )
     ):
         return None
     if type(qs) is QuerySet:
@@ -1027,7 +1044,13 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
         return None
     recovered = qs._clone()
     if recovered._native_plan is None:
-        return None
+        if (
+            recovered._native_fallback_reason is not None
+            and recovered._native_fallback_reason != "direct_query_access"
+        ) or not try_recover_native_plan_on_clone(
+            recovered, recovered, joins_mask=_MASK_JOINS, allow_cached=False
+        ):
+            return None
     return recovered
 
 
@@ -1038,13 +1061,17 @@ def _patched_clone(self: QuerySet) -> QuerySet:
     plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
     if plan is not None:
         return _clone_native_queryset(self, plan, self._native_ops, for_clone=True)
-    if type(self) is QuerySet:
+    fallback_reason = self._native_fallback_reason
+    allow_recovery = fallback_reason is None or fallback_reason == "direct_query_access"
+    if allow_recovery and type(self) is QuerySet:
         recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, allow_cached=True)
         if recovered is not None:
             return recovered
     clone = _ORIG_METHODS["_clone"](self)
-    if not try_recover_native_plan_on_clone(self, clone, joins_mask=_MASK_JOINS, allow_cached=True):
-        clone._native_fallback_reason = self._native_fallback_reason or "direct_query_access"
+    if not allow_recovery or not try_recover_native_plan_on_clone(
+        self, clone, joins_mask=_MASK_JOINS, allow_cached=True
+    ):
+        clone._native_fallback_reason = fallback_reason or "direct_query_access"
     return clone
 
 
@@ -2952,12 +2979,14 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             for edge in edges:
                 if edge.join_key not in new_joins:
                     new_joins[edge.join_key] = edge
-                if edge.join_key not in added_names:
+                if not edge.is_mti_parent and edge.join_key not in added_names:
                     added_names.append(edge.join_key)
         if use_sr_cache and new_joins:
             edges_t = tuple(new_joins.values())
-            forward_only = True
+            forward_only = not any(e.is_mti_parent for e in edges_t)
             for edge in edges_t:
+                if not forward_only:
+                    break
                 if edge.parent_join_key is None:
                     p_schema = schema
                 else:
@@ -3892,16 +3921,27 @@ def _execute_native_fetch_results(
 
     if iterable_cls is ModelIterable:
         assert base_specs is not None and rel_specs_by_key is not None
-        if select_related_keys and not selected_annotations and not is_deferred_active and not plan.has_group_by():
+        has_mti_sr_target = bool(
+            select_related_keys
+            and any(joins_by_key[jk].target_schema.is_mti for jk in select_related_keys)
+        )
+        if (
+            select_related_keys
+            and not has_mti_sr_target
+            and not selected_annotations
+            and not is_deferred_active
+            and not plan.has_group_by()
+        ):
             sr_col_refs = list(schema.select_refs)
             key_to_rel_idx: dict[str, int] = {}
             for idx, join_key in enumerate(select_related_keys):
                 edge = joins_by_key[join_key]
                 key_to_rel_idx[join_key] = idx
+                logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
                 parent_rel_idx = (
                     None
-                    if edge.parent_join_key is None
-                    else key_to_rel_idx.get(edge.parent_join_key)
+                    if logical_pjk is None
+                    else key_to_rel_idx.get(logical_pjk)
                 )
                 col_start = len(sr_col_refs)
                 t_specs = rel_specs_by_key[join_key]
@@ -3928,18 +3968,20 @@ def _execute_native_fetch_results(
             for idx, join_key in enumerate(select_related_keys):
                 edge = joins_by_key[join_key]
                 key_to_rel_idx[join_key] = idx
+                logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
                 parent_rel_idx = (
                     None
-                    if edge.parent_join_key is None
-                    else key_to_rel_idx.get(edge.parent_join_key)
+                    if logical_pjk is None
+                    else key_to_rel_idx.get(logical_pjk)
                 )
                 col_start = len(model_items)
                 t_specs = rel_specs_by_key[join_key]
                 rel_offsets.append((join_key, edge, col_start, parent_rel_idx, t_specs))
                 for t_spec in t_specs:
-                    model_items.append(("col", (join_key, t_spec.column)))
+                    eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                    model_items.append(("col", (eff_col_jk, t_spec.column)))
                     if plan.has_group_by():
-                        extra_group_cols.append((join_key, t_spec.column))
+                        extra_group_cols.append((eff_col_jk, t_spec.column))
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
             if plan.has_group_by() and (extra_group_cols or is_deferred_active):
@@ -3949,7 +3991,17 @@ def _execute_native_fetch_results(
                         selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
                         mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
                         rel_key_set = (
-                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                            frozenset(
+                                jk
+                                for jk in joins_by_key
+                                if jk in rel_specs_by_key
+                                or (
+                                    joins_by_key[jk].is_mti_parent
+                                    and logical_parent_join_key(jk, joins_by_key) in rel_specs_by_key
+                                )
+                            )
+                            if rel_specs_by_key
+                            else frozenset()
                         )
                         full_group_items: list[tuple[str, Any]] = [
                             ("col", ref) for ref in selected_base
@@ -3981,7 +4033,17 @@ def _execute_native_fetch_results(
                         selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
                         mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
                         rel_key_set = (
-                            frozenset(rel_specs_by_key) if rel_specs_by_key else frozenset()
+                            frozenset(
+                                jk
+                                for jk in joins_by_key
+                                if jk in rel_specs_by_key
+                                or (
+                                    joins_by_key[jk].is_mti_parent
+                                    and logical_parent_join_key(jk, joins_by_key) in rel_specs_by_key
+                                )
+                            )
+                            if rel_specs_by_key
+                            else frozenset()
                         )
                         full_group = list(selected_base)
                         for k, p in self._native_group_by:
@@ -6819,6 +6881,7 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
         getattr(self, "_query", None) is not None
         and getattr(self, "_native_plan", None) is None
         and getattr(self, "_native_combinator_plan", None) is None
+        and getattr(self, "_native_fallback_reason", None) in (None, "direct_query_access")
     ):
         recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, allow_cached=True)
         if recovered is not None:

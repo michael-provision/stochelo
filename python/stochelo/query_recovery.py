@@ -19,7 +19,14 @@ from django.db.models.sql.where import AND, OR, WhereNode
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY, _push_op
-from stochelo.schema import JoinEdge, ModelNativeSchema, get_native_schema
+from stochelo.schema import (
+    JoinEdge,
+    ModelNativeSchema,
+    build_mti_target_parent_edges,
+    can_join_mti_target,
+    get_native_schema,
+    resolve_mti_join_key,
+)
 
 _OBJ_NEW = object.__new__
 _DEFAULT_SUBQ_ALIASES = frozenset({"T"})
@@ -339,7 +346,7 @@ def _extract_select_related_paths(
             if fk is None or fk.is_parent_link:
                 return False
             target_schema = get_native_schema(fk.target_model)
-            if target_schema is None or target_schema.is_mti:
+            if target_schema is None or not can_join_mti_target(target_schema, fk.target_join_col):
                 return False
             if type(sub) is not dict:
                 return False
@@ -793,10 +800,10 @@ def collect_unrestricted_select_related(
             if fk.nullable or fk.is_parent_link:
                 continue
             target_schema = get_native_schema(fk.target_model)
-            if target_schema is None or target_schema.is_mti:
+            if target_schema is None or not can_join_mti_target(target_schema, fk.target_join_col):
                 return "model_inheritance_or_proxy"
             join_key = f"{prefix}__{fk.fk_name}" if prefix is not None else fk.fk_name
-            edge_parent_jk = fk.parent_join_key if prefix is None else prefix
+            edge_parent_jk = resolve_mti_join_key(prefix, fk.parent_join_key)
             new_joins[join_key] = JoinEdge(
                 join_key=join_key,
                 parent_join_key=edge_parent_jk,
@@ -808,6 +815,11 @@ def collect_unrestricted_select_related(
                 cache_name=fk.fk_name,
                 reverse_cache_name=fk.reverse_cache_name,
             )
+            if target_schema.is_mti:
+                for p_edge in build_mti_target_parent_edges(
+                    target_schema, join_key, path_is_left=False
+                ):
+                    new_joins[p_edge.join_key] = p_edge
             selected_names.append(join_key)
             err = _walk(target_schema, join_key, cur_depth + 1)
             if err is not None:

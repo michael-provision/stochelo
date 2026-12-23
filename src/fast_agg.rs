@@ -396,10 +396,14 @@ pub mod py_fast_agg {
                     return Ok(None);
                 }
                 let col = field.column.clone();
+                let eff_jk = crate::fast_filter::resolve_mti_join_key(
+                    Some(&join_key),
+                    field.parent_join_key.as_deref(),
+                );
                 ctx.commit_hops(hops);
                 return Ok(Some((
                     ColRef {
-                        join_key: Some(join_key),
+                        join_key: eff_jk,
                         col,
                     },
                     kind,
@@ -439,7 +443,8 @@ pub mod py_fast_agg {
                 let through_hop = &hops[prev_idx];
                 let target_hop = &hops[last_idx];
                 let expected_through = format!("{}__through", target_hop.join_key);
-                through_hop.is_multi_valued
+                !target_hop.is_mti_parent
+                    && through_hop.is_multi_valued
                     && through_hop.join_key == expected_through
                     && target_hop.parent_join_key.as_deref() == Some(through_hop.join_key.as_str())
                     && target_hop.right_col == target_pk_col

@@ -108,3 +108,5 @@ import Stochelo.Wave13FallbackCoverage
 import Stochelo.Wave13FallbackCoverageProofs
 import Stochelo.Wave13JsonFuncMti
 import Stochelo.Wave13JsonFuncMtiProofs
+import Stochelo.Wave14MtiJoinsRecursiveM2m
+import Stochelo.Wave14MtiJoinsRecursiveM2mProofs

@@ -4,7 +4,7 @@ from typing import Any
 
 from django.core.exceptions import FieldDoesNotExist, FieldError
 
-from stochelo.schema import JoinEdge, ModelNativeSchema
+from stochelo.schema import JoinEdge, ModelNativeSchema, logical_parent_join_key
 
 
 def _build_only_select_mask(
@@ -148,9 +148,8 @@ def resolve_deferred_projection(
                 else {}
             ),
         )
-    if select_related_keys and (
-        schema.is_mti
-        or any(joins_by_key[jk].target_schema.is_mti for jk in select_related_keys)
+    if select_related_keys and any(
+        joins_by_key[jk].is_parent_link_reverse for jk in select_related_keys
     ):
         return False, None, None
 
@@ -179,7 +178,7 @@ def resolve_deferred_projection(
 
     for jk in select_related_keys:
         edge = joins_by_key[jk]
-        parent_jk = edge.parent_join_key
+        parent_jk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
         if parent_jk is None:
             parent_opts = schema.model._meta
             parent_mask = select_mask
