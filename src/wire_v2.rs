@@ -196,7 +196,32 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
 
 #[cfg(any(feature = "python", test))]
 pub(crate) fn first_sql_keyword(sql: &str) -> &str {
-    let trimmed = sql.trim_start();
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let trimmed = &sql[i..];
     let end = trimmed
         .find(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
         .unwrap_or(trimmed.len());
@@ -14255,5 +14280,22 @@ mod tests {
     fn sqlite_session_core_records_owner_pid() {
         let core = SqliteSessionCore::open(":memory:", true, 5000).unwrap();
         assert_eq!(core.owner_pid, std::process::id());
+    }
+
+    #[test]
+    fn first_sql_keyword_skips_leading_comments() {
+        assert_eq!(first_sql_keyword("  INSERT INTO t VALUES (1)"), "INSERT");
+        assert_eq!(
+            first_sql_keyword("/* traceparent='00-abc' */ INSERT INTO t VALUES (1)"),
+            "INSERT"
+        );
+        assert_eq!(
+            first_sql_keyword("-- line comment\n  /* c1 */ /* c2 */ UPDATE t SET a = 1"),
+            "UPDATE"
+        );
+        assert_eq!(first_sql_keyword("/* unclosed comment"), "");
+        assert!(is_dml_keyword(first_sql_keyword(
+            "/* My comment */ DELETE FROM t WHERE id = 1"
+        )));
     }
 }

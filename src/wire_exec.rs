@@ -207,8 +207,9 @@ pub enum WireError {
 }
 
 /// Rewrites Django `%s`-parameterized SQL into SQLite (`?`) or PostgreSQL (`$1, $2, ...`)
-/// placeholders while preserving single-quoted string literals (`'...'` with `''` escapes)
-/// and double-quoted identifiers (`"..."` with `""` escapes) verbatim, and unescaping `%%` -> `%`.
+/// placeholders while preserving single-quoted string literals (`'...'` with `''` escapes),
+/// double-quoted identifiers (`"..."` with `""` escapes), and SQL comments (`/* ... */`, `-- ...`)
+/// verbatim, and unescaping `%%` -> `%`.
 pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -235,6 +236,24 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
                 }
             }
             out.push_str(&sql[start..i]);
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            out.push_str(&sql[start..i]);
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
         } else if b == b'%' && i + 1 < len {
             let next = bytes[i + 1];
             if next == b's' {
@@ -256,7 +275,13 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
         } else {
             let start = i;
             i += 1;
-            while i < len && bytes[i] != b'\'' && bytes[i] != b'"' && bytes[i] != b'%' {
+            while i < len
+                && bytes[i] != b'\''
+                && bytes[i] != b'"'
+                && bytes[i] != b'%'
+                && bytes[i] != b'/'
+                && bytes[i] != b'-'
+            {
                 i += 1;
             }
             out.push_str(&sql[start..i]);
@@ -6002,6 +6027,27 @@ mod tests {
                 "AND \"t\".\"mod\" = 10 % 3"
             )
         );
+    }
+
+    #[test]
+    fn rewrite_django_sql_preserves_sql_comments_with_quotes() {
+        let sql = concat!(
+            "/* user's traceparent='00-abc', route='/items/%s' */ ",
+            "SELECT \"t\".\"id\" FROM \"t\" WHERE \"t\".\"a\" = %s ",
+            "-- trailing user's note %s\n",
+            "AND \"t\".\"b\" = %s /* end='100%' */"
+        );
+        let (sq, sq_cnt) = rewrite_django_sql(sql, WireDialect::Sqlite);
+        assert_eq!(sq_cnt, 2);
+        assert!(sq.starts_with("/* user's traceparent='00-abc', route='/items/%s' */ "));
+        assert!(sq.contains("WHERE \"t\".\"a\" = ? "));
+        assert!(sq.contains("-- trailing user's note %s\n"));
+        assert!(sq.ends_with("AND \"t\".\"b\" = ? /* end='100%' */"));
+
+        let (pg, pg_cnt) = rewrite_django_sql(sql, WireDialect::Postgres);
+        assert_eq!(pg_cnt, 2);
+        assert!(pg.contains("WHERE \"t\".\"a\" = $1 "));
+        assert!(pg.ends_with("AND \"t\".\"b\" = $2 /* end='100%' */"));
     }
 
     #[test]

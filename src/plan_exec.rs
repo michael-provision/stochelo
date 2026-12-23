@@ -42,8 +42,9 @@ pub fn format_sqlite_utc_datetime(
 }
 
 /// Rewrites Django `%s`-parameterized SQL to SQLite `?` placeholders in-place
-/// with zero heap allocation, preserving single-quoted string literals and
-/// double-quoted identifiers verbatim and unescaping `%%` -> `%`.
+/// with zero heap allocation, preserving single-quoted string literals,
+/// double-quoted identifiers, and SQL comments (`/* ... */`, `-- ...`) verbatim
+/// and unescaping `%%` -> `%`.
 pub fn rewrite_django_sql_in_place_sqlite(sql: String) -> (String, usize) {
     if !sql.as_bytes().contains(&b'%') {
         return (sql, 0);
@@ -75,6 +76,45 @@ pub fn rewrite_django_sql_in_place_sqlite(sql: String) -> (String, usize) {
                         break;
                     }
                 }
+            }
+        } else if b == b'/' && read_idx + 1 < len && bytes[read_idx + 1] == b'*' {
+            bytes[write_idx] = b'/';
+            bytes[write_idx + 1] = b'*';
+            write_idx += 2;
+            read_idx += 2;
+            while read_idx + 1 < len
+                && !(bytes[read_idx] == b'*' && bytes[read_idx + 1] == b'/')
+            {
+                bytes[write_idx] = bytes[read_idx];
+                write_idx += 1;
+                read_idx += 1;
+            }
+            if read_idx + 1 < len {
+                bytes[write_idx] = b'*';
+                bytes[write_idx + 1] = b'/';
+                write_idx += 2;
+                read_idx += 2;
+            } else {
+                while read_idx < len {
+                    bytes[write_idx] = bytes[read_idx];
+                    write_idx += 1;
+                    read_idx += 1;
+                }
+            }
+        } else if b == b'-' && read_idx + 1 < len && bytes[read_idx + 1] == b'-' {
+            bytes[write_idx] = b'-';
+            bytes[write_idx + 1] = b'-';
+            write_idx += 2;
+            read_idx += 2;
+            while read_idx < len && bytes[read_idx] != b'\n' {
+                bytes[write_idx] = bytes[read_idx];
+                write_idx += 1;
+                read_idx += 1;
+            }
+            if read_idx < len {
+                bytes[write_idx] = b'\n';
+                write_idx += 1;
+                read_idx += 1;
             }
         } else if b == b'%' && read_idx + 1 < len {
             let next = bytes[read_idx + 1];
@@ -787,6 +827,7 @@ mod tests {
             "SELECT \"t\".\"id\", \"100%s\" FROM \"t\" WHERE \"t\".\"note\" != '%s''%s' AND \"t\".\"a\" = %s AND \"t\".\"m\" = (\"t\".\"x\" %% %s)",
             "SELECT \"t\".\"id\" FROM \"t\" WHERE \"t\".\"label\" = '50%%' AND \"t\".\"v\" = %s",
             "SELECT \"t\".\"id\" FROM \"t\" WHERE \"t\".\"name\" LIKE %s ESCAPE '\\'",
+            "/* user's trace %s */ SELECT \"t\".\"id\" FROM \"t\" WHERE \"t\".\"a\" = %s -- note's %s\n AND \"t\".\"b\" = %s /* end */",
         ];
         for sql in cases {
             let expected = rewrite_django_sql(sql, WireDialect::Sqlite);
