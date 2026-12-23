@@ -12,6 +12,7 @@ from typing import Any, Iterator
 import uuid
 from weakref import WeakSet, ref as _weakref_ref
 
+from django.conf import settings as _django_settings
 from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections, models, router, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
@@ -43,6 +44,7 @@ from django.db.models.query import (
     create_namedtuple_class,
 )
 from django.db.models.query_utils import FilteredRelation
+from django.utils.functional import empty as _EMPTY_SETTING
 from django.db.models.signals import post_save
 from django.db.transaction import TransactionManagementError
 
@@ -157,6 +159,7 @@ from stochelo.schema import (
     can_native_create,
     can_native_delete,
     compute_auto_now_value,
+    get_fast_save_meta,
     get_native_schema,
     get_rust_schema_meta,
     hydrate_models_from_db,
@@ -6742,6 +6745,54 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         self._result_cache = None
         record_native_execution(empty_short_circuit=True)
         return 0
+
+    fast_save_meta = get_fast_save_meta(schema) if not plan.has_joins() else None
+    if fast_save_meta is not None:
+        self._for_write = True
+        db_alias_f = _resolve_qs_db(self, for_write=True)
+        if not (
+            self._native_subquery_dbs
+            and any(sdb != db_alias_f for sdb in self._native_subquery_dbs)
+        ):
+            conn_f = connections[db_alias_f]
+            if conn_f.vendor in SUPPORTED_VENDORS:
+                wrapped_f = object.__getattribute__(_django_settings, "_wrapped")
+                use_tz_f = (
+                    bool(wrapped_f.USE_TZ)
+                    if wrapped_f is not _EMPTY_SETTING
+                    else bool(_django_settings.USE_TZ)
+                )
+                fast_res = fast_save_meta.prepare_fast_update(
+                    plan,
+                    kwargs,
+                    conn_f.vendor,
+                    None,
+                    None,
+                    use_tz_f,
+                    conn_f,
+                )
+                if fast_res is not None:
+                    is_empty_f, sql_str_f, params_f = fast_res
+                    if is_empty_f:
+                        self._result_cache = None
+                        record_native_execution(empty_short_circuit=True)
+                        return 0
+                    try:
+                        wire_ok, wire_res = try_execute_wire_write(conn_f, sql_str_f, params_f)
+                        if wire_ok and wire_res is not None:
+                            rows_affected = wire_res[0]
+                        else:
+                            with conn_f.cursor() as cursor:
+                                cursor.execute(sql_str_f, resolve_db_params(params_f, conn_f))
+                                rows_affected = cursor.rowcount
+                    except Exception as exc:
+                        if conn_f.in_atomic_block:
+                            conn_f.needs_rollback = True
+                            conn_f.rollback_exc = exc
+                        raise
+                    self._result_cache = None
+                    record_native_execution()
+                    return int(rows_affected)
 
     assign_subquery_dbs: set[str] = set()
     assignments, reason = prepare_update_assignments(

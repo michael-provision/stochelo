@@ -5,9 +5,11 @@ pub mod fast_agg;
 pub mod fast_create;
 pub mod fast_filter;
 pub mod fast_json;
+pub mod fast_save;
 pub mod hydrate;
 pub mod ir;
 pub mod pg_tls;
+pub mod plan_cache;
 pub mod plan_exec;
 pub mod router;
 pub mod windows;
@@ -2458,6 +2460,26 @@ pub(crate) mod py_bindings {
             &self.opaque_values
         }
 
+        #[inline]
+        pub(crate) fn plan_schema(&self) -> &TableSchema {
+            &self.schema
+        }
+
+        #[inline]
+        pub(crate) fn plan_filter(&self) -> &FilterNode {
+            &self.filter
+        }
+
+        #[inline]
+        pub(crate) fn plan_force_empty(&self) -> bool {
+            self.force_empty
+        }
+
+        #[inline]
+        pub(crate) fn plan_has_joins(&self) -> bool {
+            !self.joins.is_empty()
+        }
+
         fn find_sqlite_compile_error(&self) -> Option<SqliteCompileError> {
             find_sqlite_compile_error_in_plan(
                 &self.select_items,
@@ -2508,6 +2530,26 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if matches!(self.qualify, FilterNode::AlwaysTrue)
+                && let Some(cached) = crate::plan_cache::compile_select_cached(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            {
+                return cached;
+            }
             if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
@@ -2553,9 +2595,6 @@ pub(crate) mod py_bindings {
             order_pk: Option<(Option<String>, String, bool)>,
             reverse_existing: bool,
         ) -> CompiledQuery {
-            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
-                return Self::sqlite_sentinel_compiled();
-            }
             let pk_term: [OrderTerm; 1];
             let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
                 if let Some((join_key, col, descending)) = order_pk {
@@ -2579,6 +2618,29 @@ pub(crate) mod py_bindings {
                 start: 0,
                 stop: Some(1),
             });
+            if matches!(self.qualify, FilterNode::AlwaysTrue)
+                && let Some(cached) = crate::plan_cache::compile_select_cached(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    eff_ordering,
+                    eff_reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    limit_one_slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            {
+                return cached;
+            }
+            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+                return Self::sqlite_sentinel_compiled();
+            }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
                 compile_qualify_select(
                     &self.schema,
@@ -2627,6 +2689,25 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if matches!(self.qualify, FilterNode::AlwaysTrue)
+                && let Some(cached) = crate::plan_cache::compile_count_cached(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                )
+            {
+                return cached;
+            }
             if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
@@ -2666,6 +2747,26 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_exists_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            if matches!(self.qualify, FilterNode::AlwaysTrue)
+                && let Some(cached) = crate::plan_cache::compile_exists_cached(
+                    &self.schema,
+                    &self.joins,
+                    dialect,
+                    &self.select_items,
+                    &self.filter,
+                    &self.group_by,
+                    &self.having,
+                    self.effective_ordering(),
+                    self.reversed,
+                    self.distinct,
+                    &self.distinct_on,
+                    self.slice,
+                    self.force_empty,
+                    self.for_update.as_ref(),
+                )
+            {
+                return cached;
+            }
             if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
@@ -2771,6 +2872,21 @@ pub(crate) mod py_bindings {
                         )))
                     }
                 }
+            }
+            if let Some(cached) = crate::plan_cache::compile_aggregate_items_cached(
+                &self.schema,
+                &self.joins,
+                dialect,
+                &parsed,
+                &self.filter,
+                self.force_empty,
+                elide_empty,
+            ) {
+                let opaque_ref = match owned_opaque {
+                    Some(v) => OpaqueValuesRef::Owned(v),
+                    None => OpaqueValuesRef::Borrowed(&self.opaque_values),
+                };
+                return Ok((cached, opaque_ref));
             }
             if dialect == Dialect::Sqlite
                 && (self.find_sqlite_compile_error().is_some()
@@ -4290,6 +4406,8 @@ pub(crate) mod py_bindings {
         crate::writes_ext::register_writes_ext(m)?;
         crate::fast_agg::py_fast_agg::register_fast_agg(m)?;
         crate::fast_create::py_fast_create::register_fast_create(m)?;
+        crate::fast_save::py_fast_save::register_fast_save(m)?;
+        crate::plan_cache::py_plan_cache::register_plan_cache(m)?;
         crate::fast_json::register_fast_json(m)?;
         m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;
         m.add_function(wrap_pyfunction!(wire_close_connections, m)?)?;

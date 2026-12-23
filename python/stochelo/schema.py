@@ -39,6 +39,7 @@ from django.utils import timezone
 
 from stochelo._native import (
     NativeFastCreateMeta,
+    NativeFastSaveMeta,
     NativeQueryPlan,
     NativeSchema,
     RustSchemaMeta,
@@ -2682,4 +2683,112 @@ def get_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta | No
         return cached
     meta = _build_fast_create_meta(schema)
     schema.__dict__["_fast_create_meta"] = meta
+    return meta
+
+
+_FAST_SAVE_UNSET = object()
+
+
+def _build_fast_save_meta(schema: ModelNativeSchema) -> NativeFastSaveMeta | None:
+    if (
+        schema.is_mti
+        or not schema.standard_insert_fields
+        or schema.has_custom_descriptor
+        or schema.file_fields
+    ):
+        return None
+
+    fields = schema.concrete_fields
+    n = len(fields)
+    if n == 0:
+        return None
+    pk_idx = schema.pk_index
+    if len(schema.insert_fields_with_pk) != n:
+        return None
+    if tuple(s.attname for s in schema.insert_fields_with_pk) != schema.attnames:
+        return None
+    if schema.pk_is_auto:
+        if (
+            len(schema.insert_fields_without_pk) != n - 1
+            or tuple(s.attname for s in schema.insert_fields_without_pk)
+            != schema.attnames[:pk_idx] + schema.attnames[pk_idx + 1 :]
+        ):
+            return None
+
+    field_entries: list[tuple[Any, ...]] = []
+    kwarg_entries: list[tuple[str, int, bool]] = []
+    seen_kw: set[str] = set()
+
+    for idx, spec in enumerate(fields):
+        kind_tag = _fast_create_kind_tag(spec)
+        if kind_tag == 0:
+            return None
+
+        field_obj = spec.field
+        target_field = field_obj.target_field if spec.is_foreign_key else field_obj
+        fk_rel_model = None
+        fk_target_pk_att = None
+        fk_target_att = None
+        if spec.is_foreign_key:
+            fk_spec = schema.forward_fks_by_name.get(spec.name)
+            if fk_spec is None:
+                return None
+            fk_rel_model = fk_spec.target_model._meta.concrete_model
+            rel_pk = getattr(fk_rel_model._meta, "pk", None)
+            if rel_pk is None:
+                return None
+            fk_target_pk_att = rel_pk.attname
+            fk_target_att = fk_spec.target_attname
+
+        json_custom_enc = bool(spec.is_json and getattr(target_field, "encoder", None) is not None)
+        needs_prep_field = kind_tag in (7, 9, 10, 11, 13)
+        db_prep_field = target_field if needs_prep_field else None
+
+        field_entries.append(
+            (
+                spec.attname,
+                spec.name,
+                spec.column,
+                kind_tag,
+                idx == pk_idx,
+                spec.auto_now,
+                spec.auto_now_add,
+                fk_rel_model,
+                fk_target_pk_att,
+                fk_target_att,
+                db_prep_field,
+                json_custom_enc,
+            )
+        )
+
+        if spec.attname not in seen_kw:
+            seen_kw.add(spec.attname)
+            kwarg_entries.append((spec.attname, idx, False))
+        if spec.is_foreign_key:
+            if spec.name not in seen_kw:
+                seen_kw.add(spec.name)
+                kwarg_entries.append((spec.name, idx, True))
+        elif spec.name != spec.attname and spec.name not in seen_kw:
+            seen_kw.add(spec.name)
+            kwarg_entries.append((spec.name, idx, False))
+
+    if "pk" not in seen_kw:
+        kwarg_entries.append(("pk", pk_idx, False))
+
+    return NativeFastSaveMeta(
+        schema.table,
+        schema.pk_column,
+        pk_idx,
+        schema.pk_is_auto,
+        field_entries,
+        kwarg_entries,
+    )
+
+
+def get_fast_save_meta(schema: ModelNativeSchema) -> NativeFastSaveMeta | None:
+    cached = schema.__dict__.get("_fast_save_meta", _FAST_SAVE_UNSET)
+    if cached is not _FAST_SAVE_UNSET:
+        return cached
+    meta = _build_fast_save_meta(schema)
+    schema.__dict__["_fast_save_meta"] = meta
     return meta

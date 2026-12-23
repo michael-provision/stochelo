@@ -1,3 +1,8 @@
+from stochelo._native import (
+    clear_plan_cache,
+    get_plan_cache_stats,
+    reset_plan_cache_stats,
+)
 from stochelo.apps import StocheloConfig
 from stochelo.async_wire import (
     AsyncWireTelemetrySnapshot,
@@ -45,6 +50,7 @@ __all__ = [
     "TelemetrySnapshot",
     "WireTelemetrySnapshot",
     "alist",
+    "clear_plan_cache",
     "close_direct_connections",
     "direct_driver",
     "disable_direct_driver",
@@ -52,6 +58,7 @@ __all__ = [
     "enable_direct_driver",
     "enable_shadow_check",
     "get_async_wire_telemetry",
+    "get_plan_cache_stats",
     "get_shadow_telemetry",
     "get_telemetry",
     "get_telemetry_hook",
@@ -62,6 +69,7 @@ __all__ = [
     "is_shadow_enabled",
     "patch_django",
     "reset_async_wire_telemetry",
+    "reset_plan_cache_stats",
     "reset_shadow_telemetry",
     "reset_telemetry",
     "reset_wire_telemetry",

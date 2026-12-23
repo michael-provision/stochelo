@@ -8,7 +8,7 @@ import threading
 from typing import Any, Iterator
 
 from django.conf import settings
-from django.db import IntegrityError, connections, models, router, transaction
+from django.db import DEFAULT_DB_ALIAS, IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
@@ -65,6 +65,7 @@ from stochelo.schema import (
     can_native_create,
     compute_auto_now_value,
     get_fast_create_meta,
+    get_fast_save_meta,
     get_native_schema,
     resolve_field_converter,
     has_standard_save_internals,
@@ -2517,11 +2518,11 @@ def native_model_save(
     if not has_standard_save_internals(origin) or not write_meta.standard_returning_fields:
         return _fallback("custom_save_or_init")
 
-    if not is_standard_insert_base_manager(concrete_cls):
-        return _fallback("custom_save_or_init")
     std_update_base_mgr = is_standard_base_manager(concrete_cls)
+    if not std_update_base_mgr and not is_standard_insert_base_manager(concrete_cls):
+        return _fallback("custom_save_or_init")
 
-    if origin._meta.select_on_save or concrete_cls._meta.select_on_save:
+    if write_meta.select_on_save:
         return _fallback("unsupported_write_option")
 
     if type(force_insert) is not bool:
@@ -2530,17 +2531,244 @@ def native_model_save(
     if (schema.has_foreign_keys or write_meta.has_private_relations) and instance._state.fields_cache:
         instance._prepare_related_fields_for_save(operation_name="save")
 
-    db_alias = using or router.db_for_write(origin, instance=instance)
+    if using:
+        db_alias = using
+    elif not router.routers:
+        db_alias = instance._state.db or DEFAULT_DB_ALIAS
+    else:
+        db_alias = router.db_for_write(origin, instance=instance)
     if force_insert and (force_update or update_fields):
         raise ValueError("Cannot force both insert and updating in model saving.")
 
     pk_attname = schema.pk_spec.attname
+    if update_fields is not None and not update_fields:
+        record_native_execution(empty_short_circuit=True)
+        return
+
+    conn = connections[db_alias]
+    vendor = conn.vendor
+    if vendor not in SUPPORTED_VENDORS:
+        update_fields_set_fb: frozenset[str] | None = (
+            frozenset(update_fields) if update_fields is not None else None
+        )
+        return _fallback("unsupported_vendor", resolved_update_fields=update_fields_set_fb)
+
+    send_signals = not write_meta.auto_created
+    has_pre_save = bool(pre_save.receivers) and send_signals and pre_save.has_listeners(origin)
+    has_post_save = bool(post_save.receivers) and send_signals and post_save.has_listeners(origin)
+    fast_save_meta = get_fast_save_meta(schema) if not schema.file_fields else None
+
+    if fast_save_meta is not None and not has_pre_save:
+        if schema.has_tz_sensitive_field:
+            wrapped = _OBJ_GETATTR(settings, "_wrapped")
+            use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
+        else:
+            use_tz = False
+        inst_dict = instance.__dict__
+        pk_val = inst_dict.get(pk_attname)
+        if pk_val is None and not (schema.pk_is_auto and not write_meta.pk_has_default):
+            auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
+            if auto_pk is not None:
+                setattr(instance, pk_attname, auto_pk)
+                pk_val = inst_dict.get(pk_attname)
+        pk_set = pk_val is not None
+        effective_force_insert = force_insert or (
+            not force_update and instance._state.adding and write_meta.pk_has_default
+        )
+
+        if pk_set and not effective_force_insert and std_update_base_mgr:
+            uf_ok = update_fields is None or type(update_fields) in (list, tuple, set, frozenset)
+            if uf_ok:
+                uf_post_set: frozenset[str] | None = (
+                    frozenset(update_fields)
+                    if (update_fields is not None and has_post_save)
+                    else None
+                )
+                uf_arg = uf_post_set if uf_post_set is not None else update_fields
+                if schema.auto_now_fields:
+                    now_dt = timezone.now() if fast_save_meta.has_auto_now_dt else None
+                    now_date = datetime.date.today() if fast_save_meta.has_auto_now_date else None
+                    now_time = (
+                        datetime.datetime.now().time()
+                        if fast_save_meta.has_auto_now_time
+                        else None
+                    )
+                else:
+                    now_dt = now_date = now_time = None
+                fast_upd = fast_save_meta.extract_save_update_params_fast(
+                    instance,
+                    uf_arg,
+                    vendor,
+                    now_dt,
+                    now_date,
+                    now_time,
+                    use_tz,
+                    conn,
+                )
+                if fast_upd is not None:
+                    sql_upd, upd_params, _ = fast_upd
+                    try:
+                        wire_ok, wire_res = try_execute_wire_write(
+                            conn, sql_upd, upd_params, returning_single=False
+                        )
+                        if wire_ok and wire_res is not None:
+                            updated = bool(wire_res[0] and wire_res[0] > 0)
+                        else:
+                            with conn.cursor() as cursor:
+                                cursor.execute(sql_upd, upd_params)
+                                updated = bool(cursor.rowcount and cursor.rowcount > 0)
+                    except Exception as exc:
+                        if conn.in_atomic_block:
+                            conn.needs_rollback = True
+                            conn.rollback_exc = exc
+                        raise
+                    if updated:
+                        instance._state.db = db_alias
+                        instance._state.adding = False
+                        record_native_execution()
+                        if has_post_save:
+                            post_save.send(
+                                sender=origin,
+                                instance=instance,
+                                created=False,
+                                update_fields=uf_post_set,
+                                raw=False,
+                                using=db_alias,
+                            )
+                        return
+                    if force_update:
+                        raise instance.NotUpdated("Forced update did not affect any rows.")
+                    if update_fields is not None:
+                        raise instance.NotUpdated(
+                            "Save with update_fields did not affect any rows."
+                        )
+                    if schema.auto_now_or_add_fields:
+                        now_dt_i = (
+                            timezone.now() if fast_save_meta.has_auto_now_or_add_dt else None
+                        )
+                        now_date_i = (
+                            datetime.date.today()
+                            if fast_save_meta.has_auto_now_or_add_date
+                            else None
+                        )
+                        now_time_i = (
+                            datetime.datetime.now().time()
+                            if fast_save_meta.has_auto_now_or_add_time
+                            else None
+                        )
+                    else:
+                        now_dt_i = now_date_i = now_time_i = None
+                    fast_ins = fast_save_meta.extract_save_insert_params_fast(
+                        instance,
+                        True,
+                        vendor,
+                        now_dt_i,
+                        now_date_i,
+                        now_time_i,
+                        use_tz,
+                        conn,
+                    )
+                    if fast_ins is not None:
+                        sql_ins, ins_params, _ = fast_ins
+                        try:
+                            wire_ok, wire_res = try_execute_wire_write(
+                                conn, sql_ins, ins_params, returning_single=False
+                            )
+                            if not (wire_ok and wire_res is not None):
+                                with conn.cursor() as cursor:
+                                    cursor.execute(sql_ins, ins_params)
+                        except Exception as exc:
+                            if conn.in_atomic_block:
+                                conn.needs_rollback = True
+                                conn.rollback_exc = exc
+                            raise
+                        instance._state.db = db_alias
+                        instance._state.adding = False
+                        record_native_execution()
+                        if has_post_save:
+                            post_save.send(
+                                sender=origin,
+                                instance=instance,
+                                created=True,
+                                update_fields=None,
+                                raw=False,
+                                using=db_alias,
+                            )
+                        return
+        elif (not pk_set or effective_force_insert) and not force_update and update_fields is None:
+            include_pk = pk_set or (not schema.pk_is_auto)
+            returning_pk = (not include_pk) and schema.pk_is_auto
+            if schema.auto_now_or_add_fields:
+                now_dt_i = timezone.now() if fast_save_meta.has_auto_now_or_add_dt else None
+                now_date_i = (
+                    datetime.date.today() if fast_save_meta.has_auto_now_or_add_date else None
+                )
+                now_time_i = (
+                    datetime.datetime.now().time()
+                    if fast_save_meta.has_auto_now_or_add_time
+                    else None
+                )
+            else:
+                now_dt_i = now_date_i = now_time_i = None
+            fast_ins = fast_save_meta.extract_save_insert_params_fast(
+                instance,
+                include_pk,
+                vendor,
+                now_dt_i,
+                now_date_i,
+                now_time_i,
+                use_tz,
+                conn,
+            )
+            if fast_ins is not None:
+                sql_ins, ins_params, _ = fast_ins
+                try:
+                    wire_ok, wire_res = try_execute_wire_write(
+                        conn, sql_ins, ins_params, returning_single=returning_pk
+                    )
+                    if wire_ok and wire_res is not None:
+                        if returning_pk:
+                            _, ret_val = wire_res
+                            if ret_val is None:
+                                raise RuntimeError(
+                                    "INSERT RETURNING did not return generated primary key"
+                                )
+                            inst_dict[pk_attname] = ret_val
+                    else:
+                        with conn.cursor() as cursor:
+                            cursor.execute(sql_ins, ins_params)
+                            if returning_pk:
+                                row = cursor.fetchone()
+                                if row is None:
+                                    raise RuntimeError(
+                                        "INSERT RETURNING did not return generated primary key"
+                                    )
+                                inst_dict[pk_attname] = row[0]
+                except Exception as exc:
+                    if conn.in_atomic_block:
+                        conn.needs_rollback = True
+                        conn.rollback_exc = exc
+                    raise
+                instance._state.db = db_alias
+                instance._state.adding = False
+                record_native_execution()
+                if has_post_save:
+                    post_save.send(
+                        sender=origin,
+                        instance=instance,
+                        created=True,
+                        update_fields=None,
+                        raw=False,
+                        using=db_alias,
+                    )
+                return
+
     update_fields_set: frozenset[str] | None = None
     if update_fields is not None:
-        if not update_fields:
+        update_fields_set = frozenset(update_fields)
+        if not update_fields_set:
             record_native_execution(empty_short_circuit=True)
             return
-        update_fields_set = frozenset(update_fields)
         not_updatable = update_fields_set.difference(origin._meta._non_pk_concrete_field_names)
         if not_updatable:
             raise ValueError(
@@ -2564,10 +2792,6 @@ def native_model_save(
                 if loaded_fields:
                     update_fields_set = frozenset(loaded_fields)
 
-    conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
-        return _fallback("unsupported_vendor", resolved_update_fields=update_fields_set)
-
     if not std_update_base_mgr:
         pre_pk_set = instance.__dict__.get(pk_attname) is not None
         pre_eff_force_insert = force_insert or (
@@ -2576,8 +2800,7 @@ def native_model_save(
         if pre_pk_set and not pre_eff_force_insert:
             return _fallback("custom_save_or_init", resolved_update_fields=update_fields_set)
 
-    send_signals = not concrete_cls._meta.auto_created
-    if send_signals and pre_save.has_listeners(origin):
+    if has_pre_save:
         pre_save.send(
             sender=origin,
             instance=instance,
