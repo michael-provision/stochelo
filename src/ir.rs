@@ -334,6 +334,10 @@ pub enum FilterNode {
         col_ref: ColRef,
         subq: Box<SubqueryPlan>,
     },
+    CombinatorSubquery {
+        col_ref: ColRef,
+        subplan: Box<crate::combinators::CombinatorPlan>,
+    },
     ExprInSubquery {
         lhs: ScalarExpr,
         subq: Box<SubqueryPlan>,
@@ -528,6 +532,7 @@ impl FilterNode {
     pub fn subquery_depth(&self) -> usize {
         match self {
             Self::Exists(subq) | Self::InSubquery { subq, .. } => 1 + subq.subquery_depth(),
+            Self::CombinatorSubquery { subplan, .. } => 1 + subplan.subquery_depth(),
             Self::ExprInSubquery { lhs, subq, .. } => {
                 lhs.subquery_depth().max(1 + subq.subquery_depth())
             }
@@ -559,6 +564,7 @@ impl FilterNode {
             Self::Atom { .. }
             | Self::Exists(_)
             | Self::InSubquery { .. }
+            | Self::CombinatorSubquery { .. }
             | Self::AlwaysTrue
             | Self::AlwaysFalse => false,
         }
@@ -572,6 +578,7 @@ impl FilterNode {
             }
             Self::AggCmp { agg, .. } => agg.contains_json_object(),
             Self::Exists(subq) | Self::InSubquery { subq, .. } => subq.contains_json_object(),
+            Self::CombinatorSubquery { subplan, .. } => subplan.contains_json_object(),
             Self::ExprInSubquery { lhs, subq, .. } => {
                 lhs.contains_json_object() || subq.contains_json_object()
             }
@@ -586,7 +593,9 @@ impl FilterNode {
 
     pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
         match self {
-            Self::Atom { col_ref, .. } | Self::InSubquery { col_ref, .. } => {
+            Self::Atom { col_ref, .. }
+            | Self::InSubquery { col_ref, .. }
+            | Self::CombinatorSubquery { col_ref, .. } => {
                 if !out.contains(col_ref) {
                     out.push(col_ref.clone());
                 }
@@ -627,6 +636,7 @@ impl FilterNode {
             }
             Self::Exists(_)
             | Self::InSubquery { .. }
+            | Self::CombinatorSubquery { .. }
             | Self::ExprInSubquery { .. }
             | Self::CoverageExt(_) => true,
         }
@@ -665,6 +675,13 @@ impl FilterNode {
                     Self::AlwaysFalse
                 } else {
                     Self::InSubquery { col_ref, subq }
+                }
+            }
+            Self::CombinatorSubquery { col_ref, subplan } => {
+                if subplan.is_statically_empty() {
+                    Self::AlwaysFalse
+                } else {
+                    Self::CombinatorSubquery { col_ref, subplan }
                 }
             }
             Self::ExprInSubquery {
@@ -716,7 +733,9 @@ impl FilterNode {
             Self::Atom { col_ref, lookup } => {
                 col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
             }
-            Self::InSubquery { col_ref, .. } => col_ref.join_key.as_deref() == Some(fk_name),
+            Self::InSubquery { col_ref, .. } | Self::CombinatorSubquery { col_ref, .. } => {
+                col_ref.join_key.as_deref() == Some(fk_name)
+            }
             Self::ExprInSubquery {
                 lhs: ScalarExpr::Col(col_ref),
                 ..
@@ -725,6 +744,7 @@ impl FilterNode {
                 crate::coverage_ext::coverage_ext_filter_join_strict(ext, fk_name)
             }
             Self::And(left, right) => left.join_strict(fk_name) || right.join_strict(fk_name),
+            Self::Or(left, right) => left.join_strict(fk_name) && right.join_strict(fk_name),
             _ => false,
         }
     }
@@ -1058,6 +1078,11 @@ pub fn rename_join_keys_in_filter(
             }
             rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
         }
+        FilterNode::CombinatorSubquery { col_ref, .. } => {
+            if subq_depth == 0 {
+                rename_col_ref(col_ref, remap);
+            }
+        }
         FilterNode::ExprInSubquery { lhs, subq, .. } => {
             rename_join_keys_in_scalar(lhs, remap, subq_depth);
             rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
@@ -1087,6 +1112,276 @@ pub fn rename_join_keys_in_filter(
             rename_join_keys_in_filter(inner, remap, subq_depth);
         }
         FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
+    }
+}
+
+pub fn rename_join_keys_in_order_terms(
+    terms: &mut [OrderTerm],
+    remap: &HashMap<String, String>,
+) {
+    for term in terms {
+        match &mut term.target {
+            OrderTarget::Col(cref) => rename_col_ref(cref, remap),
+            OrderTarget::Expr(expr) => rename_join_keys_in_scalar(expr, remap, 0),
+            OrderTarget::Agg(agg) => rename_join_keys_in_agg(agg, remap, 0),
+            OrderTarget::Alias(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitwiseOp {
+    And,
+    Or,
+    Xor,
+}
+
+impl BitwiseOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "and" | "AND" | "&" => Some(Self::And),
+            "or" | "OR" | "|" => Some(Self::Or),
+            "xor" | "XOR" | "^" => Some(Self::Xor),
+            _ => None,
+        }
+    }
+}
+
+pub fn combine_filters(lhs: FilterNode, rhs: FilterNode, op: BitwiseOp) -> FilterNode {
+    match op {
+        BitwiseOp::And => match (lhs, rhs) {
+            (FilterNode::AlwaysFalse, _) | (_, FilterNode::AlwaysFalse) => FilterNode::AlwaysFalse,
+            (FilterNode::AlwaysTrue, r) => r,
+            (l, FilterNode::AlwaysTrue) => l,
+            (l, r) => FilterNode::And(Box::new(l), Box::new(r)),
+        },
+        BitwiseOp::Or => match (lhs, rhs) {
+            (FilterNode::AlwaysTrue, _) | (_, FilterNode::AlwaysTrue) => FilterNode::AlwaysTrue,
+            (FilterNode::AlwaysFalse, r) => r,
+            (l, FilterNode::AlwaysFalse) => l,
+            (l, r) => FilterNode::Or(Box::new(l), Box::new(r)),
+        },
+        BitwiseOp::Xor => {
+            let l = lhs.simplify();
+            let r = rhs.simplify();
+            match (l, r) {
+                (FilterNode::AlwaysFalse, x) | (x, FilterNode::AlwaysFalse) => x,
+                (FilterNode::AlwaysTrue, FilterNode::AlwaysTrue) => FilterNode::AlwaysFalse,
+                (FilterNode::AlwaysTrue, x) | (x, FilterNode::AlwaysTrue) => {
+                    let case_x = ScalarExpr::Case {
+                        branches: vec![(x, ScalarExpr::Lit(SqlParam::Int(1)))],
+                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
+                    };
+                    FilterNode::ExprCmp {
+                        lhs: case_x,
+                        op: ExprCmpOp::Eq,
+                        rhs: Some(ScalarExpr::Lit(SqlParam::Int(0))),
+                        guard_lhs_null: false,
+                        guard_rhs_null: false,
+                    }
+                }
+                (a, b) => {
+                    let case_a = ScalarExpr::Case {
+                        branches: vec![(a.clone(), ScalarExpr::Lit(SqlParam::Int(1)))],
+                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
+                    };
+                    let case_b = ScalarExpr::Case {
+                        branches: vec![(b.clone(), ScalarExpr::Lit(SqlParam::Int(1)))],
+                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
+                    };
+                    let sum_eq_1 = FilterNode::ExprCmp {
+                        lhs: ScalarExpr::BinOp {
+                            op: ArithOp::Add,
+                            left: Box::new(case_a),
+                            right: Box::new(case_b),
+                        },
+                        op: ExprCmpOp::Eq,
+                        rhs: Some(ScalarExpr::Lit(SqlParam::Int(1))),
+                        guard_lhs_null: false,
+                        guard_rhs_null: false,
+                    };
+                    FilterNode::And(
+                        Box::new(FilterNode::Or(Box::new(a), Box::new(b))),
+                        Box::new(sum_eq_1),
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub struct CombinedJoins {
+    pub joins: Vec<JoinSpec>,
+    pub rhs_remap: HashMap<String, String>,
+    pub promoted_keys: Vec<String>,
+}
+
+fn joins_match_edge(a: &JoinSpec, b: &JoinSpec, b_parent: Option<&str>) -> bool {
+    a.parent_join_key.as_deref() == b_parent
+        && a.fk_col == b.fk_col
+        && a.target_table == b.target_table
+        && a.target_pk_col == b.target_pk_col
+        && a.extra_on.is_none()
+        && b.extra_on.is_none()
+}
+
+pub fn combine_joins(
+    lhs_joins: &[JoinSpec],
+    lhs_filter: &FilterNode,
+    rhs_joins: &[JoinSpec],
+    rhs_filter: &FilterNode,
+    op: BitwiseOp,
+    lhs_mv_keys: &std::collections::HashSet<String>,
+    rhs_mv_keys: &std::collections::HashSet<String>,
+) -> CombinedJoins {
+    use std::collections::HashSet;
+
+    let mut combined: Vec<JoinSpec> = lhs_joins.to_vec();
+    let mut existing_keys: HashSet<String> = combined.iter().map(|j| j.fk_name.clone()).collect();
+    let mut rhs_remap: HashMap<String, String> = HashMap::new();
+    let mut promoted_keys: Vec<String> = Vec::new();
+    let mut split_counter: usize = 1;
+
+    let alloc_fresh_key = |base: &str, used: &mut HashSet<String>, counter: &mut usize| -> String {
+        loop {
+            let cand = format!("{base}#c{}", *counter);
+            *counter += 1;
+            if !used.contains(&cand) {
+                used.insert(cand.clone());
+                return cand;
+            }
+        }
+    };
+
+    match op {
+        BitwiseOp::And => {
+            let mut remapped_or_split_parents: HashSet<String> = HashSet::new();
+            for rj in rhs_joins {
+                let rj_is_mv = rhs_mv_keys.contains(&rj.fk_name);
+                let parent_split = rj
+                    .parent_join_key
+                    .as_ref()
+                    .is_some_and(|p| remapped_or_split_parents.contains(p));
+                let eff_parent = rj
+                    .parent_join_key
+                    .as_ref()
+                    .map(|p| rhs_remap.get(p).cloned().unwrap_or_else(|| p.clone()));
+
+                let can_reuse = !rj_is_mv
+                    && !parent_split
+                    && combined.iter().any(|lj| {
+                        lj.fk_name == rj.fk_name
+                            && !lhs_mv_keys.contains(&lj.fk_name)
+                            && joins_match_edge(lj, rj, eff_parent.as_deref())
+                    });
+
+                if can_reuse {
+                    continue;
+                }
+
+                let target_key = if existing_keys.contains(&rj.fk_name) || parent_split {
+                    let fresh = alloc_fresh_key(&rj.fk_name, &mut existing_keys, &mut split_counter);
+                    rhs_remap.insert(rj.fk_name.clone(), fresh.clone());
+                    remapped_or_split_parents.insert(rj.fk_name.clone());
+                    fresh
+                } else {
+                    existing_keys.insert(rj.fk_name.clone());
+                    if rj_is_mv {
+                        remapped_or_split_parents.insert(rj.fk_name.clone());
+                    }
+                    rj.fk_name.clone()
+                };
+
+                let mut cloned = rj.clone();
+                cloned.fk_name = target_key;
+                cloned.parent_join_key = eff_parent;
+                if let Some(extra_on) = &mut cloned.extra_on {
+                    rename_join_keys_in_filter(extra_on, &rhs_remap, 0);
+                }
+                cloned.target_alias = format!("j{}", combined.len() + 1);
+                combined.push(cloned);
+            }
+        }
+        BitwiseOp::Or | BitwiseOp::Xor => {
+            let lhs_simp = lhs_filter.clone().simplify();
+            let rhs_simp = rhs_filter.clone().simplify();
+            let lhs_resolved = resolve_join_kinds(lhs_joins, &lhs_simp);
+            let rhs_resolved = resolve_join_kinds(rhs_joins, &rhs_simp);
+
+            let lhs_inner: HashSet<String> = lhs_resolved
+                .iter()
+                .filter(|(_, k)| matches!(k, JoinKind::Inner))
+                .map(|(s, _)| s.fk_name.clone())
+                .collect();
+            let rhs_inner: HashSet<String> = rhs_resolved
+                .iter()
+                .filter(|(_, k)| matches!(k, JoinKind::Inner))
+                .map(|(s, _)| s.fk_name.clone())
+                .collect();
+
+            let mut reusable_lhs: HashSet<String> =
+                lhs_joins.iter().map(|j| j.fk_name.clone()).collect();
+            let mut rhs_inner_reused_in_lhs: HashSet<String> = HashSet::new();
+
+            for rj in rhs_joins {
+                let eff_parent = rj
+                    .parent_join_key
+                    .as_ref()
+                    .map(|p| rhs_remap.get(p).cloned().unwrap_or_else(|| p.clone()));
+                let reuse_match = combined.iter().find(|lj| {
+                    reusable_lhs.contains(&lj.fk_name)
+                        && joins_match_edge(lj, rj, eff_parent.as_deref())
+                });
+
+                if let Some(matched) = reuse_match {
+                    let matched_key = matched.fk_name.clone();
+                    reusable_lhs.remove(&matched_key);
+                    if matched_key != rj.fk_name {
+                        rhs_remap.insert(rj.fk_name.clone(), matched_key.clone());
+                    }
+                    if rhs_inner.contains(&rj.fk_name) {
+                        rhs_inner_reused_in_lhs.insert(matched_key);
+                    }
+                    continue;
+                }
+
+                let target_key = if existing_keys.contains(&rj.fk_name) {
+                    let fresh = alloc_fresh_key(&rj.fk_name, &mut existing_keys, &mut split_counter);
+                    rhs_remap.insert(rj.fk_name.clone(), fresh.clone());
+                    fresh
+                } else {
+                    existing_keys.insert(rj.fk_name.clone());
+                    rj.fk_name.clone()
+                };
+
+                let mut cloned = rj.clone();
+                cloned.fk_name = target_key;
+                cloned.parent_join_key = eff_parent;
+                if let Some(extra_on) = &mut cloned.extra_on {
+                    rename_join_keys_in_filter(extra_on, &rhs_remap, 0);
+                }
+                cloned.target_alias = format!("j{}", combined.len() + 1);
+                combined.push(cloned);
+            }
+
+            // Promote any join that is not INNER on both sides to LEFT OUTER (via fk_nullable = true).
+            for spec in &mut combined {
+                let inner_both = lhs_inner.contains(&spec.fk_name)
+                    && rhs_inner_reused_in_lhs.contains(&spec.fk_name);
+                if !inner_both && !spec.fk_nullable {
+                    spec.fk_nullable = true;
+                    promoted_keys.push(spec.fk_name.clone());
+                } else if !inner_both {
+                    promoted_keys.push(spec.fk_name.clone());
+                }
+            }
+        }
+    }
+
+    CombinedJoins {
+        joins: combined,
+        rhs_remap,
+        promoted_keys,
     }
 }
 
@@ -1309,5 +1604,121 @@ mod tests {
                 assert_eq!(resolved[2].1, JoinKind::LeftOuter);
             }
         }
+    }
+
+    #[test]
+    fn combine_filters_and_or_xor_identities() {
+        let f1 = FilterNode::Atom {
+            col_ref: ColRef::base("x"),
+            lookup: Lookup::Exact(SqlParam::Int(1)),
+        };
+        let f2 = FilterNode::Atom {
+            col_ref: ColRef::base("x"),
+            lookup: Lookup::Exact(SqlParam::Int(2)),
+        };
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysTrue, f1.clone(), BitwiseOp::Or),
+            FilterNode::AlwaysTrue
+        );
+        assert_eq!(
+            combine_filters(f1.clone(), FilterNode::AlwaysTrue, BitwiseOp::Or),
+            FilterNode::AlwaysTrue
+        );
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysFalse, f1.clone(), BitwiseOp::Or),
+            f1
+        );
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysTrue, f1.clone(), BitwiseOp::And),
+            f1
+        );
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysFalse, f1.clone(), BitwiseOp::And),
+            FilterNode::AlwaysFalse
+        );
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysFalse, f1.clone(), BitwiseOp::Xor),
+            f1
+        );
+        assert_eq!(
+            combine_filters(FilterNode::AlwaysTrue, FilterNode::AlwaysTrue, BitwiseOp::Xor),
+            FilterNode::AlwaysFalse
+        );
+        let xor_both = combine_filters(f1, f2, BitwiseOp::Xor);
+        assert!(matches!(xor_both, FilterNode::And(_, _)));
+    }
+
+    #[test]
+    fn combine_joins_splits_mv_for_and_and_promotes_one_sided_for_or() {
+        use std::collections::HashSet;
+
+        let mv_join = JoinSpec {
+            fk_name: "items".to_string(),
+            parent_join_key: None,
+            fk_col: "id".to_string(),
+            target_table: "items".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "author_id".to_string(),
+            fk_nullable: true,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let f_lhs = FilterNode::Atom {
+            col_ref: ColRef::joined("items", "code"),
+            lookup: Lookup::Exact(SqlParam::Int(1)),
+        };
+        let f_rhs = FilterNode::Atom {
+            col_ref: ColRef::joined("items", "code"),
+            lookup: Lookup::Exact(SqlParam::Int(2)),
+        };
+        let mut mv = HashSet::new();
+        mv.insert("items".to_string());
+
+        let and_res = combine_joins(
+            std::slice::from_ref(&mv_join),
+            &f_lhs,
+            std::slice::from_ref(&mv_join),
+            &f_rhs,
+            BitwiseOp::And,
+            &mv,
+            &mv,
+        );
+        assert_eq!(and_res.joins.len(), 2);
+        assert_eq!(and_res.rhs_remap.get("items").map(String::as_str), Some("items#c1"));
+
+        let nn_fk_join = JoinSpec {
+            fk_name: "creator".to_string(),
+            parent_join_key: None,
+            fk_col: "creator_id".to_string(),
+            target_table: "authors".to_string(),
+            target_alias: "j1".to_string(),
+            target_pk_col: "id".to_string(),
+            fk_nullable: false,
+            target_nullable_by_col: HashMap::new(),
+            extra_on: None,
+        };
+        let f_fk = FilterNode::Atom {
+            col_ref: ColRef::joined("creator", "name"),
+            lookup: Lookup::Exact(SqlParam::Str("a1".to_string())),
+        };
+        let f_base = FilterNode::Atom {
+            col_ref: ColRef::base("title"),
+            lookup: Lookup::Exact(SqlParam::Str("t".to_string())),
+        };
+        let empty_mv = HashSet::new();
+        let or_res = combine_joins(
+            &[nn_fk_join],
+            &f_fk,
+            &[],
+            &f_base,
+            BitwiseOp::Or,
+            &empty_mv,
+            &empty_mv,
+        );
+        assert_eq!(or_res.joins.len(), 1);
+        assert!(or_res.joins[0].fk_nullable);
+        let combined_flt = combine_filters(f_fk, f_base, BitwiseOp::Or);
+        let resolved = resolve_join_kinds(&or_res.joins, &combined_flt);
+        assert_eq!(resolved[0].1, JoinKind::LeftOuter);
     }
 }

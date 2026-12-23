@@ -16,12 +16,13 @@ pub mod writes_ext;
 
 #[cfg(feature = "python")]
 pub(crate) use py_bindings::{
-    rebase_opaque_subquery, NativeAgg, NativeExpr, NativeFilter, NativeQueryPlan,
+    rebase_opaque_combinator, rebase_opaque_subquery, NativeAgg, NativeCombinatorPlan, NativeExpr,
+    NativeFilter, NativeQueryPlan,
 };
 
 #[cfg(feature = "python")]
 pub(crate) mod py_bindings {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     use pyo3::exceptions::PyValueError;
@@ -57,10 +58,11 @@ pub(crate) mod py_bindings {
         hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
     };
     use crate::ir::{
-        rename_col_ref, rename_join_keys_in_agg, rename_join_keys_in_filter,
-        rename_join_keys_in_join_spec, rename_join_keys_in_scalar, AggFunc, AggSpec, ArithOp,
-        ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode, GroupByTerm, JoinSpec, Lookup,
-        OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem,
+        combine_filters, combine_joins, rename_col_ref, rename_join_keys_in_agg,
+        rename_join_keys_in_filter, rename_join_keys_in_join_spec,
+        rename_join_keys_in_order_terms, rename_join_keys_in_scalar, AggFunc, AggSpec, ArithOp,
+        BitwiseOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode, GroupByTerm, JoinSpec,
+        Lookup, OrderTarget, OrderTerm, ScalarExpr, ScalarFunc, SelectForUpdateSpec, SelectItem,
         SliceSpec, SqlParam, SubqueryPlan, TableSchema, UpdateValue,
     };
     use crate::router::{route_query, RouteDecision, StranglerRequest};
@@ -332,6 +334,9 @@ pub(crate) mod py_bindings {
             FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
                 map_opaque_subquery(subq, map_idx);
             }
+            FilterNode::CombinatorSubquery { subplan, .. } => {
+                subplan.visit_subqueries_mut(&mut |sq| map_opaque_subquery(sq, map_idx));
+            }
             FilterNode::ExprInSubquery { lhs, subq, .. } => {
                 map_opaque_scalar(lhs, map_idx);
                 map_opaque_subquery(subq, map_idx);
@@ -356,6 +361,15 @@ pub(crate) mod py_bindings {
     pub(crate) fn rebase_opaque_subquery(subq: &mut SubqueryPlan, offset: usize) {
         if offset > 0 {
             map_opaque_subquery(subq, &|i| i + offset);
+        }
+    }
+
+    pub(crate) fn rebase_opaque_combinator(
+        subplan: &mut CombinatorPlan,
+        offset: usize,
+    ) {
+        if offset > 0 {
+            subplan.visit_subqueries_mut(&mut |sq| map_opaque_subquery(sq, &|i| i + offset));
         }
     }
 
@@ -1652,6 +1666,28 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (col, comb_plan, join_key=None))]
+        fn in_combinator_subquery(
+            py: Python<'_>,
+            col: String,
+            comb_plan: &NativeCombinatorPlan,
+            join_key: Option<String>,
+        ) -> Self {
+            let (mut subplan, opaque_values) = comb_plan.to_combinator_subquery(py);
+            if !subplan.slice.is_sliced() {
+                subplan.order_by.clear();
+                subplan.reversed = false;
+            }
+            Self {
+                node: FilterNode::CombinatorSubquery {
+                    col_ref: ColRef { join_key, col },
+                    subplan: Box::new(subplan),
+                },
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
         #[pyo3(signature = (lhs, plan, guard_lhs_null=true))]
         fn expr_in_subquery(
             py: Python<'_>,
@@ -2301,6 +2337,15 @@ pub(crate) mod py_bindings {
                             .unwrap_or_else(|_| exc_cls),
                     );
                 }
+            } else if err.is_database_error()
+                && let Ok(db_mod) = py.import("django.db")
+                && let Ok(exc_cls) = db_mod.getattr("DatabaseError")
+            {
+                return PyErr::from_value(
+                    exc_cls
+                        .call1((err.message(),))
+                        .unwrap_or_else(|_| exc_cls),
+                );
             }
             PyValueError::new_err(err.message())
         }
@@ -2654,6 +2699,70 @@ pub(crate) mod py_bindings {
 
         fn is_force_empty(&self) -> bool {
             self.force_empty
+        }
+
+        fn has_explicit_nonempty_ordering(&self) -> bool {
+            self.order_by_explicit && !self.order_by.is_empty()
+        }
+
+        #[pyo3(signature = (other, op, lhs_mv_keys, rhs_mv_keys))]
+        fn combine_plan(
+            &self,
+            py: Python<'_>,
+            other: &NativeQueryPlan,
+            op: &str,
+            lhs_mv_keys: HashSet<String>,
+            rhs_mv_keys: HashSet<String>,
+        ) -> PyResult<(Self, HashMap<String, String>, Vec<String>)> {
+            let bitwise_op = BitwiseOp::from_name(op)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported bitwise op: {op}")))?;
+
+            let mut next = self.clone_with_py(py);
+            let offset = next.opaque_values.len();
+
+            let mut rhs_joins = other.joins.clone();
+            let mut rhs_filter = other.filter.clone();
+            let mut rhs_order_by = other.order_by.clone();
+            if offset > 0 {
+                for j in &mut rhs_joins {
+                    if let Some(extra_on) = &mut j.extra_on {
+                        rebase_opaque_node(extra_on, offset);
+                    }
+                }
+                rebase_opaque_node(&mut rhs_filter, offset);
+                for term in &mut rhs_order_by {
+                    match &mut term.target {
+                        OrderTarget::Expr(e) => rebase_opaque_scalar(e, offset),
+                        OrderTarget::Agg(a) => rebase_opaque_agg(a, offset),
+                        OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    }
+                }
+            }
+            next.opaque_values
+                .extend(other.opaque_values.iter().map(|v| v.clone_ref(py)));
+
+            let combined_joins = combine_joins(
+                &next.joins,
+                &next.filter,
+                &rhs_joins,
+                &rhs_filter,
+                bitwise_op,
+                &lhs_mv_keys,
+                &rhs_mv_keys,
+            );
+            if !combined_joins.rhs_remap.is_empty() {
+                rename_join_keys_in_filter(&mut rhs_filter, &combined_joins.rhs_remap, 0);
+                rename_join_keys_in_order_terms(&mut rhs_order_by, &combined_joins.rhs_remap);
+            }
+            next.joins = combined_joins.joins;
+            next.filter = combine_filters(next.filter, rhs_filter, bitwise_op);
+
+            if other.order_by_explicit && !rhs_order_by.is_empty() {
+                next.order_by = rhs_order_by;
+                next.order_by_explicit = true;
+            }
+
+            Ok((next, combined_joins.rhs_remap, combined_joins.promoted_keys))
         }
 
         fn is_known_empty(&self) -> bool {
@@ -3775,6 +3884,16 @@ pub(crate) mod py_bindings {
                 plan: self.plan.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
             }
+        }
+
+        pub(crate) fn to_combinator_subquery(
+            &self,
+            py: Python<'_>,
+        ) -> (CombinatorPlan, Vec<Py<PyAny>>) {
+            (
+                self.plan.clone(),
+                self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+            )
         }
 
         fn compile_result_to_py<'py>(

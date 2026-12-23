@@ -123,6 +123,7 @@ from stochelo.combinators import (
     apply_combinator_reverse,
     apply_combinator_values,
     apply_combinator_values_list,
+    build_combinator_django_query,
     check_not_supported_on_combinator,
     clear_combinator_attrs,
     clone_combinator_queryset,
@@ -134,6 +135,16 @@ from stochelo.combinators import (
     execute_combinator_get,
     execute_combinator_last,
     materialize_combinator_query,
+)
+from stochelo.query_proxy import (
+    detach_all_tracked_queries,
+    detach_tracked_query,
+    drop_valid_tracked_query,
+    has_non_shadow_query,
+    is_tracked_query,
+    sync_tracked_query_initial_alias,
+    validate_tracked_query,
+    wrap_tracked_query,
 )
 from stochelo.prefetch import native_prefetch_related_objects, run_native_prefetch_related
 from stochelo import shadow as _shadow
@@ -367,6 +378,7 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_combinator_all": False,
     "_native_combinator_branches": (),
     "_native_combinator_ops": (),
+    "_native_combinator_visible_cols": None,
 }
 
 
@@ -487,22 +499,12 @@ def _init_native_qs_shell(
     return qs
 
 
-def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
-    if qs._query is not None:
-        qs._native_plan = None
-        if qs._native_fallback_reason is None:
-            qs._native_fallback_reason = reason
-        return qs._query
-
+def _build_django_query_from_native(qs: QuerySet) -> sql.Query:
     if qs._native_combinator_plan is not None:
-        return materialize_combinator_query(qs, reason)
+        return build_combinator_django_query(qs)
 
     django_query = sql.Query(qs.model)
-    qs._query = django_query
     ops = qs._native_ops
-    qs._native_plan = None
-    qs._native_ops = _OPS_EMPTY
-    qs._native_fallback_reason = reason
     saw_values = False
 
     for op_kind, payload in _iter_ops(ops):
@@ -514,6 +516,17 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
                 django_query.add_q(~Q(*args, **kwargs))
             else:
                 django_query.add_q(Q(*args, **kwargs))
+        elif op_kind == "combine":
+            connector, rhs_qs = payload
+            if rhs_qs._query is None and (
+                rhs_qs._native_plan is not None or rhs_qs._native_combinator_plan is not None
+            ):
+                rhs_q = _build_django_query_from_native(rhs_qs)
+            elif is_tracked_query(rhs_qs._query):
+                rhs_q = rhs_qs._query.clone()
+            else:
+                rhs_q = rhs_qs.query
+            django_query.combine(rhs_q, connector)
         elif op_kind == "order_by":
             django_query.clear_ordering(force=True, clear_default=True)
             if payload:
@@ -578,14 +591,36 @@ def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
         django_query.used_aliases = set()
     if qs._native_filter_is_sticky:
         django_query.filter_is_sticky = True
-    qs._native_filter_is_sticky = False
-    qs._native_sticky_used_mv = _EMPTY_FROZENSET
-    if qs._native_state_mask & (_MASK_STICKY_FILTER | _MASK_STICKY_MV):
-        qs._native_state_mask &= ~(_MASK_STICKY_FILTER | _MASK_STICKY_MV)
 
     if qs._result_cache is not None:
         django_query.get_initial_alias()
 
+    return django_query
+
+
+def _materialize_django_query(qs: QuerySet, reason: str) -> sql.Query:
+    if qs._query is not None:
+        if is_tracked_query(qs._query):
+            detach_tracked_query(qs._query)
+        qs._native_plan = None
+        qs._native_ops = _OPS_EMPTY
+        clear_combinator_attrs(qs)
+        if qs._native_fallback_reason is None:
+            qs._native_fallback_reason = reason
+        return qs._query
+
+    if qs._native_combinator_plan is not None:
+        return materialize_combinator_query(qs, reason)
+
+    django_query = _build_django_query_from_native(qs)
+    qs._query = django_query
+    qs._native_plan = None
+    qs._native_ops = _OPS_EMPTY
+    qs._native_fallback_reason = reason
+    qs._native_filter_is_sticky = False
+    qs._native_sticky_used_mv = _EMPTY_FROZENSET
+    if qs._native_state_mask & (_MASK_STICKY_FILTER | _MASK_STICKY_MV):
+        qs._native_state_mask &= ~(_MASK_STICKY_FILTER | _MASK_STICKY_MV)
     return django_query
 
 
@@ -815,9 +850,29 @@ def _flush_deferred_filter(qs: QuerySet) -> None:
 
 
 def _ensure_native_plan(qs: QuerySet) -> NativeQueryPlan | None:
-    if qs._deferred_filter is not None and qs._query is None and qs._native_plan is not None:
+    q = qs._query
+    if q is not None:
+        if is_tracked_query(q):
+            if not validate_tracked_query(qs, q):
+                return None
+            if qs._deferred_filter is not None and qs._native_plan is not None:
+                detach_tracked_query(q)
+                qs._query = None
+                _flush_deferred_filter(qs)
+            return qs._native_plan
+        return None
+    if qs._deferred_filter is not None and qs._native_plan is not None:
         _flush_deferred_filter(qs)
     return qs._native_plan
+
+
+def _ensure_native_combinator_plan(qs: QuerySet) -> Any:
+    comb_plan = qs._native_combinator_plan
+    if comb_plan is None:
+        return None
+    if qs._query is not None and has_non_shadow_query(qs):
+        return None
+    return qs._native_combinator_plan
 
 
 def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
@@ -860,7 +915,11 @@ def _can_execute_plan(
     db_alias: str | None = None,
     conn: Any = None,
 ) -> tuple[bool, str | None, Any]:
-    plan = qs._native_plan if qs._deferred_filter is None else _ensure_native_plan(qs)
+    plan = (
+        qs._native_plan
+        if (qs._deferred_filter is None and qs._query is None)
+        else _ensure_native_plan(qs)
+    )
     if plan is None:
         return False, qs._native_fallback_reason or "direct_query_access", None
 
@@ -980,12 +1039,23 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
 
 
 def _patched_query_get(self: QuerySet) -> sql.Query:
+    if self._deferred_filter is not None and self._query is None and self._native_plan is not None:
+        _flush_deferred_filter(self)
     if self._query is None:
+        if self._native_plan is not None or self._native_combinator_plan is not None:
+            q = _build_django_query_from_native(self)
+            tracked = wrap_tracked_query(self, q)
+            self._query = tracked
+            return tracked
         _materialize_django_query(self, "direct_query_access")
+    elif is_tracked_query(self._query) and self._result_cache is not None:
+        sync_tracked_query_initial_alias(self, self._query)
     return _ORIG_METHODS["query"].fget(self)
 
 
 def _patched_query_set(self: QuerySet, value: sql.Query) -> None:
+    if is_tracked_query(self._query):
+        detach_tracked_query(self._query)
     self._native_plan = None
     self._native_ops = _OPS_EMPTY
     clear_combinator_attrs(self)
@@ -999,7 +1069,7 @@ def _patched_chain(self: QuerySet) -> QuerySet:
         and self._native_combinator_plan is None
         and self._deferred_filter is None
     ):
-        plan = self._native_plan
+        plan = self._native_plan if self._query is None else _ensure_native_plan(self)
         if plan is not None:
             return _clone_native_queryset(self, plan, self._native_ops)
     obj = self._clone()
@@ -1032,10 +1102,14 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
 
 
 def _patched_clone(self: QuerySet) -> QuerySet:
-    comb_plan = self._native_combinator_plan
+    comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
         return clone_combinator_queryset(self, comb_plan.clone_plan(), self._native_combinator_ops)
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is not None:
         return _clone_native_queryset(self, plan, self._native_ops, for_clone=True)
     if type(self) is QuerySet:
@@ -1049,7 +1123,7 @@ def _patched_clone(self: QuerySet) -> QuerySet:
 
 
 def _patched_has_filters(self: QuerySet) -> Any:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return False
     plan = _ensure_native_plan(self)
     if plan is not None:
@@ -1060,7 +1134,7 @@ def _patched_has_filters(self: QuerySet) -> Any:
 
 
 def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -> None:
-    if self._query is None:
+    if not has_non_shadow_query(self):
         if self._native_combinator_op is not None:
             check_not_supported_on_combinator(self, operation_name)
         return
@@ -1068,7 +1142,7 @@ def _patched_not_support_combined_queries(self: QuerySet, operation_name: str) -
 
 
 def _patched_ordered_get(self: QuerySet) -> bool:
-    comb_plan = self._native_combinator_plan
+    comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
         return comb_plan.is_ordered()
     plan = _ensure_native_plan(self)
@@ -1609,8 +1683,12 @@ def _try_fast_filter_kwargs(
 def _patched_filter_or_exclude(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> QuerySet:
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
-    if plan is not None and self._query is None:
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
+    if plan is not None:
         if (args or kwargs) and plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
         mask = self._native_state_mask
@@ -1717,13 +1795,13 @@ def _patched_filter_or_exclude(
 def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
-    if self._native_plan is not None and self._query is None:
+    if self._native_plan is not None and drop_valid_tracked_query(self):
         if _try_apply_filter_fast_inplace(self, negate, args, kwargs):
             return
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         _filter_or_exclude_inplace_materialized(self, negate, args, kwargs)
         return
-    if self._query is None:
+    if self._query is None or is_tracked_query(self._query):
         _materialize_django_query(self, "direct_query_access")
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
 
@@ -2412,7 +2490,7 @@ def _execute_fast_native_aggregate(
 
 def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
-        if self._query is None:
+        if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
@@ -2748,7 +2826,7 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
 
 
 def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_order_by(
             self, field_names, _ORIG_METHODS["order_by"], _materialize_django_query
         )
@@ -3005,7 +3083,7 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
 
 
 def _patched_reverse(self: QuerySet) -> QuerySet:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_reverse(self)
     plan = _ensure_native_plan(self)
     schema = self._native_schema
@@ -3207,7 +3285,7 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _patched_none(self: QuerySet) -> QuerySet:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_none(self)
     plan = _ensure_native_plan(self)
     if plan is None:
@@ -3335,11 +3413,15 @@ def _try_fast_local_values_clone(
 
 
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -3451,12 +3533,16 @@ def _patched_values_list(
     if flat and len(fields) > 1:
         raise TypeError("'flat' is not valid when values_list is called with more than one field.")
 
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_values_list(
             self, fields, flat, named, _ORIG_METHODS["values_list"], _materialize_django_query
         )
 
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -3628,7 +3714,7 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
     if self._result_cache is not None:
         return self._result_cache[k]
 
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_getitem(self, k)
 
     plan = _ensure_native_plan(self)
@@ -4253,12 +4339,12 @@ def _patched_fetch_all(self: QuerySet) -> None:
         return
 
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
-        if self._query is None:
+        if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         _ORIG_METHODS["_fetch_all"](self)
         return
 
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
             if action == "stock_only":
@@ -4492,7 +4578,7 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
     import sys
 
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
-        if self._query is None:
+        if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
 
@@ -4532,11 +4618,11 @@ def _patched_count(self: QuerySet) -> int:
         return len(self._result_cache)
 
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
-        if self._query is None:
+        if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["count"](self)
 
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
             if action == "stock_only":
@@ -4743,11 +4829,11 @@ def _patched_exists(self: QuerySet) -> bool:
         return bool(self._result_cache)
 
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
-        if self._query is None:
+        if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["exists"](self)
 
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
             action = _shadow.decide_shadow_action()
             if action == "stock_only":
@@ -4943,9 +5029,13 @@ def _patched_exists(self: QuerySet) -> bool:
 
 
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return execute_combinator_get(self, args, kwargs)
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -4955,7 +5045,6 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
     if (
         type(self) is QuerySet
         and not _shadow._SHADOW_ENABLED
-        and self._query is None
         and not plan.is_sliced()
         and not args
         and len(kwargs) == 1
@@ -5200,7 +5289,7 @@ def _try_direct_first_or_last(
     if (
         self._result_cache is not None
         or _shadow._SHADOW_ENABLED
-        or self._query is not None
+        or has_non_shadow_query(self)
         or self._native_combinator_plan is not None
         or self._prefetch_related_lookups
         or plan.is_sliced()
@@ -5313,9 +5402,13 @@ def _try_direct_first_or_last(
 
 
 def _patched_first(self: QuerySet) -> Any:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return execute_combinator_first(self)
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -5336,9 +5429,13 @@ def _patched_first(self: QuerySet) -> Any:
 
 
 def _patched_last(self: QuerySet) -> Any:
-    if self._native_combinator_plan is not None:
+    if _ensure_native_combinator_plan(self) is not None:
         return execute_combinator_last(self)
-    plan = self._native_plan if self._deferred_filter is None else _ensure_native_plan(self)
+    plan = (
+        self._native_plan
+        if (self._deferred_filter is None and self._query is None)
+        else _ensure_native_plan(self)
+    )
     if plan is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -6366,13 +6463,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> Any:
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
-    if plan is not None and self._query is None and plan.is_sliced():
+    if plan is not None and plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
     if (
         plan is None
         or schema is None
-        or self._query is not None
         or returning_fields
         or schema.is_mti
         or plan.is_distinct()
@@ -6552,7 +6648,6 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
     if (
         plan is None
         or schema is None
-        or self._query is not None
         or schema.is_mti
         or plan.is_sliced()
         or plan.is_distinct()
@@ -6605,6 +6700,225 @@ def _has_qualify_in_combinator_args(qs: QuerySet, other_qs: tuple[Any, ...]) -> 
         if b_plan is not None and b_plan.has_qualify():
             return True
     return False
+
+
+def _combine_native_querysets(
+    lhs: QuerySet,
+    rhs: Any,
+    op_symbol: str,
+    django_connector: str,
+    orig_fn: Any,
+) -> QuerySet:
+    if not isinstance(rhs, QuerySet):
+        return orig_fn(lhs, rhs)
+
+    if _ensure_native_combinator_plan(lhs) is not None or _ensure_native_combinator_plan(rhs) is not None:
+        raise TypeError(f"Cannot use {op_symbol} operator with combined queryset.")
+    if (
+        (lhs._query is not None and not is_tracked_query(lhs._query) and lhs._query.combinator)
+        or (rhs._query is not None and not is_tracked_query(rhs._query) and rhs._query.combinator)
+    ):
+        raise TypeError(f"Cannot use {op_symbol} operator with combined queryset.")
+
+    lhs_plan = (
+        lhs._native_plan
+        if (lhs._deferred_filter is None and lhs._query is None)
+        else _ensure_native_plan(lhs)
+    )
+    rhs_plan = (
+        rhs._native_plan
+        if (rhs._deferred_filter is None and rhs._query is None)
+        else _ensure_native_plan(rhs)
+    )
+    if lhs_plan is None:
+        rec = _try_recover_clean_clone(lhs)
+        if rec is not None:
+            lhs = rec
+            lhs_plan = rec._native_plan
+    if rhs_plan is None:
+        rec = _try_recover_clean_clone(rhs)
+        if rec is not None:
+            rhs = rec
+            rhs_plan = rec._native_plan
+    if lhs_plan is None or rhs_plan is None:
+        return orig_fn(lhs, rhs)
+
+    lhs_empty = lhs_plan.is_force_empty()
+    rhs_empty = rhs_plan.is_force_empty()
+    if lhs_empty or rhs_empty:
+        if lhs._fields is not None:
+            if (
+                rhs._fields is None
+                or set(lhs._native_select_keys or ()) != set(rhs._native_select_keys or ())
+                or lhs._native_annotations
+                or rhs._native_annotations
+            ):
+                return orig_fn(lhs, rhs)
+        if op_symbol == "&":
+            return rhs if rhs_empty else lhs
+        return rhs if lhs_empty else lhs
+
+    schema: ModelNativeSchema | None = lhs._native_schema
+    if (
+        lhs.model is not rhs.model
+        or schema is None
+        or rhs._native_schema is not schema
+        or schema.is_mti
+        or lhs._db != rhs._db
+        or lhs_plan.is_sliced()
+        or rhs_plan.is_sliced()
+        or lhs_plan.is_distinct() != rhs_plan.is_distinct()
+        or lhs._native_distinct_fields != rhs._native_distinct_fields
+        or lhs_plan.has_distinct_on()
+        or rhs_plan.has_distinct_on()
+        or lhs_plan.has_group_by()
+        or rhs_plan.has_group_by()
+        or lhs_plan.has_qualify()
+        or rhs_plan.has_qualify()
+        or lhs._native_has_agg_annotations
+        or rhs._native_has_agg_annotations
+        or lhs._native_annotations
+        or rhs._native_annotations
+        or lhs._native_filtered_relations
+        or rhs._native_filtered_relations
+        or lhs._native_has_outer_ref
+        or rhs._native_has_outer_ref
+        or lhs._native_for_update is not None
+        or rhs._native_for_update is not None
+        or (
+            (lhs._native_state_mask | rhs._native_state_mask)
+            & (
+                _MASK_HAS_WINDOW
+                | _MASK_OUTER_REF
+                | _MASK_OUTER_REF_DEFERRED
+                | _MASK_FILTERED_RELS
+                | _MASK_ANNOTATIONS
+            )
+        )
+        or lhs._defer_next_filter
+        or rhs._defer_next_filter
+        or lhs._sticky_filter
+        or rhs._sticky_filter
+        or lhs._native_filter_is_sticky
+        or rhs._native_filter_is_sticky
+        or lhs._iterable_class is not rhs._iterable_class
+        or lhs._fields != rhs._fields
+        or (
+            lhs._fields is not None
+            and (
+                lhs._native_select_keys != rhs._native_select_keys
+                or lhs._native_select_refs != rhs._native_select_refs
+                or lhs._native_select_items != rhs._native_select_items
+            )
+        )
+        or lhs._native_deferred != rhs._native_deferred
+        or bool(rhs._native_select_related)
+        or (bool(lhs._native_select_related) and bool(rhs._native_joins))
+        or (op_symbol == "^" and (bool(lhs._native_joins) or bool(rhs._native_joins)))
+    ):
+        return orig_fn(lhs, rhs)
+
+    lhs_mv_keys = {jk for jk, e in lhs._native_joins.items() if e.is_multi_valued}
+    rhs_mv_keys = {jk for jk, e in rhs._native_joins.items() if e.is_multi_valued}
+    next_plan, rhs_remap, promoted_keys = lhs_plan.combine_plan(
+        rhs_plan, op_symbol, lhs_mv_keys, rhs_mv_keys
+    )
+    rhs_snapshot = rhs._clone()
+    next_ops = _push_op(lhs._native_ops, "combine", (django_connector, rhs_snapshot))
+    combined = _clone_native_queryset(lhs, next_plan, next_ops)
+    combined._merge_known_related_objects(rhs)
+
+    if lhs._native_joins or rhs._native_joins:
+        promoted_set = set(promoted_keys)
+        merged_joins: dict[str, JoinEdge] = {}
+        for jk, edge in lhs._native_joins.items():
+            if jk in promoted_set and not edge.nullable:
+                merged_joins[jk] = JoinEdge(
+                    join_key=edge.join_key,
+                    parent_join_key=edge.parent_join_key,
+                    left_col=edge.left_col,
+                    target_schema=edge.target_schema,
+                    right_col=edge.right_col,
+                    nullable=True,
+                    is_multi_valued=edge.is_multi_valued,
+                    cache_name=edge.cache_name,
+                    reverse_cache_name=edge.reverse_cache_name,
+                )
+            else:
+                merged_joins[jk] = edge
+        for jk, edge in rhs._native_joins.items():
+            mapped_jk = rhs_remap.get(jk, jk)
+            if mapped_jk in merged_joins:
+                continue
+            mapped_parent = (
+                rhs_remap.get(edge.parent_join_key, edge.parent_join_key)
+                if edge.parent_join_key is not None
+                else None
+            )
+            merged_joins[mapped_jk] = JoinEdge(
+                join_key=mapped_jk,
+                parent_join_key=mapped_parent,
+                left_col=edge.left_col,
+                target_schema=edge.target_schema,
+                right_col=edge.right_col,
+                nullable=(edge.nullable or mapped_jk in promoted_set),
+                is_multi_valued=edge.is_multi_valued,
+                cache_name=edge.cache_name,
+                reverse_cache_name=edge.reverse_cache_name,
+            )
+        combined._native_joins = merged_joins
+        combined._native_state_mask |= _MASK_JOINS
+        combined._native_multi_valued_joins = frozenset(
+            _mv_edge_entry(e) for e in merged_joins.values() if e.is_multi_valued
+        )
+
+    if rhs_plan.has_explicit_nonempty_ordering():
+        combined._native_order_explicit = True
+        combined._native_has_expr_order = rhs._native_has_expr_order
+        if rhs._native_order_joins:
+            remapped_ord_joins: dict[str, JoinEdge] = {}
+            for jk, edge in rhs._native_order_joins.items():
+                mapped_jk = rhs_remap.get(jk, jk)
+                mapped_parent = (
+                    rhs_remap.get(edge.parent_join_key, edge.parent_join_key)
+                    if edge.parent_join_key is not None
+                    else None
+                )
+                remapped_ord_joins[mapped_jk] = (
+                    edge
+                    if (mapped_jk == jk and mapped_parent == edge.parent_join_key)
+                    else JoinEdge(
+                        join_key=mapped_jk,
+                        parent_join_key=mapped_parent,
+                        left_col=edge.left_col,
+                        target_schema=edge.target_schema,
+                        right_col=edge.right_col,
+                        nullable=edge.nullable,
+                        is_multi_valued=edge.is_multi_valued,
+                        cache_name=edge.cache_name,
+                        reverse_cache_name=edge.reverse_cache_name,
+                    )
+                )
+            combined._native_order_joins = remapped_ord_joins
+        else:
+            combined._native_order_joins = _EMPTY_DICT
+
+    if rhs._native_subquery_dbs:
+        combined._native_subquery_dbs = lhs._native_subquery_dbs | rhs._native_subquery_dbs
+
+    return combined
+
+
+def _patched_and(self: QuerySet, other: Any) -> QuerySet:
+    return _combine_native_querysets(self, other, "&", sql.AND, _ORIG_METHODS["__and__"])
+
+
+def _patched_or(self: QuerySet, other: Any) -> QuerySet:
+    return _combine_native_querysets(self, other, "|", sql.OR, _ORIG_METHODS["__or__"])
+
+
+def _patched_xor(self: QuerySet, other: Any) -> QuerySet:
+    return _combine_native_querysets(self, other, "^", sql.XOR, _ORIG_METHODS["__xor__"])
 
 
 def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
@@ -6693,9 +7007,26 @@ _NATIVE_ATTRS = frozenset(
 
 
 def _patched_getstate(self: QuerySet) -> dict[str, Any]:
-    if getattr(self, "_query", None) is None:
+    q = getattr(self, "_query", None)
+    if q is None and (
+        getattr(self, "_native_plan", None) is not None
+        or getattr(self, "_native_combinator_plan", None) is not None
+    ):
+        state = _ORIG_METHODS["__getstate__"](self)
+        state["_query"] = _build_django_query_from_native(self)
+        for key in _NATIVE_ATTRS:
+            state.pop(key, None)
+        return state
+    if q is None:
         _materialize_django_query(self, "direct_query_access")
+    elif is_tracked_query(q):
+        validate_tracked_query(self, q)
     state = _ORIG_METHODS["__getstate__"](self)
+    if is_tracked_query(state.get("_query")):
+        plain_q = state["_query"].clone()
+        if not plain_q.alias_map and state.get("_result_cache") is not None:
+            plain_q.get_initial_alias()
+        state["_query"] = plain_q
     for key in _NATIVE_ATTRS:
         state.pop(key, None)
     return state
@@ -6725,6 +7056,7 @@ _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS = frozenset(
         "_native_state_mask",
         "_native_combinator_op",
         "_native_combinator_all",
+        "_native_combinator_visible_cols",
     }
 )
 _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS = frozenset(
@@ -6797,7 +7129,7 @@ def _deepcopy_django_into(
 
 
 def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
-    if getattr(self, "_query", None) is None and (
+    if not has_non_shadow_query(self) and (
         getattr(self, "_native_plan", None) is not None
         or getattr(self, "_native_combinator_plan", None) is not None
     ):
@@ -6868,7 +7200,7 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
     if isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
-            and getattr(queryset, "_query", None) is None
+            and not has_non_shadow_query(queryset)
         ):
             self.__dict__["_native_subquery_qs"] = queryset._chain()
             self.__dict__["_native_subquery_is_exists"] = False
@@ -6899,7 +7231,7 @@ def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
     if isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
-            and getattr(queryset, "_query", None) is None
+            and not has_non_shadow_query(queryset)
         ):
             _patched_subquery_init(self, queryset, **kwargs)
             self.__dict__["_native_subquery_is_exists"] = True
@@ -7072,6 +7404,9 @@ def install() -> None:
         "union": _patched_union,
         "intersection": _patched_intersection,
         "difference": _patched_difference,
+        "__and__": _patched_and,
+        "__or__": _patched_or,
+        "__xor__": _patched_xor,
         "aget": _patched_aget,
         "acount": _patched_acount,
         "aexists": _patched_aexists,
@@ -7119,6 +7454,8 @@ def uninstall() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     if not _INSTALLED:
         return
+
+    detach_all_tracked_queries()
 
     for sq in list(_LAZY_SUBQUERIES):
         if "query" not in sq.__dict__ and sq.__dict__.get("_native_subquery_qs") is not None:

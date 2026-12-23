@@ -22,6 +22,7 @@ _ORIG_QUERY_ADD_Q = sql.Query.add_q
 
 from stochelo import shadow as _shadow
 from stochelo.oplog import _OPS_EMPTY, _push_op
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
@@ -183,12 +184,14 @@ def _is_compatible_custom_qs(
         return False
     if (
         getattr(qs, "_deferred_filter", None) is not None
-        and getattr(qs, "_query", None) is None
         and getattr(qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(qs)
     ):
         _neg, _f_args, _f_kwargs = qs._deferred_filter
         qs._deferred_filter = None
         qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+    if has_non_shadow_query(qs):
+        return False
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
         return False

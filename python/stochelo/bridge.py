@@ -11,6 +11,7 @@ import uuid
 import weakref
 
 from stochelo.oplog import _OPS_EMPTY, _iter_ops
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 
 from django.conf import settings
 from django.core.files.base import File
@@ -2517,14 +2518,14 @@ def build_native_subquery_plan(
 
     if (
         getattr(inner_qs, "_deferred_filter", None) is not None
-        and getattr(inner_qs, "_query", None) is None
         and getattr(inner_qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(inner_qs)
     ):
         _neg, _f_args, _f_kwargs = inner_qs._deferred_filter
         inner_qs._deferred_filter = None
         inner_qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
 
-    if getattr(inner_qs, "_query", None) is not None:
+    if has_non_shadow_query(inner_qs):
         from stochelo.query_recovery import can_recover_queryset
 
         if can_recover_queryset(inner_qs) is not None:
@@ -5272,6 +5273,64 @@ def _build_col_vs_expr_filter(
     )
 
 
+def _build_combinator_in_subquery_filter(
+    col: str,
+    lhs_kind: str,
+    value: QuerySet,
+    join_key: str | None,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if has_non_shadow_query(value):
+        return None, "direct_query_access"
+    comb_plan = getattr(value, "_native_combinator_plan", None)
+    inner_schema: ModelNativeSchema | None = getattr(value, "_native_schema", None)
+    if comb_plan is None or inner_schema is None:
+        return None, "has_annotations_or_expressions"
+    if getattr(value, "_result_cache", None) is not None:
+        return None, "has_annotations_or_expressions"
+    if value._fields is None or getattr(value, "_native_combinator_visible_cols", None) is not None:
+        return None, "has_annotations_or_expressions"
+    select_items = getattr(value, "_native_select_items", ())
+    if len(select_items) != 1:
+        return None, "has_annotations_or_expressions"
+    kind, payload = select_items[0]
+    if kind == "col":
+        sel_jk, sel_col = payload
+        if sel_jk is not None:
+            inner_joins = getattr(value, "_native_joins", {})
+            edge = inner_joins.get(sel_jk)
+            if edge is None:
+                return None, "has_annotations_or_expressions"
+            sel_spec = edge.target_schema.fields_by_column.get(sel_col)
+        else:
+            sel_spec = inner_schema.fields_by_column.get(sel_col)
+        if sel_spec is None:
+            return None, "has_annotations_or_expressions"
+        sub_kind = _field_value_kind(sel_spec)
+    elif kind == "expr":
+        sub_kind = payload[1].value_kind
+    elif kind == "agg":
+        sub_kind = payload.value_kind
+    else:
+        return None, "has_annotations_or_expressions"
+    if not _kinds_comparable(lhs_kind, sub_kind):
+        return None, "has_annotations_or_expressions"
+
+    local_sub_dbs: set[str] = set()
+    inner_db = getattr(value, "_db", None)
+    if inner_db is not None:
+        local_sub_dbs.add(inner_db)
+    inner_nested_dbs = getattr(value, "_native_subquery_dbs", ())
+    if inner_nested_dbs:
+        local_sub_dbs.update(inner_nested_dbs)
+    if local_sub_dbs:
+        if subquery_dbs is None:
+            return None, "has_annotations_or_expressions"
+        subquery_dbs.update(local_sub_dbs)
+
+    return NativeFilter.in_combinator_subquery(col, comb_plan, join_key), None
+
+
 def _build_col_in_subquery_filter(
     schema: ModelNativeSchema,
     spec: FieldSpec,
@@ -5297,6 +5356,10 @@ def _build_col_in_subquery_filter(
     lhs_kind = _field_value_kind(spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
+    if isinstance(value, QuerySet) and getattr(value, "_native_combinator_plan", None) is not None:
+        return _build_combinator_in_subquery_filter(
+            spec.column, lhs_kind, value, join_key, subquery_dbs
+        )
     in_target_column: str | None = None
     if (
         spec.is_foreign_key
@@ -5344,6 +5407,10 @@ def _build_reverse_rel_in_subquery(
     lhs_kind = _field_value_kind(pk_spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
+    if isinstance(value, QuerySet) and getattr(value, "_native_combinator_plan", None) is not None:
+        return _build_combinator_in_subquery_filter(
+            pk_spec.column, lhs_kind, value, join_key, subquery_dbs
+        )
     sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
         value,
         schema,

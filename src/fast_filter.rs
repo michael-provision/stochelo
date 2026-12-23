@@ -254,6 +254,7 @@ pub fn bind_outer_cols_in_filter(
         FilterNode::AggCmp { .. }
         | FilterNode::Exists(_)
         | FilterNode::InSubquery { .. }
+        | FilterNode::CombinatorSubquery { .. }
         | FilterNode::ExprInSubquery { .. }
         | FilterNode::CoverageExt(_) => false,
     }
@@ -2291,7 +2292,12 @@ pub mod py_fast_filter {
                 .getattr(intern!(self.py, "_native_combinator_plan"))?
                 .is_none()
             {
-                return Ok(AtomCompileResult::Fallback);
+                return self.compile_in_combinator_subquery(
+                    lhs_field,
+                    col_join_key,
+                    hops,
+                    inner_qs,
+                );
             }
             if !inner_qs
                 .getattr(intern!(self.py, "_result_cache"))?
@@ -2494,6 +2500,128 @@ pub mod py_fast_filter {
                 },
                 None,
             ))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compile_in_combinator_subquery(
+            &mut self,
+            lhs_field: &FastFieldMeta,
+            col_join_key: Option<String>,
+            hops: Vec<ResolvedHop<'py>>,
+            inner_qs: &Bound<'py, PyAny>,
+        ) -> PyResult<AtomCompileResult<'py>> {
+            let lhs_kind = lhs_field.value_kind();
+            if lhs_kind == VAL_KIND_OTHER {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if !inner_qs
+                .getattr(intern!(self.py, "_result_cache"))?
+                .is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let inner_fields = inner_qs.getattr(intern!(self.py, "_fields"))?;
+            if inner_fields.is_none() {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if let Ok(vis) = inner_qs.getattr(intern!(self.py, "_native_combinator_visible_cols"))
+                && !vis.is_none()
+            {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let comb_any = inner_qs.getattr(intern!(self.py, "_native_combinator_plan"))?;
+            let Ok(comb_bound) = comb_any.cast::<crate::NativeCombinatorPlan>() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            let inner_schema = inner_qs.getattr(intern!(self.py, "_native_schema"))?;
+            if inner_schema.is_none() {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let select_items_any = inner_qs.getattr(intern!(self.py, "_native_select_items"))?;
+            let Ok(select_items) = select_items_any.cast::<PyTuple>() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            if select_items.len() != 1 {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let item0 = select_items.get_item(0)?;
+            let Ok(item_tup) = item0.cast::<PyTuple>() else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            if item_tup.len() != 2 {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let kind_obj = item_tup.get_item(0)?;
+            let kind_str: &str = kind_obj.extract()?;
+            if kind_str != "col" {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            let payload = item_tup.get_item(1)?;
+            let (sel_jk, sel_col): (Option<String>, String) = payload.extract()?;
+
+            let Some(inner_rust_meta) =
+                resolve_schema_obj_rust_meta(self.py, self.base_schema, &inner_schema)?
+            else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            let sub_kind = if let Some(jk) = sel_jk.as_deref() {
+                let joins_any = inner_qs.getattr(intern!(self.py, "_native_joins"))?;
+                let Ok(joins_dict) = joins_any.cast::<PyDict>() else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let Some(edge_any) = joins_dict.get_item(jk)? else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let edge_target_schema = edge_any.getattr(intern!(self.py, "target_schema"))?;
+                let Some(j_rm) =
+                    resolve_schema_obj_rust_meta(self.py, self.base_schema, &edge_target_schema)?
+                else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let Some(jf) = j_rm.get().get_field_by_col(&sel_col) else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                jf.value_kind()
+            } else {
+                let Some(tf) = inner_rust_meta.get().get_field_by_col(&sel_col) else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                tf.value_kind()
+            };
+            if !kinds_comparable(lhs_kind, sub_kind) {
+                return Ok(AtomCompileResult::Fallback);
+            }
+
+            let (mut subplan, sub_opaque) = comb_bound.borrow().to_combinator_subquery(self.py);
+            if subplan.subquery_depth() > MAX_SUBQUERY_DEPTH {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if !subplan.slice.is_sliced() {
+                subplan.order_by.clear();
+                subplan.reversed = false;
+            }
+            if !self.collect_qs_subquery_dbs(inner_qs)? {
+                return Ok(AtomCompileResult::Fallback);
+            }
+            if subplan.is_statically_empty() {
+                return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
+            }
+
+            let offset = self.opaque_offset + self.new_opaque_values.len();
+            crate::rebase_opaque_combinator(&mut subplan, offset);
+            self.new_opaque_values.extend(sub_opaque);
+            self.commit_hops(hops);
+            let node = FilterNode::CombinatorSubquery {
+                col_ref: ColRef {
+                    join_key: col_join_key,
+                    col: lhs_field.column.clone(),
+                },
+                subplan: Box::new(subplan),
+            };
+            if crate::windows::filter_window_flags(&node).0 {
+                self.has_window = true;
+            }
+            Ok(AtomCompileResult::Node(node, None))
         }
 
         fn compile_exists(

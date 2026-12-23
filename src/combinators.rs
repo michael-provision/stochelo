@@ -70,6 +70,15 @@ impl CombinatorCompileError {
 }
 
 impl CombinatorPlan {
+    pub fn visit_subqueries(&self, f: &mut impl FnMut(&SubqueryPlan)) {
+        for branch in &self.branches {
+            match branch {
+                CombinatorBranch::Leaf(subq) => f(subq),
+                CombinatorBranch::Compound(sub_plan) => sub_plan.visit_subqueries(f),
+            }
+        }
+    }
+
     pub fn visit_subqueries_mut(&mut self, f: &mut impl FnMut(&mut SubqueryPlan)) {
         for branch in &mut self.branches {
             match branch {
@@ -81,6 +90,42 @@ impl CombinatorPlan {
 
     pub fn has_order_or_slice(&self) -> bool {
         !self.order_by.is_empty() || self.slice.is_sliced()
+    }
+
+    pub fn is_statically_empty(&self) -> bool {
+        if self.force_empty || self.slice.is_empty() || self.branches.is_empty() {
+            return true;
+        }
+        let branch_empty = |b: &CombinatorBranch| match b {
+            CombinatorBranch::Leaf(subq) => subq.is_statically_empty(),
+            CombinatorBranch::Compound(sub_plan) => sub_plan.is_statically_empty(),
+        };
+        match self.op {
+            CombinatorOp::Union | CombinatorOp::UnionAll => self.branches.iter().all(branch_empty),
+            CombinatorOp::Intersection => self.branches.iter().any(branch_empty),
+            CombinatorOp::Difference => branch_empty(&self.branches[0]),
+        }
+    }
+
+    pub fn subquery_depth(&self) -> usize {
+        self.branches
+            .iter()
+            .map(|b| match b {
+                CombinatorBranch::Leaf(subq) => subq.subquery_depth(),
+                CombinatorBranch::Compound(sub_plan) => sub_plan.subquery_depth(),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn contains_json_object(&self) -> bool {
+        let mut found = false;
+        self.visit_subqueries(&mut |subq| {
+            if !found && subq.contains_json_object() {
+                found = true;
+            }
+        });
+        found
     }
 }
 
@@ -896,5 +941,162 @@ mod tests {
                 vec![SqlParam::Str("A".to_string()), SqlParam::Str("B".to_string())]
             );
         }
+    }
+
+    #[test]
+    fn combinator_subquery_in_sqlite_postgres_and_null_guard() {
+        let mut nullable_by_col = HashMap::new();
+        nullable_by_col.insert("id".to_string(), false);
+        nullable_by_col.insert("score".to_string(), true);
+        let outer_schema = TableSchema {
+            table: "items".to_string(),
+            nullable_by_col,
+            default_columns: vec!["id".to_string(), "score".to_string()],
+            default_ordering: vec![],
+            pk_column: "id".to_string(),
+        };
+
+        let mut b1 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Lte(SqlParam::Int(2)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+        if let CombinatorBranch::Leaf(ref mut sq) = b1 {
+            sq.select_items = vec![SelectItem::Col(ColRef::base("num"))];
+        }
+        let mut b2 = make_leaf(
+            FilterNode::Atom {
+                col_ref: ColRef::base("num"),
+                lookup: Lookup::Gte(SqlParam::Int(8)),
+            },
+            vec![],
+            SliceSpec::default(),
+        );
+        if let CombinatorBranch::Leaf(ref mut sq) = b2 {
+            sq.select_items = vec![SelectItem::Col(ColRef::base("num"))];
+        }
+
+        let plain_comb = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![b1.clone(), b2.clone()],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let flt_pos = FilterNode::CombinatorSubquery {
+            col_ref: ColRef::base("id"),
+            subplan: Box::new(plain_comb.clone()),
+        };
+        let sq_pos = compile_select(
+            &outer_schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &flt_pos,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq_pos.sql.contains("\"items\".\"id\" IN (SELECT "));
+        assert!(sq_pos.sql.contains(" UNION SELECT "));
+        assert_eq!(sq_pos.params, vec![SqlParam::Int(2), SqlParam::Int(8)]);
+
+        let pg_pos = compile_select(
+            &outer_schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &flt_pos,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg_pos.sql.contains("\"items\".\"id\" IN ((SELECT "));
+        assert!(pg_pos.sql.contains(") UNION (SELECT "));
+
+        // Ordered/sliced combinator wraps in SELECT "col1" FROM (...) subquery on SQLite
+        let mut ord_comb = plain_comb.clone();
+        ord_comb.order_by = vec![CombinatorOrderTerm {
+            col_index: 0,
+            descending: true,
+        }];
+        ord_comb.slice = SliceSpec {
+            start: 0,
+            stop: Some(2),
+        };
+        let flt_ord = FilterNode::CombinatorSubquery {
+            col_ref: ColRef::base("id"),
+            subplan: Box::new(ord_comb),
+        };
+        let sq_ord = compile_select(
+            &outer_schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &flt_ord,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq_ord.sql.contains("IN (SELECT \"col1\" FROM ("));
+        assert!(sq_ord.sql.contains("ORDER BY \"col1\" DESC LIMIT 2) subquery)"));
+
+        // Negated CombinatorSubquery on nullable column adds IS NOT NULL guard
+        let flt_neg = FilterNode::Not(Box::new(FilterNode::CombinatorSubquery {
+            col_ref: ColRef::base("score"),
+            subplan: Box::new(plain_comb),
+        }));
+        let sq_neg = compile_select(
+            &outer_schema,
+            &[],
+            Dialect::Sqlite,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &flt_neg,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq_neg.sql.contains("WHERE NOT ((\"items\".\"score\" IN ("));
+        assert!(sq_neg.sql.contains(" AND \"items\".\"score\" IS NOT NULL))"));
+
+        // Statically empty combinator simplifies to AlwaysFalse (and NOT -> AlwaysTrue)
+        let empty_comb = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![b1, b2],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: true,
+        };
+        assert!(empty_comb.is_statically_empty());
+        let empty_flt = FilterNode::CombinatorSubquery {
+            col_ref: ColRef::base("id"),
+            subplan: Box::new(empty_comb),
+        };
+        assert_eq!(empty_flt.clone().simplify(), FilterNode::AlwaysFalse);
+        assert_eq!(
+            FilterNode::Not(Box::new(empty_flt)).simplify(),
+            FilterNode::AlwaysTrue
+        );
     }
 }
