@@ -196,11 +196,22 @@ from stochelo.upserts import (
     try_fast_create_instance_and_params,
 )
 from stochelo.async_wire import (
+    patched_aaggregate_impl,
+    patched_abulk_create_impl,
+    patched_abulk_update_impl,
     patched_acount_impl,
+    patched_acreate_impl,
+    patched_adelete_impl,
     patched_aexists_impl,
     patched_afirst_impl,
     patched_aget_impl,
+    patched_aget_or_create_impl,
     patched_alast_impl,
+    patched_aupdate_impl,
+    patched_aupdate_or_create_impl,
+    patched_model_adelete_impl,
+    patched_model_arefresh_from_db_impl,
+    patched_model_asave_impl,
 )
 from stochelo.oplog import (
     _OPS_EMPTY,
@@ -2855,6 +2866,229 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             return chosen
 
     return _execute_native_aggregate(self, conn, plan, required_joins, agg_metas)
+
+
+def prepare_aggregate_for_async(
+    qs: QuerySet,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    db_alias: str,
+) -> tuple[str, Any, list[tuple[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], tuple[Any, ...], bool] | None:
+    ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias)
+    if not ok:
+        recovered = _try_recover_clean_clone(qs)
+        if recovered is not None:
+            return prepare_aggregate_for_async(recovered, args, kwargs, db_alias)
+        return None
+
+    plan: NativeQueryPlan = qs._native_plan
+    schema: ModelNativeSchema = qs._native_schema
+    all_annotations: dict[str, AnnotationMeta] = qs._native_annotations
+
+    if (
+        plan.is_sliced()
+        or plan.is_distinct()
+        or plan.has_group_by()
+        or plan.has_qualify()
+        or qs._native_has_agg_annotations
+        or (
+            all_annotations
+            and any(
+                ann.scalar is not None and ann.scalar.contains_window
+                for ann in all_annotations.values()
+            )
+        )
+    ):
+        return None
+
+    if not args and not kwargs:
+        return ("empty", plan, [], (), (), (), True)
+
+    filtered_relations = qs._native_filtered_relations
+    if not all_annotations and not filtered_relations:
+        rust_meta = schema.__dict__.get("_rust_schema_meta")
+        if rust_meta is None:
+            rust_meta = get_rust_schema_meta(schema)
+        fast_agg = rust_meta.compile_agg_items_fast(
+            plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
+        )
+        if fast_agg is not None:
+            (
+                updated_plan,
+                rust_items,
+                aliases,
+                coerce_value_pairs,
+                empty_defaults,
+                elide_empty,
+                sub_dbs,
+            ) = fast_agg
+            if sub_dbs is not None and any(sdb != db_alias for sdb in sub_dbs):
+                return None
+            exec_plan = plan if updated_plan is None else updated_plan
+            return (
+                "exec",
+                exec_plan,
+                rust_items,
+                aliases,
+                coerce_value_pairs,
+                empty_defaults,
+                elide_empty,
+            )
+        if rust_meta.is_stale():
+            schema.__dict__.pop("_rust_schema_meta", None)
+
+    args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
+    for val in (*args, *kwargs.values()):
+        if not isinstance(val, (BaseExpression, Combinable)):
+            return None
+
+    agg_kwargs = dict(kwargs)
+    for arg in args:
+        try:
+            alias = arg.default_alias
+        except (AttributeError, TypeError):
+            return None
+        agg_kwargs[alias] = arg
+
+    if all_annotations:
+        annotations: dict[str, AnnotationMeta] = {
+            k: v for k, v in all_annotations.items() if v.selected
+        }
+        subquery_ann_aliases: set[str] = set()
+        for ann_alias, ann_meta in annotations.items():
+            if (
+                ann_meta.scalar is not None
+                and NativeQueryPlan(schema.native_schema)
+                .with_select_items([("expr", ("_s", ann_meta.scalar.native_expr))])
+                .has_subquery()
+            ):
+                subquery_ann_aliases.add(ann_alias)
+        if subquery_ann_aliases:
+            def _refs_subquery_ann(node: Any) -> bool:
+                if type(node) is F:
+                    return node.name in subquery_ann_aliases
+                if type(node) in SUPPORTED_AGG_TYPES:
+                    for sub in getattr(node, "source_expressions", ()) or ():
+                        if sub is not None and _refs_subquery_ann(sub):
+                            return True
+                    return False
+                src_list = getattr(node, "get_source_expressions", None)
+                if callable(src_list):
+                    for sub in src_list():
+                        if sub is not None and _refs_subquery_ann(sub):
+                            return True
+                return False
+
+            if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
+                return None
+    else:
+        annotations = _EMPTY_DICT
+
+    required_joins: dict[str, JoinEdge] = {}
+    agg_subquery_dbs: set[str] = set()
+    agg_metas: list[AggregateItemMeta] = []
+    for alias, expr in agg_kwargs.items():
+        if not _is_safe_native_alias(alias):
+            return None
+        if type(expr) in SUPPORTED_AGG_TYPES:
+            agg_meta, agg_reason = build_native_agg(
+                schema,
+                alias,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=True,
+                filter_annotations=all_annotations,
+                subquery_dbs=agg_subquery_dbs,
+                filtered_relations=filtered_relations,
+            )
+            if agg_reason is not None or agg_meta is None:
+                return None
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=agg_meta.alias,
+                    kind="agg",
+                    native_agg=agg_meta.native_agg,
+                    native_expr=None,
+                    coerce_kind=agg_meta.coerce_kind,
+                    empty_default=agg_meta.empty_default,
+                    nullable=agg_meta.nullable,
+                    value_kind=agg_meta.value_kind,
+                    elidable=True,
+                )
+            )
+        else:
+            scalar_meta, agg_reason = build_native_scalar_expr(
+                schema,
+                expr,
+                annotations,
+                required_joins,
+                allow_multi_valued=False,
+                subquery_dbs=agg_subquery_dbs,
+                allow_aggregates=True,
+                filter_annotations=all_annotations,
+                filtered_relations=filtered_relations,
+            )
+            if (
+                agg_reason is not None
+                or scalar_meta is None
+                or not scalar_meta.contains_agg
+                or scalar_meta.contains_window
+                or scalar_meta.ungrouped_col_refs
+                or scalar_meta.value_kind in ("other", "null")
+            ):
+                return None
+            empty_val = expr_empty_result_set_value(expr)
+            elidable = empty_val is not NotImplemented
+            if scalar_meta.coerce_kind is not None:
+                eff_coerce = scalar_meta.coerce_kind
+            elif scalar_meta.value_kind == "float":
+                eff_coerce = "float"
+            elif scalar_meta.value_kind == "int":
+                eff_coerce = "int"
+            elif scalar_meta.value_kind == "bool":
+                eff_coerce = "bool_sqlite"
+            elif scalar_meta.value_kind == "json":
+                eff_coerce = "json_key"
+            elif scalar_meta.value_kind in RICH_VALUE_KINDS:
+                eff_coerce = scalar_meta.value_kind
+            else:
+                eff_coerce = "none"
+            agg_metas.append(
+                AggregateItemMeta(
+                    alias=alias,
+                    kind="expr",
+                    native_agg=None,
+                    native_expr=scalar_meta.native_expr,
+                    coerce_kind=eff_coerce,
+                    empty_default=empty_val if elidable else None,
+                    nullable=scalar_meta.nullable,
+                    value_kind=scalar_meta.value_kind,
+                    elidable=elidable,
+                )
+            )
+
+    if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
+        return None
+
+    exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
+    elide_empty = all(m.elidable for m in agg_metas)
+    rust_items = [
+        ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
+        for m in agg_metas
+    ]
+    aliases = tuple(m.alias for m in agg_metas)
+    coerce_value_pairs = tuple((m.coerce_kind, m.value_kind) for m in agg_metas)
+    empty_defaults = tuple(m.empty_default for m in agg_metas)
+    return (
+        "exec",
+        exec_plan,
+        rust_items,
+        aliases,
+        coerce_value_pairs,
+        empty_defaults,
+        elide_empty,
+    )
 
 
 def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
@@ -7451,6 +7685,123 @@ async def _patched_alast(self: QuerySet) -> Any:
     return await patched_alast_impl(self, _ORIG_METHODS["alast"])
 
 
+async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
+    return await patched_aaggregate_impl(self, _ORIG_METHODS["aaggregate"], *args, **kwargs)
+
+
+async def _patched_acreate(self: QuerySet, **kwargs) -> Any:
+    return await patched_acreate_impl(self, _ORIG_METHODS["acreate"], **kwargs)
+
+
+async def _patched_aupdate(self: QuerySet, **kwargs) -> int:
+    return await patched_aupdate_impl(self, _ORIG_METHODS["aupdate"], **kwargs)
+
+
+async def _patched_adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
+    return await patched_adelete_impl(self, _ORIG_METHODS["adelete"])
+
+
+async def _patched_abulk_create(
+    self: QuerySet,
+    objs,
+    batch_size=None,
+    ignore_conflicts=False,
+    update_conflicts=False,
+    update_fields=None,
+    unique_fields=None,
+):
+    return await patched_abulk_create_impl(
+        self,
+        _ORIG_METHODS["abulk_create"],
+        objs,
+        batch_size=batch_size,
+        ignore_conflicts=ignore_conflicts,
+        update_conflicts=update_conflicts,
+        update_fields=update_fields,
+        unique_fields=unique_fields,
+    )
+
+
+async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
+    return await patched_abulk_update_impl(
+        self,
+        _ORIG_METHODS["abulk_update"],
+        objs,
+        fields,
+        batch_size=batch_size,
+    )
+
+
+async def _patched_aget_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
+    return await patched_aget_or_create_impl(
+        self,
+        _ORIG_METHODS["aget_or_create"],
+        defaults=defaults,
+        **kwargs,
+    )
+
+
+async def _patched_aupdate_or_create(
+    self: QuerySet,
+    defaults=None,
+    create_defaults=None,
+    **kwargs,
+) -> tuple[Any, bool]:
+    return await patched_aupdate_or_create_impl(
+        self,
+        _ORIG_METHODS["aupdate_or_create"],
+        defaults=defaults,
+        create_defaults=create_defaults,
+        **kwargs,
+    )
+
+
+async def _patched_model_asave(
+    self: models.Model,
+    *,
+    force_insert=False,
+    force_update=False,
+    using=None,
+    update_fields=None,
+) -> None:
+    return await patched_model_asave_impl(
+        self,
+        _ORIG_MODEL_METHODS["asave"],
+        force_insert=force_insert,
+        force_update=force_update,
+        using=using,
+        update_fields=update_fields,
+    )
+
+
+async def _patched_model_adelete(
+    self: models.Model,
+    using=None,
+    keep_parents=False,
+) -> tuple[int, dict[str, int]]:
+    return await patched_model_adelete_impl(
+        self,
+        _ORIG_MODEL_METHODS["adelete"],
+        using=using,
+        keep_parents=keep_parents,
+    )
+
+
+async def _patched_model_arefresh_from_db(
+    self: models.Model,
+    using=None,
+    fields=None,
+    from_queryset=None,
+) -> None:
+    return await patched_model_arefresh_from_db_impl(
+        self,
+        _ORIG_MODEL_METHODS["arefresh_from_db"],
+        using=using,
+        fields=fields,
+        from_queryset=from_queryset,
+    )
+
+
 def install() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     if _INSTALLED:
@@ -7524,6 +7875,14 @@ def install() -> None:
         "aexists": _patched_aexists,
         "afirst": _patched_afirst,
         "alast": _patched_alast,
+        "aaggregate": _patched_aaggregate,
+        "acreate": _patched_acreate,
+        "aupdate": _patched_aupdate,
+        "adelete": _patched_adelete,
+        "abulk_create": _patched_abulk_create,
+        "abulk_update": _patched_abulk_update,
+        "aget_or_create": _patched_aget_or_create,
+        "aupdate_or_create": _patched_aupdate_or_create,
     }
 
     for name, replacement in targets.items():
@@ -7535,6 +7894,9 @@ def install() -> None:
         "save": _patched_model_save,
         "refresh_from_db": _patched_model_refresh_from_db,
         "delete": _patched_model_delete,
+        "asave": _patched_model_asave,
+        "arefresh_from_db": _patched_model_arefresh_from_db,
+        "adelete": _patched_model_adelete,
     }
     for name, replacement in model_targets.items():
         orig = models.Model.__dict__[name]
