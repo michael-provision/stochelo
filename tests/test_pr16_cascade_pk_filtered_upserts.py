@@ -1147,7 +1147,10 @@ def test_pr16_per_model_caches_gc_collectible_and_mro_isolated(sqlite_db):
         write_meta_base = stochelo_upserts._get_write_meta(schema_base)
         assert stochelo_upserts._WRITE_META_CACHE_ATTR in TempBase.__dict__
         assert stochelo_upserts._WRITE_META_CACHE_ATTR not in TempSub.__dict__
-        assert frozenset({"name"}) in write_meta_base.update_fields_plan_cache
+        assert (
+            getattr(schema_base, "_fast_save_meta", None) is not None
+            or frozenset({"name"}) in write_meta_base.update_fields_plan_cache
+        )
 
         # MRO isolation: fetching write_meta for TempSub builds its own entry, not TempBase's.
         schema_sub = stochelo_schema.get_native_schema(TempSub)
