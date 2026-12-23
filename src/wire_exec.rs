@@ -30,6 +30,9 @@ pub const COERCE_BYTES: u8 = 13;
 pub const COERCE_DURATION: u8 = 14;
 pub const COERCE_JSON_KEY: u8 = 15;
 pub const COERCE_ARRAY: u8 = 16;
+pub const COERCE_RANGE: u8 = 17;
+pub const COERCE_HSTORE: u8 = 18;
+pub const COERCE_RANGE_NAIVE: u8 = 19;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
@@ -95,6 +98,14 @@ pub enum WireParam {
     Json(String),
     Jsonb(String),
     Array(Vec<WireParam>),
+    Range {
+        empty: bool,
+        lower_inc: bool,
+        upper_inc: bool,
+        lower: Option<Box<WireParam>>,
+        upper: Option<Box<WireParam>>,
+    },
+    HStore(Vec<(String, Option<String>)>),
 }
 
 pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
@@ -147,6 +158,7 @@ pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
         WireParam::Duration { .. } => Type::INTERVAL.oid(),
         WireParam::Json(_) => Type::JSON.oid(),
         WireParam::Jsonb(_) => Type::JSONB.oid(),
+        WireParam::Range { .. } | WireParam::HStore(_) => 0,
     }
 }
 
@@ -1114,43 +1126,62 @@ impl<'a> FromSql<'a> for PgAnyPresent {
     }
 }
 
-pub(crate) fn encode_pg_binary_array_1d(
+pub(crate) fn encode_pg_binary_array_nd(
     elem_oid: u32,
+    dims: &[usize],
     elems: &[Option<Vec<u8>>],
     out: &mut BytesMut,
 ) -> Result<(), Box<dyn StdError + Sync + Send>> {
+    if dims.is_empty() || elems.is_empty() || dims.contains(&0) {
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&elem_oid.to_be_bytes());
+        return Ok(());
+    }
+    let ndim = i32::try_from(dims.len()).map_err(|_| "array dimensions too deep")?;
     let has_null: i32 = if elems.iter().any(Option::is_none) {
         1
     } else {
         0
     };
-    if elems.is_empty() {
-        out.extend_from_slice(&0i32.to_be_bytes());
-        out.extend_from_slice(&0i32.to_be_bytes());
-        out.extend_from_slice(&elem_oid.to_be_bytes());
-    } else {
-        let dim_len = i32::try_from(elems.len()).map_err(|_| "array too large")?;
-        out.extend_from_slice(&1i32.to_be_bytes());
-        out.extend_from_slice(&has_null.to_be_bytes());
-        out.extend_from_slice(&elem_oid.to_be_bytes());
+    out.extend_from_slice(&ndim.to_be_bytes());
+    out.extend_from_slice(&has_null.to_be_bytes());
+    out.extend_from_slice(&elem_oid.to_be_bytes());
+    for &d in dims {
+        let dim_len = i32::try_from(d).map_err(|_| "array dimension too large")?;
         out.extend_from_slice(&dim_len.to_be_bytes());
         out.extend_from_slice(&1i32.to_be_bytes());
-        for el in elems {
-            match el {
-                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                Some(raw) => {
-                    let el_len = i32::try_from(raw.len()).map_err(|_| "array element too large")?;
-                    out.extend_from_slice(&el_len.to_be_bytes());
-                    out.extend_from_slice(raw);
-                }
+    }
+    for el in elems {
+        match el {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(raw) => {
+                let el_len = i32::try_from(raw.len()).map_err(|_| "array element too large")?;
+                out.extend_from_slice(&el_len.to_be_bytes());
+                out.extend_from_slice(raw);
             }
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn encode_pg_binary_array_1d(
+    elem_oid: u32,
+    elems: &[Option<Vec<u8>>],
+    out: &mut BytesMut,
+) -> Result<(), Box<dyn StdError + Sync + Send>> {
+    if elems.is_empty() {
+        encode_pg_binary_array_nd(elem_oid, &[], &[], out)
+    } else {
+        encode_pg_binary_array_nd(elem_oid, &[elems.len()], elems, out)
+    }
+}
+
 #[cfg(any(feature = "python", test))]
-pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&[u8]>>)> {
+pub(crate) fn decode_pg_binary_array_nd(
+    raw: &[u8],
+) -> Option<(u32, Vec<usize>, Vec<Option<&[u8]>>)> {
     if raw.len() < 12 {
         return None;
     }
@@ -1158,22 +1189,34 @@ pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&
     let elem_oid = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
     if ndim == 0 {
         return if raw.len() == 12 {
-            Some((elem_oid, Vec::new()))
+            Some((elem_oid, Vec::new(), Vec::new()))
         } else {
             None
         };
     }
-    if ndim != 1 || raw.len() < 20 {
+    if !(1..=16).contains(&ndim) {
         return None;
     }
-    let dim_len = i32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
-    if dim_len < 0 {
+    let ndim_usize = ndim as usize;
+    let header_len = 12usize.checked_add(ndim_usize.checked_mul(8)?)?;
+    if raw.len() < header_len {
         return None;
     }
-    let count = dim_len as usize;
-    let mut elems = Vec::with_capacity(count);
-    let mut pos = 20usize;
-    for _ in 0..count {
+    let mut dims = Vec::with_capacity(ndim_usize);
+    let mut total = 1usize;
+    for d in 0..ndim_usize {
+        let off = 12 + d * 8;
+        let dim_len = i32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if dim_len < 0 {
+            return None;
+        }
+        let du = dim_len as usize;
+        dims.push(du);
+        total = total.checked_mul(du)?;
+    }
+    let mut elems = Vec::with_capacity(total);
+    let mut pos = header_len;
+    for _ in 0..total {
         if pos + 4 > raw.len() {
             return None;
         }
@@ -1195,7 +1238,392 @@ pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&
     if pos != raw.len() {
         return None;
     }
-    Some((elem_oid, elems))
+    Some((elem_oid, dims, elems))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_pg_binary_array_1d(raw: &[u8]) -> Option<(u32, Vec<Option<&[u8]>>)> {
+    let (elem_oid, dims, elems) = decode_pg_binary_array_nd(raw)?;
+    if dims.len() <= 1 {
+        Some((elem_oid, elems))
+    } else {
+        None
+    }
+}
+
+pub(crate) const PG_RANGE_EMPTY: u8 = 0x01;
+pub(crate) const PG_RANGE_LB_INC: u8 = 0x02;
+pub(crate) const PG_RANGE_UB_INC: u8 = 0x04;
+pub(crate) const PG_RANGE_LB_INF: u8 = 0x08;
+pub(crate) const PG_RANGE_UB_INF: u8 = 0x10;
+
+pub(crate) fn encode_pg_binary_range(
+    empty: bool,
+    lower_inc: bool,
+    upper_inc: bool,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+    out: &mut BytesMut,
+) -> Result<(), Box<dyn StdError + Sync + Send>> {
+    if empty {
+        out.extend_from_slice(&[PG_RANGE_EMPTY]);
+        return Ok(());
+    }
+    let mut flags: u8 = 0;
+    if lower.is_none() {
+        flags |= PG_RANGE_LB_INF;
+    } else if lower_inc {
+        flags |= PG_RANGE_LB_INC;
+    }
+    if upper.is_none() {
+        flags |= PG_RANGE_UB_INF;
+    } else if upper_inc {
+        flags |= PG_RANGE_UB_INC;
+    }
+    out.extend_from_slice(&[flags]);
+    if let Some(lb) = lower {
+        let len = i32::try_from(lb.len()).map_err(|_| "range lower bound too large")?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(lb);
+    }
+    if let Some(ub) = upper {
+        let len = i32::try_from(ub.len()).map_err(|_| "range upper bound too large")?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(ub);
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "python", test))]
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_pg_binary_range(
+    raw: &[u8],
+) -> Option<(bool, bool, bool, Option<&[u8]>, Option<&[u8]>)> {
+    let &flags = raw.first()?;
+    if (flags & PG_RANGE_EMPTY) != 0 {
+        return if raw.len() == 1 {
+            Some((true, false, false, None, None))
+        } else {
+            None
+        };
+    }
+    let lower_inc = (flags & PG_RANGE_LB_INC) != 0;
+    let upper_inc = (flags & PG_RANGE_UB_INC) != 0;
+    let lower_inf = (flags & PG_RANGE_LB_INF) != 0;
+    let upper_inf = (flags & PG_RANGE_UB_INF) != 0;
+    let mut pos = 1usize;
+    let lower = if lower_inf {
+        None
+    } else {
+        if pos + 4 > raw.len() {
+            return None;
+        }
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 || pos + (len as usize) > raw.len() {
+            return None;
+        }
+        let slice = &raw[pos..pos + (len as usize)];
+        pos += len as usize;
+        Some(slice)
+    };
+    let upper = if upper_inf {
+        None
+    } else {
+        if pos + 4 > raw.len() {
+            return None;
+        }
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 || pos + (len as usize) > raw.len() {
+            return None;
+        }
+        let slice = &raw[pos..pos + (len as usize)];
+        pos += len as usize;
+        Some(slice)
+    };
+    if pos != raw.len() {
+        return None;
+    }
+    Some((false, lower_inc, upper_inc, lower, upper))
+}
+
+pub(crate) fn pg_range_subtype(ty: &Type) -> Option<Type> {
+    match *ty {
+        Type::INT4_RANGE => Some(Type::INT4),
+        Type::INT8_RANGE => Some(Type::INT8),
+        Type::NUM_RANGE => Some(Type::NUMERIC),
+        Type::DATE_RANGE => Some(Type::DATE),
+        Type::TS_RANGE => Some(Type::TIMESTAMP),
+        Type::TSTZ_RANGE => Some(Type::TIMESTAMPTZ),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_pg_binary_hstore(
+    entries: &[(String, Option<String>)],
+    out: &mut BytesMut,
+) -> Result<(), Box<dyn StdError + Sync + Send>> {
+    let count = i32::try_from(entries.len()).map_err(|_| "hstore too many entries")?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for (k, v) in entries {
+        let kb = k.as_bytes();
+        let klen = i32::try_from(kb.len()).map_err(|_| "hstore key too large")?;
+        out.extend_from_slice(&klen.to_be_bytes());
+        out.extend_from_slice(kb);
+        match v {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(vs) => {
+                let vb = vs.as_bytes();
+                let vlen = i32::try_from(vb.len()).map_err(|_| "hstore val too large")?;
+                out.extend_from_slice(&vlen.to_be_bytes());
+                out.extend_from_slice(vb);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn decode_pg_binary_hstore(raw: &[u8]) -> Option<Vec<(&str, Option<&str>)>> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let count = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if count < 0 {
+        return None;
+    }
+    let n = count as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut pos = 4usize;
+    for _ in 0..n {
+        if pos + 4 > raw.len() {
+            return None;
+        }
+        let klen = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if klen < 0 || pos + (klen as usize) > raw.len() {
+            return None;
+        }
+        let key = std::str::from_utf8(&raw[pos..pos + (klen as usize)]).ok()?;
+        pos += klen as usize;
+        if pos + 4 > raw.len() {
+            return None;
+        }
+        let vlen = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        let val = if vlen == -1 {
+            None
+        } else if vlen >= 0 && pos + (vlen as usize) <= raw.len() {
+            let s = std::str::from_utf8(&raw[pos..pos + (vlen as usize)]).ok()?;
+            pos += vlen as usize;
+            Some(s)
+        } else {
+            return None;
+        };
+        out.push((key, val));
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn format_pg_hstore_text(entries: &[(String, Option<String>)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(entries.len() * 16);
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in k.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                c => out.push(c),
+            }
+        }
+        out.push_str("\"=>");
+        match v {
+            None => out.push_str("NULL"),
+            Some(vs) => {
+                out.push('"');
+                for ch in vs.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn decode_pg_binary_tsvector(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let mut out = String::new();
+    let mut pos = 4usize;
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let nul_off = raw[pos..].iter().position(|&b| b == 0)?;
+        let lexeme = std::str::from_utf8(&raw[pos..pos + nul_off]).ok()?;
+        pos += nul_off + 1;
+        out.push('\'');
+        for ch in lexeme.chars() {
+            match ch {
+                '\'' => out.push_str("''"),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        if pos + 2 > raw.len() {
+            return None;
+        }
+        let npos = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+        pos += 2;
+        if pos + npos * 2 > raw.len() {
+            return None;
+        }
+        if npos > 0 {
+            out.push(':');
+            for p_idx in 0..npos {
+                if p_idx > 0 {
+                    out.push(',');
+                }
+                let word = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+                pos += 2;
+                let p = word & 0x3FFF;
+                let w = word >> 14;
+                let _ = write!(out, "{p}");
+                match w {
+                    3 => out.push('A'),
+                    2 => out.push('B'),
+                    1 => out.push('C'),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn push_pg_range_bound_text(out: &mut String, bound: &WireParam) -> Result<(), WireError> {
+    let raw = match bound {
+        WireParam::Int(v) => v.to_string(),
+        WireParam::Float(v) => {
+            if !v.is_finite() {
+                return Err(WireError::UnsupportedParam);
+            }
+            v.to_string()
+        }
+        WireParam::Decimal(s) | WireParam::Str(s) => s.clone(),
+        WireParam::Date { iso, .. }
+        | WireParam::Time { iso, .. }
+        | WireParam::DateTime { iso, .. } => iso.clone(),
+        _ => return Err(WireError::UnsupportedParam),
+    };
+    let needs_quote = raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']' | '"' | '\\'));
+    if !needs_quote {
+        out.push_str(&raw);
+    } else {
+        out.push('"');
+        for ch in raw.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    Ok(())
+}
+
+pub(crate) fn format_pg_range_text_wire(
+    empty: bool,
+    lower_inc: bool,
+    upper_inc: bool,
+    lower: Option<&WireParam>,
+    upper: Option<&WireParam>,
+) -> Result<String, WireError> {
+    if empty {
+        return Ok("empty".to_owned());
+    }
+    let mut out = String::with_capacity(32);
+    out.push(if lower.is_some() && lower_inc { '[' } else { '(' });
+    if let Some(lb) = lower {
+        push_pg_range_bound_text(&mut out, lb)?;
+    }
+    out.push(',');
+    if let Some(ub) = upper {
+        push_pg_range_bound_text(&mut out, ub)?;
+    }
+    out.push(if upper.is_some() && upper_inc { ']' } else { ')' });
+    Ok(out)
+}
+
+fn flatten_nd_wire_array(
+    items: &[WireParam],
+) -> Result<(Vec<usize>, Vec<&WireParam>), WireError> {
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut has_nested = false;
+    let mut has_leaf = false;
+    for item in items {
+        if matches!(item, WireParam::Array(_)) {
+            has_nested = true;
+        } else {
+            has_leaf = true;
+        }
+    }
+    if has_nested && has_leaf {
+        return Err(WireError::UnsupportedParam);
+    }
+    if !has_nested {
+        return Ok((vec![items.len()], items.iter().collect()));
+    }
+    let mut expected_sub_dims: Option<Vec<usize>> = None;
+    let mut flat = Vec::new();
+    for item in items {
+        let WireParam::Array(sub) = item else {
+            return Err(WireError::UnsupportedParam);
+        };
+        let (sub_dims, sub_flat) = flatten_nd_wire_array(sub)?;
+        match &expected_sub_dims {
+            None => expected_sub_dims = Some(sub_dims),
+            Some(exp) if *exp == sub_dims => {}
+            Some(_) => return Err(WireError::UnsupportedParam),
+        }
+        flat.extend(sub_flat);
+    }
+    let sub_dims = expected_sub_dims.unwrap_or_default();
+    if sub_dims.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut dims = Vec::with_capacity(1 + sub_dims.len());
+    dims.push(items.len());
+    dims.extend(sub_dims);
+    Ok((dims, flat))
 }
 
 pub(crate) fn push_pg_array_text_str(out: &mut String, s: &str) {
@@ -1251,7 +1679,13 @@ fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, Wire
             | WireParam::Time { iso, .. }
             | WireParam::DateTime { iso, .. } => push_pg_array_text_str(&mut out, iso),
             WireParam::Json(s) | WireParam::Jsonb(s) => push_pg_array_text_str(&mut out, s),
-            WireParam::Bytes(_) | WireParam::Duration { .. } | WireParam::Array(_) => {
+            WireParam::Array(sub) => {
+                out.push_str(&format_pg_array_text_literal_wire(sub)?);
+            }
+            WireParam::Bytes(_)
+            | WireParam::Duration { .. }
+            | WireParam::Range { .. }
+            | WireParam::HStore(_) => {
                 return Err(WireError::UnsupportedParam);
             }
         }
@@ -1271,6 +1705,7 @@ pub(crate) enum PgBoundParam {
     Float4(f32),
     Float8(f64),
     Text(String),
+    TextFmt(String),
     Bytes(Vec<u8>),
     Numeric(Vec<u8>),
     Uuid([u8; 16]),
@@ -1283,8 +1718,17 @@ pub(crate) enum PgBoundParam {
     Jsonb(String),
     Array {
         elem_oid: u32,
+        dims: Vec<usize>,
         elems: Vec<Option<Vec<u8>>>,
     },
+    Range {
+        empty: bool,
+        lower_inc: bool,
+        upper_inc: bool,
+        lower: Option<Vec<u8>>,
+        upper: Option<Vec<u8>>,
+    },
+    HStore(Vec<(String, Option<String>)>),
 }
 
 impl ToSql for PgBoundParam {
@@ -1303,6 +1747,10 @@ impl ToSql for PgBoundParam {
             Self::Float4(v) => ToSql::to_sql(v, ty, out),
             Self::Float8(v) => ToSql::to_sql(v, ty, out),
             Self::Text(s) => ToSql::to_sql(s, ty, out),
+            Self::TextFmt(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
             Self::Bytes(b) => ToSql::to_sql(b, ty, out),
             Self::Numeric(raw) => {
                 out.extend_from_slice(raw);
@@ -1343,10 +1791,42 @@ impl ToSql for PgBoundParam {
                 out.extend_from_slice(s.as_bytes());
                 Ok(IsNull::No)
             }
-            Self::Array { elem_oid, elems } => {
-                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
+            Self::Array {
+                elem_oid,
+                dims,
+                elems,
+            } => {
+                encode_pg_binary_array_nd(*elem_oid, dims, elems, out)?;
                 Ok(IsNull::No)
             }
+            Self::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            } => {
+                encode_pg_binary_range(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                    out,
+                )?;
+                Ok(IsNull::No)
+            }
+            Self::HStore(entries) => {
+                encode_pg_binary_hstore(entries, out)?;
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        match self {
+            Self::TextFmt(_) => Format::Text,
+            _ => Format::Binary,
         }
     }
 
@@ -1397,6 +1877,8 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
                 PgBoundParam::Text(s.clone())
             }
+            Type::REGCONFIG | Type::TS_VECTOR | Type::TSQUERY => PgBoundParam::TextFmt(s.clone()),
+            Type::CHAR if s.len() == 1 => PgBoundParam::TextFmt(s.clone()),
             Type::UUID => {
                 let raw = parse_uuid_bytes(s).ok_or(WireError::UnsupportedParam)?;
                 PgBoundParam::Uuid(raw)
@@ -1501,6 +1983,9 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                 _ => return Err(WireError::UnsupportedParam),
             },
             _ if matches!(ty.kind(), Kind::Enum(_)) => PgBoundParam::Text(s.clone()),
+            _ if matches!(ty.kind(), Kind::Range(_)) || ty.name() == "hstore" => {
+                PgBoundParam::TextFmt(s.clone())
+            }
             _ => return Err(WireError::UnsupportedParam),
         },
         WireParam::Bytes(b) => match *ty {
@@ -1585,11 +2070,11 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             let Kind::Array(elem_ty) = ty.kind() else {
                 return Err(WireError::UnsupportedParam);
             };
-            let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
-            for el in items {
+            let (dims, flat_items) = flatten_nd_wire_array(items)?;
+            let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(flat_items.len());
+            for el in flat_items {
                 match el {
                     WireParam::Null => elems.push(None),
-                    WireParam::Array(_) => return Err(WireError::UnsupportedParam),
                     other => {
                         let bound_el = bind_pg_param_one(other, elem_ty)?;
                         let mut buf = BytesMut::new();
@@ -1605,7 +2090,76 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             }
             PgBoundParam::Array {
                 elem_oid: elem_ty.oid(),
+                dims,
                 elems,
+            }
+        }
+        WireParam::Range {
+            empty,
+            lower_inc,
+            upper_inc,
+            lower,
+            upper,
+        } => {
+            if matches!(
+                *ty,
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN
+            ) {
+                let lit = format_pg_range_text_wire(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )?;
+                return Ok(PgBoundParam::Text(lit));
+            }
+            let sub_ty = pg_range_subtype(ty).ok_or(WireError::UnsupportedParam)?;
+            if *empty {
+                PgBoundParam::Range {
+                    empty: true,
+                    lower_inc: false,
+                    upper_inc: false,
+                    lower: None,
+                    upper: None,
+                }
+            } else {
+                let enc_bound =
+                    |opt: &Option<Box<WireParam>>| -> Result<Option<Vec<u8>>, WireError> {
+                        let Some(bp) = opt else {
+                            return Ok(None);
+                        };
+                        let bound_el = bind_pg_param_one(bp, &sub_ty)?;
+                        let mut buf = BytesMut::new();
+                        match bound_el
+                            .to_sql(&sub_ty, &mut buf)
+                            .map_err(|_| WireError::UnsupportedParam)?
+                        {
+                            IsNull::Yes => Ok(None),
+                            IsNull::No => Ok(Some(buf.to_vec())),
+                        }
+                    };
+                let lb = enc_bound(lower)?;
+                let ub = enc_bound(upper)?;
+                PgBoundParam::Range {
+                    empty: false,
+                    lower_inc: *lower_inc && lb.is_some(),
+                    upper_inc: *upper_inc && ub.is_some(),
+                    lower: lb,
+                    upper: ub,
+                }
+            }
+        }
+        WireParam::HStore(entries) => {
+            if ty.name() == "hstore" {
+                PgBoundParam::HStore(entries.clone())
+            } else if matches!(
+                *ty,
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN
+            ) {
+                PgBoundParam::Text(format_pg_hstore_text(entries))
+            } else {
+                return Err(WireError::UnsupportedParam);
             }
         }
     };
@@ -1652,6 +2206,7 @@ pub(crate) enum PgUnnamedParam {
     Jsonb(String),
     Array {
         elem_oid: u32,
+        dims: Vec<usize>,
         elems: Vec<Option<Vec<u8>>>,
     },
 }
@@ -1715,8 +2270,12 @@ impl ToSql for PgUnnamedParam {
                 out.extend_from_slice(s.as_bytes());
                 Ok(IsNull::No)
             }
-            Self::Array { elem_oid, elems } => {
-                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
+            Self::Array {
+                elem_oid,
+                dims,
+                elems,
+            } => {
+                encode_pg_binary_array_nd(*elem_oid, dims, elems, out)?;
                 Ok(IsNull::No)
             }
         }
@@ -1788,9 +2347,15 @@ pub(crate) fn encode_wire_params_unnamed(
                             _ => return Err(WireError::UnsupportedParam),
                         }
                     }
+                    let dim_len = elems.len();
                     (
                         PgUnnamedParam::Array {
                             elem_oid: Type::INT8.oid(),
+                            dims: if dim_len == 0 {
+                                Vec::new()
+                            } else {
+                                vec![dim_len]
+                            },
                             elems,
                         },
                         Type::INT8_ARRAY,
@@ -1800,6 +2365,26 @@ pub(crate) fn encode_wire_params_unnamed(
                     (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
                 }
             }
+            WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            } => {
+                let lit = format_pg_range_text_wire(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )?;
+                (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
+            }
+            WireParam::HStore(entries) => (
+                PgUnnamedParam::UntypedText(format_pg_hstore_text(entries)),
+                pg_type_from_hint_oid(0),
+            ),
         };
         out.push(pair);
     }
@@ -1852,6 +2437,26 @@ pub(crate) fn encode_wire_params_untyped_text(
                 let lit = format_pg_array_text_literal_wire(items)?;
                 (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
             }
+            WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            } => {
+                let lit = format_pg_range_text_wire(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )?;
+                (PgUnnamedParam::UntypedText(lit), pg_type_from_hint_oid(0))
+            }
+            WireParam::HStore(entries) => (
+                PgUnnamedParam::UntypedText(format_pg_hstore_text(entries)),
+                pg_type_from_hint_oid(0),
+            ),
         };
         out.push(pair);
     }
@@ -1916,9 +2521,11 @@ impl SqliteToSql for WireParam {
             Self::Json(s) | Self::Jsonb(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
                 s.as_bytes(),
             ))),
-            Self::Array(_) => Err(rusqlite::Error::ToSqlConversionFailure(
-                "array parameters are not supported on SQLite".into(),
-            )),
+            Self::Array(_) | Self::Range { .. } | Self::HStore(_) => {
+                Err(rusqlite::Error::ToSqlConversionFailure(
+                    "postgres-only parameter is not supported on SQLite".into(),
+                ))
+            }
         }
     }
 }
@@ -2313,16 +2920,18 @@ pub mod py_wire {
 
     use super::{
         close_all_wire_connections, days_from_civil, decimal_quantize_places,
-        decode_pg_binary_array_1d, format_pg_inet, format_uuid_hex, format_uuid_hyphenated,
+        decode_pg_binary_array_nd, decode_pg_binary_hstore, decode_pg_binary_range,
+        decode_pg_binary_tsvector, format_pg_inet, format_uuid_hex, format_uuid_hyphenated,
         is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
-        parse_uuid_bytes,
-        pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu, rewrite_django_sql,
-        ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect, WireError,
-        WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
+        parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
+        rewrite_django_sql, ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect,
+        WireError, WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
-        COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY, COERCE_NONE,
-        COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, lock_wire_pool,
+        COERCE_DURATION, COERCE_FLOAT, COERCE_HSTORE, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY,
+        COERCE_NONE, COERCE_RANGE, COERCE_RANGE_NAIVE, COERCE_STR, COERCE_TIME, COERCE_UUID,
+        MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, lock_wire_pool,
     };
+    use postgres::types::FromSql;
     use postgres::types::Type as PgType;
     use postgres::Row as PgRow;
     use rusqlite::types::ValueRef as SqliteValueRef;
@@ -2518,6 +3127,59 @@ pub mod py_wire {
             })
             .map_err(|_| WireError::UnsupportedParam)?;
         Ok(obj.bind(py))
+    }
+
+    static CACHED_PG_RANGE_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+    #[inline]
+    pub(crate) fn get_cached_pg_range_cls<'py>(
+        py: Python<'py>,
+    ) -> Result<&'py Bound<'py, PyAny>, WireError> {
+        let obj = CACHED_PG_RANGE_CLS
+            .get_or_try_init(py, || {
+                py.import("psycopg.types.range")
+                    .and_then(|m| m.getattr("Range"))
+                    .or_else(|_| {
+                        py.import("django.db.backends.postgresql.psycopg_any")
+                            .and_then(|m| m.getattr("Range"))
+                    })
+                    .map(|c| c.unbind())
+            })
+            .map_err(|_| WireError::CoercionFailed)?;
+        Ok(obj.bind(py))
+    }
+
+    unsafe fn build_nested_py_list<'py>(
+        py: Python<'py>,
+        dims: &[usize],
+        items: &mut std::vec::IntoIter<OwnedPyPtr>,
+    ) -> Result<OwnedPyPtr, WireError> {
+        if dims.is_empty() {
+            return unsafe {
+                OwnedPyPtr::from_new(py, ffi::PyList_New(0)).map_err(|_| WireError::CoercionFailed)
+            };
+        }
+        let len = dims[0];
+        let list = unsafe {
+            OwnedPyPtr::from_new(py, ffi::PyList_New(len as isize))
+                .map_err(|_| WireError::CoercionFailed)?
+        };
+        if dims.len() == 1 {
+            for i in 0..len {
+                let item = items.next().ok_or(WireError::CoercionFailed)?;
+                unsafe {
+                    ffi::PyList_SET_ITEM(list.as_ptr(), i as isize, item.into_raw());
+                }
+            }
+        } else {
+            for i in 0..len {
+                let sub = unsafe { build_nested_py_list(py, &dims[1..], items)? };
+                unsafe {
+                    ffi::PyList_SET_ITEM(list.as_ptr(), i as isize, sub.into_raw());
+                }
+            }
+        }
+        Ok(list)
     }
 
     #[inline]
@@ -3385,8 +4047,13 @@ pub mod py_wire {
                     | PgType::FLOAT8_ARRAY
                     | PgType::UUID_ARRAY
                     | PgType::JSON_ARRAY
-                    | PgType::JSONB_ARRAY => {
-                        if coercion != COERCE_ARRAY {
+                    | PgType::JSONB_ARRAY
+                    | PgType::NUMERIC_ARRAY
+                    | PgType::DATE_ARRAY
+                    | PgType::TIME_ARRAY
+                    | PgType::TIMESTAMP_ARRAY
+                    | PgType::TIMESTAMPTZ_ARRAY => {
+                        if coercion != COERCE_ARRAY && coercion != COERCE_NONE {
                             return Err(WireError::UnsupportedColumnType);
                         }
                         match self
@@ -3395,7 +4062,7 @@ pub mod py_wire {
                         {
                             None => coerce_null_to_py(py, coercion, cache),
                             Some(raw) => {
-                                let (_, elems) = decode_pg_binary_array_1d(&raw.0)
+                                let (_, dims, elems) = decode_pg_binary_array_nd(&raw.0)
                                     .ok_or(WireError::UnsupportedColumnType)?;
                                 let mut items = Vec::with_capacity(elems.len());
                                 for el in elems {
@@ -3494,24 +4161,222 @@ pub mod py_wire {
                                                     .map_err(|_| WireError::CoercionFailed)?;
                                                 cache.json_loads_str(py, s)?
                                             }
+                                            PgType::NUMERIC_ARRAY => {
+                                                let num =
+                                                    PgNumeric::from_sql(&PgType::NUMERIC, bytes)
+                                                        .map_err(|_| WireError::CoercionFailed)?;
+                                                let s = if num.is_nan() {
+                                                    "NaN".to_owned()
+                                                } else if num.is_pos_inf() {
+                                                    "Infinity".to_owned()
+                                                } else if num.is_neg_inf() {
+                                                    "-Infinity".to_owned()
+                                                } else {
+                                                    num.to_decimal_string()
+                                                        .ok_or(WireError::CoercionFailed)?
+                                                };
+                                                cache.decimal_from_str(py, &s, None)?
+                                            }
+                                            PgType::DATE_ARRAY => {
+                                                let arr: [u8; 4] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let days = i32::from_be_bytes(arr);
+                                                let (y, m, d) = pg_days_to_ymd(days)
+                                                    .ok_or(WireError::CoercionFailed)?;
+                                                cache.date_from_ymd(py, y, m, d)?
+                                            }
+                                            PgType::TIME_ARRAY => {
+                                                let arr: [u8; 8] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let us = i64::from_be_bytes(arr);
+                                                if !(0..MICROS_PER_DAY).contains(&us) {
+                                                    return Err(WireError::CoercionFailed);
+                                                }
+                                                let total_secs = (us / 1_000_000) as u64;
+                                                let micro = (us % 1_000_000) as u32;
+                                                cache.time_from_hmsu(
+                                                    py,
+                                                    (total_secs / 3600) as u8,
+                                                    ((total_secs % 3600) / 60) as u8,
+                                                    (total_secs % 60) as u8,
+                                                    micro,
+                                                )?
+                                            }
+                                            PgType::TIMESTAMP_ARRAY | PgType::TIMESTAMPTZ_ARRAY => {
+                                                let arr: [u8; 8] = bytes
+                                                    .try_into()
+                                                    .map_err(|_| WireError::CoercionFailed)?;
+                                                let us = i64::from_be_bytes(arr);
+                                                let (y, m, d, h, min, s, micro) =
+                                                    pg_micros_to_ymdhmsu(us)
+                                                        .ok_or(WireError::CoercionFailed)?;
+                                                let utc = *col.type_() == PgType::TIMESTAMPTZ_ARRAY;
+                                                cache.datetime_from_parts(
+                                                    py, y, m, d, h, min, s, micro, utc,
+                                                )?
+                                            }
                                             _ => return Err(WireError::UnsupportedColumnType),
                                         },
                                     };
                                     items.push(py_el);
                                 }
-                                let list = OwnedPyPtr::from_new(
-                                    py,
-                                    ffi::PyList_New(items.len() as isize),
-                                )
-                                .map_err(|_| WireError::CoercionFailed)?;
-                                for (i, item) in items.into_iter().enumerate() {
-                                    ffi::PyList_SET_ITEM(
-                                        list.as_ptr(),
-                                        i as isize,
-                                        item.into_raw(),
-                                    );
+                                let mut iter = items.into_iter();
+                                build_nested_py_list(py, &dims, &mut iter)
+                            }
+                        }
+                    }
+                    PgType::INT4_RANGE
+                    | PgType::INT8_RANGE
+                    | PgType::NUM_RANGE
+                    | PgType::DATE_RANGE
+                    | PgType::TS_RANGE
+                    | PgType::TSTZ_RANGE => {
+                        if !matches!(
+                            coercion,
+                            COERCE_RANGE | COERCE_RANGE_NAIVE | COERCE_NONE
+                        ) {
+                            return Err(WireError::UnsupportedColumnType);
+                        }
+                        match self
+                            .try_get::<_, Option<PgRawBytes>>(idx)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                        {
+                            None => coerce_null_to_py(py, coercion, cache),
+                            Some(raw) => {
+                                let (empty, lb_inc, ub_inc, lb_bytes, ub_bytes) =
+                                    decode_pg_binary_range(&raw.0)
+                                        .ok_or(WireError::CoercionFailed)?;
+                                let range_cls = get_cached_pg_range_cls(py)?;
+                                if empty {
+                                    let kwargs = PyDict::new(py);
+                                    kwargs
+                                        .set_item("empty", true)
+                                        .map_err(|_| WireError::CoercionFailed)?;
+                                    let obj = range_cls
+                                        .call((), Some(&kwargs))
+                                        .map_err(|_| WireError::CoercionFailed)?;
+                                    return Ok(OwnedPyPtr::from_bound(obj));
                                 }
-                                Ok(list)
+                                let decode_bound = |opt: Option<&[u8]>,
+                                                    cache: &mut WirePyCache<'py>|
+                                 -> Result<Bound<'py, PyAny>, WireError> {
+                                    let Some(bytes) = opt else {
+                                        return Ok(py.None().into_bound(py));
+                                    };
+                                    let ptr = match *col.type_() {
+                                        PgType::INT4_RANGE => {
+                                            let arr: [u8; 4] = bytes
+                                                .try_into()
+                                                .map_err(|_| WireError::CoercionFailed)?;
+                                            let n = i32::from_be_bytes(arr);
+                                            OwnedPyPtr::from_new(
+                                                py,
+                                                ffi::PyLong_FromLongLong(i64::from(n)),
+                                            )
+                                            .map_err(|_| WireError::CoercionFailed)?
+                                        }
+                                        PgType::INT8_RANGE => {
+                                            let arr: [u8; 8] = bytes
+                                                .try_into()
+                                                .map_err(|_| WireError::CoercionFailed)?;
+                                            let n = i64::from_be_bytes(arr);
+                                            OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
+                                                .map_err(|_| WireError::CoercionFailed)?
+                                        }
+                                        PgType::NUM_RANGE => {
+                                            let num = PgNumeric::from_sql(&PgType::NUMERIC, bytes)
+                                                .map_err(|_| WireError::CoercionFailed)?;
+                                            let s = if num.is_nan() {
+                                                "NaN".to_owned()
+                                            } else if num.is_pos_inf() {
+                                                "Infinity".to_owned()
+                                            } else if num.is_neg_inf() {
+                                                "-Infinity".to_owned()
+                                            } else {
+                                                num.to_decimal_string()
+                                                    .ok_or(WireError::CoercionFailed)?
+                                            };
+                                            cache.decimal_from_str(py, &s, None)?
+                                        }
+                                        PgType::DATE_RANGE => {
+                                            let arr: [u8; 4] = bytes
+                                                .try_into()
+                                                .map_err(|_| WireError::CoercionFailed)?;
+                                            let days = i32::from_be_bytes(arr);
+                                            let (y, m, d) = pg_days_to_ymd(days)
+                                                .ok_or(WireError::CoercionFailed)?;
+                                            cache.date_from_ymd(py, y, m, d)?
+                                        }
+                                        PgType::TS_RANGE | PgType::TSTZ_RANGE => {
+                                            let arr: [u8; 8] = bytes
+                                                .try_into()
+                                                .map_err(|_| WireError::CoercionFailed)?;
+                                            let us = i64::from_be_bytes(arr);
+                                            let (y, m, d, h, min, s, micro) =
+                                                pg_micros_to_ymdhmsu(us)
+                                                    .ok_or(WireError::CoercionFailed)?;
+                                            let utc = *col.type_() == PgType::TSTZ_RANGE
+                                                && coercion != COERCE_RANGE_NAIVE;
+                                            cache.datetime_from_parts(
+                                                py, y, m, d, h, min, s, micro, utc,
+                                            )?
+                                        }
+                                        _ => return Err(WireError::UnsupportedColumnType),
+                                    };
+                                    Ok(Bound::from_owned_ptr(py, ptr.into_raw()))
+                                };
+                                let lb_obj = decode_bound(lb_bytes, cache)?;
+                                let ub_obj = decode_bound(ub_bytes, cache)?;
+                                let bounds = match (lb_inc, ub_inc) {
+                                    (true, true) => "[]",
+                                    (true, false) => "[)",
+                                    (false, true) => "(]",
+                                    (false, false) => "()",
+                                };
+                                let obj = range_cls
+                                    .call1((lb_obj, ub_obj, bounds))
+                                    .map_err(|_| WireError::CoercionFailed)?;
+                                Ok(OwnedPyPtr::from_bound(obj))
+                            }
+                        }
+                    }
+                    PgType::TS_VECTOR => match self
+                        .try_get::<_, Option<PgRawBytes>>(idx)
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        None => coerce_null_to_py(py, coercion, cache),
+                        Some(raw) => {
+                            let s = decode_pg_binary_tsvector(&raw.0)
+                                .ok_or(WireError::CoercionFailed)?;
+                            coerce_str_to_py(py, &s, coercion, cache)
+                        }
+                    },
+                    _ if col.type_().name() == "hstore" => {
+                        if coercion != COERCE_HSTORE && coercion != COERCE_NONE {
+                            return Err(WireError::UnsupportedColumnType);
+                        }
+                        match self
+                            .try_get::<_, Option<PgRawBytes>>(idx)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                        {
+                            None => coerce_null_to_py(py, coercion, cache),
+                            Some(raw) => {
+                                let pairs = decode_pg_binary_hstore(&raw.0)
+                                    .ok_or(WireError::CoercionFailed)?;
+                                let dict = PyDict::new(py);
+                                for (k, v) in pairs {
+                                    match v {
+                                        None => dict
+                                            .set_item(k, py.None())
+                                            .map_err(|_| WireError::CoercionFailed)?,
+                                        Some(vs) => dict
+                                            .set_item(k, vs)
+                                            .map_err(|_| WireError::CoercionFailed)?,
+                                    }
+                                }
+                                Ok(OwnedPyPtr::from_bound(dict))
                             }
                         }
                     }
@@ -3556,6 +4421,14 @@ pub mod py_wire {
         item: &Bound<'_, PyAny>,
         allow_array: bool,
     ) -> Result<WireParam, WireError> {
+        extract_wire_param_item_depth(py, item, if allow_array { 8 } else { 0 })
+    }
+
+    fn extract_wire_param_item_depth(
+        py: Python<'_>,
+        item: &Bound<'_, PyAny>,
+        array_depth_remaining: u8,
+    ) -> Result<WireParam, WireError> {
         if item.is_none() {
             Ok(WireParam::Null)
         } else if item.is_instance_of::<PyBool>() {
@@ -3591,7 +4464,7 @@ pub mod py_wire {
                 .extract::<Vec<u8>>()
                 .map_err(|_| WireError::UnsupportedParam)?;
             Ok(WireParam::Bytes(b))
-        } else if allow_array
+        } else if array_depth_remaining > 0
             && (item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>())
         {
             let seq = item
@@ -3601,9 +4474,37 @@ pub mod py_wire {
             let mut elems = Vec::with_capacity(len);
             for i in 0..len {
                 let el = seq.get_item(i).map_err(|_| WireError::UnsupportedParam)?;
-                elems.push(extract_wire_param_item(py, &el, false)?);
+                elems.push(extract_wire_param_item_depth(
+                    py,
+                    &el,
+                    array_depth_remaining - 1,
+                )?);
             }
             Ok(WireParam::Array(elems))
+        } else if array_depth_remaining > 0 && item.is_instance_of::<PyDict>() {
+            let dict = item
+                .cast::<PyDict>()
+                .map_err(|_| WireError::UnsupportedParam)?;
+            let mut entries = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let ks = k
+                    .cast::<PyString>()
+                    .map_err(|_| WireError::UnsupportedParam)?
+                    .extract::<String>()
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                let vs = if v.is_none() {
+                    None
+                } else {
+                    Some(
+                        v.cast::<PyString>()
+                            .map_err(|_| WireError::UnsupportedParam)?
+                            .extract::<String>()
+                            .map_err(|_| WireError::UnsupportedParam)?,
+                    )
+                };
+                entries.push((ks, vs));
+            }
+            Ok(WireParam::HStore(entries))
         } else if let Ok(dt) = item.cast::<PyDateTime>() {
             let year = dt.get_year();
             let month = dt.get_month();
@@ -3782,6 +4683,60 @@ pub mod py_wire {
                         .and_then(|v| v.extract())
                         .map_err(|_| WireError::UnsupportedParam)?;
                     Ok(WireParam::Str(s))
+                }
+                "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange" => {
+                    let mod_name: String = item
+                        .get_type()
+                        .getattr("__module__")
+                        .and_then(|m| m.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    if !mod_name.starts_with("psycopg") {
+                        return Err(WireError::UnsupportedParam);
+                    }
+                    let empty: bool = item
+                        .getattr("isempty")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    if empty {
+                        return Ok(WireParam::Range {
+                            empty: true,
+                            lower_inc: false,
+                            upper_inc: false,
+                            lower: None,
+                            upper: None,
+                        });
+                    }
+                    let lower_inc: bool = item
+                        .getattr("lower_inc")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let upper_inc: bool = item
+                        .getattr("upper_inc")
+                        .and_then(|v| v.extract())
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let lb_obj = item
+                        .getattr("lower")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let ub_obj = item
+                        .getattr("upper")
+                        .map_err(|_| WireError::UnsupportedParam)?;
+                    let lower = if lb_obj.is_none() {
+                        None
+                    } else {
+                        Some(Box::new(extract_wire_param_item_depth(py, &lb_obj, 0)?))
+                    };
+                    let upper = if ub_obj.is_none() {
+                        None
+                    } else {
+                        Some(Box::new(extract_wire_param_item_depth(py, &ub_obj, 0)?))
+                    };
+                    Ok(WireParam::Range {
+                        empty: false,
+                        lower_inc,
+                        upper_inc,
+                        lower,
+                        upper,
+                    })
                 }
                 _ => Err(WireError::UnsupportedParam),
             }
@@ -5603,10 +6558,23 @@ mod tests {
             ]
         );
 
-        // Reject nested arrays, non-array non-text target columns, and int2 overflow inside array
+        // Reject jagged/mixed arrays, non-array non-text target columns, and int2 overflow inside array
         assert_eq!(
             bind_pg_params(
-                &[WireParam::Array(vec![WireParam::Array(vec![])])],
+                &[WireParam::Array(vec![
+                    WireParam::Array(vec![WireParam::Int(1), WireParam::Int(2)]),
+                    WireParam::Array(vec![WireParam::Int(3)]),
+                ])],
+                &[Type::INT4_ARRAY]
+            ),
+            Err(WireError::UnsupportedParam)
+        );
+        assert_eq!(
+            bind_pg_params(
+                &[WireParam::Array(vec![
+                    WireParam::Int(1),
+                    WireParam::Array(vec![WireParam::Int(2)]),
+                ])],
                 &[Type::INT4_ARRAY]
             ),
             Err(WireError::UnsupportedParam)
@@ -5622,6 +6590,103 @@ mod tests {
             ),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn pg_nd_array_range_hstore_and_tsvector_binary_codecs() {
+        // 2D int4 array round-trip
+        let mut arr_buf = BytesMut::new();
+        let elems_2d = vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(2i32.to_be_bytes().to_vec()),
+            None,
+            Some(4i32.to_be_bytes().to_vec()),
+        ];
+        encode_pg_binary_array_nd(Type::INT4.oid(), &[2, 2], &elems_2d, &mut arr_buf).unwrap();
+        let (oid, dims, dec) = decode_pg_binary_array_nd(&arr_buf).unwrap();
+        assert_eq!(oid, Type::INT4.oid());
+        assert_eq!(dims, vec![2, 2]);
+        assert_eq!(dec.len(), 4);
+        assert_eq!(dec[0], Some(&1i32.to_be_bytes()[..]));
+        assert_eq!(dec[2], None);
+        assert_eq!(dec[3], Some(&4i32.to_be_bytes()[..]));
+
+        // Range binary round-trip: bounded [1, 10), empty, unbounded lower (, 5]
+        let mut r_buf = BytesMut::new();
+        encode_pg_binary_range(
+            false,
+            true,
+            false,
+            Some(&1i32.to_be_bytes()),
+            Some(&10i32.to_be_bytes()),
+            &mut r_buf,
+        )
+        .unwrap();
+        let (empty, lb_inc, ub_inc, lb, ub) = decode_pg_binary_range(&r_buf).unwrap();
+        assert!(!empty && lb_inc && !ub_inc);
+        assert_eq!(lb, Some(&1i32.to_be_bytes()[..]));
+        assert_eq!(ub, Some(&10i32.to_be_bytes()[..]));
+
+        let mut empty_r = BytesMut::new();
+        encode_pg_binary_range(true, false, false, None, None, &mut empty_r).unwrap();
+        assert_eq!(
+            decode_pg_binary_range(&empty_r),
+            Some((true, false, false, None, None))
+        );
+
+        let mut half_r = BytesMut::new();
+        encode_pg_binary_range(false, false, true, None, Some(&5i32.to_be_bytes()), &mut half_r)
+            .unwrap();
+        assert_eq!(
+            decode_pg_binary_range(&half_r),
+            Some((false, false, true, None, Some(&5i32.to_be_bytes()[..])))
+        );
+
+        // Range text formatting
+        assert_eq!(
+            format_pg_range_text_wire(true, false, false, None, None).unwrap(),
+            "empty"
+        );
+        assert_eq!(
+            format_pg_range_text_wire(
+                false,
+                true,
+                false,
+                Some(&WireParam::Int(1)),
+                Some(&WireParam::Int(10))
+            )
+            .unwrap(),
+            "[1,10)"
+        );
+
+        // HStore binary and text round-trip
+        let entries = vec![
+            ("a".to_string(), Some("1".to_string())),
+            ("k\"\\".to_string(), None),
+            ("v".to_string(), Some("x\"y".to_string())),
+        ];
+        let mut h_buf = BytesMut::new();
+        encode_pg_binary_hstore(&entries, &mut h_buf).unwrap();
+        let dec_h = decode_pg_binary_hstore(&h_buf).unwrap();
+        assert_eq!(
+            dec_h,
+            vec![("a", Some("1")), ("k\"\\", None), ("v", Some("x\"y"))]
+        );
+        assert_eq!(
+            format_pg_hstore_text(&entries),
+            "\"a\"=>\"1\",\"k\\\"\\\\\"=>NULL,\"v\"=>\"x\\\"y\""
+        );
+
+        // TSVector binary decode
+        let mut tv = Vec::new();
+        tv.extend_from_slice(&2u32.to_be_bytes());
+        tv.extend_from_slice(b"cat\0");
+        tv.extend_from_slice(&1u16.to_be_bytes());
+        tv.extend_from_slice(&((3u16 << 14) | 3u16).to_be_bytes());
+        tv.extend_from_slice(b"dog\0");
+        tv.extend_from_slice(&1u16.to_be_bytes());
+        tv.extend_from_slice(&1u16.to_be_bytes());
+        assert_eq!(decode_pg_binary_tsvector(&tv).as_deref(), Some("'cat':3A 'dog':1"));
     }
 
     #[test]

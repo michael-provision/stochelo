@@ -17,7 +17,28 @@ from django.conf import settings
 from django.core.files.base import File
 from django.db import models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
-from django.db.models.aggregates import AggregateFilter
+from django.db.models.aggregates import (
+    AggregateFilter,
+    AggregateOrderBy,
+    StringAgg as DbStringAgg,
+    StringAggDelimiter,
+)
+try:
+    from django.contrib.postgres.aggregates import (
+        ArrayAgg as PgArrayAgg,
+        BoolAnd as PgBoolAnd,
+        BoolOr as PgBoolOr,
+        JSONBAgg as PgJSONBAgg,
+        StringAgg as PgStringAgg,
+    )
+    from django.contrib.postgres.fields.array import ArrayField as _PgArrayField
+except Exception:
+    PgArrayAgg = None
+    PgBoolAnd = None
+    PgBoolOr = None
+    PgJSONBAgg = None
+    PgStringAgg = None
+    _PgArrayField = None
 from django.db.backends.utils import split_tzname_delta
 from django.db.models.expressions import (
     BaseExpression,
@@ -73,16 +94,26 @@ from stochelo._native import (
 )
 from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
 from stochelo.coverage_ext import (
+    _pg_array_cast_type,
     _synth_field_for_kind,
     apply_transform_chain_to_expr,
+    build_composite_pk_filter,
     build_expr_wrapper_q,
     build_json_path_filter,
     build_pg_array_filter,
+    build_pg_hstore_filter,
+    build_pg_range_filter,
+    build_pg_scalar_range_contained_by,
+    build_pg_search_lookup,
+    build_pg_trigram_lookup,
     build_slice12_scalar_expr,
     build_transform_chain_filter,
     has_supported_transform,
     is_slice12_expr,
     make_initial_plan,
+    prep_pg_array_value,
+    prep_pg_hstore_value,
+    prep_pg_range_value,
 )
 from stochelo.schema import (
     STANDARD_LOOKUP_CLASSES,
@@ -136,8 +167,16 @@ NUMERIC_KINDS = frozenset({"int", "float"})
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
-SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg)
+_STRING_AGG_TYPES: tuple[type, ...] = tuple(
+    t for t in (DbStringAgg, PgStringAgg) if t is not None
+)
+_PG_ONLY_AGG_TYPES: tuple[type, ...] = tuple(
+    t for t in (PgArrayAgg, PgJSONBAgg, PgBoolAnd, PgBoolOr) if t is not None
+)
+SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg, *_STRING_AGG_TYPES, *_PG_ONLY_AGG_TYPES)
 _SUPPORTED_AGG_TYPE_SET = frozenset(SUPPORTED_AGG_TYPES)
+_STRING_AGG_TYPE_SET = frozenset(_STRING_AGG_TYPES)
+_PG_ONLY_AGG_TYPE_SET = frozenset(_PG_ONLY_AGG_TYPES)
 _NO_ITER_LEAF_EXPR_TYPES = frozenset({F, Value, Col, Star})
 
 _REUSABLE_IN_ITERABLE_TYPES = (list, tuple, set, frozenset, dict, KeysView, ValuesView, range)
@@ -518,6 +557,7 @@ class ScalarExprMeta:
     json_key: tuple[FieldSpec, tuple[str | None, str], tuple[str, ...], bool] | None = None
     needs_output_field: bool = False
     year_lookup_explicit_tz: bool = False
+    pg_search_config: Any = None
 
 
 def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
@@ -619,6 +659,8 @@ def _output_field_value_kind(field: Any) -> str | None:
         and getattr(field, "encoder", None) is None
     ):
         return "json"
+    if _PgArrayField is not None and isinstance(field, _PgArrayField):
+        return "pg_array"
     return None
 
 
@@ -653,6 +695,8 @@ class AggMeta:
     empty_default: Any
     nullable: bool
     value_kind: str
+    pg_only: bool = False
+    requires_distinct_multi_arg: bool = False
 
 
 @dataclass(frozen=True)
@@ -666,6 +710,8 @@ class AggregateItemMeta:
     nullable: bool
     value_kind: str
     elidable: bool = True
+    pg_only: bool = False
+    requires_distinct_multi_arg: bool = False
 
 
 def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
@@ -680,8 +726,10 @@ def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
         agg_coerce = "int"
     elif agg_meta.coerce_kind == "sum_float":
         agg_coerce = "float"
-    elif agg_meta.coerce_kind == "bool_sqlite":
+    elif agg_meta.coerce_kind in ("bool_sqlite", "bool"):
         agg_coerce = "bool"
+    elif agg_meta.coerce_kind in ("str", "json", "array"):
+        agg_coerce = agg_meta.coerce_kind
     elif agg_meta.coerce_kind in RICH_VALUE_KINDS:
         agg_coerce = agg_meta.coerce_kind
     else:
@@ -700,13 +748,14 @@ def expr_empty_result_set_value(expr: Any) -> Any:
     et = type(expr)
     if et is Count:
         return 0
-    if et in (Sum, Min, Max, Avg):
+    if et in (Sum, Min, Max, Avg) or et in _STRING_AGG_TYPE_SET or et in _PG_ONLY_AGG_TYPE_SET:
         raw_def = getattr(expr, "default", None)
         if raw_def is None:
             return None
         if type(raw_def) is Value:
-            return raw_def.value
-        return raw_def
+            v = raw_def.value
+            return list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v)
+        return list(raw_def) if isinstance(raw_def, list) else (dict(raw_def) if isinstance(raw_def, dict) else raw_def)
     if et is Value:
         return expr.value
     if et is Coalesce:
@@ -751,6 +800,12 @@ def _field_value_kind(spec: FieldSpec) -> str:
         return "duration"
     if spec.is_pg_array:
         return "pg_array"
+    if spec.is_pg_range:
+        return "pg_range"
+    if spec.is_pg_hstore:
+        return "pg_hstore"
+    if spec.is_pg_search_vector:
+        return "search_vector"
     return "other"
 
 
@@ -1701,6 +1756,9 @@ def _rename_scalar_meta(
         ungrouped_col_refs=new_ungrouped,
         col_target_nullable=sm.col_target_nullable,
         json_key=new_json_key,
+        needs_output_field=sm.needs_output_field,
+        year_lookup_explicit_tz=sm.year_lookup_explicit_tz,
+        pg_search_config=sm.pg_search_config,
     )
 
 
@@ -1715,6 +1773,8 @@ def _rename_agg_meta(
         empty_default=am.empty_default,
         nullable=am.nullable,
         value_kind=am.value_kind,
+        pg_only=am.pg_only,
+        requires_distinct_multi_arg=am.requires_distinct_multi_arg,
     )
 
 
@@ -4961,8 +5021,58 @@ def build_native_agg(
     agg_type = type(agg_obj)
     if agg_type not in SUPPORTED_AGG_TYPES:
         return None, "has_annotations_or_expressions"
-    if getattr(agg_obj, "order_by", None) is not None or getattr(agg_obj, "extra", None):
+    if getattr(agg_obj, "extra", None):
         return None, "has_annotations_or_expressions"
+
+    is_string_agg = agg_type in _STRING_AGG_TYPE_SET
+    is_array_agg = PgArrayAgg is not None and agg_type is PgArrayAgg
+    is_jsonb_agg = PgJSONBAgg is not None and agg_type is PgJSONBAgg
+    is_bool_and = PgBoolAnd is not None and agg_type is PgBoolAnd
+    is_bool_or = PgBoolOr is not None and agg_type is PgBoolOr
+
+    raw_order_by = getattr(agg_obj, "order_by", None)
+    order_by_terms: list[tuple[NativeExpr, bool, bool | None]] | None = None
+    if raw_order_by is not None:
+        if not (is_string_agg or is_array_agg or is_jsonb_agg):
+            return None, "has_annotations_or_expressions"
+        if not isinstance(raw_order_by, AggregateOrderBy):
+            return None, "has_annotations_or_expressions"
+        ob_srcs = getattr(raw_order_by, "source_expressions", None)
+        if not ob_srcs:
+            return None, "has_annotations_or_expressions"
+        parsed_ob: list[tuple[NativeExpr, bool, bool | None]] = []
+        for ob_item in ob_srcs:
+            if isinstance(ob_item, OrderBy):
+                ob_inner = ob_item.expression
+                ob_desc = bool(ob_item.descending)
+                if ob_item.nulls_first is True:
+                    nf: bool | None = True
+                elif ob_item.nulls_last is True:
+                    nf = False
+                elif ob_item.nulls_first is None and ob_item.nulls_last is None:
+                    nf = None
+                else:
+                    return None, "has_annotations_or_expressions"
+            elif isinstance(ob_item, (BaseExpression, Combinable)):
+                ob_inner = ob_item
+                ob_desc = False
+                nf = None
+            else:
+                return None, "has_annotations_or_expressions"
+            ob_meta, ob_reason = build_native_scalar_expr(
+                schema,
+                ob_inner,
+                annotations,
+                required_joins,
+                allow_other_col=True,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+            )
+            if ob_reason is not None or ob_meta is None or ob_meta.contains_window:
+                return None, ob_reason or "has_annotations_or_expressions"
+            parsed_ob.append((ob_meta.native_expr, ob_desc, nf))
+        order_by_terms = parsed_ob
 
     explicit_out = _get_explicit_output_field(agg_obj)
     explicit_kind: str | None = None
@@ -4974,11 +5084,16 @@ def build_native_agg(
             return None, "has_annotations_or_expressions"
 
     src_exprs = getattr(agg_obj, "source_expressions", None)
-    if not src_exprs or len(src_exprs) != 1:
+    expected_arity = 2 if is_string_agg else 1
+    if not src_exprs or len(src_exprs) != expected_arity:
         return None, "has_annotations_or_expressions"
 
     is_distinct = bool(getattr(agg_obj, "distinct", False))
-    if agg_type not in (Count, Sum, Avg) and is_distinct:
+    if (
+        agg_type not in (Count, Sum, Avg)
+        and not (is_string_agg or is_array_agg or is_jsonb_agg)
+        and is_distinct
+    ):
         return None, "has_annotations_or_expressions"
 
     raw_default = getattr(agg_obj, "default", None)
@@ -4988,7 +5103,7 @@ def build_native_agg(
         if agg_type is Count:
             return None, "has_annotations_or_expressions"
         if type(raw_default) is Value:
-            if _has_explicit_output_field(raw_default):
+            if _has_explicit_output_field(raw_default) and not (is_array_agg or is_jsonb_agg):
                 return None, "has_annotations_or_expressions"
             def_val = raw_default.value
         elif isinstance(raw_default, (BaseExpression, Combinable, QuerySet)):
@@ -5065,6 +5180,23 @@ def build_native_agg(
             if is_distinct:
                 return None, "has_annotations_or_expressions"
             native_agg = NativeAgg.make(alias, "count_star", None, False, None, native_agg_filter)
+        elif (
+            schema.is_composite_pk
+            and type(src0) is F
+            and src0.name == "pk"
+            and schema.pk_specs
+        ):
+            if is_distinct:
+                return None, "has_annotations_or_expressions"
+            first_pk = schema.pk_specs[0]
+            native_agg = NativeAgg.make(
+                alias,
+                "count",
+                NativeExpr.col(first_pk.column, first_pk.parent_join_key),
+                False,
+                None,
+                native_agg_filter,
+            )
         else:
             src_meta, reason = build_native_scalar_expr(
                 schema,
@@ -5097,6 +5229,251 @@ def build_native_agg(
                 empty_default=cnt_empty,
                 nullable=False,
                 value_kind=cnt_vk,
+            ),
+            None,
+        )
+
+    if is_string_agg:
+        src_meta, reason = build_native_scalar_expr(
+            schema,
+            src0,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or src_meta is None or src_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        raw_delim = src_exprs[1]
+        if isinstance(raw_delim, StringAggDelimiter):
+            d_srcs = getattr(raw_delim, "source_expressions", None)
+            if not d_srcs or len(d_srcs) != 1:
+                return None, "has_annotations_or_expressions"
+            raw_delim = d_srcs[0]
+        delim_meta, d_reason = build_native_scalar_expr(
+            schema,
+            raw_delim,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if d_reason is not None or delim_meta is None or delim_meta.value_kind != "str":
+            return None, d_reason or "has_annotations_or_expressions"
+        if explicit_kind is not None and explicit_kind != "str":
+            return None, "has_annotations_or_expressions"
+        empty_def: Any = None
+        def_param: Any = None
+        if has_default:
+            if not isinstance(def_val, str):
+                return None, "has_annotations_or_expressions"
+            empty_def = str(def_val)
+            def_param = empty_def
+        native_agg = NativeAgg.make(
+            alias,
+            "string_agg",
+            src_meta.native_expr,
+            is_distinct,
+            def_param,
+            native_agg_filter,
+            delim_meta.native_expr,
+            order_by_terms,
+        )
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=native_agg,
+                coerce_kind="str",
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
+                value_kind="str",
+                pg_only=False,
+                requires_distinct_multi_arg=is_distinct,
+            ),
+            None,
+        )
+
+    if is_array_agg:
+        src_meta, reason = build_native_scalar_expr(
+            schema,
+            src0,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or src_meta is None or src_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        if explicit_kind is not None and explicit_kind != "pg_array":
+            return None, "has_annotations_or_expressions"
+        default_pg_cast: str | None = None
+        default_elems: list[Any] | None = None
+        empty_def = None
+        if has_default:
+            if not isinstance(def_val, (list, tuple)):
+                return None, "has_annotations_or_expressions"
+            if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
+                default_pg_cast = _pg_array_cast_type(explicit_out.base_field)
+            if default_pg_cast is None and src_meta.is_col and src_meta.col_ref is not None:
+                c_jk, c_col = src_meta.col_ref
+                c_spec = (
+                    schema.fields_by_column.get(c_col)
+                    if c_jk is None
+                    else (
+                        required_joins[c_jk].target_schema.fields_by_column.get(c_col)
+                        if c_jk in required_joins
+                        else None
+                    )
+                )
+                if c_spec is not None:
+                    c_field = c_spec.field.target_field if c_spec.is_foreign_key else c_spec.field
+                    if getattr(c_field, "generated", False):
+                        c_field = getattr(c_field, "output_field", c_field)
+                    default_pg_cast = _pg_array_cast_type(c_field)
+            if default_pg_cast is None:
+                _vk_to_arr = {
+                    "int": "integer[]",
+                    "float": "double precision[]",
+                    "str": "text[]",
+                    "bool": "boolean[]",
+                    "decimal": "numeric[]",
+                    "uuid": "uuid[]",
+                    "date": "date[]",
+                    "datetime": "timestamp with time zone[]" if settings.USE_TZ else "timestamp[]",
+                    "time": "time[]",
+                }
+                default_pg_cast = _vk_to_arr.get(src_meta.value_kind)
+            if default_pg_cast is None:
+                return None, "has_annotations_or_expressions"
+            default_elems = []
+            for el in def_val:
+                if el is None:
+                    default_elems.append(None)
+                elif isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+                    return None, "has_annotations_or_expressions"
+                else:
+                    ok_el, p_el = _prep_kind_value(src_meta.value_kind, el)
+                    if not ok_el:
+                        return None, "has_annotations_or_expressions"
+                    default_elems.append(p_el)
+            empty_def = list(def_val)
+        native_agg = NativeAgg.make(
+            alias,
+            "array_agg",
+            src_meta.native_expr,
+            is_distinct,
+            None,
+            native_agg_filter,
+            None,
+            order_by_terms,
+            default_pg_cast,
+            default_elems,
+        )
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=native_agg,
+                coerce_kind="array",
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
+                value_kind="pg_array",
+                pg_only=True,
+            ),
+            None,
+        )
+
+    if is_jsonb_agg:
+        src_meta, reason = build_native_scalar_expr(
+            schema,
+            src0,
+            annotations,
+            required_joins,
+            allow_other_col=True,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or src_meta is None or src_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        if explicit_kind is not None and explicit_kind != "json":
+            return None, "has_annotations_or_expressions"
+        empty_def = None
+        def_param = None
+        if has_default:
+            if not _is_valid_json_value(def_val):
+                return None, "has_annotations_or_expressions"
+            def_param = json.dumps(def_val)
+            empty_def = list(def_val) if isinstance(def_val, list) else (dict(def_val) if isinstance(def_val, dict) else def_val)
+        native_agg = NativeAgg.make(
+            alias,
+            "jsonb_agg",
+            src_meta.native_expr,
+            is_distinct,
+            def_param,
+            native_agg_filter,
+            None,
+            order_by_terms,
+        )
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=native_agg,
+                coerce_kind="json",
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
+                value_kind="json",
+                pg_only=True,
+            ),
+            None,
+        )
+
+    if is_bool_and or is_bool_or:
+        src_meta, reason = build_native_scalar_expr(
+            schema,
+            src0,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or src_meta is None or src_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        if src_meta.value_kind != "bool":
+            return None, "has_annotations_or_expressions"
+        if explicit_kind is not None and explicit_kind != "bool":
+            return None, "has_annotations_or_expressions"
+        empty_def = None
+        def_param = None
+        if has_default:
+            if type(def_val) is not bool:
+                return None, "has_annotations_or_expressions"
+            empty_def = def_val
+            def_param = def_val
+        native_agg = NativeAgg.make(
+            alias,
+            "bool_and" if is_bool_and else "bool_or",
+            src_meta.native_expr,
+            False,
+            def_param,
+            native_agg_filter,
+        )
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=native_agg,
+                coerce_kind="bool",
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
+                value_kind="bool",
+                pg_only=True,
             ),
             None,
         )
@@ -5854,6 +6231,25 @@ def _build_annotation_filter(
                 return (None, None, flt, None)
             return (None, flt, None, None) if is_having else (flt, None, None, None)
 
+        if scalar_meta.value_kind == "search_vector" and lookup_name in ("exact", "search"):
+            if is_qualify or is_having:
+                return None, None, None, "has_annotations_or_expressions"
+            wf_sv, r_sv = build_pg_search_lookup(
+                sys.modules[__name__],
+                schema,
+                lhs_expr,
+                "search_vector",
+                scalar_meta.pg_search_config,
+                lookup_name,
+                value,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
+                guard_lhs_null=False,
+            )
+            return wf_sv, None, None, r_sv
+
         if scalar_meta.json_key is not None and not scalar_meta.json_key[3]:
             if is_qualify or is_having:
                 return None, None, None, "has_annotations_or_expressions"
@@ -6324,6 +6720,83 @@ def _build_atom_filter(
             )
         if isinstance(value, QuerySet):
             return None, "has_annotations_or_expressions"
+        if target_spec.is_pg_range:
+            return build_pg_range_filter(
+                sys.modules[__name__],
+                schema,
+                target_spec,
+                [lookup_name],
+                value,
+                jk,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+                subquery_dbs,
+            )
+        if target_spec.is_pg_hstore:
+            return build_pg_hstore_filter(
+                sys.modules[__name__],
+                schema,
+                target_spec,
+                [lookup_name],
+                value,
+                jk,
+                annotations,
+                required_joins,
+                under_negation,
+                outer_ctx,
+                subquery_dbs,
+            )
+        if target_spec.is_pg_search_vector and lookup_name in ("exact", "search"):
+            return build_pg_search_lookup(
+                sys.modules[__name__],
+                schema,
+                NativeExpr.col(target_spec.column, jk),
+                "search_vector",
+                None,
+                lookup_name,
+                value,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
+                field=target_spec.field,
+                guard_lhs_null=True,
+            )
+        if lookup_name == "search" and _field_value_kind(target_spec) == "str":
+            return build_pg_search_lookup(
+                sys.modules[__name__],
+                schema,
+                NativeExpr.col(target_spec.column, jk),
+                "str",
+                None,
+                lookup_name,
+                value,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
+                field=target_spec.field,
+                guard_lhs_null=True,
+            )
+        if lookup_name in (
+            "trigram_similar",
+            "trigram_word_similar",
+            "trigram_strict_word_similar",
+        ):
+            return build_pg_trigram_lookup(
+                sys.modules[__name__],
+                schema,
+                target_spec,
+                lookup_name,
+                value,
+                jk,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
+            )
         if is_expr_rhs:
             if target_spec.is_json and lookup_name in ("contains", "contained_by"):
                 return build_json_path_filter(
@@ -6376,8 +6849,14 @@ def _build_atom_filter(
             return build_json_path_filter(
                 sys.modules[__name__], target_spec, [lookup_name], value, jk
             )
-        if target_spec.is_pg_array and lookup_name in ("contains", "contained_by", "overlap"):
+        if target_spec.is_pg_array and lookup_name in ("exact", "contains", "contained_by", "overlap"):
             return build_pg_array_filter(target_spec, lookup_name, value, jk)
+        if (
+            lookup_name == "contained_by"
+            and not target_spec.is_json
+            and not target_spec.is_pg_array
+        ):
+            return build_pg_scalar_range_contained_by(target_spec, value, jk)
         if not target_spec.is_foreign_key and has_supported_transform(
             target_spec.field, lookup_name
         ):
@@ -6459,6 +6938,11 @@ def _build_atom_filter(
         return wf, None, None, None
 
     if len(parts) == 1:
+        if schema.is_composite_pk and parts[0] == "pk":
+            wf, reason = build_composite_pk_filter(
+                sys.modules[__name__], schema, "exact", value, None, under_negation
+            )
+            return wf, None, None, reason
         spec = schema.fields_by_lookup_name.get(parts[0])
         if spec is not None:
             wf, reason = _build_field_filter(spec, parts[0], "exact", spec.parent_join_key)
@@ -6505,6 +6989,16 @@ def _build_atom_filter(
     # Fast check for base field + lookup (e.g. score__gt=10 or fk__isnull=True when part1 is not a field on fk)
     if len(parts) == 2:
         part0, part1 = parts
+        if schema.is_composite_pk and part0 == "pk":
+            wf, reason = build_composite_pk_filter(
+                sys.modules[__name__],
+                schema,
+                part1,
+                _coerce_ext_in_value(part1, value),
+                None,
+                under_negation,
+            )
+            return wf, None, None, reason
         fk_spec = schema.forward_fks_by_name.get(part0)
         if fk_spec is not None:
             edges_fk, target_schema, fk_jk, _, fk_reason = resolve_join_path(
@@ -6546,6 +7040,36 @@ def _build_atom_filter(
     if len(parts) >= 3:
         base_spec = schema.fields_by_lookup_name.get(parts[0])
         if base_spec is not None and not base_spec.is_foreign_key:
+            if base_spec.is_pg_range:
+                wf, reason = build_pg_range_filter(
+                    sys.modules[__name__],
+                    schema,
+                    base_spec,
+                    parts[1:],
+                    _coerce_ext_in_value(parts[-1], value),
+                    base_spec.parent_join_key,
+                    annotations,
+                    required_joins,
+                    under_negation,
+                    outer_ctx,
+                    subquery_dbs,
+                )
+                return wf, None, None, reason
+            if base_spec.is_pg_hstore:
+                wf, reason = build_pg_hstore_filter(
+                    sys.modules[__name__],
+                    schema,
+                    base_spec,
+                    parts[1:],
+                    _coerce_ext_in_value(parts[-1], value),
+                    base_spec.parent_join_key,
+                    annotations,
+                    required_joins,
+                    under_negation,
+                    outer_ctx,
+                    subquery_dbs,
+                )
+                return wf, None, None, reason
             if base_spec.is_json:
                 wf, reason = build_json_path_filter(
                     sys.modules[__name__],
@@ -6718,6 +7242,46 @@ def _build_atom_filter(
             if t_spec_j is None or t_spec_j.is_foreign_key:
                 continue
             tail_j = parts[split_idx + 1 :]
+            if t_spec_j.is_pg_range and len(tail_j) >= 2:
+                return _finalize_joined_atom(
+                    edges_j,
+                    join_key_j,
+                    has_mv_j,
+                    tail_j[-1],
+                    lambda jk, sp=t_spec_j, tl=tail_j: build_pg_range_filter(
+                        sys.modules[__name__],
+                        schema,
+                        sp,
+                        tl,
+                        _coerce_ext_in_value(tl[-1], value),
+                        resolve_mti_join_key(jk, sp.parent_join_key),
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                        subquery_dbs,
+                    ),
+                )
+            if t_spec_j.is_pg_hstore and len(tail_j) >= 2:
+                return _finalize_joined_atom(
+                    edges_j,
+                    join_key_j,
+                    has_mv_j,
+                    tail_j[-1],
+                    lambda jk, sp=t_spec_j, tl=tail_j: build_pg_hstore_filter(
+                        sys.modules[__name__],
+                        schema,
+                        sp,
+                        tl,
+                        _coerce_ext_in_value(tl[-1], value),
+                        resolve_mti_join_key(jk, sp.parent_join_key),
+                        annotations,
+                        required_joins,
+                        under_negation,
+                        outer_ctx,
+                        subquery_dbs,
+                    ),
+                )
             if t_spec_j.is_json and len(tail_j) >= 2:
                 return _finalize_joined_atom(
                     edges_j,
@@ -7350,6 +7914,14 @@ def build_native_order_by(
                 return None, {}, "has_annotations_or_expressions", False
             inner = item.expression
             desc = bool(item.descending)
+            if schema.is_composite_pk and type(inner) is F and inner.name == "pk":
+                for pks in schema.pk_specs:
+                    if nulls_first is None:
+                        items.append(("col", (pks.parent_join_key, pks.column), desc))
+                    else:
+                        items.append(("col", (pks.parent_join_key, pks.column), desc, nulls_first))
+                        has_non_col = True
+                continue
             if type(inner) is F and inner.name in ann_map and ann_map[inner.name].is_agg:
                 agg_ann = ann_map[inner.name]
                 if inner.name in selected_agg_aliases:
@@ -7411,6 +7983,10 @@ def build_native_order_by(
             continue
 
         if type(item) is F:
+            if schema.is_composite_pk and item.name == "pk":
+                for pks in schema.pk_specs:
+                    items.append(("col", (pks.parent_join_key, pks.column), False))
+                continue
             if item.name in ann_map and ann_map[item.name].is_agg:
                 agg_ann = ann_map[item.name]
                 if item.name in selected_agg_aliases:
@@ -7638,6 +8214,11 @@ def build_native_order_by(
                     else:
                         eff_jk = f"{fk_spec.fk_name}__{t_jk}"
                     items.append(("col", (eff_jk, t_col), t_desc ^ descending))
+            continue
+
+        if schema.is_composite_pk and raw == "pk":
+            for pks in schema.pk_specs:
+                items.append(("col", (pks.parent_join_key, pks.column), descending))
             continue
 
         spec = schema.fields_by_lookup_name.get(raw)
@@ -8104,67 +8685,24 @@ def _prep_write_scalar(
         base_spec = spec.array_base_spec
         if base_spec is None:
             return False, None, None
-        db_elems: list[Any] = []
-        for el in value:
-            if el is None:
-                db_elems.append(None)
-                continue
-            if isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
-                return False, None, None
-            if base_spec.is_fast_int:
-                if type(el) is int or (isinstance(el, int) and not isinstance(el, bool)):
-                    iv = el if type(el) is int else int(el)
-                    if I64_MIN <= iv <= I64_MAX:
-                        db_elems.append(iv)
-                        continue
-                elif isinstance(el, str):
-                    try:
-                        iv = int(el)
-                    except ValueError:
-                        return False, None, None
-                    if I64_MIN <= iv <= I64_MAX:
-                        db_elems.append(iv)
-                        continue
-                return False, None, None
-            if base_spec.is_fast_str:
-                if type(el) is str:
-                    db_elems.append(el)
-                    continue
-                if isinstance(el, str):
-                    db_elems.append(str(el))
-                    continue
-                if isinstance(el, uuid.UUID) or type(el) is int:
-                    db_elems.append(str(el))
-                    continue
-                return False, None, None
-            if base_spec.is_boolean:
-                if type(el) is bool:
-                    db_elems.append(el)
-                    continue
-                return False, None, None
-            if base_spec.is_fast_float:
-                if type(el) is float and math.isfinite(el):
-                    db_elems.append(el)
-                    continue
-                if (
-                    type(el) is int or (isinstance(el, int) and not isinstance(el, bool))
-                ) and math.isfinite(float(el)):
-                    db_elems.append(float(el))
-                    continue
-                return False, None, None
-            if base_spec.is_uuid:
-                if isinstance(el, uuid.UUID):
-                    db_elems.append(el)
-                    continue
-                if isinstance(el, str):
-                    try:
-                        db_elems.append(uuid.UUID(el))
-                    except (ValueError, AttributeError):
-                        return False, None, None
-                    continue
-                return False, None, None
+        ok_arr, db_elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
+        if not ok_arr or db_elems is None:
             return False, None, None
         return True, db_elems, value
+    if spec.is_pg_range:
+        ok_r, prepped_r = prep_pg_range_value(target, value)
+        if not ok_r:
+            return False, None, None
+        return True, DeferredDbPrep(target, prepped_r, "save", for_save=True), value
+    if spec.is_pg_hstore:
+        ok_h, prepped_h = prep_pg_hstore_value(value)
+        if not ok_h:
+            return False, None, None
+        return True, DeferredDbPrep(target, prepped_h, "save", for_save=True), value
+    if spec.is_pg_search_vector:
+        if isinstance(value, str):
+            return True, DeferredDbPrep(target, str(value), "save", for_save=True), value
+        return False, None, None
     if spec.is_custom_presave_ok:
         if (
             hasattr(value, "resolve_expression")
@@ -8349,6 +8887,8 @@ _INELIGIBLE_CREATE_FAST_META = _CreateFastMeta(
 def _build_create_fast_meta(schema: ModelNativeSchema) -> _CreateFastMeta:
     if (
         not schema.pk_is_auto
+        or schema.is_composite_pk
+        or schema.generated_fields
         or schema.auto_now_or_add_fields
         or schema.const_db_default_fields
         or schema.now_db_default_fields
@@ -8498,9 +9038,26 @@ def prepare_create_payload(
     fields_cache: dict[str, Any] = {}
 
     for key, val in kwargs.items():
+        if schema.is_composite_pk and key == "pk":
+            if not isinstance(val, (tuple, list)) or len(val) != len(schema.pk_specs):
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
+            for pks, pk_v in zip(schema.pk_specs, val):
+                if pks.attname in provided_py_by_attname or pks.attname in explicit_now_default_attnames:
+                    return False, None, None, None, False, (), "unsupported_filter_or_value"
+                ok_p, db_p, py_v = _prep_write_scalar(pks, pk_v)
+                if not ok_p:
+                    return False, None, None, None, False, (), "unsupported_filter_or_value"
+                provided_py_by_attname[pks.attname] = py_v
+                provided_db_by_attname[pks.attname] = db_p
+            continue
         if isinstance(val, DatabaseDefault):
             spec = schema.fields_by_lookup_name.get(key)
-            if spec is None or spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
+            if (
+                spec is None
+                or spec.is_generated
+                or spec.attname in provided_py_by_attname
+                or spec.attname in explicit_now_default_attnames
+            ):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             if spec.auto_now or spec.auto_now_add:
                 provided_py_by_attname[spec.attname] = val
@@ -8520,7 +9077,7 @@ def prepare_create_payload(
         if isinstance(val, (BaseExpression, Combinable, QuerySet)):
             return False, None, None, None, False, (), "has_annotations_or_expressions"
         spec = schema.fields_by_lookup_name.get(key)
-        if spec is None:
+        if spec is None or spec.is_generated:
             return False, None, None, None, False, (), "unsupported_filter_or_value"
         if spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
             return False, None, None, None, False, (), "unsupported_filter_or_value"
@@ -8556,27 +9113,43 @@ def prepare_create_payload(
         provided_db_by_attname[spec.attname] = db_p
 
     pk_attname = schema.pk_spec.attname
-    if (
-        not schema.pk_is_auto
-        and provided_py_by_attname.get(pk_attname) is None
-        and schema.pk_spec.field.has_default()
-    ):
-        gen_pk = schema.pk_spec.field.get_default()
-        ok_pk, pk_db, pk_py = _prep_write_scalar(schema.pk_spec, gen_pk)
-        if not ok_pk:
-            return False, None, None, None, False, (), "custom_field_presave_or_default"
-        provided_py_by_attname[pk_attname] = pk_py
-        provided_db_by_attname[pk_attname] = pk_db
+    if schema.is_composite_pk:
+        for pks in schema.pk_specs:
+            if provided_py_by_attname.get(pks.attname) is None and pks.field.has_default():
+                gen_pk = pks.field.get_default()
+                ok_pk, pk_db, pk_py = _prep_write_scalar(pks, gen_pk)
+                if not ok_pk:
+                    return False, None, None, None, False, (), "custom_field_presave_or_default"
+                provided_py_by_attname[pks.attname] = pk_py
+                provided_db_by_attname[pks.attname] = pk_db
+        include_pk = True
+    else:
+        if (
+            not schema.pk_is_auto
+            and provided_py_by_attname.get(pk_attname) is None
+            and schema.pk_spec.field.has_default()
+        ):
+            gen_pk = schema.pk_spec.field.get_default()
+            ok_pk, pk_db, pk_py = _prep_write_scalar(schema.pk_spec, gen_pk)
+            if not ok_pk:
+                return False, None, None, None, False, (), "custom_field_presave_or_default"
+            provided_py_by_attname[pk_attname] = pk_py
+            provided_db_by_attname[pk_attname] = pk_db
 
-    explicit_pk = provided_py_by_attname.get(pk_attname)
-    include_pk = (not schema.pk_is_auto) or (explicit_pk is not None)
+        explicit_pk = provided_py_by_attname.get(pk_attname)
+        include_pk = (not schema.pk_is_auto) or (explicit_pk is not None)
 
     insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
     db_params: list[Any] = []
     all_values: list[Any] = []
     omitted_now_entries: list[tuple[int, FieldSpec]] = []
+    omitted_non_gen_count = 0
 
     for col_idx, spec in enumerate(schema.concrete_fields):
+        if spec.is_generated:
+            omitted_now_entries.append((col_idx, spec))
+            all_values.append(None)
+            continue
         if spec.auto_now or spec.auto_now_add:
             auto_val = compute_auto_now_value(spec)
             ok, db_val, py_val = _prep_write_scalar(spec, auto_val)
@@ -8584,6 +9157,7 @@ def prepare_create_payload(
                 return False, None, None, None, False, (), "custom_field_presave_or_default"
         elif spec.attname in explicit_now_default_attnames:
             omitted_now_entries.append((col_idx, spec))
+            omitted_non_gen_count += 1
             all_values.append(None)
             continue
         elif spec.attname in provided_py_by_attname:
@@ -8597,6 +9171,7 @@ def prepare_create_payload(
             if isinstance(def_val, DatabaseDefault):
                 if spec.has_now_db_default:
                     omitted_now_entries.append((col_idx, spec))
+                    omitted_non_gen_count += 1
                     all_values.append(None)
                     continue
                 if not spec.has_const_db_default:
@@ -8613,7 +9188,7 @@ def prepare_create_payload(
         if include_pk or spec.attname != pk_attname:
             db_params.append(db_val)
 
-    if len(db_params) != len(insert_fields) - len(omitted_now_entries):
+    if len(db_params) != len(insert_fields) - omitted_non_gen_count:
         return False, None, None, None, False, (), "unsupported_filter_or_value"
 
     return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_now_entries), None
@@ -8634,6 +9209,8 @@ def prepare_update_assignments(
         spec = schema.fields_by_lookup_name.get(key)
         if spec is None:
             return None, "unsupported_filter_or_value"
+        if spec.is_generated:
+            continue
         if spec.column in seen_columns:
             return None, "unsupported_filter_or_value"
         seen_columns.add(spec.column)

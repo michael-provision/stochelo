@@ -126,3 +126,5 @@ import Stochelo.Wave16FastPrefetch
 import Stochelo.Wave16FastPrefetchProofs
 import Stochelo.Wave16StreamingCopy
 import Stochelo.Wave16StreamingCopyProofs
+import Stochelo.Wave16PgContribDjango6
+import Stochelo.Wave16PgContribDjango6Proofs

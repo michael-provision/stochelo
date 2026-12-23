@@ -241,13 +241,36 @@ pub enum ExprCmpOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggFunc {
     CountStar,
-    Count { expr: ScalarExpr, distinct: bool },
+    Count {
+        expr: ScalarExpr,
+        distinct: bool,
+    },
     Sum(ScalarExpr),
     SumDistinct(ScalarExpr),
     Min(ScalarExpr),
     Max(ScalarExpr),
     Avg(ScalarExpr),
     AvgDistinct(ScalarExpr),
+    StringAgg {
+        expr: Box<ScalarExpr>,
+        delimiter: Box<ScalarExpr>,
+        distinct: bool,
+        order_by: Vec<OrderTerm>,
+    },
+    ArrayAgg {
+        expr: Box<ScalarExpr>,
+        distinct: bool,
+        order_by: Vec<OrderTerm>,
+        default_pg_cast: Option<String>,
+        default_elems: Option<Vec<SqlParam>>,
+    },
+    JSONBAgg {
+        expr: Box<ScalarExpr>,
+        distinct: bool,
+        order_by: Vec<OrderTerm>,
+    },
+    BoolAnd(Box<ScalarExpr>),
+    BoolOr(Box<ScalarExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -494,6 +517,26 @@ impl ScalarExpr {
     }
 }
 
+fn order_terms_subquery_depth(terms: &[OrderTerm]) -> usize {
+    terms
+        .iter()
+        .map(|t| match &t.target {
+            OrderTarget::Expr(e) => e.subquery_depth(),
+            OrderTarget::Agg(a) => a.subquery_depth(),
+            OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn order_terms_contains_json_object(terms: &[OrderTerm]) -> bool {
+    terms.iter().any(|t| match &t.target {
+        OrderTarget::Expr(e) => e.contains_json_object(),
+        OrderTarget::Agg(a) => a.contains_json_object(),
+        OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+    })
+}
+
 impl AggSpec {
     pub fn subquery_depth(&self) -> usize {
         let expr_depth = match &self.func {
@@ -505,6 +548,20 @@ impl AggSpec {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => expr.subquery_depth(),
+            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => expr.subquery_depth(),
+            AggFunc::StringAgg {
+                expr,
+                delimiter,
+                order_by,
+                ..
+            } => expr
+                .subquery_depth()
+                .max(delimiter.subquery_depth())
+                .max(order_terms_subquery_depth(order_by)),
+            AggFunc::ArrayAgg { expr, order_by, .. }
+            | AggFunc::JSONBAgg { expr, order_by, .. } => {
+                expr.subquery_depth().max(order_terms_subquery_depth(order_by))
+            }
         };
         expr_depth.max(self.filter.as_ref().map_or(0, |f| f.subquery_depth()))
     }
@@ -523,6 +580,21 @@ impl AggSpec {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => expr.contains_json_object(),
+            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => expr.contains_json_object(),
+            AggFunc::StringAgg {
+                expr,
+                delimiter,
+                order_by,
+                ..
+            } => {
+                expr.contains_json_object()
+                    || delimiter.contains_json_object()
+                    || order_terms_contains_json_object(order_by)
+            }
+            AggFunc::ArrayAgg { expr, order_by, .. }
+            | AggFunc::JSONBAgg { expr, order_by, .. } => {
+                expr.contains_json_object() || order_terms_contains_json_object(order_by)
+            }
         };
         in_expr || self.filter.as_ref().is_some_and(|f| f.contains_json_object())
     }
@@ -1043,6 +1115,27 @@ pub fn rename_join_keys_in_agg(
         | AggFunc::AvgDistinct(expr) => {
             rename_join_keys_in_scalar(expr, remap, subq_depth);
         }
+        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => {
+            rename_join_keys_in_scalar(expr, remap, subq_depth);
+        }
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            order_by,
+            ..
+        } => {
+            rename_join_keys_in_scalar(expr, remap, subq_depth);
+            rename_join_keys_in_scalar(delimiter, remap, subq_depth);
+            if subq_depth == 0 {
+                rename_join_keys_in_order_terms(order_by, remap);
+            }
+        }
+        AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
+            rename_join_keys_in_scalar(expr, remap, subq_depth);
+            if subq_depth == 0 {
+                rename_join_keys_in_order_terms(order_by, remap);
+            }
+        }
     }
     if let Some(flt) = &mut agg.filter {
         rename_join_keys_in_filter(flt, remap, subq_depth);
@@ -1093,6 +1186,12 @@ pub fn rename_join_keys_in_filter(
                     crate::coverage_ext::CoverageExtFilter::JsonLookup { col_ref, .. }
                     | crate::coverage_ext::CoverageExtFilter::PgArrayLookup { col_ref, .. } => {
                         rename_col_ref(col_ref, remap);
+                    }
+                    crate::coverage_ext::CoverageExtFilter::TupleCmp { lhs_cols, .. }
+                    | crate::coverage_ext::CoverageExtFilter::TupleIn { lhs_cols, .. } => {
+                        for col_ref in lhs_cols {
+                            rename_col_ref(col_ref, remap);
+                        }
                     }
                     _ => {}
                 }

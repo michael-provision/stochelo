@@ -576,6 +576,11 @@ fn hash_agg(h: &mut FastHasher, schema: &TableSchema, joins: &[JoinSpec], agg: &
             h.write_u8(8);
             hash_scalar(h, schema, joins, e)
         }
+        AggFunc::StringAgg { .. }
+        | AggFunc::ArrayAgg { .. }
+        | AggFunc::JSONBAgg { .. }
+        | AggFunc::BoolAnd(_)
+        | AggFunc::BoolOr(_) => false,
     };
     if !func_ok {
         return false;
@@ -1156,6 +1161,11 @@ fn build_agg_shape(schema: &TableSchema, joins: &[JoinSpec], agg: &AggSpec) -> A
         AggFunc::AvgDistinct(e) => {
             AggFuncShape::AvgDistinct(Box::new(build_scalar_shape(schema, joins, e)))
         }
+        AggFunc::StringAgg { .. }
+        | AggFunc::ArrayAgg { .. }
+        | AggFunc::JSONBAgg { .. }
+        | AggFunc::BoolAnd(_)
+        | AggFunc::BoolOr(_) => unreachable!("uncacheable aggregate"),
     };
     let default_val = match &agg.default_val {
         None => AggDefaultShape::None,
@@ -1309,6 +1319,11 @@ fn extract_agg_params(agg: &AggSpec, dialect: Dialect, out: &mut Vec<SqlParam>) 
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
         | AggFunc::AvgDistinct(expr) => extract_scalar_params(expr, dialect, out),
+        AggFunc::StringAgg { .. }
+        | AggFunc::ArrayAgg { .. }
+        | AggFunc::JSONBAgg { .. }
+        | AggFunc::BoolAnd(_)
+        | AggFunc::BoolOr(_) => unreachable!("uncacheable aggregate"),
     }
     if let Some(flt) = &agg.filter
         && !matches!(flt.as_ref(), FilterNode::AlwaysTrue)

@@ -71,6 +71,9 @@ COERCE_BYTES = 13
 COERCE_DURATION = 14
 COERCE_JSON_KEY = 15
 COERCE_ARRAY = 16
+COERCE_RANGE = 17
+COERCE_HSTORE = 18
+COERCE_RANGE_NAIVE = 19
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -764,14 +767,20 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
         use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
         check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz
         if check_naive:
+            def _contains_naive_dt(val: Any) -> bool:
+                vt = type(val)
+                if vt is datetime.datetime:
+                    return val.tzinfo is None
+                if vt is list or vt is tuple:
+                    return any(_contains_naive_dt(el) for el in val)
+                if hasattr(val, "isempty") and hasattr(val, "lower") and hasattr(val, "upper"):
+                    if not val.isempty:
+                        return _contains_naive_dt(val.lower) or _contains_naive_dt(val.upper)
+                return False
+
             for p in resolved:
-                pt = type(p)
-                if pt is datetime.datetime and p.tzinfo is None:
+                if _contains_naive_dt(p):
                     return None
-                if pt is list or pt is tuple:
-                    for el in p:
-                        if type(el) is datetime.datetime and el.tzinfo is None:
-                            return None
     return resolved
 
 
@@ -787,11 +796,45 @@ def _field_wire_coercion(
         if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_ARRAY
-    if not _is_standard_field(field):
-        return None
-    target = field.target_field if spec.is_foreign_key else field
-    if not _is_standard_field(target):
-        return None
+    if spec.is_pg_range:
+        if is_sqlite:
+            return None
+        col_expr = field.get_col(table)
+        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+            return None
+        base_field = getattr(field, "base_field", None)
+        if isinstance(base_field, models.DateTimeField):
+            dt_tag = _wire_datetime_coercion(conn, tz_key)
+            if dt_tag == COERCE_DATETIME_UTC:
+                return COERCE_RANGE
+            if dt_tag == COERCE_DATETIME_NAIVE:
+                return COERCE_RANGE_NAIVE
+            return None
+        return COERCE_RANGE
+    if spec.is_pg_hstore:
+        if is_sqlite:
+            return None
+        col_expr = field.get_col(table)
+        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+            return None
+        return COERCE_HSTORE
+    if spec.is_pg_search_vector:
+        if is_sqlite:
+            return None
+        col_expr = field.get_col(table)
+        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+            return None
+        return COERCE_NONE
+    if spec.is_generated:
+        target = getattr(field, "output_field", None)
+        if target is None or not _is_standard_field(target):
+            return None
+    else:
+        if not _is_standard_field(field):
+            return None
+        target = field.target_field if spec.is_foreign_key else field
+        if not _is_standard_field(target):
+            return None
 
     if spec.is_boolean:
         if field.get_db_converters(conn):
@@ -1079,7 +1122,15 @@ def _map_expr_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key" or (coerce_kind is None and value_kind == "json"):
         return COERCE_JSON_KEY
+    if coerce_kind == "array":
+        return None if is_sqlite else COERCE_ARRAY
+    if coerce_kind == "range":
+        return None if is_sqlite else COERCE_RANGE
+    if coerce_kind == "hstore":
+        return None if is_sqlite else COERCE_HSTORE
     if coerce_kind is None:
+        if value_kind == "search_vector":
+            return None if is_sqlite else COERCE_NONE
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None
         if not is_sqlite and value_kind == "float":
@@ -1125,6 +1176,8 @@ def _map_agg_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key":
         return COERCE_JSON_KEY
+    if coerce_kind == "array":
+        return None if is_sqlite else COERCE_ARRAY
     if coerce_kind == "none":
         if value_kind not in _PRIMITIVE_VALUE_KINDS:
             return None

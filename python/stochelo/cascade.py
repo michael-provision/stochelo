@@ -432,7 +432,7 @@ def _build_static_cascade_graph(
     root_model = root_schema.model
     if root_schema.is_mti or root_model._meta.proxy:
         return None, "model_inheritance_or_proxy"
-    if not _pk_is_supported_scalar(root_schema):
+    if root_schema.is_composite_pk or not _pk_is_supported_scalar(root_schema):
         return None, "has_cascade_or_private_relations"
 
     schemas_by_model: dict[type[models.Model], ModelNativeSchema] = {root_model: root_schema}
@@ -1666,7 +1666,10 @@ def try_native_model_delete(
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
         return False, None, "model_inheritance_or_proxy"
-    if not _pk_is_supported_scalar(schema):
+    if schema.is_composite_pk:
+        if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
+            return False, None, "has_cascade_or_private_relations"
+    elif not _pk_is_supported_scalar(schema):
         return False, None, "has_cascade_or_private_relations"
 
     db_alias = using or router.db_for_write(model, instance=instance)
@@ -1674,24 +1677,37 @@ def try_native_model_delete(
     if conn.vendor not in SUPPORTED_VENDORS:
         return False, None, "unsupported_vendor"
 
-    raw_pk = getattr(instance, schema.pk_spec.attname)
     ok_del, del_reason = can_native_delete(schema)
     if ok_del:
         qn = conn.ops.quote_name
-        pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
-        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
+        if schema.is_composite_pk:
+            pk_params = tuple(
+                _prep_pk_param(s, getattr(instance, s.attname), conn)
+                for s in schema.pk_specs
+            )
+            where_sql = " AND ".join(f"{qn(s.column)} = %s" for s in schema.pk_specs)
+            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {where_sql}"
+        else:
+            raw_pk = getattr(instance, schema.pk_spec.attname)
+            pk_params = (_prep_pk_param(schema.pk_spec, raw_pk, conn),)
+            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
         with transaction.mark_for_rollback_on_error(using=db_alias):
-            wire_ok, wire_res = try_execute_wire_write(conn, sql_str, (pk_param,))
+            wire_ok, wire_res = try_execute_wire_write(conn, sql_str, pk_params)
             if wire_ok and wire_res is not None:
                 deleted = wire_res[0]
             else:
                 with conn.cursor() as cursor:
-                    cursor.execute(sql_str, [pk_param])
+                    cursor.execute(sql_str, list(pk_params))
                     deleted = cursor.rowcount
         setattr(instance, model._meta.pk.attname, None)
         record_native_execution(empty_short_circuit=False)
         count = int(deleted) if deleted and deleted > 0 else 0
         return True, (count, {model._meta.label: count}), None
+
+    if schema.is_composite_pk:
+        return False, None, del_reason
+
+    raw_pk = getattr(instance, schema.pk_spec.attname)
 
     graph, reason = build_cascade_graph(schema)
     if graph is None:

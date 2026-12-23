@@ -171,6 +171,16 @@ def _quote_pg_literal(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         inner = ", ".join(_quote_pg_literal(x) for x in value)
         return f"ARRAY[{inner}]"
+    if isinstance(value, dict):
+        parts = []
+        for k, v in value.items():
+            ek = str(k).replace("\\", "\\\\").replace('"', '\\"')
+            if v is None:
+                parts.append(f'"{ek}"=>NULL')
+            else:
+                ev = str(v).replace("\\", "\\\\").replace('"', '\\"')
+                parts.append(f'"{ek}"=>"{ev}"')
+        return "'" + ",".join(parts).replace("'", "''") + "'::hstore"
     s = str(value)
     return "'" + s.replace("'", "''") + "'"
 
@@ -660,11 +670,32 @@ class _RustPgServerSideCursor:
         self.close()
 
 
+class _NoopAdapters:
+    class _Types:
+        def add(self, _info: Any) -> None:
+            pass
+
+    def __init__(self) -> None:
+        self.types = self._Types()
+
+    def register_dumper(self, _cls: Any, _dumper: Any) -> None:
+        pass
+
+    def register_loader(self, _oid: Any, _loader: Any) -> None:
+        pass
+
+
 class _RustPgDbapiConnection:
     def __init__(self, session: RustPgSession, wrapper: "DatabaseWrapper") -> None:
         self._session = session
         self._wrapper = wrapper
         self.info = _RustPgConnInfo(session)
+        try:
+            from psycopg import adapt as _pg_adapt, adapters as _pg_adapters
+
+            self.adapters: Any = _pg_adapt.AdaptersMap(_pg_adapters)
+        except Exception:
+            self.adapters = _NoopAdapters()
 
     @property
     def autocommit(self) -> bool:

@@ -1004,6 +1004,19 @@ def _can_execute_plan(
             if has_bounded and conn.features.only_supports_unbounded_with_preceding_and_following:
                 return False, "has_annotations_or_expressions", None
 
+    if qs._native_state_mask & _MASK_ANNOTATIONS:
+        annotations_chk = qs._native_annotations
+        if annotations_chk:
+            for ann in annotations_chk.values():
+                if ann.agg is not None:
+                    if ann.agg.pg_only and conn.vendor != "postgresql":
+                        return False, "has_annotations_or_expressions", None
+                    if (
+                        ann.agg.requires_distinct_multi_arg
+                        and not conn.features.supports_aggregate_distinct_multiple_argument
+                    ):
+                        return False, "has_annotations_or_expressions", None
+
     feats = conn.features
     has_json_fn_cached = feats.__dict__.get("has_json_object_function", _UNSET)
     if has_json_fn_cached is _UNSET:
@@ -2765,6 +2778,8 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                 nullable=agg_meta.nullable,
                 value_kind=agg_meta.value_kind,
                 elidable=True,
+                pg_only=agg_meta.pg_only,
+                requires_distinct_multi_arg=agg_meta.requires_distinct_multi_arg,
             )
             if (
                 cache_key is not None
@@ -2832,6 +2847,17 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
                     elidable=elidable,
                 )
             )
+
+    if any(
+        (m.pg_only and conn.vendor != "postgresql")
+        or (
+            m.requires_distinct_multi_arg
+            and not conn.features.supports_aggregate_distinct_multiple_argument
+        )
+        for m in agg_metas
+    ):
+        record_fallback_execution("has_annotations_or_expressions")
+        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
     if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
         record_fallback_execution("cross_db_subquery")
@@ -3020,6 +3046,11 @@ def prepare_aggregate_for_async(
             )
             if agg_reason is not None or agg_meta is None:
                 return None
+            if (agg_meta.pg_only and _conn.vendor != "postgresql") or (
+                agg_meta.requires_distinct_multi_arg
+                and not _conn.features.supports_aggregate_distinct_multiple_argument
+            ):
+                return None
             agg_metas.append(
                 AggregateItemMeta(
                     alias=agg_meta.alias,
@@ -3031,6 +3062,8 @@ def prepare_aggregate_for_async(
                     nullable=agg_meta.nullable,
                     value_kind=agg_meta.value_kind,
                     elidable=True,
+                    pg_only=agg_meta.pg_only,
+                    requires_distinct_multi_arg=agg_meta.requires_distinct_multi_arg,
                 )
             )
         else:
@@ -4086,6 +4119,9 @@ def _resolve_items_converters(
                     "float",
                     "int",
                     "str",
+                    "json",
+                    "json_key",
+                    "bool",
                 ) or agg_meta.coerce_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, agg_meta.coerce_kind))
                 elif not is_sqlite and agg_meta.coerce_kind == "count":
@@ -5389,7 +5425,7 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
         and not self._defer_next_filter
     ):
         schema: ModelNativeSchema | None = self._native_schema
-        if schema is not None:
+        if schema is not None and not schema.is_composite_pk:
             ((k, v),) = kwargs.items()
             matched = _match_fast_single_exact_kwarg(schema, k, v)
             if matched is not None:
@@ -5719,6 +5755,8 @@ def _try_direct_first_or_last(
 
     if is_ordered:
         limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] = (None, is_last)
+    elif schema.is_composite_pk:
+        return False, None
     else:
         pk_spec = schema.pk_spec
         limit_one_spec = ((pk_spec.parent_join_key, pk_spec.column, is_last), False)
@@ -6234,7 +6272,7 @@ def _patched_in_bulk(
     )
 
     if id_tuple is not None:
-        batch_size = conn_in_bulk.ops.bulk_batch_size([opts.pk], id_tuple)
+        batch_size = conn_in_bulk.ops.bulk_batch_size(list(opts.pk_fields), id_tuple)
         if batch_size and batch_size < len(id_tuple):
             objs_acc: list[Any] = []
             for offset in range(0, len(id_tuple), batch_size):
@@ -6639,7 +6677,11 @@ def _patched_bulk_create(
     prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
 
     for obj in objs_list:
-        if not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
+        if schema.is_composite_pk:
+            for pks in schema.pk_specs:
+                if obj.__dict__.get(pks.attname) is None and pks.field.has_default():
+                    obj.__dict__[pks.attname] = pks.field.get_default()
+        elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
         if auto_fields:
             for spec in auto_fields:
@@ -6649,7 +6691,7 @@ def _patched_bulk_create(
         else:
             objs_with_pk.append(obj)
 
-    if objs_without_pk and not schema.insert_columns_without_pk:
+    if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
         record_fallback_execution("unsupported_write_option")
         return _ORIG_METHODS["bulk_create"](
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
@@ -6674,7 +6716,14 @@ def _patched_bulk_create(
                     return objs_list
 
     has_non_unnest_field = any(
-        s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
+        s.is_json
+        or s.is_binary
+        or s.is_pg_array
+        or s.is_pg_range
+        or s.is_pg_hstore
+        or s.is_pg_search_vector
+        or s.is_generated
+        or s.is_custom_presave_ok
         for s in schema.concrete_fields
     )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
@@ -6692,7 +6741,7 @@ def _patched_bulk_create(
     now_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if has_now_db_default_in_objs(objs_with_pk, schema):
+        if has_now_db_default_in_objs(objs_with_pk, schema) or schema.generated_fields:
             now_plan_with = prepare_bulk_create_now_group(
                 schema,
                 objs_with_pk,
@@ -6737,7 +6786,7 @@ def _patched_bulk_create(
     now_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if has_now_db_default_in_objs(objs_without_pk, schema):
+        if has_now_db_default_in_objs(objs_without_pk, schema) or schema.generated_fields:
             now_plan_without = prepare_bulk_create_now_group(
                 schema,
                 objs_without_pk,
@@ -7149,6 +7198,10 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         if not _is_nested_fallback():
             record_fallback_execution(reason or "unsupported_filter_or_value")
         return _ORIG_METHODS["update"](self, **kwargs)
+    if not assignments:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0
 
     self._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
@@ -7326,14 +7379,27 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 record_fallback_execution("has_joins_or_relations")
             with suppress_nested_fallback_telemetry():
                 return _ORIG_METHODS["delete"](self)
-        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
-        is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
-        if is_empty:
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            return 0, {}
-        qn = conn.ops.quote_name
-        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+        if schema.is_composite_pk:
+            pk_plan = plan.with_order_by([]).with_select_columns(
+                [(None, s.column) for s in schema.pk_specs]
+            )
+            is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
+            if is_empty:
+                self._result_cache = None
+                record_native_execution(empty_short_circuit=True)
+                return 0, {}
+            qn = conn.ops.quote_name
+            pk_cols_sql = ", ".join(qn(s.column) for s in schema.pk_specs)
+            sql_str = f"DELETE FROM {qn(schema.table)} WHERE ({pk_cols_sql}) IN ({pk_sql})"
+        else:
+            pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
+            is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
+            if is_empty:
+                self._result_cache = None
+                record_native_execution(empty_short_circuit=True)
+                return 0, {}
+            qn = conn.ops.quote_name
+            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
     else:
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
         if is_empty:

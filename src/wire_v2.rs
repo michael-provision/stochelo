@@ -32,15 +32,19 @@ use tokio_postgres::{Client as AsyncPgClient, Statement as AsyncPgStatement};
 use crate::pg_tls::connect_tokio_postgres;
 #[cfg(feature = "python")]
 use crate::pg_tls::PgConnectError;
+#[cfg(test)]
+pub(crate) use crate::wire_exec::decode_pg_binary_array_1d;
 #[cfg(any(feature = "python", test))]
-pub(crate) use crate::wire_exec::{decode_pg_binary_array_1d, encode_pg_numeric_str};
+pub(crate) use crate::wire_exec::encode_pg_numeric_str;
 #[cfg(feature = "python")]
 use crate::wire_exec::{
-    days_from_civil, encode_pg_binary_array_1d, encode_pg_inet, encode_pg_numeric_vec,
-    format_pg_inet, is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time,
-    parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu,
-    pg_micros_to_ymdhmsu, pg_type_from_hint_oid, push_pg_array_text_str, ymdhmsu_to_pg_micros,
-    PgRawBytes, PgUnnamedParam, MICROS_PER_DAY,
+    days_from_civil, decode_pg_binary_array_nd, decode_pg_binary_hstore, decode_pg_binary_range,
+    decode_pg_binary_tsvector, encode_pg_binary_array_nd, encode_pg_binary_hstore,
+    encode_pg_binary_range, encode_pg_inet, encode_pg_numeric_vec, format_pg_hstore_text,
+    format_pg_inet, format_pg_range_text_wire, is_valid_ymd, parse_iso_date, parse_iso_datetime,
+    parse_iso_time, parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu,
+    pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid, push_pg_array_text_str,
+    ymdhmsu_to_pg_micros, PgRawBytes, PgUnnamedParam, MICROS_PER_DAY,
 };
 use crate::wire_exec::{
     bind_pg_params, build_pg_prepare_types, encode_wire_params_unnamed,
@@ -2281,6 +2285,7 @@ enum PgDbapiBoundParam {
     Float4(f32),
     Float8(f64),
     Text(String),
+    TextFmt(String),
     Bytes(Vec<u8>),
     Numeric(String),
     Uuid([u8; 16]),
@@ -2294,8 +2299,17 @@ enum PgDbapiBoundParam {
     Jsonb(String),
     GenericArr {
         elem_oid: u32,
+        dims: Vec<usize>,
         elems: Vec<Option<Vec<u8>>>,
     },
+    Range {
+        empty: bool,
+        lower_inc: bool,
+        upper_inc: bool,
+        lower: Option<Vec<u8>>,
+        upper: Option<Vec<u8>>,
+    },
+    HStore(Vec<(String, Option<String>)>),
 }
 
 #[cfg(feature = "python")]
@@ -2315,6 +2329,10 @@ impl ToSql for PgDbapiBoundParam {
             Self::Float4(v) => ToSql::to_sql(v, ty, out),
             Self::Float8(v) => ToSql::to_sql(v, ty, out),
             Self::Text(s) => ToSql::to_sql(s, ty, out),
+            Self::TextFmt(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
             Self::Bytes(b) => ToSql::to_sql(b, ty, out),
             Self::Numeric(s) => {
                 encode_pg_numeric_str(s, out)?;
@@ -2360,10 +2378,42 @@ impl ToSql for PgDbapiBoundParam {
                 out.extend_from_slice(s.as_bytes());
                 Ok(IsNull::No)
             }
-            Self::GenericArr { elem_oid, elems } => {
-                encode_pg_binary_array_1d(*elem_oid, elems, out)?;
+            Self::GenericArr {
+                elem_oid,
+                dims,
+                elems,
+            } => {
+                encode_pg_binary_array_nd(*elem_oid, dims, elems, out)?;
                 Ok(IsNull::No)
             }
+            Self::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            } => {
+                encode_pg_binary_range(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                    out,
+                )?;
+                Ok(IsNull::No)
+            }
+            Self::HStore(entries) => {
+                encode_pg_binary_hstore(entries, out)?;
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    fn encode_format(&self, _ty: &Type) -> postgres::types::Format {
+        match self {
+            Self::TextFmt(_) => postgres::types::Format::Text,
+            _ => postgres::types::Format::Binary,
         }
     }
 
@@ -2451,18 +2501,20 @@ mod py_wire_v2 {
 
     use super::{
         build_pg_control_batch, build_pg_prepare_types, close_all_async_pg_pools,
-        contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_1d, encode_pg_inet,
+        contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_nd,
+        decode_pg_binary_hstore, decode_pg_binary_range, decode_pg_binary_tsvector, encode_pg_inet,
         encode_pg_numeric_vec, encode_wire_params_unnamed, encode_wire_params_untyped_text,
-        first_sql_keyword, format_pg_db_error_message, format_pg_inet, has_multiple_sql_statements,
-        infer_wire_param_oids_inline, invalidates_sqlite_stmt_cache,
-        is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_pg_prepare_type_mismatch,
-        is_rollback_to_savepoint, is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time,
-        parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name,
-        pg_interval_to_dsu, pg_micros_to_ymdhmsu, pg_type_from_hint_oid, pipeline_ordered,
-        push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
-        run_async_pg_query_with_threshold, scalar_oid_to_array_oid,
-        try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
-        widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
+        first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
+        format_pg_range_text_wire, has_multiple_sql_statements, infer_wire_param_oids_inline,
+        invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
+        is_pg_prepare_type_mismatch, is_rollback_to_savepoint, is_valid_ymd, parse_iso_date,
+        parse_iso_datetime, parse_iso_time, parse_prepare_threshold, parse_uuid_bytes,
+        pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
+        pg_range_subtype, pg_type_from_hint_oid, pipeline_ordered, push_pg_array_text_str,
+        quote_pg_savepoint_ident, rewrite_django_sql, run_async_pg_query_with_threshold,
+        scalar_oid_to_array_oid, try_elide_pending_savepoint_commit, try_local_savepoint_rollback,
+        widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry,
+        ParamOids,
         PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
         PgSessionCore, PgSqlMode, PgUnnamedParam, SimpleQueryMessage, SqliteSessionCore,
         TryStreamExt, MICROS_PER_DAY,
@@ -2480,12 +2532,15 @@ mod py_wire_v2 {
     };
     use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
-        alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_params,
-        get_cached_decimal_cls, get_cached_json_dumps, get_cached_utc_tz, get_cached_uuid_cls,
-        get_wire_common_keys, hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr,
-        WirePyCache, WireRelationSpec, WireRow,
+        alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_param_item,
+        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps,
+        get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls, get_wire_common_keys,
+        hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr, WirePyCache,
+        WireRelationSpec, WireRow,
     };
-    use crate::wire_exec::{bind_pg_params, PgNumeric, WireDialect, WireError, COERCE_NONE};
+    use crate::wire_exec::{
+        bind_pg_params, PgNumeric, WireDialect, WireError, WireParam, COERCE_NONE,
+    };
     use crate::NativeQueryPlan;
 
     const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
@@ -5355,7 +5410,7 @@ mod py_wire_v2 {
                     }
                     _ => Err(PyValueError::new_err("invalid bool")),
                 },
-                _ => Ok(PgDbapiBoundParam::Text(s.to_owned())),
+                _ => Ok(PgDbapiBoundParam::TextFmt(s.to_owned())),
             };
         }
 
@@ -5472,27 +5527,85 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
-                let seq = obj.cast::<PySequence>()?;
-                let len = seq.len()?;
-                let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
-                for i in 0..len {
-                    let it = seq.get_item(i)?;
-                    if it.is_none() {
-                        elems.push(None);
-                    } else {
-                        let bound_el = bind_pg_dbapi_param(py, &it, elem_ty)?;
-                        let mut buf = BytesMut::new();
-                        match bound_el
-                            .to_sql(elem_ty, &mut buf)
-                            .map_err(|e| PyValueError::new_err(e.to_string()))?
-                        {
-                            IsNull::Yes => elems.push(None),
-                            IsNull::No => elems.push(Some(buf.to_vec())),
-                        }
+                fn flatten_py_nd_array<'py>(
+                    py: Python<'py>,
+                    obj: &Bound<'py, PyAny>,
+                    elem_ty: &PgType,
+                    depth: u8,
+                ) -> PyResult<(Vec<usize>, Vec<Option<Vec<u8>>>)> {
+                    if depth == 0 {
+                        return Err(PyValueError::new_err("array dimensions too deep"));
                     }
+                    let seq = obj.cast::<PySequence>()?;
+                    let len = seq.len()?;
+                    if len == 0 {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    let mut items = Vec::with_capacity(len);
+                    let mut has_nested = false;
+                    let mut has_leaf = false;
+                    for i in 0..len {
+                        let it = seq.get_item(i)?;
+                        if it.is_instance_of::<PyList>() || it.is_instance_of::<PyTuple>() {
+                            has_nested = true;
+                        } else {
+                            has_leaf = true;
+                        }
+                        items.push(it);
+                    }
+                    if has_nested && has_leaf {
+                        return Err(PyValueError::new_err(
+                            "multidimensional array must have regular dimensions",
+                        ));
+                    }
+                    if !has_nested {
+                        let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
+                        for it in items {
+                            if it.is_none() {
+                                elems.push(None);
+                            } else {
+                                let bound_el = bind_pg_dbapi_param(py, &it, elem_ty)?;
+                                let mut buf = BytesMut::new();
+                                match bound_el
+                                    .to_sql(elem_ty, &mut buf)
+                                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                                {
+                                    IsNull::Yes => elems.push(None),
+                                    IsNull::No => elems.push(Some(buf.to_vec())),
+                                }
+                            }
+                        }
+                        return Ok((vec![len], elems));
+                    }
+                    let mut expected_sub_dims: Option<Vec<usize>> = None;
+                    let mut flat = Vec::new();
+                    for it in items {
+                        let (sub_dims, sub_elems) =
+                            flatten_py_nd_array(py, &it, elem_ty, depth - 1)?;
+                        match &expected_sub_dims {
+                            None => expected_sub_dims = Some(sub_dims),
+                            Some(exp) if *exp == sub_dims => {}
+                            Some(_) => {
+                                return Err(PyValueError::new_err(
+                                    "multidimensional array must have matching sub-dimensions",
+                                ));
+                            }
+                        }
+                        flat.extend(sub_elems);
+                    }
+                    let sub_dims = expected_sub_dims.unwrap_or_default();
+                    if sub_dims.is_empty() {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    let mut dims = Vec::with_capacity(1 + sub_dims.len());
+                    dims.push(len);
+                    dims.extend(sub_dims);
+                    Ok((dims, flat))
                 }
+                let (dims, elems) = flatten_py_nd_array(py, obj, elem_ty, 8)?;
                 return Ok(PgDbapiBoundParam::GenericArr {
                     elem_oid: elem_ty.oid(),
+                    dims,
                     elems,
                 });
             }
@@ -5506,8 +5619,91 @@ mod py_wire_v2 {
             }
         }
 
+        if obj.is_instance_of::<PyDict>() {
+            let dict = obj.cast::<PyDict>()?;
+            let mut entries = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let ks: String = k.str()?.extract()?;
+                let vs: Option<String> = if v.is_none() {
+                    None
+                } else {
+                    Some(v.str()?.extract()?)
+                };
+                entries.push((ks, vs));
+            }
+            if ty.name() == "hstore" {
+                return Ok(PgDbapiBoundParam::HStore(entries));
+            }
+            return Ok(PgDbapiBoundParam::Text(format_pg_hstore_text(&entries)));
+        }
+
         let type_name = obj.get_type().name()?;
         let type_name_str = type_name.to_str()?;
+
+        if matches!(
+            type_name_str,
+            "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange"
+        ) {
+            let mod_name: String = obj.get_type().getattr("__module__")?.extract()?;
+            if mod_name.starts_with("psycopg") {
+                let empty: bool = obj.getattr("isempty")?.extract()?;
+                if let Some(sub_ty) = pg_range_subtype(ty) {
+                    if empty {
+                        return Ok(PgDbapiBoundParam::Range {
+                            empty: true,
+                            lower_inc: false,
+                            upper_inc: false,
+                            lower: None,
+                            upper: None,
+                        });
+                    }
+                    let lower_inc: bool = obj.getattr("lower_inc")?.extract()?;
+                    let upper_inc: bool = obj.getattr("upper_inc")?.extract()?;
+                    let lb_obj = obj.getattr("lower")?;
+                    let ub_obj = obj.getattr("upper")?;
+                    let enc_bound = |b: &Bound<'_, PyAny>| -> PyResult<Option<Vec<u8>>> {
+                        if b.is_none() {
+                            return Ok(None);
+                        }
+                        let bound_el = bind_pg_dbapi_param(py, b, &sub_ty)?;
+                        let mut buf = BytesMut::new();
+                        match bound_el
+                            .to_sql(&sub_ty, &mut buf)
+                            .map_err(|e| PyValueError::new_err(e.to_string()))?
+                        {
+                            IsNull::Yes => Ok(None),
+                            IsNull::No => Ok(Some(buf.to_vec())),
+                        }
+                    };
+                    let lb = enc_bound(&lb_obj)?;
+                    let ub = enc_bound(&ub_obj)?;
+                    return Ok(PgDbapiBoundParam::Range {
+                        empty: false,
+                        lower_inc: lower_inc && lb.is_some(),
+                        upper_inc: upper_inc && ub.is_some(),
+                        lower: lb,
+                        upper: ub,
+                    });
+                }
+                if let Ok(WireParam::Range {
+                    empty,
+                    lower_inc,
+                    upper_inc,
+                    lower,
+                    upper,
+                }) = extract_wire_param_item(py, obj, false)
+                    && let Ok(lit) = format_pg_range_text_wire(
+                        empty,
+                        lower_inc,
+                        upper_inc,
+                        lower.as_deref(),
+                        upper.as_deref(),
+                    )
+                {
+                    return Ok(PgDbapiBoundParam::Text(lit));
+                }
+            }
+        }
 
         if type_name_str == "Jsonb" || type_name_str == "Json" {
             let inner_obj = obj.getattr("obj")?;
@@ -5607,6 +5803,47 @@ mod py_wire_v2 {
         tz: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match elem_oid {
+            16 if raw.len() == 1 => {
+                let b = raw[0] != 0;
+                Ok(b.into_pyobject(py)?.to_owned().into_any())
+            }
+            21 if raw.len() == 2 => {
+                let n = i16::from_be_bytes([raw[0], raw[1]]);
+                Ok(n.into_pyobject(py)?.into_any())
+            }
+            23 if raw.len() == 4 => {
+                let n = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Ok(n.into_pyobject(py)?.into_any())
+            }
+            20 if raw.len() == 8 => {
+                let n = i64::from_be_bytes(raw.try_into().unwrap());
+                Ok(n.into_pyobject(py)?.into_any())
+            }
+            700 if raw.len() == 4 => {
+                let f = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Ok(f64::from(f).into_pyobject(py)?.into_any())
+            }
+            701 if raw.len() == 8 => {
+                let f = f64::from_be_bytes(raw.try_into().unwrap());
+                Ok(f.into_pyobject(py)?.into_any())
+            }
+            25 | 1043 | 1042 | 19 => {
+                let s = String::from_utf8_lossy(raw).into_owned();
+                Ok(s.into_pyobject(py)?.into_any())
+            }
+            114 => {
+                let s = String::from_utf8_lossy(raw).into_owned();
+                Ok(s.into_pyobject(py)?.into_any())
+            }
+            3802 => {
+                let payload = if raw.first() == Some(&1u8) {
+                    &raw[1..]
+                } else {
+                    raw
+                };
+                let s = String::from_utf8_lossy(payload).into_owned();
+                Ok(s.into_pyobject(py)?.into_any())
+            }
             2950 if raw.len() == 16 => {
                 let uuid_cls = get_cached_uuid_cls(py)
                     .map_err(|_| PyRuntimeError::new_err("failed to import uuid.UUID"))?;
@@ -5933,40 +6170,17 @@ mod py_wire_v2 {
                     }
                 }
             }
-            PgType::INT2_ARRAY => match row.try_get::<_, Option<Vec<Option<i16>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-            },
-            PgType::INT4_ARRAY => match row.try_get::<_, Option<Vec<Option<i32>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-            },
-            PgType::INT8_ARRAY => match row.try_get::<_, Option<Vec<Option<i64>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-            },
-            PgType::TEXT_ARRAY | PgType::VARCHAR_ARRAY | PgType::BPCHAR_ARRAY | PgType::NAME_ARRAY => {
-                match row.try_get::<_, Option<Vec<Option<String>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                    None => Ok(py.None().into_bound(py)),
-                    Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-                }
-            }
-            PgType::BOOL_ARRAY => match row.try_get::<_, Option<Vec<Option<bool>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-            },
-            PgType::FLOAT4_ARRAY => match row.try_get::<_, Option<Vec<Option<f32>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => {
-                    let widened: Vec<Option<f64>> = v.into_iter().map(|opt| opt.map(f64::from)).collect();
-                    Ok(widened.into_pyobject(py)?.into_any())
-                }
-            },
-            PgType::FLOAT8_ARRAY => match row.try_get::<_, Option<Vec<Option<f64>>>>(idx).map_err(|e| pg_err_to_py(py, e))? {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => Ok(v.into_pyobject(py)?.into_any()),
-            },
-            PgType::UUID_ARRAY
+            PgType::INT2_ARRAY
+            | PgType::INT4_ARRAY
+            | PgType::INT8_ARRAY
+            | PgType::TEXT_ARRAY
+            | PgType::VARCHAR_ARRAY
+            | PgType::BPCHAR_ARRAY
+            | PgType::NAME_ARRAY
+            | PgType::BOOL_ARRAY
+            | PgType::FLOAT4_ARRAY
+            | PgType::FLOAT8_ARRAY
+            | PgType::UUID_ARRAY
             | PgType::NUMERIC_ARRAY
             | PgType::DATE_ARRAY
             | PgType::TIME_ARRAY
@@ -5974,28 +6188,131 @@ mod py_wire_v2 {
             | PgType::TIMESTAMPTZ_ARRAY
             | PgType::INTERVAL_ARRAY
             | PgType::OID_ARRAY
-            | PgType::BYTEA_ARRAY => {
+            | PgType::BYTEA_ARRAY
+            | PgType::JSON_ARRAY
+            | PgType::JSONB_ARRAY => {
                 match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                     None => Ok(py.None().into_bound(py)),
                     Some(raw) => {
-                        if let Some((elem_oid, elems)) = decode_pg_binary_array_1d(&raw.0) {
-                            let list = PyList::empty(py);
+                        if let Some((elem_oid, dims, elems)) = decode_pg_binary_array_nd(&raw.0) {
+                            let mut flat: Vec<Bound<'py, PyAny>> = Vec::with_capacity(elems.len());
                             for el in elems {
                                 match el {
-                                    None => list.append(py.None())?,
+                                    None => flat.push(py.None().into_bound(py)),
                                     Some(bytes) => {
                                         let py_el = decode_pg_dbapi_scalar_raw(
                                             py, elem_oid, bytes, use_tz, tz,
                                         )?;
-                                        list.append(py_el)?;
+                                        flat.push(py_el);
                                     }
                                 }
                             }
-                            Ok(list.into_any())
+                            fn nest_py_list<'py>(
+                                py: Python<'py>,
+                                dims: &[usize],
+                                iter: &mut std::vec::IntoIter<Bound<'py, PyAny>>,
+                            ) -> PyResult<Bound<'py, PyAny>> {
+                                if dims.is_empty() {
+                                    return Ok(PyList::empty(py).into_any());
+                                }
+                                let list = PyList::empty(py);
+                                if dims.len() == 1 {
+                                    for _ in 0..dims[0] {
+                                        if let Some(v) = iter.next() {
+                                            list.append(v)?;
+                                        }
+                                    }
+                                } else {
+                                    for _ in 0..dims[0] {
+                                        let sub = nest_py_list(py, &dims[1..], iter)?;
+                                        list.append(sub)?;
+                                    }
+                                }
+                                Ok(list.into_any())
+                            }
+                            let mut iter = flat.into_iter();
+                            nest_py_list(py, &dims, &mut iter)
                         } else {
                             Ok(PyBytes::new(py, &raw.0).into_any())
                         }
                     }
+                }
+            }
+            PgType::INT4_RANGE
+            | PgType::INT8_RANGE
+            | PgType::NUM_RANGE
+            | PgType::DATE_RANGE
+            | PgType::TS_RANGE
+            | PgType::TSTZ_RANGE => {
+                match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                    None => Ok(py.None().into_bound(py)),
+                    Some(raw) => {
+                        if let Some((empty, lb_inc, ub_inc, lb_bytes, ub_bytes)) =
+                            decode_pg_binary_range(&raw.0)
+                        {
+                            let range_cls = get_cached_pg_range_cls(py).map_err(|_| {
+                                PyRuntimeError::new_err("failed to import psycopg Range")
+                            })?;
+                            if empty {
+                                let kwargs = PyDict::new(py);
+                                kwargs.set_item("empty", true)?;
+                                return range_cls.call((), Some(&kwargs));
+                            }
+                            let sub_oid = match *ty {
+                                PgType::INT4_RANGE => 23u32,
+                                PgType::INT8_RANGE => 20u32,
+                                PgType::NUM_RANGE => 1700u32,
+                                PgType::DATE_RANGE => 1082u32,
+                                PgType::TS_RANGE => 1114u32,
+                                PgType::TSTZ_RANGE => 1184u32,
+                                _ => 0u32,
+                            };
+                            let lb_obj = match lb_bytes {
+                                None => py.None().into_bound(py),
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                            };
+                            let ub_obj = match ub_bytes {
+                                None => py.None().into_bound(py),
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                            };
+                            let bounds = match (lb_inc, ub_inc) {
+                                (true, true) => "[]",
+                                (true, false) => "[)",
+                                (false, true) => "(]",
+                                (false, false) => "()",
+                            };
+                            range_cls.call1((lb_obj, ub_obj, bounds))
+                        } else {
+                            Ok(PyBytes::new(py, &raw.0).into_any())
+                        }
+                    }
+                }
+            }
+            PgType::TS_VECTOR => {
+                match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                    None => Ok(py.None().into_bound(py)),
+                    Some(raw) => match decode_pg_binary_tsvector(&raw.0) {
+                        Some(s) => Ok(s.into_pyobject(py)?.into_any()),
+                        None => Ok(PyBytes::new(py, &raw.0).into_any()),
+                    },
+                }
+            }
+            _ if ty.name() == "hstore" => {
+                match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
+                    None => Ok(py.None().into_bound(py)),
+                    Some(raw) => match decode_pg_binary_hstore(&raw.0) {
+                        Some(pairs) => {
+                            let dict = PyDict::new(py);
+                            for (k, v) in pairs {
+                                match v {
+                                    None => dict.set_item(k, py.None())?,
+                                    Some(vs) => dict.set_item(k, vs)?,
+                                }
+                            }
+                            Ok(dict.into_any())
+                        }
+                        None => Ok(PyBytes::new(py, &raw.0).into_any()),
+                    },
                 }
             }
             _ => match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
@@ -6267,9 +6584,15 @@ mod py_wire_v2 {
                         }
                     }
                 }
+                let dim_len = elems.len();
                 return Ok((
                     PgUnnamedParam::Array {
                         elem_oid: elem_ty.oid(),
+                        dims: if dim_len == 0 {
+                            Vec::new()
+                        } else {
+                            vec![dim_len]
+                        },
                         elems,
                     },
                     arr_ty,
@@ -6279,8 +6602,47 @@ mod py_wire_v2 {
             format_pg_array_text_literal_py(py, obj, &mut literal)?;
             return Ok((PgUnnamedParam::UntypedText(literal), oid_zero));
         }
+        if obj.is_instance_of::<PyDict>() {
+            let dict = obj.cast::<PyDict>()?;
+            let mut entries = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let ks: String = k.str()?.extract()?;
+                let vs: Option<String> = if v.is_none() {
+                    None
+                } else {
+                    Some(v.str()?.extract()?)
+                };
+                entries.push((ks, vs));
+            }
+            return Ok((
+                PgUnnamedParam::UntypedText(format_pg_hstore_text(&entries)),
+                oid_zero,
+            ));
+        }
         let type_name = obj.get_type().name()?;
         let type_name_str = type_name.to_str()?;
+        if matches!(
+            type_name_str,
+            "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange"
+        ) {
+            if let Ok(WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            }) = extract_wire_param_item(py, obj, false)
+                && let Ok(lit) = format_pg_range_text_wire(
+                    empty,
+                    lower_inc,
+                    upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )
+            {
+                return Ok((PgUnnamedParam::UntypedText(lit), oid_zero));
+            }
+        }
         if type_name_str == "Jsonb" || type_name_str == "Json" {
             let inner_obj = obj.getattr("obj")?;
             let dumps = obj.getattr("dumps")?;
@@ -6300,6 +6662,28 @@ mod py_wire_v2 {
         if type_name_str == "memoryview" {
             let b: Vec<u8> = obj.call_method0("tobytes")?.extract()?;
             return Ok((PgUnnamedParam::Bytes(b), PgType::BYTEA));
+        }
+        if matches!(
+            type_name_str,
+            "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange"
+        ) {
+            if let Ok(WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            }) = extract_wire_param_item(py, obj, false)
+                && let Ok(lit) = format_pg_range_text_wire(
+                    empty,
+                    lower_inc,
+                    upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )
+            {
+                return Ok((PgUnnamedParam::UntypedText(lit), oid_zero));
+            }
         }
         if type_name_str == "Binary" {
             let inner = obj.getattr("obj")?;
@@ -6354,6 +6738,23 @@ mod py_wire_v2 {
             format_pg_array_text_literal_py(py, obj, &mut literal)?;
             return Ok((PgUnnamedParam::UntypedText(literal), oid_zero));
         }
+        if obj.is_instance_of::<PyDict>() {
+            let dict = obj.cast::<PyDict>()?;
+            let mut entries = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let ks: String = k.str()?.extract()?;
+                let vs: Option<String> = if v.is_none() {
+                    None
+                } else {
+                    Some(v.str()?.extract()?)
+                };
+                entries.push((ks, vs));
+            }
+            return Ok((
+                PgUnnamedParam::UntypedText(format_pg_hstore_text(&entries)),
+                oid_zero,
+            ));
+        }
         if obj.is_instance_of::<PyDateTime>()
             || obj.is_instance_of::<PyDate>()
             || obj.is_instance_of::<PyTime>()
@@ -6387,6 +6788,28 @@ mod py_wire_v2 {
         if type_name_str == "memoryview" {
             let b: Vec<u8> = obj.call_method0("tobytes")?.extract()?;
             return Ok((PgUnnamedParam::Bytes(b), PgType::BYTEA));
+        }
+        if matches!(
+            type_name_str,
+            "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange"
+        ) {
+            if let Ok(WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            }) = extract_wire_param_item(py, obj, false)
+                && let Ok(lit) = format_pg_range_text_wire(
+                    empty,
+                    lower_inc,
+                    upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )
+            {
+                return Ok((PgUnnamedParam::UntypedText(lit), oid_zero));
+            }
         }
         let s: String = obj.str()?.extract()?;
         Ok((PgUnnamedParam::UntypedText(s), oid_zero))
