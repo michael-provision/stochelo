@@ -1,4 +1,5 @@
 import copy
+import sys
 from typing import Any
 
 from django.db import connections, models, router
@@ -27,10 +28,12 @@ from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
     attach_prefetch_forward_fk,
+    attach_prefetch_gfk,
     attach_prefetch_m2m,
     attach_prefetch_reverse_fk,
     attach_prefetch_reverse_o2o,
     ensure_prefetched_caches,
+    extract_gfk_groups,
     extract_unique_nonnull_attr,
     hydrate_models,
     hydrate_models_with_relations,
@@ -38,6 +41,7 @@ from stochelo._native import (
     validate_fast_prefetch_keys,
 )
 from stochelo.bridge import (
+    DeferredDbPrep,
     _prep_scalar_value,
     apply_row_coercions,
     apply_row_converters,
@@ -498,6 +502,514 @@ def _ensure_prefetched_cache(obj: Model) -> dict[str, Any]:
         cache = {}
         obj._prefetched_objects_cache = cache
     return cache
+
+
+def _get_generic_fk_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.fields")
+    return getattr(mod, "GenericForeignKey", None) if mod is not None else None
+
+
+def _get_generic_prefetch_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.prefetch")
+    return getattr(mod, "GenericPrefetch", None) if mod is not None else None
+
+
+def _get_content_type_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.models")
+    return getattr(mod, "ContentType", None) if mod is not None else None
+
+
+def _get_generic_rel_desc_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.fields")
+    return getattr(mod, "ReverseGenericManyToOneDescriptor", None) if mod is not None else None
+
+
+def _resolve_standard_gfk(cur_model: type[Model], attr_name: str) -> Any | None:
+    gfk_cls = _get_generic_fk_cls()
+    if gfk_cls is None:
+        return None
+    desc = getattr(cur_model, attr_name, None)
+    if (
+        desc is None
+        or not isinstance(desc, gfk_cls)
+        or type(desc).get_prefetch_querysets is not gfk_cls.get_prefetch_querysets
+        or type(desc).get_content_type is not gfk_cls.get_content_type
+        or type(desc).is_cached is not gfk_cls.is_cached
+        or type(desc).get_cached_value is not gfk_cls.get_cached_value
+        or type(desc).set_cached_value is not gfk_cls.set_cached_value
+    ):
+        return None
+    return desc
+
+
+def _unpack_prefetch_lookup(
+    lookup: Any,
+) -> tuple[bool, str, str, QuerySet | None, Any | None, bool, str | None]:
+    gp_cls = _get_generic_prefetch_cls()
+    if isinstance(lookup, Prefetch):
+        through = lookup.prefetch_through
+        prefetch_to = lookup.prefetch_to
+        leaf_to_attr = lookup.to_attr
+        if gp_cls is not None and isinstance(lookup, gp_cls):
+            raw_qss = lookup.querysets
+            if raw_qss is None:
+                return True, through, prefetch_to, None, None, False, leaf_to_attr
+            if isinstance(raw_qss, (list, tuple)):
+                if not raw_qss:
+                    return True, through, prefetch_to, None, raw_qss, False, leaf_to_attr
+                if len(raw_qss) == 1 and isinstance(raw_qss[0], QuerySet):
+                    return (
+                        True,
+                        through,
+                        prefetch_to,
+                        _maybe_recover_prefetch_qs(raw_qss[0]),
+                        raw_qss,
+                        False,
+                        leaf_to_attr,
+                    )
+                return True, through, prefetch_to, None, raw_qss, True, leaf_to_attr
+            return True, through, prefetch_to, None, raw_qss, True, leaf_to_attr
+        custom_qs = (
+            _maybe_recover_prefetch_qs(lookup.queryset)
+            if lookup.queryset is not None
+            else None
+        )
+        custom_querysets = [lookup.queryset] if lookup.queryset is not None else None
+        return True, through, prefetch_to, custom_qs, custom_querysets, False, leaf_to_attr
+    if isinstance(lookup, str):
+        return True, lookup, lookup, None, None, False, None
+    return False, "", "", None, None, False, None
+
+
+def _prep_gfk_pk_keys(
+    raw_keys: list[Any],
+    target_pk_spec: FieldSpec,
+) -> tuple[bool, list[Any], list[Any]]:
+    if not raw_keys:
+        return True, [], []
+    if target_pk_spec.is_fast_int and validate_fast_prefetch_keys(
+        raw_keys, True, target_pk_spec.int_min, target_pk_spec.int_max
+    ):
+        return True, raw_keys, raw_keys
+    if target_pk_spec.is_fast_str and validate_fast_prefetch_keys(raw_keys, False):
+        return True, raw_keys, raw_keys
+
+    prepped_list: list[Any] = []
+    valid_raw: list[Any] = []
+    seen_prepped: set[Any] = set()
+    for val in raw_keys:
+        ok, prepped = _prep_prefetch_key(target_pk_spec, val, "in")
+        if ok:
+            dedup_key = prepped.value if isinstance(prepped, DeferredDbPrep) else prepped
+            try:
+                is_new = dedup_key not in seen_prepped
+                if is_new:
+                    seen_prepped.add(dedup_key)
+            except TypeError:
+                is_new = True
+            if is_new:
+                prepped_list.append(prepped)
+            valid_raw.append(val)
+            continue
+
+        if (
+            (target_pk_spec.is_fast_int and isinstance(val, (str, int)) and not isinstance(val, bool))
+            or (target_pk_spec.is_uuid and isinstance(val, (str, int)) and not isinstance(val, bool))
+            or (target_pk_spec.is_decimal and isinstance(val, str))
+            or (target_pk_spec.is_date and isinstance(val, str))
+            or (target_pk_spec.is_time and isinstance(val, str))
+        ):
+            continue
+        return False, [], []
+    return True, prepped_list, valid_raw
+
+
+def _prepare_gfk_ct_tasks(
+    uncached: list[Model],
+    cur_model: type[Model],
+    gfk: Any,
+    custom_querysets: Any | None,
+) -> tuple[bool, tuple[str, str, list[dict[str, Any]]] | None]:
+    ct_cls = _get_content_type_cls()
+    if ct_cls is None:
+        return False, None
+
+    custom_queryset_dict: dict[int, QuerySet] = {}
+    if custom_querysets is not None:
+        for qs in custom_querysets:
+            if not isinstance(qs, QuerySet):
+                return False, None
+            qs_db = qs._db or router.db_for_read(qs.model, **(qs._hints or {}))
+            ct_id = gfk.get_content_type(model=qs.model, using=qs_db).pk
+            if ct_id in custom_queryset_dict:
+                raise ValueError("Only one queryset is allowed for each content type.")
+            custom_queryset_dict[ct_id] = _maybe_recover_prefetch_qs(qs)
+
+    ct_attname = cur_model._meta.get_field(gfk.ct_field).attname
+    fk_field = gfk.fk_field
+    ct_groups = extract_gfk_groups(uncached, ct_attname, fk_field)
+
+    ct_tasks: list[dict[str, Any]] = []
+    for ct_id, raw_fkeys, sample_parent in ct_groups:
+        ct = gfk.get_content_type(id=ct_id, using=sample_parent._state.db)
+        ct_model_cls = ct.model_class()
+        if ct_model_cls is None:
+            ct_tasks.append({"stale": True, "ct_id": ct_id})
+            continue
+
+        if ct_id in custom_queryset_dict:
+            c_qs = custom_queryset_dict[ct_id]
+            target_model = c_qs.model
+            target_db = c_qs._db or router.db_for_read(target_model, **(c_qs._hints or {}))
+            target_conn = connections[target_db]
+            if target_conn.vendor not in SUPPORTED_VENDORS:
+                return False, None
+            target_schema = get_native_schema(target_model)
+            if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
+                return False, None
+            if not _is_compatible_custom_qs(
+                c_qs,
+                target_schema,
+                target_db,
+                allow_joins=True,
+                allow_select_related=True,
+                allow_deferred=True,
+                required_attname=target_schema.pk_spec.attname,
+                hints_instance=None,
+            ):
+                return False, None
+            source_qs: QuerySet | None = c_qs
+            base_plan = c_qs._native_plan
+            base_ops = c_qs._native_ops
+            base_joins = dict(getattr(c_qs, "_native_joins", {}))
+            extra_lookups = _copy_prefetch_lookups(c_qs)
+        else:
+            target_model = ct_model_cls
+            target_schema = get_native_schema(target_model)
+            if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
+                return False, None
+            mgr = target_model._base_manager
+            if _is_plain_manager(mgr):
+                target_db = router.db_for_read(target_model)
+                target_conn = connections[target_db]
+                if target_conn.vendor not in SUPPORTED_VENDORS:
+                    return False, None
+                source_qs = None
+                base_plan, base_joins = make_initial_plan(target_schema)
+                base_ops = _OPS_EMPTY
+                extra_lookups = ()
+            else:
+                default_qs = _maybe_recover_prefetch_qs(mgr.all())
+                target_db = default_qs._db or router.db_for_read(
+                    target_model, **(default_qs._hints or {})
+                )
+                target_conn = connections[target_db]
+                if target_conn.vendor not in SUPPORTED_VENDORS:
+                    return False, None
+                if not _is_compatible_custom_qs(
+                    default_qs,
+                    target_schema,
+                    target_db,
+                    allow_joins=True,
+                    allow_select_related=True,
+                    allow_deferred=True,
+                    required_attname=target_schema.pk_spec.attname,
+                    hints_instance=None,
+                ):
+                    return False, None
+                source_qs = default_qs
+                base_plan = default_qs._native_plan
+                base_ops = default_qs._native_ops
+                base_joins = dict(getattr(default_qs, "_native_joins", {}))
+                extra_lookups = _copy_prefetch_lookups(default_qs)
+
+        target_pk_spec = target_schema.pk_spec
+        if not _is_supported_pk_spec(target_pk_spec):
+            return False, None
+
+        ok_keys, prepped_pks, valid_raw_pks = _prep_gfk_pk_keys(raw_fkeys, target_pk_spec)
+        if not ok_keys:
+            return False, None
+
+        needs_rich = _qs_needs_rich_exec(source_qs, base_plan)
+        if prepped_pks:
+            in_filter = NativeFilter.atom(
+                target_pk_spec.column, "in", prepped_pks, target_pk_spec.parent_join_key
+            )
+            exec_plan = (
+                base_plan.with_filter(in_filter, False)
+                if needs_rich
+                else base_plan.with_order_by([]).with_filter(in_filter, False)
+            )
+        else:
+            exec_plan = None
+
+        ct_tasks.append(
+            {
+                "stale": False,
+                "ct_id": ct_id,
+                "ct_model_cls": ct_model_cls,
+                "target_model": target_model,
+                "target_schema": target_schema,
+                "target_pk_spec": target_pk_spec,
+                "target_db": target_db,
+                "target_conn": target_conn,
+                "source_qs": source_qs,
+                "base_plan": base_plan,
+                "base_ops": base_ops,
+                "base_joins": base_joins,
+                "extra_lookups": extra_lookups,
+                "needs_rich": needs_rich,
+                "valid_raw_pks": valid_raw_pks,
+                "exec_plan": exec_plan,
+                "match_class_ok": target_model is ct_model_cls,
+            }
+        )
+
+    return True, (ct_attname, fk_field, ct_tasks)
+
+
+def _build_gfk_wire_item(
+    task: dict[str, Any],
+) -> tuple[Any, int, bool, tuple[Any, ...]] | None:
+    if task["stale"] or task["needs_rich"] or task["exec_plan"] is None:
+        return None
+    target_schema: ModelNativeSchema = task["target_schema"]
+    if target_schema.is_mti:
+        return None
+    target_conn = task["target_conn"]
+    target_db = task["target_db"]
+    exec_plan = task["exec_plan"]
+    tz_key = _wire_tz_cache_key(target_conn) if target_schema.has_tz_sensitive_field else None
+    eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+        target_schema, target_conn, tz_key
+    )
+    if not eligible:
+        return None
+    can_native = can_hydrate_model_natively(target_schema)
+    if not custom_converters and can_native:
+        wire_item = (
+            exec_plan,
+            0,
+            (
+                target_schema.model,
+                ModelState,
+                target_db,
+                target_schema.attnames,
+                coercions_b,
+                use_inline,
+            ),
+        )
+        return wire_item, 0, can_native, custom_converters
+    wire_item = (exec_plan, 1, (coercions_b,))
+    return wire_item, 1, can_native, custom_converters
+
+
+def _hydrate_pipelined_model_output(
+    raw_out: Any,
+    wire_mode: int,
+    target_schema: ModelNativeSchema,
+    target_db: str,
+    target_conn: Any,
+    can_native: bool,
+    custom_converters: tuple[Any, ...],
+) -> list[Model]:
+    if wire_mode == 0:
+        return raw_out
+    rows = raw_out
+    if custom_converters and rows:
+        rows = apply_row_converters(rows, list(custom_converters), target_conn)
+    if can_native:
+        return hydrate_models(
+            target_schema.model,
+            ModelState,
+            target_db,
+            target_schema.attnames,
+            [False] * len(target_schema.attnames),
+            rows,
+        )
+    return _hydrate_wire_rows_from_db(
+        target_schema.model, target_db, target_schema.attnames, (), [], rows
+    )
+
+
+def _execute_single_gfk_ct_task(task: dict[str, Any]) -> tuple[bool, list[Model]]:
+    if task["stale"]:
+        return True, []
+    exec_plan = task["exec_plan"]
+    if exec_plan is None:
+        record_native_execution(empty_short_circuit=True)
+        return True, []
+    target_schema: ModelNativeSchema = task["target_schema"]
+    target_pk_spec: FieldSpec = task["target_pk_spec"]
+    target_db: str = task["target_db"]
+    target_conn = task["target_conn"]
+    if task["needs_rich"]:
+        source_qs = task["source_qs"]
+        assert source_qs is not None
+        exec_ops = _push_op(
+            task["base_ops"],
+            "filter",
+            (False, (), {f"{target_pk_spec.attname}__in": task["valid_raw_pks"]}),
+        )
+        return _execute_rich_prefetch_qs(
+            source_qs,
+            exec_plan,
+            exec_ops,
+            target_db,
+            clear_ordering=False,
+            required_attname=target_pk_spec.attname,
+        )
+
+    wire_ok, wire_objs = try_execute_wire_plan_models(
+        target_conn, target_schema, target_db, exec_plan
+    )
+    if wire_ok and wire_objs is not None:
+        record_native_execution(
+            empty_short_circuit=(not wire_objs and exec_plan.is_known_empty())
+        )
+        return True, wire_objs
+
+    is_empty, sql_str, params = exec_plan.compile_select(target_conn.vendor)
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return True, []
+    with target_conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, target_conn))
+        rows = cursor.fetchall()
+    base_joins = task["base_joins"]
+    bool_mask, converters = (
+        resolve_colref_converters(
+            target_schema, target_schema.select_refs, base_joins, target_conn
+        )
+        if target_schema.is_mti
+        else resolve_column_converters(target_schema, target_schema.columns, target_conn)
+    )
+    if converters:
+        rows = apply_row_converters(rows, converters, target_conn)
+    if can_hydrate_model_natively(target_schema):
+        objs = hydrate_models(
+            target_schema.model,
+            ModelState,
+            target_db,
+            target_schema.attnames,
+            list(bool_mask),
+            rows,
+        )
+    else:
+        objs = hydrate_models_from_db(
+            target_schema.model,
+            target_db,
+            target_schema.attnames,
+            list(bool_mask),
+            rows,
+        )
+    record_native_execution(empty_short_circuit=False)
+    return True, objs
+
+
+def _prefetch_generic_fk(
+    instances: list[Model],
+    cur_model: type[Model],
+    gfk: Any,
+    custom_querysets: Any | None,
+    to_attr: str | None,
+) -> tuple[
+    bool,
+    list[Model],
+    list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]],
+]:
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, gfk.name, to_attr, is_multi=False
+    )
+    if not uncached:
+        return True, already_objs, []
+
+    ok, prepared = _prepare_gfk_ct_tasks(uncached, cur_model, gfk, custom_querysets)
+    if not ok or prepared is None:
+        return False, [], []
+
+    ct_attname, fk_field, ct_tasks = prepared
+    results_by_task_idx: dict[int, list[Model]] = {}
+
+    pipe_by_db: dict[str, list[tuple[int, dict[str, Any], Any, int, bool, tuple[Any, ...]]]] = {}
+    for task_idx, task in enumerate(ct_tasks):
+        if task["stale"] or task["exec_plan"] is None or task["exec_plan"].is_known_empty():
+            continue
+        if not can_pipeline_pg_batch(task["target_conn"]):
+            continue
+        built = _build_gfk_wire_item(task)
+        if built is None:
+            continue
+        wire_item, wire_mode, can_native, custom_converters = built
+        pipe_by_db.setdefault(task["target_db"], []).append(
+            (task_idx, task, wire_item, wire_mode, can_native, custom_converters)
+        )
+
+    for _, pipe_entries in pipe_by_db.items():
+        if len(pipe_entries) < 2:
+            continue
+        target_conn = pipe_entries[0][1]["target_conn"]
+        wire_ok, batch_outputs = try_execute_wire_pipelined_batch(
+            target_conn, [e[2] for e in pipe_entries]
+        )
+        if wire_ok and batch_outputs is not None and len(batch_outputs) == len(pipe_entries):
+            for entry, raw_out in zip(pipe_entries, batch_outputs):
+                task_idx, task, _, wire_mode, can_native, custom_converters = entry
+                hydrated = _hydrate_pipelined_model_output(
+                    raw_out,
+                    wire_mode,
+                    task["target_schema"],
+                    task["target_db"],
+                    task["target_conn"],
+                    can_native,
+                    custom_converters,
+                )
+                results_by_task_idx[task_idx] = hydrated
+                record_native_execution(
+                    empty_short_circuit=(not hydrated and task["exec_plan"].is_known_empty())
+                )
+
+    for task_idx, task in enumerate(ct_tasks):
+        if task_idx in results_by_task_idx:
+            continue
+        ok_exec, ct_objs = _execute_single_gfk_ct_task(task)
+        if not ok_exec:
+            return False, [], []
+        results_by_task_idx[task_idx] = ct_objs
+
+    targets_by_ct: list[tuple[Any, str, list[Model]]] = []
+    all_hydrated_objs: list[Model] = []
+    ct_deferred_extras: list[
+        tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]
+    ] = []
+    for task_idx, task in enumerate(ct_tasks):
+        ct_objs = results_by_task_idx[task_idx]
+        if task["stale"]:
+            continue
+        all_hydrated_objs.extend(ct_objs)
+        if ct_objs and task["match_class_ok"]:
+            targets_by_ct.append((task["ct_id"], task["target_pk_spec"].attname, ct_objs))
+        if ct_objs and task["extra_lookups"]:
+            ct_deferred_extras.append(
+                (
+                    ct_objs,
+                    task["extra_lookups"],
+                    (task["target_model"], gfk.name),
+                    task["target_db"],
+                )
+            )
+
+    attach_prefetch_gfk(
+        uncached,
+        targets_by_ct,
+        ct_attname,
+        fk_field,
+        gfk.name,
+        to_attr,
+    )
+
+    return True, already_objs + all_hydrated_objs, ct_deferred_extras
 
 
 def _prefetch_forward_fk(
@@ -1562,15 +2074,18 @@ def _prefetch_m2m(
 
 
 def _has_conflicting_or_duplicate_lookups(lookups: tuple[Any, ...]) -> bool:
+    gp_cls = _get_generic_prefetch_cls()
     seen_to_prefixes: set[str] = set()
     for lkp in lookups:
         if isinstance(lkp, Prefetch):
             path = lkp.prefetch_through
-            qs = lkp.queryset
+            has_custom_qs = lkp.queryset is not None or (
+                gp_cls is not None and isinstance(lkp, gp_cls) and bool(lkp.querysets)
+            )
             prefetch_to = lkp.prefetch_to
         elif isinstance(lkp, str):
             path = lkp
-            qs = None
+            has_custom_qs = False
             prefetch_to = lkp
         else:
             return True
@@ -1580,7 +2095,7 @@ def _has_conflicting_or_duplicate_lookups(lookups: tuple[Any, ...]) -> bool:
         to_parts = prefetch_to.split("__")
         to_prefixes = ["__".join(to_parts[: i + 1]) for i in range(len(to_parts))]
 
-        if qs is not None and prefetch_to in seen_to_prefixes:
+        if has_custom_qs and prefetch_to in seen_to_prefixes:
             return True
 
         seen_to_prefixes.update(to_prefixes)
@@ -2268,6 +2783,69 @@ def _prepare_pipelined_m2m(
     }
 
 
+def _prepare_pipelined_generic_fk(
+    instances: list[Model],
+    cur_model: type[Model],
+    gfk: Any,
+    db_alias: str,
+    custom_querysets: Any | None,
+    to_attr: str | None,
+    cur_full_to: str,
+    edge_key: tuple[type[Model], str],
+    lookup_idx: int,
+    is_leaf: bool,
+) -> dict[str, Any] | None:
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, gfk.name, to_attr, is_multi=False
+    )
+    if not uncached:
+        return None
+    try:
+        ok, prepared = _prepare_gfk_ct_tasks(uncached, cur_model, gfk, custom_querysets)
+    except Exception:
+        return None
+    if not ok or prepared is None:
+        return None
+
+    ct_attname, fk_field, ct_tasks = prepared
+    wire_items: list[Any] = []
+    wire_meta: list[tuple[int, int, bool, tuple[Any, ...]]] = []
+    for task_idx, task in enumerate(ct_tasks):
+        if task["stale"]:
+            continue
+        exec_plan = task["exec_plan"]
+        if exec_plan is None or exec_plan.is_known_empty():
+            continue
+        if task["target_db"] != db_alias:
+            return None
+        built = _build_gfk_wire_item(task)
+        if built is None:
+            return None
+        wire_item, wire_mode, can_native, custom_converters = built
+        wire_items.append(wire_item)
+        wire_meta.append((task_idx, wire_mode, can_native, custom_converters))
+
+    if not wire_items:
+        return None
+
+    return {
+        "kind": "generic_fk",
+        "lookup_idx": lookup_idx,
+        "is_leaf": is_leaf,
+        "cur_full_to": cur_full_to,
+        "edge_key": edge_key,
+        "wire_items": wire_items,
+        "wire_meta": wire_meta,
+        "ct_attname": ct_attname,
+        "fk_field": fk_field,
+        "ct_tasks": ct_tasks,
+        "gfk": gfk,
+        "to_attr": to_attr,
+        "uncached": uncached,
+        "already_objs": already_objs,
+    }
+
+
 def _try_run_pipelined_top_level_prefetch(
     instances: list[Model],
     lookups: tuple[Any, ...],
@@ -2278,7 +2856,7 @@ def _try_run_pipelined_top_level_prefetch(
     followed_auto: frozenset[tuple[type[Model], str]] | None,
 ) -> tuple[
     set[int],
-    dict[int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]]],
+    dict[int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]]],
 ]:
     if len(lookups) < 2 or not can_pipeline_pg_batch(conn):
         return set(), {}
@@ -2294,26 +2872,22 @@ def _try_run_pipelined_top_level_prefetch(
     m2m_rels = get_m2m_rels_by_accessor(cur_schema)
 
     candidates: list[dict[str, Any]] = []
+    all_wire_items: list[Any] = []
     seen_full_to: set[str] = set()
     seen_to_attrs: set[str] = set()
     skipped_prefixes: set[str] = set()
 
     for lookup_idx, lookup in enumerate(lookups):
-        if isinstance(lookup, Prefetch):
-            through = lookup.prefetch_through
-            prefetch_to = lookup.prefetch_to
-            custom_qs = (
-                _maybe_recover_prefetch_qs(lookup.queryset)
-                if lookup.queryset is not None
-                else None
-            )
-            leaf_to_attr = lookup.to_attr
-        elif isinstance(lookup, str):
-            through = lookup
-            prefetch_to = lookup
-            custom_qs = None
-            leaf_to_attr = None
-        else:
+        (
+            ok_lkp,
+            through,
+            prefetch_to,
+            custom_qs,
+            custom_querysets,
+            is_gp_invalid_non_gfk,
+            leaf_to_attr,
+        ) = _unpack_prefetch_lookup(lookup)
+        if not ok_lkp:
             continue
 
         if skipped_prefixes and (
@@ -2331,6 +2905,8 @@ def _try_run_pipelined_top_level_prefetch(
         is_leaf = len(parts) == 1
         cur_to_attr = leaf_to_attr if is_leaf else None
         cur_custom_qs = custom_qs if is_leaf else None
+        cur_custom_querysets = custom_querysets if is_leaf else None
+        cur_gp_invalid_non_gfk = is_gp_invalid_non_gfk if is_leaf else False
 
         if cur_full_to in done_queries or cur_full_to in seen_full_to:
             continue
@@ -2350,78 +2926,96 @@ def _try_run_pipelined_top_level_prefetch(
 
         fk = cur_schema.forward_fks_by_name.get(attr_name)
         if fk is not None:
-            target_schema = get_native_schema(fk.target_model)
-            if target_schema is not None:
-                spec = _prepare_pipelined_forward_fk(
-                    instances,
-                    cur_model,
-                    fk,
-                    target_schema,
-                    db_alias,
-                    conn,
-                    cur_custom_qs,
-                    cur_to_attr,
-                    cur_full_to,
-                    edge_key,
-                    lookup_idx,
-                    is_leaf,
-                )
+            if not cur_gp_invalid_non_gfk:
+                target_schema = get_native_schema(fk.target_model)
+                if target_schema is not None:
+                    spec = _prepare_pipelined_forward_fk(
+                        instances,
+                        cur_model,
+                        fk,
+                        target_schema,
+                        db_alias,
+                        conn,
+                        cur_custom_qs,
+                        cur_to_attr,
+                        cur_full_to,
+                        edge_key,
+                        lookup_idx,
+                        is_leaf,
+                    )
         else:
             rev = rev_rels.get(attr_name)
             if rev is not None:
-                target_schema = get_native_schema(rev.target_model)
-                if target_schema is not None:
-                    if rev.is_one_to_one:
-                        spec = _prepare_pipelined_reverse_o2o(
-                            instances,
-                            cur_model,
-                            rev,
-                            cur_schema,
-                            target_schema,
-                            db_alias,
-                            conn,
-                            cur_custom_qs,
-                            cur_to_attr,
-                            cur_full_to,
-                            edge_key,
-                            lookup_idx,
-                            is_leaf,
-                        )
-                    else:
-                        spec = _prepare_pipelined_reverse_fk(
-                            instances,
-                            cur_model,
-                            rev,
-                            cur_schema,
-                            target_schema,
-                            db_alias,
-                            conn,
-                            cur_custom_qs,
-                            cur_to_attr,
-                            cur_full_to,
-                            edge_key,
-                            lookup_idx,
-                            is_leaf,
-                        )
+                if not cur_gp_invalid_non_gfk:
+                    target_schema = get_native_schema(rev.target_model)
+                    if target_schema is not None:
+                        if rev.is_one_to_one:
+                            spec = _prepare_pipelined_reverse_o2o(
+                                instances,
+                                cur_model,
+                                rev,
+                                cur_schema,
+                                target_schema,
+                                db_alias,
+                                conn,
+                                cur_custom_qs,
+                                cur_to_attr,
+                                cur_full_to,
+                                edge_key,
+                                lookup_idx,
+                                is_leaf,
+                            )
+                        else:
+                            spec = _prepare_pipelined_reverse_fk(
+                                instances,
+                                cur_model,
+                                rev,
+                                cur_schema,
+                                target_schema,
+                                db_alias,
+                                conn,
+                                cur_custom_qs,
+                                cur_to_attr,
+                                cur_full_to,
+                                edge_key,
+                                lookup_idx,
+                                is_leaf,
+                            )
             else:
                 m2m = m2m_rels.get(attr_name)
                 if m2m is not None:
-                    through_schema = get_native_schema(m2m.through_model)
-                    target_schema = get_native_schema(m2m.target_model)
-                    if (
-                        through_schema is not None
-                        and not through_schema.is_mti
-                        and target_schema is not None
-                    ):
-                        spec = _prepare_pipelined_m2m(
+                    if not cur_gp_invalid_non_gfk:
+                        through_schema = get_native_schema(m2m.through_model)
+                        target_schema = get_native_schema(m2m.target_model)
+                        if (
+                            through_schema is not None
+                            and not through_schema.is_mti
+                            and target_schema is not None
+                        ):
+                            spec = _prepare_pipelined_m2m(
+                                instances,
+                                cur_model,
+                                m2m,
+                                cur_schema,
+                                target_schema,
+                                db_alias,
+                                conn,
+                                cur_custom_qs,
+                                cur_to_attr,
+                                cur_full_to,
+                                edge_key,
+                                lookup_idx,
+                                is_leaf,
+                            )
+                else:
+                    gfk = _resolve_standard_gfk(cur_model, attr_name)
+                    if gfk is not None:
+                        spec = _prepare_pipelined_generic_fk(
                             instances,
                             cur_model,
-                            m2m,
-                            cur_schema,
-                            target_schema,
+                            gfk,
                             db_alias,
-                            conn,
-                            cur_custom_qs,
+                            cur_custom_querysets,
                             cur_to_attr,
                             cur_full_to,
                             edge_key,
@@ -2436,30 +3030,97 @@ def _try_run_pipelined_top_level_prefetch(
         seen_full_to.add(cur_full_to)
         if cur_to_attr is not None:
             seen_to_attrs.add(cur_to_attr)
+        if spec["kind"] == "generic_fk":
+            start = len(all_wire_items)
+            all_wire_items.extend(spec["wire_items"])
+            spec["wire_slice"] = (start, len(all_wire_items))
+        else:
+            start = len(all_wire_items)
+            all_wire_items.append(spec["wire_item"])
+            spec["wire_slice"] = (start, start + 1)
         candidates.append(spec)
 
-    if len(candidates) < 2:
+    if len(all_wire_items) < 2:
         return set(), {}
 
-    wire_ok, batch_outputs = try_execute_wire_pipelined_batch(
-        conn, [c["wire_item"] for c in candidates]
-    )
-    if not wire_ok or batch_outputs is None or len(batch_outputs) != len(candidates):
+    wire_ok, batch_outputs = try_execute_wire_pipelined_batch(conn, all_wire_items)
+    if not wire_ok or batch_outputs is None or len(batch_outputs) != len(all_wire_items):
         return set(), {}
 
     pipelined_leaf_indices: set[int] = set()
     deferred_extra_by_lookup: dict[
-        int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]]
+        int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]]
     ] = {}
 
-    for cand, raw_out in zip(candidates, batch_outputs):
+    for cand in candidates:
         kind = cand["kind"]
-        target_schema: ModelNativeSchema = cand["target_schema"]
-        custom_converters = cand["custom_converters"]
-        can_native = cand["can_native"]
+        start, end = cand["wire_slice"]
         to_attr = cand["to_attr"]
         uncached: list[Model] = cand["uncached"]
         already_objs: list[Model] = cand["already_objs"]
+        cur_full_to = cand["cur_full_to"]
+
+        if kind == "generic_fk":
+            gfk = cand["gfk"]
+            ct_tasks = cand["ct_tasks"]
+            wire_meta = cand["wire_meta"]
+            results_by_task_idx: dict[int, list[Model]] = {}
+            for (task_idx, wire_mode, can_native, custom_converters), raw_out in zip(
+                wire_meta, batch_outputs[start:end]
+            ):
+                task = ct_tasks[task_idx]
+                hydrated = _hydrate_pipelined_model_output(
+                    raw_out,
+                    wire_mode,
+                    task["target_schema"],
+                    task["target_db"],
+                    task["target_conn"],
+                    can_native,
+                    custom_converters,
+                )
+                results_by_task_idx[task_idx] = hydrated
+                record_native_execution(
+                    empty_short_circuit=(not hydrated and task["exec_plan"].is_known_empty())
+                )
+            targets_by_ct: list[tuple[Any, str, list[Model]]] = []
+            all_hydrated_objs: list[Model] = []
+            for task_idx, task in enumerate(ct_tasks):
+                if task["stale"]:
+                    continue
+                if task_idx not in results_by_task_idx:
+                    record_native_execution(empty_short_circuit=True)
+                    ct_objs: list[Model] = []
+                else:
+                    ct_objs = results_by_task_idx[task_idx]
+                all_hydrated_objs.extend(ct_objs)
+                if ct_objs and task["match_class_ok"]:
+                    targets_by_ct.append(
+                        (task["ct_id"], task["target_pk_spec"].attname, ct_objs)
+                    )
+                if ct_objs and task["extra_lookups"]:
+                    t_edge = (task["target_model"], gfk.name)
+                    if followed_auto is None or t_edge not in followed_auto:
+                        deferred_extra_by_lookup.setdefault(cand["lookup_idx"], []).append(
+                            (ct_objs, task["extra_lookups"], t_edge, None, task["target_db"])
+                        )
+            attach_prefetch_gfk(
+                uncached,
+                targets_by_ct,
+                cand["ct_attname"],
+                cand["fk_field"],
+                gfk.name,
+                to_attr,
+            )
+            next_objs = already_objs + all_hydrated_objs
+            done_queries[cur_full_to] = next_objs
+            if cand["is_leaf"]:
+                pipelined_leaf_indices.add(cand["lookup_idx"])
+            continue
+
+        raw_out = batch_outputs[start]
+        target_schema: ModelNativeSchema = cand["target_schema"]
+        custom_converters = cand["custom_converters"]
+        can_native = cand["can_native"]
         exec_plan = cand["exec_plan"]
 
         if kind == "forward_fk":
@@ -2667,7 +3328,6 @@ def _try_run_pipelined_top_level_prefetch(
                 empty_short_circuit=(not all_targets and exec_plan.is_known_empty())
             )
 
-        cur_full_to = cand["cur_full_to"]
         done_queries[cur_full_to] = next_objs
         if cand["is_leaf"]:
             pipelined_leaf_indices.add(cand["lookup_idx"])
@@ -2679,10 +3339,454 @@ def _try_run_pipelined_top_level_prefetch(
             and (followed_auto is None or edge_key not in followed_auto)
         ):
             deferred_extra_by_lookup.setdefault(cand["lookup_idx"], []).append(
-                (next_objs, extra_lookups, edge_key, cur_full_to)
+                (next_objs, extra_lookups, edge_key, cur_full_to, db_alias)
             )
 
     return pipelined_leaf_indices, deferred_extra_by_lookup
+
+
+def _prefetch_heterogeneous_merged_forward_fk(
+    group_specs: list[tuple[type[Model], list[Model], ForwardFkSpec]],
+    target_schema: ModelNativeSchema,
+    target_join_col: str,
+    target_attname: str,
+    target_db: str,
+    target_conn: Any,
+    custom_qs: QuerySet | None,
+    to_attr: str | None,
+) -> tuple[bool, list[Model], tuple[Any, ...]]:
+    first_inst = group_specs[0][1][0]
+    for grp_model, _, fk in group_specs:
+        desc = getattr(grp_model, fk.fk_name, None)
+        if (
+            not isinstance(desc, ForwardManyToOneDescriptor)
+            or type(desc).get_queryset is not ForwardManyToOneDescriptor.get_queryset
+            or type(desc).get_prefetch_querysets
+            is not ForwardManyToOneDescriptor.get_prefetch_querysets
+        ):
+            return False, [], ()
+
+    source_qs: QuerySet | None = None
+    base_joins: dict[str, Any] = {}
+    if custom_qs is not None:
+        if not _is_compatible_custom_qs(
+            custom_qs,
+            target_schema,
+            target_db,
+            allow_joins=True,
+            allow_select_related=True,
+            allow_deferred=True,
+            required_attname=target_attname,
+            hints_instance=first_inst,
+        ):
+            return False, [], ()
+        source_qs = custom_qs
+        base_plan = custom_qs._native_plan
+        base_ops = custom_qs._native_ops
+        extra_lookups = _copy_prefetch_lookups(custom_qs)
+    else:
+        mgr = target_schema.model._base_manager
+        if _is_plain_manager(mgr):
+            if router.db_for_read(target_schema.model, instance=first_inst) != target_db:
+                return False, [], ()
+            base_plan, base_joins = make_initial_plan(target_schema)
+            base_ops = _OPS_EMPTY
+            extra_lookups = ()
+        else:
+            default_qs = _maybe_recover_prefetch_qs(
+                mgr.db_manager(hints={"instance": first_inst}).all()
+            )
+            if not _is_compatible_custom_qs(
+                default_qs,
+                target_schema,
+                target_db,
+                allow_joins=True,
+                allow_select_related=True,
+                allow_deferred=True,
+                required_attname=target_attname,
+                hints_instance=first_inst,
+            ):
+                return False, [], ()
+            source_qs = default_qs
+            base_plan = default_qs._native_plan
+            base_ops = default_qs._native_ops
+            extra_lookups = _copy_prefetch_lookups(default_qs)
+
+    target_spec = target_schema.fields_by_column.get(target_join_col)
+    if target_spec is None or not _is_supported_pk_spec(target_spec):
+        return False, [], ()
+
+    uncached_per_group: list[tuple[list[Model], ForwardFkSpec]] = []
+    all_already: list[Model] = []
+    combined_unique: list[Any] = []
+    combined_prepped: list[Any] = []
+    seen_unique: set[Any] = set()
+
+    for grp_model, grp_objs, fk in group_specs:
+        uncached, already_objs = _partition_uncached(
+            grp_objs, grp_model, fk.fk_name, to_attr, is_multi=False
+        )
+        all_already.extend(already_objs)
+        if not uncached:
+            continue
+        ok_keys, u_keys, p_keys, _ = _extract_and_prep_keys(
+            uncached, fk.fk_attname, target_spec, need_exact_map=False
+        )
+        if not ok_keys:
+            return False, [], ()
+        uncached_per_group.append((uncached, fk))
+        for uv, pv in zip(u_keys, p_keys):
+            try:
+                is_new = uv not in seen_unique
+                if is_new:
+                    seen_unique.add(uv)
+            except TypeError:
+                is_new = True
+            if is_new:
+                combined_unique.append(uv)
+                combined_prepped.append(pv)
+
+    if not uncached_per_group:
+        return True, all_already, extra_lookups
+
+    hydrated_objs: list[Model] = []
+    if combined_unique:
+        in_filter = NativeFilter.atom(
+            target_join_col, "in", combined_prepped, target_spec.parent_join_key
+        )
+        exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
+        if _qs_needs_rich_exec(source_qs, base_plan):
+            assert source_qs is not None
+            exec_ops = _push_op(
+                _push_op(
+                    base_ops,
+                    "filter",
+                    (False, (), {f"{target_attname}__in": combined_unique}),
+                ),
+                "order_by",
+                (),
+            )
+            ok_rich, hydrated_objs = _execute_rich_prefetch_qs(
+                source_qs,
+                exec_plan,
+                exec_ops,
+                target_db,
+                clear_ordering=True,
+                required_attname=target_attname,
+            )
+            if not ok_rich:
+                return False, [], ()
+        else:
+            wire_ok, wire_objs = try_execute_wire_plan_models(
+                target_conn, target_schema, target_db, exec_plan
+            )
+            if wire_ok and wire_objs is not None:
+                hydrated_objs = wire_objs
+                record_native_execution(
+                    empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
+                )
+            else:
+                is_empty, sql_str, params = exec_plan.compile_select(target_conn.vendor)
+                if not is_empty:
+                    with target_conn.cursor() as cursor:
+                        cursor.execute(sql_str, resolve_db_params(params, target_conn))
+                        rows = cursor.fetchall()
+                    bool_mask, converters = (
+                        resolve_colref_converters(
+                            target_schema, target_schema.select_refs, base_joins, target_conn
+                        )
+                        if target_schema.is_mti
+                        else resolve_column_converters(
+                            target_schema, target_schema.columns, target_conn
+                        )
+                    )
+                    if converters:
+                        rows = apply_row_converters(rows, converters, target_conn)
+                    if can_hydrate_model_natively(target_schema):
+                        hydrated_objs = hydrate_models(
+                            target_schema.model,
+                            ModelState,
+                            target_db,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    else:
+                        hydrated_objs = hydrate_models_from_db(
+                            target_schema.model,
+                            target_db,
+                            target_schema.attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    record_native_execution(empty_short_circuit=False)
+                else:
+                    record_native_execution(empty_short_circuit=True)
+
+    for uncached, fk in uncached_per_group:
+        attach_prefetch_forward_fk(
+            uncached,
+            hydrated_objs,
+            fk.fk_attname,
+            fk.target_attname,
+            fk.fk_name,
+            to_attr,
+            reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+        )
+
+    return True, all_already + hydrated_objs, extra_lookups
+
+
+def _prefetch_heterogeneous_level(
+    level_instances: list[Model],
+    attr_name: str,
+    db_alias: str,
+    is_leaf: bool,
+    cur_custom_qs: QuerySet | None,
+    cur_custom_querysets: Any | None,
+    cur_gp_invalid_non_gfk: bool,
+    cur_to_attr: str | None,
+    cur_full_to: str,
+    followed_auto: frozenset[tuple[type[Model], str]] | None,
+) -> tuple[
+    bool,
+    list[Model],
+    list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]],
+]:
+    ensure_prefetched_caches(level_instances)
+
+    groups_map: dict[type[Model], list[Model]] = {}
+    for o in level_instances:
+        groups_map.setdefault(type(o), []).append(o)
+    groups = list(groups_map.items())
+
+    generic_rel_cls = _get_generic_rel_desc_cls()
+    classified: list[tuple[str, type[Model], list[Model], Any, Any, str]] = []
+
+    for grp_model, grp_objs in groups:
+        if cur_to_attr is not None:
+            try:
+                grp_model._meta.get_field(cur_to_attr)
+                return False, [], []
+            except Exception:
+                pass
+
+        if generic_rel_cls is not None and isinstance(
+            getattr(grp_model, attr_name, None), generic_rel_cls
+        ):
+            return False, [], []
+
+        grp_first_db = grp_objs[0]._state.db
+        if any(o._state.db != grp_first_db for o in grp_objs):
+            return False, [], []
+        grp_db = grp_first_db or db_alias
+        if connections[grp_db].vendor not in SUPPORTED_VENDORS:
+            return False, [], []
+
+        grp_schema = get_native_schema(grp_model)
+        if grp_schema is None:
+            return False, [], []
+
+        fk = grp_schema.forward_fks_by_name.get(attr_name)
+        if fk is not None:
+            if cur_gp_invalid_non_gfk:
+                return False, [], []
+            t_schema = get_native_schema(fk.target_model)
+            if t_schema is None or (t_schema.is_mti and not t_schema.parent_joins):
+                return False, [], []
+            classified.append(("forward_fk", grp_model, grp_objs, (grp_schema, fk), t_schema, grp_db))
+            continue
+
+        rev = get_reverse_rels_by_accessor(grp_schema).get(attr_name)
+        if rev is not None:
+            if cur_gp_invalid_non_gfk:
+                return False, [], []
+            t_schema = get_native_schema(rev.target_model)
+            if t_schema is None or (t_schema.is_mti and not t_schema.parent_joins):
+                return False, [], []
+            classified.append(
+                (
+                    "reverse_o2o" if rev.is_one_to_one else "reverse_fk",
+                    grp_model,
+                    grp_objs,
+                    (grp_schema, rev),
+                    t_schema,
+                    grp_db,
+                )
+            )
+            continue
+
+        m2m = get_m2m_rels_by_accessor(grp_schema).get(attr_name)
+        if m2m is not None:
+            if cur_gp_invalid_non_gfk:
+                return False, [], []
+            th_schema = get_native_schema(m2m.through_model)
+            t_schema = get_native_schema(m2m.target_model)
+            if (
+                th_schema is None
+                or th_schema.is_mti
+                or t_schema is None
+                or (t_schema.is_mti and not t_schema.parent_joins)
+            ):
+                return False, [], []
+            classified.append(("m2m", grp_model, grp_objs, (grp_schema, m2m), t_schema, grp_db))
+            continue
+
+        gfk = _resolve_standard_gfk(grp_model, attr_name)
+        if gfk is not None:
+            classified.append(("generic_fk", grp_model, grp_objs, (grp_schema, gfk), None, grp_db))
+            continue
+
+        if not is_leaf and all(attr_name in o.__dict__ for o in grp_objs):
+            classified.append(("cached_attr", grp_model, grp_objs, None, None, grp_db))
+            continue
+
+        return False, [], []
+
+    # Same-target ForwardFK merge: execute ONE shared target query matching Django's query count.
+    if all(entry[0] == "forward_fk" for entry in classified):
+        first_fk: ForwardFkSpec = classified[0][3][1]
+        first_target_schema: ModelNativeSchema = classified[0][4]
+        first_grp_db = classified[0][5]
+        if all(
+            entry[3][1].target_model is first_fk.target_model
+            and entry[3][1].target_join_col == first_fk.target_join_col
+            and entry[3][1].target_attname == first_fk.target_attname
+            and entry[5] == first_grp_db
+            for entry in classified
+        ):
+            target_conn = connections[first_grp_db]
+            ok_merge, merged_objs, extra_lkps = _prefetch_heterogeneous_merged_forward_fk(
+                [(entry[1], entry[2], entry[3][1]) for entry in classified],
+                first_target_schema,
+                first_fk.target_join_col,
+                first_fk.target_attname,
+                first_grp_db,
+                target_conn,
+                cur_custom_qs,
+                cur_to_attr,
+            )
+            if ok_merge:
+                extras: list[
+                    tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]
+                ] = []
+                edge_key = (first_target_schema.model, attr_name)
+                if extra_lkps and merged_objs and (
+                    followed_auto is None or edge_key not in followed_auto
+                ):
+                    extras.append((merged_objs, extra_lkps, edge_key, cur_full_to, first_grp_db))
+                return True, merged_objs, extras
+
+    all_next_objs: list[Model] = []
+    all_extras: list[
+        tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]
+    ] = []
+
+    for kind, grp_model, grp_objs, rel_info, t_schema, grp_db in classified:
+        grp_conn = connections[grp_db]
+        edge_key = (grp_model, attr_name)
+        if kind == "forward_fk":
+            _, fk = rel_info
+            ok, next_objs, extra_lkps = _prefetch_forward_fk(
+                grp_objs,
+                grp_model,
+                fk,
+                t_schema,
+                grp_db,
+                grp_conn,
+                cur_custom_qs,
+                cur_to_attr,
+            )
+            if not ok:
+                return False, [], []
+            all_next_objs.extend(next_objs)
+            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
+                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+        elif kind == "reverse_o2o":
+            grp_schema, rev = rel_info
+            ok, next_objs, extra_lkps = _prefetch_reverse_o2o(
+                grp_objs,
+                grp_model,
+                rev,
+                grp_schema,
+                t_schema,
+                grp_db,
+                grp_conn,
+                cur_custom_qs,
+                cur_to_attr,
+            )
+            if not ok:
+                return False, [], []
+            all_next_objs.extend(next_objs)
+            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
+                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+        elif kind == "reverse_fk":
+            grp_schema, rev = rel_info
+            ok, next_objs, extra_lkps = _prefetch_reverse_fk(
+                grp_objs,
+                grp_model,
+                rev,
+                grp_schema,
+                t_schema,
+                grp_db,
+                grp_conn,
+                cur_custom_qs,
+                cur_to_attr,
+            )
+            if not ok:
+                return False, [], []
+            all_next_objs.extend(next_objs)
+            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
+                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+        elif kind == "m2m":
+            grp_schema, m2m = rel_info
+            ok, next_objs, extra_lkps = _prefetch_m2m(
+                grp_objs,
+                grp_model,
+                m2m,
+                grp_schema,
+                t_schema,
+                grp_db,
+                grp_conn,
+                cur_custom_qs,
+                cur_to_attr,
+            )
+            if not ok:
+                return False, [], []
+            all_next_objs.extend(next_objs)
+            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
+                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+        elif kind == "generic_fk":
+            _, gfk = rel_info
+            ok, next_objs, ct_extras = _prefetch_generic_fk(
+                grp_objs,
+                grp_model,
+                gfk,
+                cur_custom_querysets,
+                cur_to_attr,
+            )
+            if not ok:
+                return False, [], []
+            all_next_objs.extend(next_objs)
+            for e_objs, e_lkps, e_key, e_db in ct_extras:
+                if followed_auto is None or e_key not in followed_auto:
+                    all_extras.append((e_objs, e_lkps, e_key, None, e_db))
+        else:
+            for o in grp_objs:
+                val = o.__dict__[attr_name]
+                if val is None:
+                    continue
+                if isinstance(val, list):
+                    for item in val:
+                        if not isinstance(item, Model):
+                            return False, [], []
+                        all_next_objs.append(item)
+                elif isinstance(val, Model):
+                    all_next_objs.append(val)
+                else:
+                    return False, [], []
+
+    return True, all_next_objs, all_extras
 
 
 def run_native_prefetch_related(
@@ -2731,35 +3835,40 @@ def run_native_prefetch_related(
 
     for lookup_idx, lookup in enumerate(lookups):
         if lookup_idx in pipelined_leaf_indices:
-            for e_objs, e_lkps, e_key, e_prefix in pipelined_extra_by_lookup.pop(lookup_idx, ()):
+            for e_objs, e_lkps, e_key, e_prefix, e_db in pipelined_extra_by_lookup.pop(
+                lookup_idx, ()
+            ):
                 next_followed = (frozenset() if _followed_auto is None else _followed_auto) | {
                     e_key
                 }
-                run_native_prefetch_related(
-                    e_objs,
-                    e_lkps,
-                    db_alias,
-                    _followed_auto=next_followed,
-                    _done_queries=done_queries,
-                    _done_prefix=e_prefix,
-                )
+                if e_prefix is None:
+                    run_native_prefetch_related(
+                        e_objs,
+                        e_lkps,
+                        e_db,
+                        _followed_auto=next_followed,
+                    )
+                else:
+                    run_native_prefetch_related(
+                        e_objs,
+                        e_lkps,
+                        e_db,
+                        _followed_auto=next_followed,
+                        _done_queries=done_queries,
+                        _done_prefix=e_prefix,
+                    )
             continue
 
-        if isinstance(lookup, Prefetch):
-            through = lookup.prefetch_through
-            prefetch_to = lookup.prefetch_to
-            custom_qs = (
-                _maybe_recover_prefetch_qs(lookup.queryset)
-                if lookup.queryset is not None
-                else None
-            )
-            leaf_to_attr = lookup.to_attr
-        elif isinstance(lookup, str):
-            through = lookup
-            prefetch_to = lookup
-            custom_qs = None
-            leaf_to_attr = None
-        else:
+        (
+            ok_lkp,
+            through,
+            prefetch_to,
+            custom_qs,
+            custom_querysets,
+            is_gp_invalid_non_gfk,
+            leaf_to_attr,
+        ) = _unpack_prefetch_lookup(lookup)
+        if not ok_lkp:
             fallback_lookups.append(lookup)
             continue
 
@@ -2786,7 +3895,7 @@ def run_native_prefetch_related(
         level_instances: list[Model] = instances
         handled = True
         deferred_extra: list[
-            tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]
+            tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]
         ] = list(pipelined_extra_by_lookup.pop(lookup_idx, ()))
 
         for idx, attr_name in enumerate(parts):
@@ -2798,18 +3907,44 @@ def run_native_prefetch_related(
                 level_instances = done_queries[cur_full_to]
                 continue
 
+            is_leaf = idx == len(parts) - 1
+            cur_to_attr = leaf_to_attr if is_leaf else None
+            cur_custom_qs = custom_qs if is_leaf else None
+            cur_custom_querysets = custom_querysets if is_leaf else None
+            cur_gp_invalid_non_gfk = is_gp_invalid_non_gfk if is_leaf else False
+
             cur_model = type(level_instances[0])
-            if not issubclass(cur_model, Model) or any(type(o) is not cur_model for o in level_instances):
+            if not issubclass(cur_model, Model):
                 handled = False
                 break
+            if any(type(o) is not cur_model for o in level_instances):
+                if idx == 0 or not all(isinstance(o, Model) for o in level_instances):
+                    handled = False
+                    break
+                ok_het, next_objs, het_extras = _prefetch_heterogeneous_level(
+                    level_instances,
+                    attr_name,
+                    db_alias,
+                    is_leaf,
+                    cur_custom_qs,
+                    cur_custom_querysets,
+                    cur_gp_invalid_non_gfk,
+                    cur_to_attr,
+                    cur_full_to,
+                    _followed_auto,
+                )
+                if not ok_het:
+                    handled = False
+                    break
+                done_queries[cur_full_to] = next_objs
+                deferred_extra.extend(het_extras)
+                level_instances = next_objs
+                continue
+
             cur_schema = get_native_schema(cur_model)
             if cur_schema is None:
                 handled = False
                 break
-
-            is_leaf = idx == len(parts) - 1
-            cur_to_attr = leaf_to_attr if is_leaf else None
-            cur_custom_qs = custom_qs if is_leaf else None
 
             if cur_to_attr is not None:
                 try:
@@ -2824,6 +3959,9 @@ def run_native_prefetch_related(
 
             fk = cur_schema.forward_fks_by_name.get(attr_name)
             if fk is not None:
+                if cur_gp_invalid_non_gfk:
+                    handled = False
+                    break
                 target_schema = get_native_schema(fk.target_model)
                 if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
                     handled = False
@@ -2843,12 +3981,15 @@ def run_native_prefetch_related(
                     break
                 done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
                 level_instances = next_objs
                 continue
 
             rev = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
             if rev is not None:
+                if cur_gp_invalid_non_gfk:
+                    handled = False
+                    break
                 target_schema = get_native_schema(rev.target_model)
                 if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
                     handled = False
@@ -2882,12 +4023,15 @@ def run_native_prefetch_related(
                     break
                 done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
                 level_instances = next_objs
                 continue
 
             m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
             if m2m is not None:
+                if cur_gp_invalid_non_gfk:
+                    handled = False
+                    break
                 through_schema = get_native_schema(m2m.through_model)
                 target_schema = get_native_schema(m2m.target_model)
                 if (
@@ -2914,7 +4058,26 @@ def run_native_prefetch_related(
                     break
                 done_queries[cur_full_to] = next_objs
                 if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to))
+                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
+                level_instances = next_objs
+                continue
+
+            gfk = _resolve_standard_gfk(cur_model, attr_name)
+            if gfk is not None:
+                ok, next_objs, ct_extras = _prefetch_generic_fk(
+                    level_instances,
+                    cur_model,
+                    gfk,
+                    cur_custom_querysets,
+                    cur_to_attr,
+                )
+                if not ok:
+                    handled = False
+                    break
+                done_queries[cur_full_to] = next_objs
+                for e_objs, e_lkps, e_key, e_db in ct_extras:
+                    if _followed_auto is None or e_key not in _followed_auto:
+                        deferred_extra.append((e_objs, e_lkps, e_key, None, e_db))
                 level_instances = next_objs
                 continue
 
@@ -2946,18 +4109,26 @@ def run_native_prefetch_related(
             break
 
         if handled:
-            for e_objs, e_lkps, e_key, e_prefix in deferred_extra:
+            for e_objs, e_lkps, e_key, e_prefix, e_db in deferred_extra:
                 next_followed = (frozenset() if _followed_auto is None else _followed_auto) | {
                     e_key
                 }
-                run_native_prefetch_related(
-                    e_objs,
-                    e_lkps,
-                    db_alias,
-                    _followed_auto=next_followed,
-                    _done_queries=done_queries,
-                    _done_prefix=e_prefix,
-                )
+                if e_prefix is None:
+                    run_native_prefetch_related(
+                        e_objs,
+                        e_lkps,
+                        e_db,
+                        _followed_auto=next_followed,
+                    )
+                else:
+                    run_native_prefetch_related(
+                        e_objs,
+                        e_lkps,
+                        e_db,
+                        _followed_auto=next_followed,
+                        _done_queries=done_queries,
+                        _done_prefix=e_prefix,
+                    )
         else:
             fallback_lookups.append(lookup)
             failed_prefixes.add(prefetch_to)

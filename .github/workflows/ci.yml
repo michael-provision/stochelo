@@ -156,6 +156,7 @@ jobs:
             tests/test_wave16_pg_contrib_django6.py \
             tests/test_wave17_execute_wrappers.py \
             tests/test_wave17_async_coverage.py \
+            tests/test_wave17_generic_fk_prefetch.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -181,7 +182,8 @@ jobs:
             many_to_one_null one_to_one reverse_lookup defer defer_regress \
             select_for_update distinct_on_fields model_fields many_to_many \
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
-            proxy_models proxy_model_inheritance filtered_relation composite_pk
+            proxy_models proxy_model_inheritance filtered_relation composite_pk \
+            contenttypes_tests
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -295,6 +297,7 @@ jobs:
             tests/test_wave16_pg_contrib_django6.py \
             tests/test_wave17_execute_wrappers.py \
             tests/test_wave17_async_coverage.py \
+            tests/test_wave17_generic_fk_prefetch.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
@@ -314,4 +317,5 @@ jobs:
             bulk_create update delete aggregation expressions \
             expressions_case expressions_window defer select_for_update \
             distinct_on_fields many_to_many proxy_models transactions \
-            filtered_relation async composite_pk model_fields queries
+            filtered_relation async composite_pk model_fields queries \
+            contenttypes_tests
