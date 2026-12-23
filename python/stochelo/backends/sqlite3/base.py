@@ -1,8 +1,10 @@
 import _thread
 from collections.abc import Mapping
+from contextlib import closing
 from itertools import tee
 import os
 from sqlite3 import dbapi2 as Database
+import tempfile
 from typing import Any
 
 from django.conf import settings
@@ -256,6 +258,76 @@ class _RustSqliteDbapiConnection:
 
     def create_aggregate(self, name: str, nargs: int, agg_cls: Any) -> None:
         self._session.create_aggregate(name, nargs, agg_cls)
+
+    def set_progress_handler(self, progress_handler: Any, n: int) -> None:
+        self._session.set_progress_handler(progress_handler, int(n))
+
+    def backup(
+        self,
+        target: Any,
+        *,
+        pages: int = -1,
+        progress: Any = None,
+        name: str = "main",
+        sleep: float = 0.25,
+    ) -> None:
+        sleep_ms = max(0, int(round(float(sleep) * 1000.0)))
+        pages_i = int(pages)
+        name_s = str(name)
+        if isinstance(target, _RustSqliteDbapiConnection):
+            self._session.backup_to_session(
+                target._session,
+                pages=pages_i,
+                name=name_s,
+                sleep_ms=sleep_ms,
+                progress=progress,
+            )
+            return
+        if isinstance(target, Database.Connection):
+            target_path: str | None = None
+            try:
+                for row in target.execute("PRAGMA database_list").fetchall():
+                    if len(row) >= 3 and row[1] == "main" and row[2]:
+                        target_path = str(row[2])
+                        break
+            except Exception:
+                target_path = None
+            if target_path and not target.in_transaction:
+                self._session.backup_to_path(
+                    target_path,
+                    pages=pages_i,
+                    name=name_s,
+                    sleep_ms=sleep_ms,
+                    progress=progress,
+                )
+                return
+            fd, tmp_path = tempfile.mkstemp(suffix=".sqlite3")
+            os.close(fd)
+            try:
+                self._session.backup_to_path(
+                    tmp_path,
+                    pages=-1,
+                    name=name_s,
+                    sleep_ms=sleep_ms,
+                    progress=None,
+                )
+                with closing(Database.connect(tmp_path)) as src_conn:
+                    src_conn.backup(
+                        target,
+                        pages=pages_i,
+                        progress=progress,
+                        sleep=sleep,
+                    )
+            finally:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p = tmp_path + suffix
+                    if os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+            return
+        raise TypeError("backup() argument 1 must be sqlite3.Connection")
 
 
 class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):

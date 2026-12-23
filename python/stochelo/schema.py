@@ -5,6 +5,7 @@ from decimal import Decimal
 import keyword
 import math
 import threading
+import time
 from typing import Any
 import uuid
 import weakref
@@ -36,6 +37,7 @@ from django.db.models.signals import (
 )
 from django.dispatch.dispatcher import NO_RECEIVERS as _NO_RECEIVERS
 from django.utils import timezone
+from django.utils.connection import ConnectionProxy as _ConnectionProxy
 
 from stochelo._native import (
     NativeFastCreateMeta,
@@ -47,6 +49,27 @@ from stochelo._native import (
     is_valid_const_json as _is_valid_const_json,
 )
 from stochelo.oplog import _OPS_EMPTY
+
+SUPPORTED_NATIVE_VENDORS = frozenset({"sqlite", "postgresql"})
+
+
+def is_supported_native_vendor(conn: Any) -> bool:
+    if type(conn) is _ConnectionProxy:
+        conn = conn._connections[conn._alias]
+    vendor = conn.vendor
+    if vendor not in SUPPORTED_NATIVE_VENDORS:
+        return False
+    cls_vendor = getattr(type(conn), "vendor", None)
+    if cls_vendor is not None and cls_vendor != vendor:
+        return False
+    ops = getattr(conn, "ops", None)
+    if ops is not None:
+        ops_mod = type(ops).__module__
+        if vendor == "postgresql" and ".sqlite3." in ops_mod:
+            return False
+        if vendor == "sqlite" and ".postgresql." in ops_mod:
+            return False
+    return True
 
 try:
     from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
@@ -1080,12 +1103,59 @@ def _has_now_db_default(field: models.Field) -> bool:
     return _is_now_db_default_field(field)
 
 
+_ORIG_TIMEZONE_NOW = timezone.now
+_ORIG_DATETIME_CLS = datetime.datetime
+_FROZEN_CLOCK_PROBE_NS = 50_000
+
+
 def compute_auto_now_value(spec: FieldSpec) -> Any:
     if spec.is_datetime:
         return timezone.now()
     if spec.is_date:
         return datetime.date.today()
     return datetime.datetime.now().time()
+
+
+def apply_bulk_auto_now_fields(
+    objs_list: list[Any],
+    auto_fields: tuple[FieldSpec, ...],
+) -> None:
+    if not auto_fields or not objs_list:
+        return
+    enforce_dt_monotonic = (
+        len(objs_list) > 1
+        and timezone.now is _ORIG_TIMEZONE_NOW
+        and any(spec.is_datetime for spec in auto_fields)
+    )
+    prev_dt: datetime.datetime | None = None
+    clock_frozen = False
+    for obj in objs_list:
+        obj_dt: datetime.datetime | None = None
+        for spec in auto_fields:
+            val = compute_auto_now_value(spec)
+            if (
+                enforce_dt_monotonic
+                and not clock_frozen
+                and spec.is_datetime
+                and type(val) is _ORIG_DATETIME_CLS
+            ):
+                if prev_dt is not None and val <= prev_dt:
+                    probe_start = time.monotonic_ns()
+                    while val <= prev_dt:
+                        val = compute_auto_now_value(spec)
+                        if type(val) is not _ORIG_DATETIME_CLS:
+                            clock_frozen = True
+                            break
+                        if val > prev_dt:
+                            break
+                        if time.monotonic_ns() - probe_start >= _FROZEN_CLOCK_PROBE_NS:
+                            clock_frozen = True
+                            break
+                if obj_dt is None or val > obj_dt:
+                    obj_dt = val
+            setattr(obj, spec.attname, val)
+        if obj_dt is not None:
+            prev_dt = obj_dt
 
 
 def resolve_const_db_default(spec: FieldSpec) -> Any:

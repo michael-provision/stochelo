@@ -40,6 +40,7 @@ from stochelo.schema import (
 from stochelo.telemetry import record_native_execution
 from stochelo.wire import (
     LazyCursor,
+    is_supported_native_vendor,
     try_execute_wire_model_select,
     try_execute_wire_plan_models,
     try_execute_wire_plan_values_list,
@@ -1548,7 +1549,7 @@ def try_native_cascade_delete(
     del_qs._for_write = True
     db_alias = del_qs.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return False, None, "unsupported_vendor"
 
     signal_models = {m for m in graph.visited_models if _model_has_delete_signals(m)}
@@ -1674,7 +1675,7 @@ def try_native_model_delete(
 
     db_alias = using or router.db_for_write(model, instance=instance)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return False, None, "unsupported_vendor"
 
     ok_del, del_reason = can_native_delete(schema)

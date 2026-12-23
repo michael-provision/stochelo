@@ -60,6 +60,7 @@ from stochelo.bridge import (
 from stochelo.schema import (
     FieldSpec,
     ModelNativeSchema,
+    apply_bulk_auto_now_fields,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -86,6 +87,7 @@ from stochelo.wire import (
     _get_unified_session_fast,
     _is_unified_conn,
     is_direct_driver_enabled,
+    is_supported_native_vendor,
     record_copy_bulk_insert,
     record_external_wire_execution,
     try_execute_wire_get_pk,
@@ -1527,7 +1529,7 @@ def native_bulk_update(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
     ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
@@ -1694,7 +1696,7 @@ def native_bulk_create_with_conflicts(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
     can_return = bool(conn.features.can_return_rows_from_bulk_insert)
@@ -1714,6 +1716,9 @@ def native_bulk_create_with_conflicts(
 
     prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
 
+    if auto_fields:
+        apply_bulk_auto_now_fields(objs_list, auto_fields)
+
     for obj in objs_list:
         if schema.is_composite_pk:
             for pks in schema.pk_specs:
@@ -1721,9 +1726,6 @@ def native_bulk_create_with_conflicts(
                     obj.__dict__[pks.attname] = pks.field.get_default()
         elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if auto_fields:
-            for spec in auto_fields:
-                setattr(obj, spec.attname, compute_auto_now_value(spec))
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -2457,7 +2459,7 @@ def native_get_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
@@ -2686,7 +2688,7 @@ def native_update_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
@@ -3022,7 +3024,7 @@ def native_model_save(
 
     conn = connections[db_alias]
     vendor = conn.vendor
-    if vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         update_fields_set_fb: frozenset[str] | None = (
             frozenset(update_fields) if update_fields is not None else None
         )
@@ -3773,7 +3775,7 @@ def native_model_refresh_from_db(
 
     db_alias = using or router.db_for_read(cls, instance=instance)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
     inst_dict = instance.__dict__

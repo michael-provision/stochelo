@@ -33,6 +33,8 @@ from django.utils.connection import ConnectionProxy as _ConnectionProxy
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import (
+    RustPgSession,
+    RustSqliteSession,
     async_wire_close_pools,
     hydrate_models,
     reset_after_fork as _native_reset_after_fork,
@@ -56,6 +58,8 @@ from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
 from stochelo.schema import (
     FieldSpec,
     JoinEdge,
+    SUPPORTED_NATIVE_VENDORS,
+    is_supported_native_vendor,
     ModelNativeSchema,
     can_hydrate_model_natively,
     resolve_colref_converters,
@@ -462,6 +466,14 @@ def _is_async_unsafe_active() -> bool:
     return not os.environ.get("DJANGO_ALLOW_ASYNC_UNSAFE")
 
 
+def _session_matches_vendor(session: Any, vendor: str) -> bool:
+    if vendor == "sqlite":
+        return type(session) is RustSqliteSession
+    if vendor == "postgresql":
+        return type(session) is RustPgSession
+    return False
+
+
 def _get_unified_session_fast(conn: Any) -> Any | None:
     if _is_async_unsafe_active():
         return None
@@ -491,7 +503,10 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
             conn.ensure_connection()
         if conn.needs_rollback:
             conn.validate_no_broken_transaction()
-        return cdict.get("_stochelo_rust_session")
+        session = cdict.get("_stochelo_rust_session")
+        if session is not None and not _session_matches_vendor(session, conn.vendor):
+            return None
+        return session
     if conn.force_debug_cursor or conn.execute_wrappers:
         return None
     wrapped = _OBJ_GETATTR(settings, "_wrapped")
@@ -513,6 +528,8 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
         session = cdict.get("_stochelo_rust_session")
     if conn.needs_rollback:
         conn.validate_no_broken_transaction()
+    if session is not None and not _session_matches_vendor(session, conn.vendor):
+        return None
     return session
 
 
@@ -602,7 +619,11 @@ def run_with_execute_wrappers(
     conn = _unwrap_conn(conn)
     wrappers = conn.execute_wrappers
     if not wrappers:
-        res = rust_executor(sql, params)
+        try:
+            res = rust_executor(sql, params)
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
         if res is None:
             return "miss", None
         return "wire", res
@@ -642,7 +663,11 @@ def run_with_execute_wrappers(
             else:
                 can_rust = False
         if can_rust and wire_params is not None:
-            res = rust_executor(eff_sql, wire_params)
+            try:
+                res = rust_executor(eff_sql, wire_params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
             if res is not None:
                 state[1] = "wire"
                 state[2] = res
@@ -713,6 +738,8 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     session = cdict.get("_stochelo_rust_session")
     if session is None:
         return None, "missing_unified_session"
+    if not _session_matches_vendor(session, conn.vendor):
+        return None, "vendor_session_mismatch"
     return session, None
 
 
@@ -805,7 +832,7 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
             return _SQLITE_NO_TZ_KEY
         if vendor == "postgresql":
             session = cdict.get("_stochelo_rust_session")
-            if session is not None:
+            if type(session) is RustPgSession:
                 if (
                     session.tz_is_utc
                     and default_tz_name == "UTC"
@@ -837,7 +864,7 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
                 return _SQLITE_UTC_TZ_KEY
             if vendor == "postgresql":
                 session = cdict.get("_stochelo_rust_session")
-                if session is None or session.tz_is_utc:
+                if type(session) is not RustPgSession or session.tz_is_utc:
                     return _PG_UTC_TZ_KEY
                 return ("postgresql", True, _UTC, "UTC", session.parameter_status("TimeZone"))
         cur_tz_name = "UTC"
@@ -849,7 +876,7 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
     conn_tz = conn.timezone
     if vendor == "postgresql":
         session = cdict.get("_stochelo_rust_session")
-        if session is not None and not session.tz_is_utc:
+        if type(session) is RustPgSession and not session.tz_is_utc:
             return (
                 "postgresql",
                 True,
@@ -2201,12 +2228,16 @@ def try_execute_wire_select(
         if custom_converters:
             if not has_wrappers:
                 if unified_session is not None:
-                    rows = unified_session.exec_values_list(
-                        sql_str,
-                        resolved_params,
-                        coercions_b,
-                        False,
-                    )
+                    try:
+                        rows = unified_session.exec_values_list(
+                            sql_str,
+                            resolved_params,
+                            coercions_b,
+                            False,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     rows = wire_exec_values_list(
                         vendor,
@@ -2267,16 +2298,20 @@ def try_execute_wire_select(
         elif can_native:
             if not has_wrappers:
                 if unified_session is not None:
-                    result = unified_session.exec_models(
-                        sql_str,
-                        resolved_params,
-                        qs.model,
-                        ModelState,
-                        db_alias,
-                        schema.attnames,
-                        coercions_b,
-                        use_inline,
-                    )
+                    try:
+                        result = unified_session.exec_models(
+                            sql_str,
+                            resolved_params,
+                            qs.model,
+                            ModelState,
+                            db_alias,
+                            schema.attnames,
+                            coercions_b,
+                            use_inline,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     result = wire_exec_models(
                         vendor,
@@ -2332,12 +2367,16 @@ def try_execute_wire_select(
         else:
             if not has_wrappers:
                 if unified_session is not None:
-                    rows = unified_session.exec_values_list(
-                        sql_str,
-                        resolved_params,
-                        coercions_b,
-                        False,
-                    )
+                    try:
+                        rows = unified_session.exec_values_list(
+                            sql_str,
+                            resolved_params,
+                            coercions_b,
+                            False,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     rows = wire_exec_values_list(
                         vendor,
@@ -2440,17 +2479,21 @@ def try_execute_wire_select(
                 ]
                 if not has_wrappers:
                     if unified_session is not None:
-                        result = unified_session.exec_models_with_relations(
-                            sql_str,
-                            resolved_params,
-                            qs.model,
-                            ModelState,
-                            db_alias,
-                            schema.attnames,
-                            base_coercions_b,
-                            base_use_inline,
-                            rel_payload,
-                        )
+                        try:
+                            result = unified_session.exec_models_with_relations(
+                                sql_str,
+                                resolved_params,
+                                qs.model,
+                                ModelState,
+                                db_alias,
+                                schema.attnames,
+                                base_coercions_b,
+                                base_use_inline,
+                                rel_payload,
+                            )
+                        except Exception:
+                            with conn.wrap_database_errors:
+                                raise
                     else:
                         result = wire_exec_models_with_relations(
                             vendor,
@@ -2530,12 +2573,16 @@ def try_execute_wire_select(
                 return True, result
             if not has_wrappers:
                 if unified_session is not None:
-                    rows = unified_session.exec_values_list(
-                        sql_str,
-                        resolved_params,
-                        all_coercions_b,
-                        False,
-                    )
+                    try:
+                        rows = unified_session.exec_values_list(
+                            sql_str,
+                            resolved_params,
+                            all_coercions_b,
+                            False,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     rows = wire_exec_values_list(
                         vendor,
@@ -2643,12 +2690,16 @@ def try_execute_wire_select(
 
         if not has_wrappers:
             if unified_session is not None:
-                rows = unified_session.exec_values_list(
-                    sql_str,
-                    resolved_params,
-                    coercions_b,
-                    False,
-                )
+                try:
+                    rows = unified_session.exec_values_list(
+                        sql_str,
+                        resolved_params,
+                        coercions_b,
+                        False,
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 rows = wire_exec_values_list(
                     vendor,
@@ -2789,12 +2840,16 @@ def try_execute_wire_select(
         if not all_native_hydrate:
             if not has_wrappers:
                 if unified_session is not None:
-                    rows = unified_session.exec_values_list(
-                        sql_str,
-                        resolved_params,
-                        coercions_b,
-                        False,
-                    )
+                    try:
+                        rows = unified_session.exec_values_list(
+                            sql_str,
+                            resolved_params,
+                            coercions_b,
+                            False,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     rows = wire_exec_values_list(
                         vendor,
@@ -2920,17 +2975,21 @@ def try_execute_wire_select(
                 )
             if not has_wrappers:
                 if unified_session is not None:
-                    result = unified_session.exec_models_with_relations(
-                        sql_str,
-                        resolved_params,
-                        qs.model,
-                        ModelState,
-                        db_alias,
-                        base_attnames,
-                        base_coercions_b,
-                        base_use_inline,
-                        rel_payload,
-                    )
+                    try:
+                        result = unified_session.exec_models_with_relations(
+                            sql_str,
+                            resolved_params,
+                            qs.model,
+                            ModelState,
+                            db_alias,
+                            base_attnames,
+                            base_coercions_b,
+                            base_use_inline,
+                            rel_payload,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     result = wire_exec_models_with_relations(
                         vendor,
@@ -3006,16 +3065,20 @@ def try_execute_wire_select(
         else:
             if not has_wrappers:
                 if unified_session is not None:
-                    result = unified_session.exec_models(
-                        sql_str,
-                        resolved_params,
-                        qs.model,
-                        ModelState,
-                        db_alias,
-                        base_attnames,
-                        coercions_b,
-                        base_use_inline,
-                    )
+                    try:
+                        result = unified_session.exec_models(
+                            sql_str,
+                            resolved_params,
+                            qs.model,
+                            ModelState,
+                            db_alias,
+                            base_attnames,
+                            coercions_b,
+                            base_use_inline,
+                        )
+                    except Exception:
+                        with conn.wrap_database_errors:
+                            raise
                 else:
                     result = wire_exec_models(
                         vendor,
@@ -3071,12 +3134,16 @@ def try_execute_wire_select(
     elif iterable_cls is ValuesIterable:
         if not has_wrappers:
             if unified_session is not None:
-                result = unified_session.exec_values(
-                    sql_str,
-                    resolved_params,
-                    qs._native_select_keys,
-                    coercions_b,
-                )
+                try:
+                    result = unified_session.exec_values(
+                        sql_str,
+                        resolved_params,
+                        qs._native_select_keys,
+                        coercions_b,
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 result = wire_exec_values(
                     vendor,
@@ -3121,12 +3188,16 @@ def try_execute_wire_select(
     elif iterable_cls is FlatValuesListIterable:
         if not has_wrappers:
             if unified_session is not None:
-                result = unified_session.exec_values_list(
-                    sql_str,
-                    resolved_params,
-                    coercions_b,
-                    True,
-                )
+                try:
+                    result = unified_session.exec_values_list(
+                        sql_str,
+                        resolved_params,
+                        coercions_b,
+                        True,
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 result = wire_exec_values_list(
                     vendor,
@@ -3170,12 +3241,16 @@ def try_execute_wire_select(
     else:
         if not has_wrappers:
             if unified_session is not None:
-                result = unified_session.exec_values_list(
-                    sql_str,
-                    resolved_params,
-                    coercions_b,
-                    False,
-                )
+                try:
+                    result = unified_session.exec_values_list(
+                        sql_str,
+                        resolved_params,
+                        coercions_b,
+                        False,
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 result = wire_exec_values_list(
                     vendor,
@@ -3259,7 +3334,11 @@ def try_execute_wire_count(
 
     if not conn.execute_wrappers:
         if unified_session is not None:
-            result = unified_session.exec_count(sql_str, resolved_params)
+            try:
+                result = unified_session.exec_count(sql_str, resolved_params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             result = wire_exec_count(
                 vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
@@ -3341,7 +3420,11 @@ def try_execute_wire_exists(
 
     if not conn.execute_wrappers:
         if unified_session is not None:
-            result = unified_session.exec_exists(sql_str, resolved_params)
+            try:
+                result = unified_session.exec_exists(sql_str, resolved_params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             result = wire_exec_exists(
                 vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
@@ -3460,13 +3543,17 @@ def try_execute_wire_aggregate(
 
     if not conn.execute_wrappers:
         if unified_session is not None:
-            result = unified_session.exec_aggregate(
-                sql_str,
-                resolved_params,
-                aliases_tup,
-                coercions_b,
-                empty_defaults_tup,
-            )
+            try:
+                result = unified_session.exec_aggregate(
+                    sql_str,
+                    resolved_params,
+                    aliases_tup,
+                    coercions_b,
+                    empty_defaults_tup,
+                )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             result = wire_exec_aggregate(
                 vendor,
@@ -3761,16 +3848,20 @@ def try_execute_wire_model_select(
     if not custom_converters and can_native:
         if not has_wrappers:
             if unified_session is not None:
-                result = unified_session.exec_models(
-                    sql_str,
-                    resolved_params,
-                    schema.model,
-                    ModelState,
-                    db_alias,
-                    attnames,
-                    coercions_b,
-                    use_inline,
-                )
+                try:
+                    result = unified_session.exec_models(
+                        sql_str,
+                        resolved_params,
+                        schema.model,
+                        ModelState,
+                        db_alias,
+                        attnames,
+                        coercions_b,
+                        use_inline,
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 result = wire_exec_models(
                     vendor,
@@ -3817,7 +3908,11 @@ def try_execute_wire_model_select(
 
     if not has_wrappers:
         if unified_session is not None:
-            rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            try:
+                rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             rows = wire_exec_values_list(
                 vendor,
@@ -3911,7 +4006,11 @@ def try_execute_wire_rows(
 
     if not conn.execute_wrappers:
         if unified_session is not None:
-            rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            try:
+                rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             rows = wire_exec_values_list(
                 vendor,
@@ -4028,14 +4127,18 @@ def try_execute_wire_plan_select(
         )
         sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
         if custom_converters or not can_native:
-            if is_sqlite:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
-                )
-            else:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg
-                )
+            try:
+                if is_sqlite:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
+                    )
+                else:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, coercions_b, False, limit_one_arg
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
             if rows is None:
                 return False, None
             if custom_converters and rows:
@@ -4054,53 +4157,61 @@ def try_execute_wire_plan_select(
                     qs.model, db_alias, schema.attnames, (), [], rows
                 )
         elif limit_one_arg is not None:
-            if is_sqlite:
-                result = unified_session.exec_plan_first(
-                    exec_plan,
-                    limit_one_arg[0],
-                    limit_one_arg[1],
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    coercions_b,
-                    use_inline,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_first(
-                    exec_plan,
-                    limit_one_arg[0],
-                    limit_one_arg[1],
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    coercions_b,
-                    use_inline,
-                )
+            try:
+                if is_sqlite:
+                    result = unified_session.exec_plan_first(
+                        exec_plan,
+                        limit_one_arg[0],
+                        limit_one_arg[1],
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        coercions_b,
+                        use_inline,
+                        sqlite_tz,
+                    )
+                else:
+                    result = unified_session.exec_plan_first(
+                        exec_plan,
+                        limit_one_arg[0],
+                        limit_one_arg[1],
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        coercions_b,
+                        use_inline,
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
-            if is_sqlite:
-                result = unified_session.exec_plan_models(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    coercions_b,
-                    use_inline,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_models(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    coercions_b,
-                    use_inline,
-                )
+            try:
+                if is_sqlite:
+                    result = unified_session.exec_plan_models(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        coercions_b,
+                        use_inline,
+                        sqlite_tz,
+                    )
+                else:
+                    result = unified_session.exec_plan_models(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        schema.attnames,
+                        coercions_b,
+                        use_inline,
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         if result is None:
             return False, None
         if result or not exec_plan.is_known_empty():
@@ -4156,44 +4267,52 @@ def try_execute_wire_plan_select(
                         t_use_inline,
                     ) in enumerate(rel_templates)
                 ]
-                if is_sqlite:
-                    result = unified_session.exec_plan_models_with_relations(
-                        exec_plan,
-                        qs.model,
-                        ModelState,
-                        db_alias,
-                        schema.attnames,
-                        base_coercions_b,
-                        base_use_inline,
-                        rel_payload,
-                        limit_one_arg,
-                        sqlite_tz,
-                    )
-                else:
-                    result = unified_session.exec_plan_models_with_relations(
-                        exec_plan,
-                        qs.model,
-                        ModelState,
-                        db_alias,
-                        schema.attnames,
-                        base_coercions_b,
-                        base_use_inline,
-                        rel_payload,
-                        limit_one_arg,
-                    )
+                try:
+                    if is_sqlite:
+                        result = unified_session.exec_plan_models_with_relations(
+                            exec_plan,
+                            qs.model,
+                            ModelState,
+                            db_alias,
+                            schema.attnames,
+                            base_coercions_b,
+                            base_use_inline,
+                            rel_payload,
+                            limit_one_arg,
+                            sqlite_tz,
+                        )
+                    else:
+                        result = unified_session.exec_plan_models_with_relations(
+                            exec_plan,
+                            qs.model,
+                            ModelState,
+                            db_alias,
+                            schema.attnames,
+                            base_coercions_b,
+                            base_use_inline,
+                            rel_payload,
+                            limit_one_arg,
+                        )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
                 if result is None:
                     return False, None
                 if result or not exec_plan.is_known_empty():
                     _WIRE_EXEC_INC()
                 return True, result
-            if is_sqlite:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, all_coercions_b, False, limit_one_arg, sqlite_tz
-                )
-            else:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, all_coercions_b, False, limit_one_arg
-                )
+            try:
+                if is_sqlite:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, all_coercions_b, False, limit_one_arg, sqlite_tz
+                    )
+                else:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, all_coercions_b, False, limit_one_arg
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
             if rows is None:
                 return False, None
             if sr_converters and rows:
@@ -4257,14 +4376,18 @@ def try_execute_wire_plan_select(
                     projected_atts.append(schema.fields_by_column[item_col].attname)
                 base_field_attnames = tuple(projected_atts)
 
-        if is_sqlite:
-            rows = unified_session.exec_plan_values_list(
-                exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
-            )
-        else:
-            rows = unified_session.exec_plan_values_list(
-                exec_plan, coercions_b, False, limit_one_arg
-            )
+        try:
+            if is_sqlite:
+                rows = unified_session.exec_plan_values_list(
+                    exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
+                )
+            else:
+                rows = unified_session.exec_plan_values_list(
+                    exec_plan, coercions_b, False, limit_one_arg
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
         if rows is None:
             return False, None
         if rows:
@@ -4359,14 +4482,18 @@ def try_execute_wire_plan_select(
                 can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
             )
         if not all_native_hydrate:
-            if is_sqlite:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
-                )
-            else:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg
-                )
+            try:
+                if is_sqlite:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
+                    )
+                else:
+                    rows = unified_session.exec_plan_values_list(
+                        exec_plan, coercions_b, False, limit_one_arg
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
             if rows is None:
                 return False, None
             rel_meta = []
@@ -4450,127 +4577,151 @@ def try_execute_wire_plan_select(
                         t_use_inline,
                     )
                 )
-            if is_sqlite:
-                result = unified_session.exec_plan_models_with_relations(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    base_coercions_b,
-                    base_use_inline,
-                    rel_payload,
-                    limit_one_arg,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_models_with_relations(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    base_coercions_b,
-                    base_use_inline,
-                    rel_payload,
-                    limit_one_arg,
-                )
+            try:
+                if is_sqlite:
+                    result = unified_session.exec_plan_models_with_relations(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        base_coercions_b,
+                        base_use_inline,
+                        rel_payload,
+                        limit_one_arg,
+                        sqlite_tz,
+                    )
+                else:
+                    result = unified_session.exec_plan_models_with_relations(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        base_coercions_b,
+                        base_use_inline,
+                        rel_payload,
+                        limit_one_arg,
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         elif limit_one_arg is not None:
-            if is_sqlite:
-                result = unified_session.exec_plan_first(
-                    exec_plan,
-                    limit_one_arg[0],
-                    limit_one_arg[1],
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    coercions_b,
-                    base_use_inline,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_first(
-                    exec_plan,
-                    limit_one_arg[0],
-                    limit_one_arg[1],
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    coercions_b,
-                    base_use_inline,
-                )
+            try:
+                if is_sqlite:
+                    result = unified_session.exec_plan_first(
+                        exec_plan,
+                        limit_one_arg[0],
+                        limit_one_arg[1],
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        coercions_b,
+                        base_use_inline,
+                        sqlite_tz,
+                    )
+                else:
+                    result = unified_session.exec_plan_first(
+                        exec_plan,
+                        limit_one_arg[0],
+                        limit_one_arg[1],
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        coercions_b,
+                        base_use_inline,
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
-            if is_sqlite:
-                result = unified_session.exec_plan_models(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    coercions_b,
-                    base_use_inline,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_models(
-                    exec_plan,
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_attnames,
-                    coercions_b,
-                    base_use_inline,
-                )
+            try:
+                if is_sqlite:
+                    result = unified_session.exec_plan_models(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        coercions_b,
+                        base_use_inline,
+                        sqlite_tz,
+                    )
+                else:
+                    result = unified_session.exec_plan_models(
+                        exec_plan,
+                        qs.model,
+                        ModelState,
+                        db_alias,
+                        base_attnames,
+                        coercions_b,
+                        base_use_inline,
+                    )
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
     elif iterable_cls is ValuesIterable:
-        if is_sqlite:
-            result = unified_session.exec_plan_values(
-                exec_plan,
-                qs._native_select_keys,
-                coercions_b,
-                limit_one_arg,
-                sqlite_tz,
-            )
-        else:
-            result = unified_session.exec_plan_values(
-                exec_plan,
-                qs._native_select_keys,
-                coercions_b,
-                limit_one_arg,
-            )
+        try:
+            if is_sqlite:
+                result = unified_session.exec_plan_values(
+                    exec_plan,
+                    qs._native_select_keys,
+                    coercions_b,
+                    limit_one_arg,
+                    sqlite_tz,
+                )
+            else:
+                result = unified_session.exec_plan_values(
+                    exec_plan,
+                    qs._native_select_keys,
+                    coercions_b,
+                    limit_one_arg,
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
     elif iterable_cls is FlatValuesListIterable:
-        if is_sqlite:
-            result = unified_session.exec_plan_values_list(
-                exec_plan,
-                coercions_b,
-                True,
-                limit_one_arg,
-                sqlite_tz,
-            )
-        else:
-            result = unified_session.exec_plan_values_list(
-                exec_plan,
-                coercions_b,
-                True,
-                limit_one_arg,
-            )
+        try:
+            if is_sqlite:
+                result = unified_session.exec_plan_values_list(
+                    exec_plan,
+                    coercions_b,
+                    True,
+                    limit_one_arg,
+                    sqlite_tz,
+                )
+            else:
+                result = unified_session.exec_plan_values_list(
+                    exec_plan,
+                    coercions_b,
+                    True,
+                    limit_one_arg,
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
     else:
-        if is_sqlite:
-            result = unified_session.exec_plan_values_list(
-                exec_plan,
-                coercions_b,
-                False,
-                limit_one_arg,
-                sqlite_tz,
-            )
-        else:
-            result = unified_session.exec_plan_values_list(
-                exec_plan,
-                coercions_b,
-                False,
-                limit_one_arg,
-            )
+        try:
+            if is_sqlite:
+                result = unified_session.exec_plan_values_list(
+                    exec_plan,
+                    coercions_b,
+                    False,
+                    limit_one_arg,
+                    sqlite_tz,
+                )
+            else:
+                result = unified_session.exec_plan_values_list(
+                    exec_plan,
+                    coercions_b,
+                    False,
+                    limit_one_arg,
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
 
     if result is None:
         return False, None
@@ -4588,10 +4739,14 @@ def try_execute_wire_plan_count(
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
         return False, 0
-    if conn.vendor == "sqlite":
-        result = unified_session.exec_plan_count(exec_plan, _sqlite_tz_is_utc(conn))
-    else:
-        result = unified_session.exec_plan_count(exec_plan)
+    try:
+        if conn.vendor == "sqlite":
+            result = unified_session.exec_plan_count(exec_plan, _sqlite_tz_is_utc(conn))
+        else:
+            result = unified_session.exec_plan_count(exec_plan)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if result is None:
         return False, 0
     count_val = int(result)
@@ -4609,10 +4764,14 @@ def try_execute_wire_plan_exists(
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
         return False, False
-    if conn.vendor == "sqlite":
-        result = unified_session.exec_plan_exists(exec_plan, _sqlite_tz_is_utc(conn))
-    else:
-        result = unified_session.exec_plan_exists(exec_plan)
+    try:
+        if conn.vendor == "sqlite":
+            result = unified_session.exec_plan_exists(exec_plan, _sqlite_tz_is_utc(conn))
+        else:
+            result = unified_session.exec_plan_exists(exec_plan)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if result is None:
         return False, False
     exists_val = bool(result)
@@ -4664,25 +4823,29 @@ def try_execute_wire_plan_aggregate(
         coercions_b = bytes(coercions_l)
         empty_defaults_tup = tuple(empty_defaults_l)
 
-    if conn.vendor == "sqlite":
-        result = unified_session.exec_plan_aggregate(
-            exec_plan,
-            rust_items,
-            aliases_tup,
-            coercions_b,
-            empty_defaults_tup,
-            elide_empty,
-            _sqlite_tz_is_utc(conn, tz_key),
-        )
-    else:
-        result = unified_session.exec_plan_aggregate(
-            exec_plan,
-            rust_items,
-            aliases_tup,
-            coercions_b,
-            empty_defaults_tup,
-            elide_empty,
-        )
+    try:
+        if conn.vendor == "sqlite":
+            result = unified_session.exec_plan_aggregate(
+                exec_plan,
+                rust_items,
+                aliases_tup,
+                coercions_b,
+                empty_defaults_tup,
+                elide_empty,
+                _sqlite_tz_is_utc(conn, tz_key),
+            )
+        else:
+            result = unified_session.exec_plan_aggregate(
+                exec_plan,
+                rust_items,
+                aliases_tup,
+                coercions_b,
+                empty_defaults_tup,
+                elide_empty,
+            )
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if result is None:
         return False, None
     if not (elide_empty and exec_plan.is_known_empty()):
@@ -4728,39 +4891,47 @@ def try_execute_wire_plan_models(
     can_native = can_hydrate_model_natively(schema)
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
     if not custom_converters and can_native:
-        if is_sqlite:
-            result = unified_session.exec_plan_models(
-                exec_plan,
-                schema.model,
-                ModelState,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-                sqlite_tz,
-            )
-        else:
-            result = unified_session.exec_plan_models(
-                exec_plan,
-                schema.model,
-                ModelState,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-            )
+        try:
+            if is_sqlite:
+                result = unified_session.exec_plan_models(
+                    exec_plan,
+                    schema.model,
+                    ModelState,
+                    db_alias,
+                    attnames,
+                    coercions_b,
+                    use_inline,
+                    sqlite_tz,
+                )
+            else:
+                result = unified_session.exec_plan_models(
+                    exec_plan,
+                    schema.model,
+                    ModelState,
+                    db_alias,
+                    attnames,
+                    coercions_b,
+                    use_inline,
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
         if result is None:
             return False, None
         if result or not exec_plan.is_known_empty():
             _WIRE_EXEC_INC()
         return True, result
 
-    if is_sqlite:
-        rows = unified_session.exec_plan_values_list(
-            exec_plan, coercions_b, False, None, sqlite_tz
-        )
-    else:
-        rows = unified_session.exec_plan_values_list(exec_plan, coercions_b, False, None)
+    try:
+        if is_sqlite:
+            rows = unified_session.exec_plan_values_list(
+                exec_plan, coercions_b, False, None, sqlite_tz
+            )
+        else:
+            rows = unified_session.exec_plan_values_list(exec_plan, coercions_b, False, None)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if rows is None:
         return False, None
     if custom_converters and rows:
@@ -4806,12 +4977,16 @@ def try_execute_wire_plan_values_list(
 
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
     if custom_converters:
-        if is_sqlite:
-            rows = unified_session.exec_plan_values_list(
-                exec_plan, coercions_b, False, None, sqlite_tz
-            )
-        else:
-            rows = unified_session.exec_plan_values_list(exec_plan, coercions_b, False, None)
+        try:
+            if is_sqlite:
+                rows = unified_session.exec_plan_values_list(
+                    exec_plan, coercions_b, False, None, sqlite_tz
+                )
+            else:
+                rows = unified_session.exec_plan_values_list(exec_plan, coercions_b, False, None)
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
         if rows is None:
             return False, None
         if rows:
@@ -4822,12 +4997,16 @@ def try_execute_wire_plan_values_list(
             return True, [r[0] for r in rows]
         return True, rows
 
-    if is_sqlite:
-        out = unified_session.exec_plan_values_list(
-            exec_plan, coercions_b, flat, None, sqlite_tz
-        )
-    else:
-        out = unified_session.exec_plan_values_list(exec_plan, coercions_b, flat, None)
+    try:
+        if is_sqlite:
+            out = unified_session.exec_plan_values_list(
+                exec_plan, coercions_b, flat, None, sqlite_tz
+            )
+        else:
+            out = unified_session.exec_plan_values_list(exec_plan, coercions_b, flat, None)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if out is None:
         return False, None
     if out or not exec_plan.is_known_empty():
@@ -4880,55 +5059,63 @@ def try_execute_wire_get_pk(
     )
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
     if not custom_converters and can_native:
-        if is_sqlite:
-            result = unified_session.exec_plan_get_pk(
-                schema.table,
-                schema.pk_spec.column,
-                select_cols,
-                pk_val,
-                schema.model,
-                ModelState,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-                sqlite_tz,
-            )
-        else:
-            result = unified_session.exec_plan_get_pk(
-                schema.table,
-                schema.pk_spec.column,
-                select_cols,
-                pk_val,
-                schema.model,
-                ModelState,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-            )
+        try:
+            if is_sqlite:
+                result = unified_session.exec_plan_get_pk(
+                    schema.table,
+                    schema.pk_spec.column,
+                    select_cols,
+                    pk_val,
+                    schema.model,
+                    ModelState,
+                    db_alias,
+                    attnames,
+                    coercions_b,
+                    use_inline,
+                    sqlite_tz,
+                )
+            else:
+                result = unified_session.exec_plan_get_pk(
+                    schema.table,
+                    schema.pk_spec.column,
+                    select_cols,
+                    pk_val,
+                    schema.model,
+                    ModelState,
+                    db_alias,
+                    attnames,
+                    coercions_b,
+                    use_inline,
+                )
+        except Exception:
+            with conn.wrap_database_errors:
+                raise
         if result is None:
             return False, None
         _WIRE_EXEC_INC()
         return True, result
 
-    if is_sqlite:
-        rows = unified_session.exec_plan_get_pk_rows(
-            schema.table,
-            schema.pk_spec.column,
-            select_cols,
-            pk_val,
-            coercions_b,
-            sqlite_tz,
-        )
-    else:
-        rows = unified_session.exec_plan_get_pk_rows(
-            schema.table,
-            schema.pk_spec.column,
-            select_cols,
-            pk_val,
-            coercions_b,
-        )
+    try:
+        if is_sqlite:
+            rows = unified_session.exec_plan_get_pk_rows(
+                schema.table,
+                schema.pk_spec.column,
+                select_cols,
+                pk_val,
+                coercions_b,
+                sqlite_tz,
+            )
+        else:
+            rows = unified_session.exec_plan_get_pk_rows(
+                schema.table,
+                schema.pk_spec.column,
+                select_cols,
+                pk_val,
+                coercions_b,
+            )
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if rows is None:
         return False, None
     if custom_converters and rows:
@@ -4981,23 +5168,27 @@ def try_execute_wire_get_pk_rows(
         select_cols = tuple(s.column for s in target_specs)
 
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-    if is_sqlite:
-        rows = unified_session.exec_plan_get_pk_rows(
-            schema.table,
-            schema.pk_spec.column,
-            select_cols,
-            pk_val,
-            coercions_b,
-            sqlite_tz,
-        )
-    else:
-        rows = unified_session.exec_plan_get_pk_rows(
-            schema.table,
-            schema.pk_spec.column,
-            select_cols,
-            pk_val,
-            coercions_b,
-        )
+    try:
+        if is_sqlite:
+            rows = unified_session.exec_plan_get_pk_rows(
+                schema.table,
+                schema.pk_spec.column,
+                select_cols,
+                pk_val,
+                coercions_b,
+                sqlite_tz,
+            )
+        else:
+            rows = unified_session.exec_plan_get_pk_rows(
+                schema.table,
+                schema.pk_spec.column,
+                select_cols,
+                pk_val,
+                coercions_b,
+            )
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if rows is None:
         return False, None
     if custom_converters and rows:
@@ -5082,7 +5273,13 @@ def try_execute_wire_values_list(
     if custom_converters:
         if not has_wrappers:
             if unified_session is not None:
-                rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+                try:
+                    rows = unified_session.exec_values_list(
+                        sql_str, resolved_params, coercions_b, False
+                    )
+                except Exception:
+                    with conn.wrap_database_errors:
+                        raise
             else:
                 rows = wire_exec_values_list(
                     vendor,
@@ -5120,7 +5317,11 @@ def try_execute_wire_values_list(
 
     if not has_wrappers:
         if unified_session is not None:
-            out = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, flat)
+            try:
+                out = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, flat)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             out = wire_exec_values_list(
                 vendor,
@@ -5185,7 +5386,11 @@ def try_execute_wire_coerced_rows(
 
     if not conn.execute_wrappers:
         if unified_session is not None:
-            rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            try:
+                rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
         else:
             rows = wire_exec_values_list(
                 vendor,
@@ -5243,7 +5448,11 @@ def try_execute_wire_pipelined_batch(
     session = _get_unified_session_fast(conn)
     if session is None or not hasattr(session, "exec_pipelined_batch"):
         return False, None
-    res = session.exec_pipelined_batch(items)
+    try:
+        res = session.exec_pipelined_batch(items)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
     if res is None:
         return False, None
     out_list, executed_count = res

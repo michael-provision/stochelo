@@ -4623,7 +4623,7 @@ def native_mti_create(
     qs._for_write = True
     db_alias = patch_mod._resolve_qs_db(qs, for_write=True)
     conn = connections[db_alias]
-    if conn.vendor not in patch_mod.SUPPORTED_VENDORS:
+    if not patch_mod.is_supported_native_vendor(conn):
         return False, None
 
     # Instantiate using Django's own constructor for exact default/descriptor/init semantics.

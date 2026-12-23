@@ -203,6 +203,7 @@ pub enum WireError {
     CoercionFailed,
     ConnectionFailed(String),
     QueryFailed(String),
+    Interrupted,
     AcquireTimeout(String),
 }
 

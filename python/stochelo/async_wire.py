@@ -114,6 +114,7 @@ from stochelo.schema import (
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
+    apply_bulk_auto_now_fields,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -160,6 +161,7 @@ from stochelo.wire import (
     _resolve_wire_params,
     _wire_tz_cache_key,
     is_direct_driver_enabled,
+    is_supported_native_vendor,
     record_external_wire_execution,
     resolve_pg_dsn,
     resolve_pg_prepare_threshold,
@@ -448,7 +450,7 @@ async def _resolve_async_pg_target_for_db(
         return None, None, 0, "cross_db_subquery"
 
     conn = connections[db_alias]
-    if conn.vendor != "postgresql":
+    if not is_supported_native_vendor(conn) or conn.vendor != "postgresql":
         return None, conn, 0, "non_postgres_vendor"
 
     blocker = _check_conn_async_pool_blockers(conn)
@@ -956,6 +958,7 @@ class _AsyncPrefetchCursor:
     leaf_to_attr: str | None
     done_prefix: str
     followed_auto: frozenset[tuple[type[Model], str]]
+    followed_explicit_qs: tuple[Any, ...] = ()
 
 
 def _resolve_async_prefetch_source_qs(
@@ -1813,6 +1816,7 @@ def _build_async_prefetch_cursors(
     lookups: tuple[Any, ...],
     done_prefix: str,
     followed_auto: frozenset[tuple[type[Model], str]],
+    followed_explicit_qs: tuple[Any, ...] = (),
 ) -> list[_AsyncPrefetchCursor] | None:
     cursors: list[_AsyncPrefetchCursor] = []
     for lookup in lookups:
@@ -1848,6 +1852,7 @@ def _build_async_prefetch_cursors(
                 leaf_to_attr=leaf_to_attr,
                 done_prefix=done_prefix,
                 followed_auto=followed_auto,
+                followed_explicit_qs=followed_explicit_qs,
             )
         )
     return cursors
@@ -2072,6 +2077,7 @@ async def _run_async_prefetch_related(
             wave_write_slots.add(write_slot)
             if cur_to_attr is not None:
                 wave_producing_to_attrs.setdefault(inst_key, set()).add(cur_to_attr)
+            task["explicit_qs"] = cur_custom_qs
             scheduled.append((cursor, task, cur_full_to, edge_key))
 
         if not scheduled:
@@ -2112,15 +2118,32 @@ async def _run_async_prefetch_related(
             next_objs = _attach_async_prefetch_task(task, raw_results.get(idx))
             done_queries[cur_full_to] = next_objs
             extra_lookups = task["extra_lookups"]
-            if extra_lookups and next_objs and edge_key not in cursor.followed_auto:
+            exp_qs = task.get("explicit_qs")
+            can_follow_extra = (
+                (not any(prev is exp_qs for prev in cursor.followed_explicit_qs))
+                if exp_qs is not None
+                else (edge_key not in cursor.followed_auto)
+            )
+            if extra_lookups and next_objs and can_follow_extra:
                 if _has_conflicting_or_duplicate_lookups(extra_lookups):
                     return False, "prefetch_conflicting_lookups"
                 ensure_prefetched_caches(next_objs)
+                next_auto = (
+                    cursor.followed_auto
+                    if exp_qs is not None
+                    else (cursor.followed_auto | {edge_key})
+                )
+                next_exp = (
+                    (*cursor.followed_explicit_qs, exp_qs)
+                    if exp_qs is not None
+                    else cursor.followed_explicit_qs
+                )
                 spawned = _build_async_prefetch_cursors(
                     next_objs,
                     extra_lookups,
                     cur_full_to,
-                    cursor.followed_auto | {edge_key},
+                    next_auto,
+                    next_exp,
                 )
                 if spawned is None:
                     return False, "prefetch_unsupported_lookup"
@@ -2991,7 +3014,8 @@ async def patched_ain_bulk_impl(
     if not is_direct_driver_enabled() or not _has_standard_qs_methods(self, ("in_bulk",)):
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
-    if connections[self.db].vendor != "postgresql":
+    conn_in_bulk = connections[self.db]
+    if not is_supported_native_vendor(conn_in_bulk) or conn_in_bulk.vendor != "postgresql":
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
     _flush_async_deferred_filter(self)
@@ -3834,6 +3858,8 @@ async def patched_abulk_create_impl(
     objs_with_pk: list[Any] = []
     objs_without_pk: list[Any] = []
     auto_fields = schema.auto_now_or_add_fields
+    if auto_fields:
+        apply_bulk_auto_now_fields(objs_list, auto_fields)
     for obj in objs_list:
         if (
             not schema.pk_is_auto
@@ -3841,9 +3867,6 @@ async def patched_abulk_create_impl(
             and schema.pk_spec.field.has_default()
         ):
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if auto_fields:
-            for spec in auto_fields:
-                setattr(obj, spec.attname, compute_auto_now_value(spec))
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:

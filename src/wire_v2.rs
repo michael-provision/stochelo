@@ -20,9 +20,13 @@ use postgres::Row as PgRow;
 #[cfg(feature = "python")]
 use pyo3::types::{PyAnyMethods, PyTupleMethods};
 #[cfg(feature = "python")]
+use rusqlite::backup::{Backup as SqliteBackup, StepResult as SqliteBackupStepResult};
+#[cfg(feature = "python")]
 use rusqlite::limits::Limit;
+#[cfg(feature = "python")]
+use rusqlite::DatabaseName as SqliteDatabaseName;
 #[cfg(any(feature = "python", test))]
-use rusqlite::{params_from_iter, Connection as SqliteConnection, OpenFlags};
+use rusqlite::{params_from_iter, Connection as SqliteConnection, ErrorCode as RusqliteErrorCode, OpenFlags};
 use tokio::runtime::Runtime as TokioRuntime;
 use tokio::sync::{Mutex as TokioMutex, Semaphore};
 #[cfg(feature = "python")]
@@ -267,6 +271,19 @@ pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
+fn map_sqlite_wire_err(err: rusqlite::Error) -> WireError {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ref ffi_err, _)
+            if ffi_err.code == RusqliteErrorCode::OperationInterrupted
+    ) {
+        WireError::Interrupted
+    } else {
+        WireError::QueryFailed(err.to_string())
+    }
+}
+
+#[cfg(any(feature = "python", test))]
 struct SqliteSessionCore {
     owner_pid: u32,
     conn: Option<SqliteConnection>,
@@ -448,10 +465,10 @@ impl SqliteSessionCore {
         }
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_wire_err)?;
         let mut rows = stmt
             .query(params_from_iter(params.iter()))
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_wire_err)?;
         f(&mut rows)
     }
 
@@ -481,7 +498,7 @@ impl SqliteSessionCore {
         }
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_wire_err)?;
         if params.is_empty() {
             stmt.clear_bindings();
         } else {
@@ -514,7 +531,7 @@ impl SqliteSessionCore {
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_wire_err)?;
         if sql_params.is_empty() {
             stmt.clear_bindings();
         } else {
@@ -561,7 +578,7 @@ impl SqliteSessionCore {
         )?;
         let mut stmt = conn
             .prepare_cached(scratch_sql.as_str())
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_wire_err)?;
         stmt.clear_bindings();
         if !pk_is_null {
             if let Err(err) = crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
@@ -1008,6 +1025,28 @@ pub(crate) fn try_local_savepoint_rollback(
 }
 
 #[cfg(feature = "python")]
+enum PgWireQueryErr {
+    Fallback(#[allow(dead_code)] WireError),
+    Pg(postgres::Error),
+}
+
+#[cfg(feature = "python")]
+impl From<WireError> for PgWireQueryErr {
+    fn from(err: WireError) -> Self {
+        PgWireQueryErr::Fallback(err)
+    }
+}
+
+#[cfg(feature = "python")]
+fn classify_pg_wire_err(in_tx: bool, e: postgres::Error) -> PgWireQueryErr {
+    if e.as_db_error().is_some() && (in_tx || !is_pg_prepare_type_mismatch(&e)) {
+        PgWireQueryErr::Pg(e)
+    } else {
+        PgWireQueryErr::Fallback(WireError::QueryFailed(e.to_string()))
+    }
+}
+
+#[cfg(feature = "python")]
 #[derive(Debug, Clone, Copy)]
 struct OpenCursorEntry {
     with_hold: bool,
@@ -1340,7 +1379,7 @@ impl PgSessionCore {
         &mut self,
         django_sql: &str,
         params: &[WireParam],
-    ) -> Result<Vec<PgRow>, WireError> {
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         self.query_wire_rows_mode(django_sql, PgSqlMode::Django, params)
     }
 
@@ -1350,11 +1389,11 @@ impl PgSessionCore {
         mode: PgSqlMode,
         params: &[WireParam],
         oids_slice: &[u32],
-    ) -> Result<Vec<PgRow>, WireError> {
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let pg_sql_owned = match mode {
             PgSqlMode::RawNoParam => {
                 if !params.is_empty() {
-                    return Err(WireError::ParamCountMismatch);
+                    return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
                 None
             }
@@ -1362,7 +1401,7 @@ impl PgSessionCore {
             PgSqlMode::Django => {
                 let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count != params.len() {
-                    return Err(WireError::ParamCountMismatch);
+                    return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
                 Some(rewritten)
             }
@@ -1396,7 +1435,11 @@ impl PgSessionCore {
         } = self;
         let client = client
             .as_ref()
-            .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
+            .ok_or_else(|| {
+                PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                    "PostgreSQL session is closed".to_string(),
+                ))
+            })?;
 
         let (ctrl_res, query_res) = match ctrl_batch.as_deref() {
             Some(ctrl_sql) => {
@@ -1421,7 +1464,7 @@ impl PgSessionCore {
                     } else if e.as_db_error().is_none() {
                         *io_errored = true;
                     }
-                    return Err(WireError::QueryFailed(e.to_string()));
+                    return Err(classify_pg_wire_err(*in_tx, e));
                 }
             }
         }
@@ -1445,7 +1488,7 @@ impl PgSessionCore {
                         if err.as_db_error().is_none() {
                             *io_errored = true;
                         }
-                        Err(WireError::QueryFailed(err.to_string()))
+                        Err(classify_pg_wire_err(*in_tx, err))
                     }
                 }
             }
@@ -1455,7 +1498,7 @@ impl PgSessionCore {
                 } else if e.as_db_error().is_none() {
                     *io_errored = true;
                 }
-                Err(WireError::QueryFailed(e.to_string()))
+                Err(classify_pg_wire_err(*in_tx, e))
             }
         }
     }
@@ -1465,7 +1508,7 @@ impl PgSessionCore {
         sql: &str,
         mode: PgSqlMode,
         params: &[WireParam],
-    ) -> Result<Vec<PgRow>, WireError> {
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let param_oids = infer_wire_param_oids_inline(params);
         let oids_slice = param_oids.as_slice();
         if !self.should_prepare(sql, mode, oids_slice) {
@@ -1474,7 +1517,7 @@ impl PgSessionCore {
         let needs_begin = !self.autocommit && !self.in_tx;
         if let Some(entry) = self.stmts.get(sql, mode, oids_slice) {
             if entry.expected_params != params.len() {
-                return Err(WireError::ParamCountMismatch);
+                return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
             }
             let stmt_clone = entry.stmt.clone();
             let Self {
@@ -1487,7 +1530,9 @@ impl PgSessionCore {
                 ..
             } = self;
             let client = client.as_ref().ok_or_else(|| {
-                WireError::ConnectionFailed("PostgreSQL session is closed".to_string())
+                PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                    "PostgreSQL session is closed".to_string(),
+                ))
             })?;
             let (ctrl_res, query_res) = Self::query_stmt_wire(
                 runtime,
@@ -1509,20 +1554,23 @@ impl PgSessionCore {
                         if *in_tx && e.as_db_error().is_some() {
                             *tx_aborted = true;
                         }
-                        return Err(WireError::QueryFailed(e.to_string()));
+                        return Err(classify_pg_wire_err(*in_tx, e));
                     }
                 }
             }
             match query_res {
                 Ok(rows) => return Ok(rows),
-                Err(_) if !*in_tx => {
+                Err(e) if !*in_tx && e.as_db_error().is_none() => {
+                    self.stmts.clear();
+                }
+                Err(e) if !*in_tx && is_pg_prepare_type_mismatch(&e) => {
                     self.stmts.clear();
                 }
                 Err(e) => {
                     if *in_tx && e.as_db_error().is_some() {
                         *tx_aborted = true;
                     }
-                    return Err(WireError::QueryFailed(e.to_string()));
+                    return Err(classify_pg_wire_err(*in_tx, e));
                 }
             }
         }
@@ -1539,7 +1587,11 @@ impl PgSessionCore {
         } = self;
         let client = client
             .as_ref()
-            .ok_or_else(|| WireError::ConnectionFailed("PostgreSQL session is closed".to_string()))?;
+            .ok_or_else(|| {
+                PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                    "PostgreSQL session is closed".to_string(),
+                ))
+            })?;
         let max_attempts = if *in_tx { 1 } else { 2 };
         for attempt in 0..max_attempts {
             let cur_needs_begin = !autocommit && !*in_tx;
@@ -1560,12 +1612,18 @@ impl PgSessionCore {
                 true,
             ) {
                 Ok(e) => e,
-                Err(Ok(_)) => return Err(WireError::ParamCountMismatch),
-                Err(Err(_)) if attempt == 0 && !*in_tx => {
+                Err(Ok(_)) => {
+                    return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
+                }
+                Err(Err(e))
+                    if attempt == 0
+                        && !*in_tx
+                        && (e.as_db_error().is_none() || is_pg_prepare_type_mismatch(&e)) =>
+                {
                     stmts.clear();
                     continue;
                 }
-                Err(Err(e)) => return Err(WireError::QueryFailed(e.to_string())),
+                Err(Err(e)) => return Err(classify_pg_wire_err(*in_tx, e)),
             };
             let stmt_clone = entry.stmt.clone();
             let (_, query_res) = Self::query_stmt_wire(
@@ -1579,18 +1637,24 @@ impl PgSessionCore {
             )?;
             match query_res {
                 Ok(rows) => return Ok(rows),
-                Err(_) if attempt == 0 && !*in_tx => {
+                Err(e)
+                    if attempt == 0
+                        && !*in_tx
+                        && (e.as_db_error().is_none() || is_pg_prepare_type_mismatch(&e)) =>
+                {
                     stmts.clear();
                 }
                 Err(e) => {
                     if *in_tx && e.as_db_error().is_some() {
                         *tx_aborted = true;
                     }
-                    return Err(WireError::QueryFailed(e.to_string()));
+                    return Err(classify_pg_wire_err(*in_tx, e));
                 }
             }
         }
-        Err(WireError::QueryFailed("postgres query failed".to_string()))
+        Err(PgWireQueryErr::Fallback(WireError::QueryFailed(
+            "postgres query failed".to_string(),
+        )))
     }
 }
 
@@ -2503,9 +2567,11 @@ fn format_pg_db_error_message(
 
 #[cfg(feature = "python")]
 mod py_wire_v2 {
+    use std::os::raw::c_int;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use postgres::types::{
         private::BytesMut, FromSql, IsNull, Kind as PgKind, ToSql, Type as PgType,
@@ -2532,17 +2598,18 @@ mod py_wire_v2 {
         first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
         format_pg_range_text_wire, has_multiple_sql_statements, infer_wire_param_oids_inline,
         invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
-        is_pg_prepare_type_mismatch, is_rollback_to_savepoint, is_valid_ymd, parse_iso_date,
-        parse_iso_datetime, parse_iso_time, parse_prepare_threshold, parse_uuid_bytes,
-        pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
-        pg_range_subtype, pg_type_from_hint_oid, pipeline_ordered, push_pg_array_text_str,
-        quote_pg_savepoint_ident, rewrite_django_sql, run_async_pg_query_with_threshold,
-        scalar_oid_to_array_oid, try_elide_pending_savepoint_commit, try_local_savepoint_rollback,
-        widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry,
-        ParamOids,
+        is_pg_prepare_type_mismatch, is_rollback_to_savepoint, is_valid_ymd, map_sqlite_wire_err,
+        parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
+        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
+        pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid, pipeline_ordered,
+        push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
+        run_async_pg_query_with_threshold, scalar_oid_to_array_oid,
+        try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
+        widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
         PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
-        PgSessionCore, PgSqlMode, PgUnnamedParam, SimpleQueryMessage, SqliteSessionCore,
-        TryStreamExt, MICROS_PER_DAY,
+        PgSessionCore, PgSqlMode, PgUnnamedParam, PgWireQueryErr, SimpleQueryMessage,
+        SqliteBackup, SqliteBackupStepResult, SqliteConnection, SqliteDatabaseName,
+        SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
     };
     use crate::ir::Dialect;
     use crate::pg_copy::py_pg_copy::{
@@ -2760,6 +2827,78 @@ mod py_wire_v2 {
             }
         }
         PyRuntimeError::new_err(msg)
+    }
+
+    fn sqlite_wire_err_to_py_opt<T>(py: Python<'_>, err: WireError) -> PyResult<Option<T>> {
+        if matches!(err, WireError::Interrupted) {
+            if PyErr::occurred(py) {
+                let _ = PyErr::take(py);
+            }
+            return Err(sqlite_operational_err_to_py(py, "interrupted".to_string()));
+        }
+        if PyErr::occurred(py) {
+            let _ = PyErr::take(py);
+        }
+        Ok(None)
+    }
+
+    fn run_sqlite_backup(
+        py: Python<'_>,
+        src: &SqliteConnection,
+        dst: &mut SqliteConnection,
+        pages: i32,
+        name: &str,
+        sleep_ms: u64,
+        progress: Option<&Py<PyAny>>,
+    ) -> PyResult<()> {
+        let src_name = if name.eq_ignore_ascii_case("main") {
+            SqliteDatabaseName::Main
+        } else if name.eq_ignore_ascii_case("temp") {
+            SqliteDatabaseName::Temp
+        } else {
+            SqliteDatabaseName::Attached(name)
+        };
+        let backup = SqliteBackup::new_with_names(src, src_name, dst, SqliteDatabaseName::Main)
+            .map_err(|e| sqlite_err_to_py(py, e))?;
+        let step_pages = if pages <= 0 { -1 } else { pages };
+        loop {
+            match backup.step(step_pages) {
+                Ok(SqliteBackupStepResult::More) => {
+                    if let Some(cb) = progress {
+                        let p = backup.progress();
+                        cb.call1(py, (0i32, p.remaining, p.pagecount))?;
+                    }
+                }
+                Ok(SqliteBackupStepResult::Done) => {
+                    if let Some(cb) = progress {
+                        let p = backup.progress();
+                        cb.call1(py, (101i32, p.remaining, p.pagecount))?;
+                    }
+                    break;
+                }
+                Ok(SqliteBackupStepResult::Busy) => {
+                    if let Some(cb) = progress {
+                        let p = backup.progress();
+                        cb.call1(py, (5i32, p.remaining, p.pagecount))?;
+                    }
+                    if sleep_ms > 0 {
+                        py.detach(|| std::thread::sleep(Duration::from_millis(sleep_ms)));
+                    }
+                }
+                Ok(SqliteBackupStepResult::Locked) => {
+                    if let Some(cb) = progress {
+                        let p = backup.progress();
+                        cb.call1(py, (6i32, p.remaining, p.pagecount))?;
+                    }
+                    if sleep_ms > 0 {
+                        py.detach(|| std::thread::sleep(Duration::from_millis(sleep_ms)));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Err(sqlite_err_to_py(py, e)),
+            }
+        }
+        Ok(())
     }
 
     fn build_pg_error_info_dict<'py>(
@@ -3425,10 +3564,7 @@ mod py_wire_v2 {
         };
 
         let result = PyList::empty(py);
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?
-        {
+        while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
             unsafe {
                 let (inst, state) = alloc_model_and_state(
                     py,
@@ -3509,10 +3645,7 @@ mod py_wire_v2 {
             parse_wire_relation_specs(relations, dunder_new).map_err(|_| WireError::CoercionFailed)?;
 
         let result = PyList::empty(py);
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?
-        {
+        while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
             unsafe {
                 let base_inst = hydrate_row_with_relations(
                     py,
@@ -3567,10 +3700,7 @@ mod py_wire_v2 {
             &heap_ptrs
         };
         let result = PyList::empty(py);
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?
-        {
+        while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
             let row_dict = PyDict::new(py);
             unsafe {
                 for (col_idx, &k_ptr) in key_ptrs.iter().enumerate() {
@@ -3603,10 +3733,7 @@ mod py_wire_v2 {
         let mut cache = WirePyCache::new(py).map_err(|_| WireError::CoercionFailed)?;
         let field_count = col_coercions.len();
         let result = PyList::empty(py);
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| WireError::QueryFailed(e.to_string()))?
-        {
+        while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
             unsafe {
                 if flat {
                     let coercion = col_coercions.first().copied().unwrap_or(COERCE_NONE);
@@ -3945,6 +4072,123 @@ mod py_wire_v2 {
             Ok(())
         }
 
+        fn set_progress_handler(
+            &self,
+            py: Python<'_>,
+            handler: Option<Py<PyAny>>,
+            n: i32,
+        ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            match handler {
+                Some(func) if n > 0 => {
+                    let func_wrap = AssertUnwindSafe(func);
+                    conn.progress_handler(
+                        n as c_int,
+                        Some(move || -> bool {
+                            Python::attach(|py| match func_wrap.0.call0(py) {
+                                Ok(res) => res.is_truthy(py).unwrap_or(true),
+                                Err(_) => true,
+                            })
+                        }),
+                    );
+                }
+                _ => {
+                    conn.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            Ok(())
+        }
+
+        #[pyo3(signature = (dst_path, pages=-1, name="main", sleep_ms=250, progress=None))]
+        fn backup_to_path(
+            &self,
+            py: Python<'_>,
+            dst_path: &str,
+            pages: i32,
+            name: &str,
+            sleep_ms: u64,
+            progress: Option<Py<PyAny>>,
+        ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let src = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            let mut dst = SqliteConnection::open(dst_path).map_err(|e| sqlite_err_to_py(py, e))?;
+            run_sqlite_backup(py, src, &mut dst, pages, name, sleep_ms, progress.as_ref())
+        }
+
+        #[pyo3(signature = (target, pages=-1, name="main", sleep_ms=250, progress=None))]
+        fn backup_to_session(
+            &self,
+            py: Python<'_>,
+            target: &RustSqliteSession,
+            pages: i32,
+            name: &str,
+            sleep_ms: u64,
+            progress: Option<Py<PyAny>>,
+        ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
+            target.ensure_owner_pid(py)?;
+            if std::ptr::eq(self, target) {
+                return Err(sqlite_operational_err_to_py(
+                    py,
+                    "cannot backup a connection to itself".to_string(),
+                ));
+            }
+            let self_addr = std::ptr::from_ref(self) as usize;
+            let target_addr = std::ptr::from_ref(target) as usize;
+            if self_addr < target_addr {
+                let src_guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+                let mut dst_guard = target
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+                let src = src_guard
+                    .conn
+                    .as_ref()
+                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+                let dst = dst_guard
+                    .conn
+                    .as_mut()
+                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+                run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
+            } else {
+                let mut dst_guard = target
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+                let src_guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+                let src = src_guard
+                    .conn
+                    .as_ref()
+                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+                let dst = dst_guard
+                    .conn
+                    .as_mut()
+                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+                run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
+            }
+        }
+
         #[pyo3(signature = (sql, params=None))]
         fn dbapi_execute<'py>(
             &self,
@@ -4138,10 +4382,7 @@ mod py_wire_v2 {
             };
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         let (inst, state) = alloc_model_and_state(
                             py,
@@ -4173,11 +4414,8 @@ mod py_wire_v2 {
                 }
                 Ok(())
             });
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(result))
         }
@@ -4232,10 +4470,7 @@ mod py_wire_v2 {
             };
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         let base_inst = hydrate_row_with_relations(
                             py,
@@ -4262,11 +4497,8 @@ mod py_wire_v2 {
                 }
                 Ok(())
             });
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(result))
         }
@@ -4305,10 +4537,7 @@ mod py_wire_v2 {
             };
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     let row_dict = PyDict::new(py);
                     unsafe {
                         for (col_idx, &k_ptr) in key_ptrs.iter().enumerate() {
@@ -4332,11 +4561,8 @@ mod py_wire_v2 {
                 }
                 Ok(())
             });
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(result))
         }
@@ -4357,10 +4583,7 @@ mod py_wire_v2 {
             };
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         if flat {
                             let coercion = col_coercions.first().copied().unwrap_or(COERCE_NONE);
@@ -4401,11 +4624,8 @@ mod py_wire_v2 {
                 }
                 Ok(())
             });
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(result))
         }
@@ -4421,22 +4641,19 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let res = guard.with_wire_rows_py(sql, params, |rows| {
-                match rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                match rows.next().map_err(map_sqlite_wire_err)? {
                     None => Ok(0),
-                    Some(row) => match row
-                        .get_ref(0)
-                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                    {
+                    Some(row) => match row.get_ref(0).map_err(map_sqlite_wire_err)? {
                         SqliteValueRef::Integer(n) => Ok(n),
                         SqliteValueRef::Null => Ok(0),
                         _ => Err(WireError::CoercionFailed),
                     },
                 }
             });
-            Ok(res.ok())
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
+            }
         }
 
         fn exec_exists(
@@ -4450,13 +4667,13 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let res = guard.with_wire_rows_py(sql, params, |rows| {
-                let hit = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                    .is_some();
+                let hit = rows.next().map_err(map_sqlite_wire_err)?.is_some();
                 Ok(hit)
             });
-            Ok(res.ok())
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -4477,9 +4694,7 @@ mod py_wire_v2 {
                 return Ok(None);
             };
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
-                let first = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                let first = rows.next().map_err(map_sqlite_wire_err)?;
                 unsafe {
                     match first {
                         None => {
@@ -4519,11 +4734,8 @@ mod py_wire_v2 {
                 }
                 Ok(())
             });
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(out_dict))
         }
@@ -4719,12 +4931,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -4783,12 +4990,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -4829,12 +5031,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -4875,12 +5072,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -4907,22 +5099,19 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
-                |rows| match rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
+                |rows| match rows.next().map_err(map_sqlite_wire_err)? {
                     None => Ok(0),
-                    Some(row) => match row
-                        .get_ref(0)
-                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                    {
+                    Some(row) => match row.get_ref(0).map_err(map_sqlite_wire_err)? {
                         SqliteValueRef::Integer(n) => Ok(n),
                         SqliteValueRef::Null => Ok(0),
                         _ => Err(WireError::CoercionFailed),
                     },
                 },
             );
-            Ok(res.ok())
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
+            }
         }
 
         #[pyo3(signature = (plan, sqlite_tz_is_utc=false))]
@@ -4949,14 +5138,14 @@ mod py_wire_v2 {
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
                 |rows| {
-                    let hit = rows
-                        .next()
-                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                        .is_some();
+                    let hit = rows.next().map_err(map_sqlite_wire_err)?.is_some();
                     Ok(hit)
                 },
             );
-            Ok(res.ok())
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -5011,9 +5200,7 @@ mod py_wire_v2 {
                 opaque.as_slice(),
                 sqlite_tz_is_utc,
                 |rows| {
-                    let first = rows
-                        .next()
-                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    let first = rows.next().map_err(map_sqlite_wire_err)?;
                     unsafe {
                         match first {
                             None => {
@@ -5056,11 +5243,8 @@ mod py_wire_v2 {
                     Ok(())
                 },
             );
-            if run_res.is_err() {
-                if PyErr::occurred(py) {
-                    let _ = PyErr::take(py);
-                }
-                return Ok(None);
+            if let Err(err) = run_res {
+                return sqlite_wire_err_to_py_opt(py, err);
             }
             Ok(Some(out_dict))
         }
@@ -5113,12 +5297,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -5165,12 +5344,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
 
@@ -5201,12 +5375,7 @@ mod py_wire_v2 {
             );
             match run_res {
                 Ok(list) => Ok(Some(list)),
-                Err(_) => {
-                    if PyErr::occurred(py) {
-                        let _ = PyErr::take(py);
-                    }
-                    Ok(None)
-                }
+                Err(err) => sqlite_wire_err_to_py_opt(py, err),
             }
         }
     }
@@ -6375,6 +6544,13 @@ mod py_wire_v2 {
                 PyValueError::new_err(format!("expected {expected} params, got {got}"))
             }
             PgExecErr::Pg(e) => pg_err_to_py(py, e),
+        }
+    }
+
+    fn pg_wire_err_to_py_opt<T>(py: Python<'_>, err: PgWireQueryErr) -> PyResult<Option<T>> {
+        match err {
+            PgWireQueryErr::Pg(e) => Err(pg_exec_err_to_py(py, PgExecErr::Pg(e))),
+            PgWireQueryErr::Fallback(_) => Ok(None),
         }
     }
 
@@ -7677,6 +7853,7 @@ mod py_wire_v2 {
                     || kw.eq_ignore_ascii_case("SET")
                     || kw.eq_ignore_ascii_case("RESET")
                     || kw.eq_ignore_ascii_case("DISCARD")
+                    || kw.eq_ignore_ascii_case("PREPARE")
                     || kw.eq_ignore_ascii_case("DEALLOCATE")
                     || kw.eq_ignore_ascii_case("VACUUM")
                     || kw.eq_ignore_ascii_case("ANALYZE")
@@ -7696,6 +7873,7 @@ mod py_wire_v2 {
                     || kw.eq_ignore_ascii_case("DROP")
                     || kw.eq_ignore_ascii_case("ALTER")
                     || kw.eq_ignore_ascii_case("DISCARD")
+                    || kw.eq_ignore_ascii_case("PREPARE")
                     || kw.eq_ignore_ascii_case("DEALLOCATE")
                     || kw.eq_ignore_ascii_case("DO");
                 let msgs = py
@@ -7838,7 +8016,9 @@ mod py_wire_v2 {
                             guard.savepoints_tracked = false;
                             guard.known_savepoints.clear();
                         }
-                        if !guard.should_prepare(sql, PgSqlMode::RawNoParam, &[]) {
+                        let skip_prepare = kw.eq_ignore_ascii_case("EXPLAIN")
+                            || kw.eq_ignore_ascii_case("EXECUTE");
+                        if skip_prepare || !guard.should_prepare(sql, PgSqlMode::RawNoParam, &[]) {
                             let autocommit = guard.autocommit;
                             let needs_begin = !autocommit && !guard.in_tx;
                             let ctrl = build_pg_control_batch(
@@ -8861,12 +9041,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
                 guard.query_wire_rows(sql, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models(
                 py,
@@ -8901,12 +9083,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
                 guard.query_wire_rows(sql, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models_with_relations(
                 py,
@@ -8936,12 +9120,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
                 guard.query_wire_rows(sql, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_values(py, &pg_rows, field_names, col_coercions)
         }
@@ -8961,12 +9147,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
                 guard.query_wire_rows(sql, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
         }
@@ -8982,16 +9170,18 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let res = py.detach(|| {
+            match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return None;
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
-                let Ok(pg_rows) = guard.query_wire_rows(sql, &wire_params) else {
-                    return None;
-                };
-                decode_pg_count(&pg_rows)
-            });
-            Ok(res)
+                let pg_rows = guard.query_wire_rows(sql, &wire_params)?;
+                Ok(decode_pg_count(&pg_rows))
+            }) {
+                Ok(v) => Ok(v),
+                Err(e) => pg_wire_err_to_py_opt(py, e),
+            }
         }
 
         fn exec_exists(
@@ -9005,16 +9195,18 @@ mod py_wire_v2 {
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
-            let res = py.detach(|| {
+            match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return None;
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
-                let Ok(pg_rows) = guard.query_wire_rows(sql, &wire_params) else {
-                    return None;
-                };
-                Some(!pg_rows.is_empty())
-            });
-            Ok(res)
+                let pg_rows = guard.query_wire_rows(sql, &wire_params)?;
+                Ok(Some(!pg_rows.is_empty()))
+            }) {
+                Ok(v) => Ok(v),
+                Err(e) => pg_wire_err_to_py_opt(py, e),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -9034,12 +9226,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed("pg session lock poisoned".to_string()));
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
                 guard.query_wire_rows(sql, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             let col_count = aliases.len();
             let mut cache = WirePyCache::new(py)?;
@@ -9894,14 +10088,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models(
                 py,
@@ -9954,14 +10148,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models_with_relations(
                 py,
@@ -10009,14 +10203,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_values(py, &pg_rows, field_names, col_coercions)
         }
@@ -10054,14 +10248,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
         }
@@ -10086,18 +10280,19 @@ mod py_wire_v2 {
             ) else {
                 return Ok(None);
             };
-            let res = py.detach(|| {
+            match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return None;
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
-                let Ok(pg_rows) =
-                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
-                else {
-                    return None;
-                };
-                decode_pg_count(&pg_rows)
-            });
-            Ok(res)
+                let pg_rows =
+                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)?;
+                Ok(decode_pg_count(&pg_rows))
+            }) {
+                Ok(v) => Ok(v),
+                Err(e) => pg_wire_err_to_py_opt(py, e),
+            }
         }
 
         fn exec_plan_exists(
@@ -10120,18 +10315,19 @@ mod py_wire_v2 {
             ) else {
                 return Ok(None);
             };
-            let res = py.detach(|| {
+            match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return None;
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
                 };
-                let Ok(pg_rows) =
-                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
-                else {
-                    return None;
-                };
-                Some(!pg_rows.is_empty())
-            });
-            Ok(res)
+                let pg_rows =
+                    guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)?;
+                Ok(Some(!pg_rows.is_empty()))
+            }) {
+                Ok(v) => Ok(v),
+                Err(e) => pg_wire_err_to_py_opt(py, e),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -10188,14 +10384,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             let mut cache = WirePyCache::new(py)?;
             unsafe {
@@ -10278,14 +10474,14 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 guard.query_wire_rows_mode(&compiled.sql, PgSqlMode::Django, &wire_params)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models(
                 py,
@@ -10342,9 +10538,9 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 let slice = match single_param.as_ref() {
                     Some(p) => std::slice::from_ref(p),
@@ -10353,7 +10549,7 @@ mod py_wire_v2 {
                 guard.query_wire_rows_mode(&pg_sql, PgSqlMode::Native, slice)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_models(
                 py,
@@ -10405,9 +10601,9 @@ mod py_wire_v2 {
             };
             let pg_rows = match py.detach(|| {
                 let Ok(mut guard) = self.inner.lock() else {
-                    return Err(WireError::ConnectionFailed(
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                         "pg session lock poisoned".to_string(),
-                    ));
+                    )));
                 };
                 let slice = match single_param.as_ref() {
                     Some(p) => std::slice::from_ref(p),
@@ -10416,7 +10612,7 @@ mod py_wire_v2 {
                 guard.query_wire_rows_mode(&pg_sql, PgSqlMode::Native, slice)
             }) {
                 Ok(r) => r,
-                Err(_) => return Ok(None),
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
             };
             hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, false)
         }
@@ -10495,14 +10691,14 @@ mod py_wire_v2 {
             } else {
                 match py.detach(|| {
                     let Ok(mut guard) = self.inner.lock() else {
-                        return Err(WireError::ConnectionFailed(
+                        return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
                             "pg session lock poisoned".to_string(),
-                        ));
+                        )));
                     };
                     guard.query_pipelined_batch(&wire_queries)
                 }) {
                     Ok(r) => r,
-                    Err(_) => return Ok(None),
+                    Err(e) => return pg_wire_err_to_py_opt(py, e),
                 }
             };
 
@@ -12541,14 +12737,14 @@ impl PgSessionCore {
     fn query_pipelined_batch(
         &mut self,
         queries: &[(String, Vec<WireParam>)],
-    ) -> Result<Vec<Vec<PgRow>>, WireError> {
+    ) -> Result<Vec<Vec<PgRow>>, PgWireQueryErr> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
         if self.tx_aborted {
-            return Err(WireError::QueryFailed(
+            return Err(PgWireQueryErr::Fallback(WireError::QueryFailed(
                 "current transaction is aborted".to_string(),
-            ));
+            )));
         }
         let oids_list: Vec<ParamOids> = queries
             .iter()
@@ -12563,7 +12759,7 @@ impl PgSessionCore {
             for (sql, params) in queries {
                 let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count != params.len() {
-                    return Err(WireError::ParamCountMismatch);
+                    return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
                 let encoded = if params.is_empty() {
                     Vec::new()
@@ -12593,7 +12789,9 @@ impl PgSessionCore {
                 ..
             } = self;
             let client = client.as_ref().ok_or_else(|| {
-                WireError::ConnectionFailed("PostgreSQL session is closed".to_string())
+                PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                    "PostgreSQL session is closed".to_string(),
+                ))
             })?;
             let exec_needs_begin = !autocommit && !*in_tx;
             let exec_ctrl =
@@ -12623,7 +12821,7 @@ impl PgSessionCore {
                             if *in_tx && e.as_db_error().is_some() {
                                 *tx_aborted = true;
                             }
-                            return Err(WireError::QueryFailed(e.to_string()));
+                            return Err(classify_pg_wire_err(*in_tx, e));
                         }
                     }
                     q_res
@@ -12666,7 +12864,7 @@ impl PgSessionCore {
                 }
             }
             if let Some(e) = first_err {
-                return Err(WireError::QueryFailed(e.to_string()));
+                return Err(classify_pg_wire_err(*in_tx, e));
             }
             for (idx, (sql, _)) in queries.iter().enumerate() {
                 self.record_unnamed_hit(sql, PgSqlMode::Django, oids_list[idx].as_slice());
@@ -12691,7 +12889,9 @@ impl PgSessionCore {
                 ..
             } = self;
             let client = client.as_ref().ok_or_else(|| {
-                WireError::ConnectionFailed("PostgreSQL session is closed".to_string())
+                PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                    "PostgreSQL session is closed".to_string(),
+                ))
             })?;
 
             let mut to_prepare: Vec<(usize, String, Vec<postgres::types::Type>, usize)> =
@@ -12701,7 +12901,7 @@ impl PgSessionCore {
                 let oids = oids_list[idx].as_slice();
                 if let Some(entry) = stmts.get(sql, PgSqlMode::Django, oids) {
                     if entry.expected_params != params.len() {
-                        return Err(WireError::ParamCountMismatch);
+                        return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                     }
                     continue;
                 }
@@ -12710,7 +12910,7 @@ impl PgSessionCore {
                 }
                 let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count != params.len() {
-                    return Err(WireError::ParamCountMismatch);
+                    return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
                 let prep_types = build_pg_prepare_types(oids);
                 seen_prep.push((sql.as_str(), oids));
@@ -12744,7 +12944,7 @@ impl PgSessionCore {
                                 if *in_tx && e.as_db_error().is_some() {
                                     *tx_aborted = true;
                                 }
-                                return Err(WireError::QueryFailed(e.to_string()));
+                                return Err(classify_pg_wire_err(*in_tx, e));
                             }
                         }
                         p_res
@@ -12783,11 +12983,14 @@ impl PgSessionCore {
                     }
                 }
                 if let Some(e) = first_err {
-                    if attempt == 0 && !*in_tx {
+                    if attempt == 0
+                        && !*in_tx
+                        && (e.as_db_error().is_none() || is_pg_prepare_type_mismatch(&e))
+                    {
                         stmts.clear();
                         retry_outer = true;
                     } else {
-                        return Err(WireError::QueryFailed(e.to_string()));
+                        return Err(classify_pg_wire_err(*in_tx, e));
                     }
                 }
                 if retry_outer {
@@ -12803,9 +13006,11 @@ impl PgSessionCore {
             let mut stmt_handles: Vec<AsyncPgStatement> = Vec::with_capacity(queries.len());
             for (idx, (sql, _)) in queries.iter().enumerate() {
                 let oids = oids_list[idx].as_slice();
-                let entry = stmts
-                    .get(sql, PgSqlMode::Django, oids)
-                    .ok_or_else(|| WireError::QueryFailed("missing prepared statement".into()))?;
+                let entry = stmts.get(sql, PgSqlMode::Django, oids).ok_or_else(|| {
+                    PgWireQueryErr::Fallback(WireError::QueryFailed(
+                        "missing prepared statement".into(),
+                    ))
+                })?;
                 stmt_handles.push(entry.stmt.clone());
             }
 
@@ -12848,7 +13053,7 @@ impl PgSessionCore {
                             if *in_tx && e.as_db_error().is_some() {
                                 *tx_aborted = true;
                             }
-                            return Err(WireError::QueryFailed(e.to_string()));
+                            return Err(classify_pg_wire_err(*in_tx, e));
                         }
                     }
                     q_res
@@ -12873,17 +13078,20 @@ impl PgSessionCore {
                 }
             }
             if let Some(e) = first_err {
-                if attempt == 0 && !*in_tx {
+                if attempt == 0
+                    && !*in_tx
+                    && (e.as_db_error().is_none() || is_pg_prepare_type_mismatch(&e))
+                {
                     stmts.clear();
                     continue;
                 }
-                return Err(WireError::QueryFailed(e.to_string()));
+                return Err(classify_pg_wire_err(*in_tx, e));
             }
             return Ok(out_rows);
         }
-        Err(WireError::QueryFailed(
+        Err(PgWireQueryErr::Fallback(WireError::QueryFailed(
             "postgres pipelined batch failed".to_string(),
-        ))
+        )))
     }
 }
 

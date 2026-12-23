@@ -185,6 +185,182 @@ def _quote_pg_literal(value: Any) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+_PG_CLIENT_BIND_KEYWORDS = frozenset(
+    {
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "DO",
+        "EXECUTE",
+        "EXPLAIN",
+        "PREPARE",
+        "DEALLOCATE",
+        "SET",
+        "RESET",
+        "GRANT",
+        "REVOKE",
+        "COMMENT",
+        "LOCK",
+        "LISTEN",
+        "UNLISTEN",
+        "NOTIFY",
+        "TRUNCATE",
+        "VACUUM",
+        "ANALYZE",
+        "REINDEX",
+        "CLUSTER",
+        "DISCARD",
+        "LOAD",
+        "SECURITY",
+        "REASSIGN",
+        "REFRESH",
+        "IMPORT",
+        "COPY",
+    }
+)
+_PSYCOPG_CLIENT_TRANSFORMER: Any = None
+_PSYCOPG_CLIENT_QUERY_CLS: Any = None
+_PSYCOPG_CLIENT_INIT_DONE: bool = False
+
+
+def _first_pg_sql_keyword(sql_str: str) -> str:
+    n = len(sql_str)
+    i = 0
+    while i < n:
+        ch = sql_str[i]
+        if ch.isspace() or ch == ";":
+            i += 1
+        elif ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
+            nl = sql_str.find("\n", i + 2)
+            if nl == -1:
+                return ""
+            i = nl + 1
+        elif ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            break
+    start = i
+    while i < n and (sql_str[i].isalpha() or sql_str[i] == "_"):
+        i += 1
+    return sql_str[start:i].upper()
+
+
+def _has_pg_dollar_quote_or_multi_stmt(sql_str: str) -> bool:
+    if "$" not in sql_str and ";" not in sql_str:
+        return False
+    n = len(sql_str)
+    i = 0
+    saw_semi = False
+    while i < n:
+        ch = sql_str[i]
+        if saw_semi and not ch.isspace() and ch != ";":
+            if ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
+                nl = sql_str.find("\n", i + 2)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
+            if ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                continue
+            return True
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql_str[i] == quote:
+                    if i + 1 < n and sql_str[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+        elif ch == "-" and i + 1 < n and sql_str[i + 1] == "-":
+            nl = sql_str.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+        elif ch == "/" and i + 1 < n and sql_str[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql_str[i] == "/" and i + 1 < n and sql_str[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql_str[i] == "*" and i + 1 < n and sql_str[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        elif ch == "$":
+            j = i + 1
+            if j < n and sql_str[j] == "$":
+                return True
+            if j < n and (sql_str[j].isalpha() or sql_str[j] == "_"):
+                j += 1
+                while j < n and (sql_str[j].isalnum() or sql_str[j] == "_"):
+                    j += 1
+                if j < n and sql_str[j] == "$":
+                    return True
+            i += 1
+        elif ch == ";":
+            saw_semi = True
+            i += 1
+        else:
+            i += 1
+    return False
+
+
+def _needs_pg_client_side_binding(sql_str: str) -> bool:
+    if _first_pg_sql_keyword(sql_str) in _PG_CLIENT_BIND_KEYWORDS:
+        return True
+    return _has_pg_dollar_quote_or_multi_stmt(sql_str)
+
+
+def _compose_pg_client_sql(sql_str: str, params: Any) -> str:
+    global _PSYCOPG_CLIENT_TRANSFORMER, _PSYCOPG_CLIENT_QUERY_CLS, _PSYCOPG_CLIENT_INIT_DONE
+    if not _PSYCOPG_CLIENT_INIT_DONE:
+        _PSYCOPG_CLIENT_INIT_DONE = True
+        try:
+            from psycopg._queries import PostgresClientQuery
+            from psycopg.adapt import Transformer
+
+            _PSYCOPG_CLIENT_TRANSFORMER = Transformer()
+            _PSYCOPG_CLIENT_QUERY_CLS = PostgresClientQuery
+        except Exception:
+            _PSYCOPG_CLIENT_TRANSFORMER = None
+            _PSYCOPG_CLIENT_QUERY_CLS = None
+    if _PSYCOPG_CLIENT_QUERY_CLS is not None and _PSYCOPG_CLIENT_TRANSFORMER is not None:
+        try:
+            q = _PSYCOPG_CLIENT_QUERY_CLS(_PSYCOPG_CLIENT_TRANSFORMER)
+            q.convert(sql_str, params)
+            return q.query.decode("utf-8")
+        except Exception:
+            pass
+    return _compose_pg_sql(sql_str, params)
+
+
 def _compose_pg_sql(sql_str: str, params: Any) -> str:
     if not params:
         return sql_str
@@ -214,7 +390,7 @@ def _compose_pg_sql(sql_str: str, params: Any) -> str:
                         break
                 else:
                     i += 1
-            out.append(sql_str[start:i])
+            out.append(sql_str[start:i].replace("%%", "%"))
         elif ch == "%" and i + 1 < n:
             nxt = sql_str[i + 1]
             if nxt == "s" and p_idx < len(params_seq):
@@ -330,6 +506,15 @@ class _RustPgDbapiCursor:
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
         self._last_query_cache = None
+
+        if (
+            exec_params
+            and self._wrapper.settings_dict.get("OPTIONS", {}).get("server_side_binding")
+            is not True
+            and _needs_pg_client_side_binding(sql_str)
+        ):
+            sql_str = _compose_pg_client_sql(sql_str, exec_params)
+            exec_params = None
 
         use_tz = bool(settings.USE_TZ)
         tz = (

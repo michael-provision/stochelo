@@ -38,6 +38,7 @@ from stochelo.schema import (
     get_m2m_rels_by_query_name,
     get_native_schema,
     hydrate_models_from_db,
+    is_supported_native_vendor,
     resolve_colref_converters,
     resolve_mti_join_key,
 )
@@ -1165,7 +1166,7 @@ def execute_combinator_fetch(
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
 
-    if schema is None or conn.vendor not in SUPPORTED_VENDORS:
+    if schema is None or not is_supported_native_vendor(conn):
         record_fallback_execution("unsupported_vendor" if schema is not None else "model_inheritance_or_proxy")
         orig_fetch_all(qs)
         return
@@ -1292,7 +1293,7 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("cross_db_subquery")
         return orig_count(qs)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
@@ -1336,7 +1337,7 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         record_fallback_execution("cross_db_subquery")
         return orig_exists(qs)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         record_fallback_execution("unsupported_vendor")
         return orig_exists(qs)
 
@@ -1392,7 +1393,7 @@ def execute_combinator_explain(
         return orig_explain(qs, format=explain_format, **options)
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
-    if schema is None or conn.vendor not in SUPPORTED_VENDORS:
+    if schema is None or not is_supported_native_vendor(conn):
         record_fallback_execution(
             "unsupported_vendor" if schema is not None else "model_inheritance_or_proxy"
         )

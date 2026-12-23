@@ -75,6 +75,7 @@ from stochelo.wire import (
     _wire_tz_cache_key,
     can_pipeline_pg_batch,
     is_direct_driver_enabled,
+    is_supported_native_vendor,
     try_execute_wire_coerced_rows,
     try_execute_wire_model_select,
     try_execute_wire_pipelined_batch,
@@ -657,12 +658,14 @@ def _prepare_gfk_ct_tasks(
             ct_tasks.append({"stale": True, "ct_id": ct_id})
             continue
 
+        explicit_qs: QuerySet | None = None
         if ct_id in custom_queryset_dict:
             c_qs = custom_queryset_dict[ct_id]
+            explicit_qs = c_qs
             target_model = c_qs.model
             target_db = c_qs._db or router.db_for_read(target_model, **(c_qs._hints or {}))
             target_conn = connections[target_db]
-            if target_conn.vendor not in SUPPORTED_VENDORS:
+            if not is_supported_native_vendor(target_conn):
                 return False, None
             target_schema = get_native_schema(target_model)
             if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
@@ -692,7 +695,7 @@ def _prepare_gfk_ct_tasks(
             if _is_plain_manager(mgr):
                 target_db = router.db_for_read(target_model)
                 target_conn = connections[target_db]
-                if target_conn.vendor not in SUPPORTED_VENDORS:
+                if not is_supported_native_vendor(target_conn):
                     return False, None
                 source_qs = None
                 base_plan, base_joins = make_initial_plan(target_schema)
@@ -704,7 +707,7 @@ def _prepare_gfk_ct_tasks(
                     target_model, **(default_qs._hints or {})
                 )
                 target_conn = connections[target_db]
-                if target_conn.vendor not in SUPPORTED_VENDORS:
+                if not is_supported_native_vendor(target_conn):
                     return False, None
                 if not _is_compatible_custom_qs(
                     default_qs,
@@ -759,6 +762,7 @@ def _prepare_gfk_ct_tasks(
                 "base_ops": base_ops,
                 "base_joins": base_joins,
                 "extra_lookups": extra_lookups,
+                "explicit_qs": explicit_qs,
                 "needs_rich": needs_rich,
                 "valid_raw_pks": valid_raw_pks,
                 "exec_plan": exec_plan,
@@ -981,7 +985,7 @@ def _prefetch_generic_fk(
     targets_by_ct: list[tuple[Any, str, list[Model]]] = []
     all_hydrated_objs: list[Model] = []
     ct_deferred_extras: list[
-        tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str]
+        tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, Any]
     ] = []
     for task_idx, task in enumerate(ct_tasks):
         ct_objs = results_by_task_idx[task_idx]
@@ -997,6 +1001,7 @@ def _prefetch_generic_fk(
                     task["extra_lookups"],
                     (task["target_model"], gfk.name),
                     task["target_db"],
+                    task["explicit_qs"],
                 )
             )
 
@@ -2846,6 +2851,17 @@ def _prepare_pipelined_generic_fk(
     }
 
 
+def _should_follow_prefetch_extra(
+    explicit_qs: Any,
+    edge_key: tuple[type[Model], str],
+    followed_auto: frozenset[tuple[type[Model], str]] | None,
+    followed_explicit_qs: tuple[Any, ...],
+) -> bool:
+    if explicit_qs is not None:
+        return not any(prev is explicit_qs for prev in followed_explicit_qs)
+    return followed_auto is None or edge_key not in followed_auto
+
+
 def _try_run_pipelined_top_level_prefetch(
     instances: list[Model],
     lookups: tuple[Any, ...],
@@ -2854,9 +2870,22 @@ def _try_run_pipelined_top_level_prefetch(
     done_queries: dict[str, list[Model]],
     done_prefix: str,
     followed_auto: frozenset[tuple[type[Model], str]] | None,
+    followed_explicit_qs: tuple[Any, ...] = (),
 ) -> tuple[
     set[int],
-    dict[int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]]],
+    dict[
+        int,
+        list[
+            tuple[
+                list[Model],
+                tuple[Any, ...],
+                tuple[type[Model], str],
+                str | None,
+                str,
+                Any,
+            ]
+        ],
+    ],
 ]:
     if len(lookups) < 2 or not can_pipeline_pg_batch(conn):
         return set(), {}
@@ -3027,6 +3056,7 @@ def _try_run_pipelined_top_level_prefetch(
             skipped_prefixes.add(cur_rel_to)
             continue
 
+        spec["explicit_qs"] = cur_custom_qs
         seen_full_to.add(cur_full_to)
         if cur_to_attr is not None:
             seen_to_attrs.add(cur_to_attr)
@@ -3049,7 +3079,17 @@ def _try_run_pipelined_top_level_prefetch(
 
     pipelined_leaf_indices: set[int] = set()
     deferred_extra_by_lookup: dict[
-        int, list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]]
+        int,
+        list[
+            tuple[
+                list[Model],
+                tuple[Any, ...],
+                tuple[type[Model], str],
+                str | None,
+                str,
+                Any,
+            ]
+        ],
     ] = {}
 
     for cand in candidates:
@@ -3099,9 +3139,19 @@ def _try_run_pipelined_top_level_prefetch(
                     )
                 if ct_objs and task["extra_lookups"]:
                     t_edge = (task["target_model"], gfk.name)
-                    if followed_auto is None or t_edge not in followed_auto:
+                    t_exp_qs = task["explicit_qs"]
+                    if _should_follow_prefetch_extra(
+                        t_exp_qs, t_edge, followed_auto, followed_explicit_qs
+                    ):
                         deferred_extra_by_lookup.setdefault(cand["lookup_idx"], []).append(
-                            (ct_objs, task["extra_lookups"], t_edge, None, task["target_db"])
+                            (
+                                ct_objs,
+                                task["extra_lookups"],
+                                t_edge,
+                                None,
+                                task["target_db"],
+                                t_exp_qs,
+                            )
                         )
             attach_prefetch_gfk(
                 uncached,
@@ -3333,13 +3383,16 @@ def _try_run_pipelined_top_level_prefetch(
             pipelined_leaf_indices.add(cand["lookup_idx"])
         extra_lookups = cand["extra_lookups"]
         edge_key = cand["edge_key"]
+        exp_qs = cand.get("explicit_qs")
         if (
             extra_lookups
             and next_objs
-            and (followed_auto is None or edge_key not in followed_auto)
+            and _should_follow_prefetch_extra(
+                exp_qs, edge_key, followed_auto, followed_explicit_qs
+            )
         ):
             deferred_extra_by_lookup.setdefault(cand["lookup_idx"], []).append(
-                (next_objs, extra_lookups, edge_key, cur_full_to, db_alias)
+                (next_objs, extra_lookups, edge_key, cur_full_to, db_alias, exp_qs)
             )
 
     return pipelined_leaf_indices, deferred_extra_by_lookup
@@ -3548,10 +3601,20 @@ def _prefetch_heterogeneous_level(
     cur_to_attr: str | None,
     cur_full_to: str,
     followed_auto: frozenset[tuple[type[Model], str]] | None,
+    followed_explicit_qs: tuple[Any, ...] = (),
 ) -> tuple[
     bool,
     list[Model],
-    list[tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]],
+    list[
+        tuple[
+            list[Model],
+            tuple[Any, ...],
+            tuple[type[Model], str],
+            str | None,
+            str,
+            Any,
+        ]
+    ],
 ]:
     ensure_prefetched_caches(level_instances)
 
@@ -3580,7 +3643,7 @@ def _prefetch_heterogeneous_level(
         if any(o._state.db != grp_first_db for o in grp_objs):
             return False, [], []
         grp_db = grp_first_db or db_alias
-        if connections[grp_db].vendor not in SUPPORTED_VENDORS:
+        if not is_supported_native_vendor(connections[grp_db]):
             return False, [], []
 
         grp_schema = get_native_schema(grp_model)
@@ -3668,18 +3731,45 @@ def _prefetch_heterogeneous_level(
             )
             if ok_merge:
                 extras: list[
-                    tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]
+                    tuple[
+                        list[Model],
+                        tuple[Any, ...],
+                        tuple[type[Model], str],
+                        str | None,
+                        str,
+                        Any,
+                    ]
                 ] = []
                 edge_key = (first_target_schema.model, attr_name)
-                if extra_lkps and merged_objs and (
-                    followed_auto is None or edge_key not in followed_auto
+                if (
+                    extra_lkps
+                    and merged_objs
+                    and _should_follow_prefetch_extra(
+                        cur_custom_qs, edge_key, followed_auto, followed_explicit_qs
+                    )
                 ):
-                    extras.append((merged_objs, extra_lkps, edge_key, cur_full_to, first_grp_db))
+                    extras.append(
+                        (
+                            merged_objs,
+                            extra_lkps,
+                            edge_key,
+                            cur_full_to,
+                            first_grp_db,
+                            cur_custom_qs,
+                        )
+                    )
                 return True, merged_objs, extras
 
     all_next_objs: list[Model] = []
     all_extras: list[
-        tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str, str]
+        tuple[
+            list[Model],
+            tuple[Any, ...],
+            tuple[type[Model], str],
+            str | None,
+            str,
+            Any,
+        ]
     ] = []
 
     for kind, grp_model, grp_objs, rel_info, t_schema, grp_db in classified:
@@ -3700,8 +3790,16 @@ def _prefetch_heterogeneous_level(
             if not ok:
                 return False, [], []
             all_next_objs.extend(next_objs)
-            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
-                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+            if (
+                extra_lkps
+                and next_objs
+                and _should_follow_prefetch_extra(
+                    cur_custom_qs, edge_key, followed_auto, followed_explicit_qs
+                )
+            ):
+                all_extras.append(
+                    (next_objs, extra_lkps, edge_key, cur_full_to, grp_db, cur_custom_qs)
+                )
         elif kind == "reverse_o2o":
             grp_schema, rev = rel_info
             ok, next_objs, extra_lkps = _prefetch_reverse_o2o(
@@ -3718,8 +3816,16 @@ def _prefetch_heterogeneous_level(
             if not ok:
                 return False, [], []
             all_next_objs.extend(next_objs)
-            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
-                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+            if (
+                extra_lkps
+                and next_objs
+                and _should_follow_prefetch_extra(
+                    cur_custom_qs, edge_key, followed_auto, followed_explicit_qs
+                )
+            ):
+                all_extras.append(
+                    (next_objs, extra_lkps, edge_key, cur_full_to, grp_db, cur_custom_qs)
+                )
         elif kind == "reverse_fk":
             grp_schema, rev = rel_info
             ok, next_objs, extra_lkps = _prefetch_reverse_fk(
@@ -3736,8 +3842,16 @@ def _prefetch_heterogeneous_level(
             if not ok:
                 return False, [], []
             all_next_objs.extend(next_objs)
-            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
-                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+            if (
+                extra_lkps
+                and next_objs
+                and _should_follow_prefetch_extra(
+                    cur_custom_qs, edge_key, followed_auto, followed_explicit_qs
+                )
+            ):
+                all_extras.append(
+                    (next_objs, extra_lkps, edge_key, cur_full_to, grp_db, cur_custom_qs)
+                )
         elif kind == "m2m":
             grp_schema, m2m = rel_info
             ok, next_objs, extra_lkps = _prefetch_m2m(
@@ -3754,8 +3868,16 @@ def _prefetch_heterogeneous_level(
             if not ok:
                 return False, [], []
             all_next_objs.extend(next_objs)
-            if extra_lkps and next_objs and (followed_auto is None or edge_key not in followed_auto):
-                all_extras.append((next_objs, extra_lkps, edge_key, cur_full_to, grp_db))
+            if (
+                extra_lkps
+                and next_objs
+                and _should_follow_prefetch_extra(
+                    cur_custom_qs, edge_key, followed_auto, followed_explicit_qs
+                )
+            ):
+                all_extras.append(
+                    (next_objs, extra_lkps, edge_key, cur_full_to, grp_db, cur_custom_qs)
+                )
         elif kind == "generic_fk":
             _, gfk = rel_info
             ok, next_objs, ct_extras = _prefetch_generic_fk(
@@ -3768,9 +3890,11 @@ def _prefetch_heterogeneous_level(
             if not ok:
                 return False, [], []
             all_next_objs.extend(next_objs)
-            for e_objs, e_lkps, e_key, e_db in ct_extras:
-                if followed_auto is None or e_key not in followed_auto:
-                    all_extras.append((e_objs, e_lkps, e_key, None, e_db))
+            for e_objs, e_lkps, e_key, e_db, e_exp_qs in ct_extras:
+                if _should_follow_prefetch_extra(
+                    e_exp_qs, e_key, followed_auto, followed_explicit_qs
+                ):
+                    all_extras.append((e_objs, e_lkps, e_key, None, e_db, e_exp_qs))
         else:
             for o in grp_objs:
                 val = o.__dict__[attr_name]
@@ -3795,6 +3919,7 @@ def run_native_prefetch_related(
     db_alias: str,
     *,
     _followed_auto: frozenset[tuple[type[Model], str]] | None = None,
+    _followed_explicit_qs: tuple[Any, ...] = (),
     _done_queries: dict[str, list[Model]] | None = None,
     _done_prefix: str = "",
 ) -> None:
@@ -3807,7 +3932,7 @@ def run_native_prefetch_related(
         return
 
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         record_fallback_execution("unsupported_vendor")
         _ORIG_PREFETCH_RELATED_OBJECTS(instances, *lookups)
         return
@@ -3831,29 +3956,37 @@ def run_native_prefetch_related(
         done_queries,
         _done_prefix,
         _followed_auto,
+        _followed_explicit_qs,
     )
 
     for lookup_idx, lookup in enumerate(lookups):
         if lookup_idx in pipelined_leaf_indices:
-            for e_objs, e_lkps, e_key, e_prefix, e_db in pipelined_extra_by_lookup.pop(
+            for e_objs, e_lkps, e_key, e_prefix, e_db, e_exp_qs in pipelined_extra_by_lookup.pop(
                 lookup_idx, ()
             ):
-                next_followed = (frozenset() if _followed_auto is None else _followed_auto) | {
-                    e_key
-                }
+                if e_exp_qs is not None:
+                    next_followed_auto = _followed_auto
+                    next_followed_explicit = (*_followed_explicit_qs, e_exp_qs)
+                else:
+                    next_followed_auto = (
+                        frozenset() if _followed_auto is None else _followed_auto
+                    ) | {e_key}
+                    next_followed_explicit = _followed_explicit_qs
                 if e_prefix is None:
                     run_native_prefetch_related(
                         e_objs,
                         e_lkps,
                         e_db,
-                        _followed_auto=next_followed,
+                        _followed_auto=next_followed_auto,
+                        _followed_explicit_qs=next_followed_explicit,
                     )
                 else:
                     run_native_prefetch_related(
                         e_objs,
                         e_lkps,
                         e_db,
-                        _followed_auto=next_followed,
+                        _followed_auto=next_followed_auto,
+                        _followed_explicit_qs=next_followed_explicit,
                         _done_queries=done_queries,
                         _done_prefix=e_prefix,
                     )
@@ -3895,7 +4028,14 @@ def run_native_prefetch_related(
         level_instances: list[Model] = instances
         handled = True
         deferred_extra: list[
-            tuple[list[Model], tuple[Any, ...], tuple[type[Model], str], str | None, str]
+            tuple[
+                list[Model],
+                tuple[Any, ...],
+                tuple[type[Model], str],
+                str | None,
+                str,
+                Any,
+            ]
         ] = list(pipelined_extra_by_lookup.pop(lookup_idx, ()))
 
         for idx, attr_name in enumerate(parts):
@@ -3932,6 +4072,7 @@ def run_native_prefetch_related(
                     cur_to_attr,
                     cur_full_to,
                     _followed_auto,
+                    _followed_explicit_qs,
                 )
                 if not ok_het:
                     handled = False
@@ -3980,8 +4121,16 @@ def run_native_prefetch_related(
                     handled = False
                     break
                 done_queries[cur_full_to] = next_objs
-                if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
+                if (
+                    extra_lkps
+                    and next_objs
+                    and _should_follow_prefetch_extra(
+                        cur_custom_qs, edge_key, _followed_auto, _followed_explicit_qs
+                    )
+                ):
+                    deferred_extra.append(
+                        (next_objs, extra_lkps, edge_key, cur_full_to, db_alias, cur_custom_qs)
+                    )
                 level_instances = next_objs
                 continue
 
@@ -4022,8 +4171,16 @@ def run_native_prefetch_related(
                     handled = False
                     break
                 done_queries[cur_full_to] = next_objs
-                if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
+                if (
+                    extra_lkps
+                    and next_objs
+                    and _should_follow_prefetch_extra(
+                        cur_custom_qs, edge_key, _followed_auto, _followed_explicit_qs
+                    )
+                ):
+                    deferred_extra.append(
+                        (next_objs, extra_lkps, edge_key, cur_full_to, db_alias, cur_custom_qs)
+                    )
                 level_instances = next_objs
                 continue
 
@@ -4057,8 +4214,16 @@ def run_native_prefetch_related(
                     handled = False
                     break
                 done_queries[cur_full_to] = next_objs
-                if extra_lkps and next_objs and (_followed_auto is None or edge_key not in _followed_auto):
-                    deferred_extra.append((next_objs, extra_lkps, edge_key, cur_full_to, db_alias))
+                if (
+                    extra_lkps
+                    and next_objs
+                    and _should_follow_prefetch_extra(
+                        cur_custom_qs, edge_key, _followed_auto, _followed_explicit_qs
+                    )
+                ):
+                    deferred_extra.append(
+                        (next_objs, extra_lkps, edge_key, cur_full_to, db_alias, cur_custom_qs)
+                    )
                 level_instances = next_objs
                 continue
 
@@ -4075,9 +4240,11 @@ def run_native_prefetch_related(
                     handled = False
                     break
                 done_queries[cur_full_to] = next_objs
-                for e_objs, e_lkps, e_key, e_db in ct_extras:
-                    if _followed_auto is None or e_key not in _followed_auto:
-                        deferred_extra.append((e_objs, e_lkps, e_key, None, e_db))
+                for e_objs, e_lkps, e_key, e_db, e_exp_qs in ct_extras:
+                    if _should_follow_prefetch_extra(
+                        e_exp_qs, e_key, _followed_auto, _followed_explicit_qs
+                    ):
+                        deferred_extra.append((e_objs, e_lkps, e_key, None, e_db, e_exp_qs))
                 level_instances = next_objs
                 continue
 
@@ -4109,23 +4276,30 @@ def run_native_prefetch_related(
             break
 
         if handled:
-            for e_objs, e_lkps, e_key, e_prefix, e_db in deferred_extra:
-                next_followed = (frozenset() if _followed_auto is None else _followed_auto) | {
-                    e_key
-                }
+            for e_objs, e_lkps, e_key, e_prefix, e_db, e_exp_qs in deferred_extra:
+                if e_exp_qs is not None:
+                    next_followed_auto = _followed_auto
+                    next_followed_explicit = (*_followed_explicit_qs, e_exp_qs)
+                else:
+                    next_followed_auto = (
+                        frozenset() if _followed_auto is None else _followed_auto
+                    ) | {e_key}
+                    next_followed_explicit = _followed_explicit_qs
                 if e_prefix is None:
                     run_native_prefetch_related(
                         e_objs,
                         e_lkps,
                         e_db,
-                        _followed_auto=next_followed,
+                        _followed_auto=next_followed_auto,
+                        _followed_explicit_qs=next_followed_explicit,
                     )
                 else:
                     run_native_prefetch_related(
                         e_objs,
                         e_lkps,
                         e_db,
-                        _followed_auto=next_followed,
+                        _followed_auto=next_followed_auto,
+                        _followed_explicit_qs=next_followed_explicit,
                         _done_queries=done_queries,
                         _done_prefix=e_prefix,
                     )

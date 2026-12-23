@@ -156,6 +156,7 @@ from stochelo import shadow as _shadow
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
+    apply_bulk_auto_now_fields,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -238,6 +239,7 @@ from stochelo.oplog import (
 from stochelo.wire import (
     LazyCursor,
     is_debug_or_logged,
+    is_supported_native_vendor,
     register_fork_handler,
     try_execute_wire_aggregate,
     try_execute_wire_count,
@@ -982,7 +984,7 @@ def _can_execute_plan(
 
     if conn is None:
         conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return False, "unsupported_vendor", None
 
     if qs._native_state_mask & _MASK_HAS_WINDOW:
@@ -5455,7 +5457,7 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
                 ):
                     db_alias = _resolve_qs_db(self)
                     conn = connections[db_alias]
-                    if conn.vendor in SUPPORTED_VENDORS:
+                    if is_supported_native_vendor(conn):
                         use_rust_hydrate = can_hydrate_model_natively(schema)
                         if (
                             is_clean_base
@@ -6402,7 +6404,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     self._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         record_fallback_execution("unsupported_vendor")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
@@ -6653,7 +6655,7 @@ def _patched_bulk_create(
     db_alias = self.db
     conn = connections[db_alias]
     if (
-        conn.vendor not in SUPPORTED_VENDORS
+        not is_supported_native_vendor(conn)
         or not conn.features.can_return_rows_from_bulk_insert
         or (ignore_conflicts and not conn.features.supports_ignore_conflicts)
     ):
@@ -6687,6 +6689,9 @@ def _patched_bulk_create(
 
     prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
 
+    if auto_fields:
+        apply_bulk_auto_now_fields(objs_list, auto_fields)
+
     for obj in objs_list:
         if schema.is_composite_pk:
             for pks in schema.pk_specs:
@@ -6694,9 +6699,6 @@ def _patched_bulk_create(
                     obj.__dict__[pks.attname] = pks.field.get_default()
         elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
             obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if auto_fields:
-            for spec in auto_fields:
-                setattr(obj, spec.attname, compute_auto_now_value(spec))
         if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
             objs_without_pk.append(obj)
         else:
@@ -7159,7 +7161,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             and any(sdb != db_alias_f for sdb in self._native_subquery_dbs)
         ):
             conn_f = connections[db_alias_f]
-            if conn_f.vendor in SUPPORTED_VENDORS:
+            if is_supported_native_vendor(conn_f):
                 wrapped_f = object.__getattribute__(_django_settings, "_wrapped")
                 use_tz_f = (
                     bool(wrapped_f.USE_TZ)
@@ -7222,7 +7224,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution("cross_db_subquery")
         return _ORIG_METHODS["update"](self, **kwargs)
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
         return _ORIG_METHODS["update"](self, **kwargs)
@@ -7284,7 +7286,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
@@ -7378,7 +7380,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             return _ORIG_METHODS["delete"](self)
 
     conn = connections[db_alias]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
         with suppress_nested_fallback_telemetry():
@@ -7468,7 +7470,7 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
         return _ORIG_METHODS["_raw_delete"](self, using)
 
     conn = connections[using]
-    if conn.vendor not in SUPPORTED_VENDORS:
+    if not is_supported_native_vendor(conn):
         return _ORIG_METHODS["_raw_delete"](self, using)
 
     if plan.has_joins():

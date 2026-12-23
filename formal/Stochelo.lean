@@ -134,3 +134,5 @@ import Stochelo.Wave17AsyncCoverage
 import Stochelo.Wave17AsyncCoverageProofs
 import Stochelo.Wave17GenericFkPrefetch
 import Stochelo.Wave17GenericFkPrefetchProofs
+import Stochelo.Wave18ProdFixes
+import Stochelo.Wave18ProdFixesProofs
