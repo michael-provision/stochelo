@@ -3,113 +3,113 @@
   "workloads": {
     "bulk_update_200_rows_2_fields": {
       "django_stock": {
-        "median_us": 15568.13,
-        "ops_per_sec": 64.2
+        "median_us": 15955.32,
+        "ops_per_sec": 62.7
       },
       "stochelo_native": {
-        "median_us": 321.72,
-        "ops_per_sec": 3108.3
+        "median_us": 329.53,
+        "ops_per_sec": 3034.6
       },
-      "speedup_x": 48.39
+      "speedup_x": 48.42
     },
     "bulk_create_ignore_conflicts_200": {
       "django_stock": {
-        "median_us": 1297.21,
-        "ops_per_sec": 770.9
+        "median_us": 1338.25,
+        "ops_per_sec": 747.2
       },
       "stochelo_native": {
-        "median_us": 545.27,
-        "ops_per_sec": 1834.0
+        "median_us": 554.37,
+        "ops_per_sec": 1803.8
       },
-      "speedup_x": 2.38
+      "speedup_x": 2.41
     },
     "bulk_create_update_conflicts_200": {
       "django_stock": {
-        "median_us": 1437.92,
-        "ops_per_sec": 695.5
+        "median_us": 1474.8,
+        "ops_per_sec": 678.1
       },
       "stochelo_native": {
-        "median_us": 631.54,
-        "ops_per_sec": 1583.4
+        "median_us": 642.54,
+        "ops_per_sec": 1556.3
       },
-      "speedup_x": 2.28
+      "speedup_x": 2.3
     },
     "get_or_create_existing_hit": {
       "django_stock": {
-        "median_us": 70.01,
-        "ops_per_sec": 14284.0
+        "median_us": 71.45,
+        "ops_per_sec": 13996.7
       },
       "stochelo_native": {
-        "median_us": 15.0,
-        "ops_per_sec": 66682.4
+        "median_us": 14.73,
+        "ops_per_sec": 67874.3
       },
-      "speedup_x": 4.67
+      "speedup_x": 4.85
     },
     "get_or_create_create_miss": {
       "django_stock": {
-        "median_us": 144.2,
-        "ops_per_sec": 6935.0
+        "median_us": 145.54,
+        "ops_per_sec": 6870.9
       },
       "stochelo_native": {
-        "median_us": 46.83,
-        "ops_per_sec": 21353.5
+        "median_us": 46.45,
+        "ops_per_sec": 21529.5
       },
-      "speedup_x": 3.08
+      "speedup_x": 3.13
     },
     "update_or_create_existing": {
       "django_stock": {
-        "median_us": 162.03,
-        "ops_per_sec": 6171.6
+        "median_us": 164.37,
+        "ops_per_sec": 6084.0
       },
       "stochelo_native": {
-        "median_us": 45.32,
-        "ops_per_sec": 22065.9
+        "median_us": 44.07,
+        "ops_per_sec": 22690.5
       },
-      "speedup_x": 3.58
+      "speedup_x": 3.73
     },
     "model_save_insert": {
       "django_stock": {
-        "median_us": 46.18,
-        "ops_per_sec": 21655.9
+        "median_us": 46.0,
+        "ops_per_sec": 21739.1
       },
       "stochelo_native": {
-        "median_us": 24.71,
-        "ops_per_sec": 40465.2
+        "median_us": 22.48,
+        "ops_per_sec": 44493.3
       },
-      "speedup_x": 1.87
+      "speedup_x": 2.05
     },
     "model_save_update_full": {
       "django_stock": {
-        "median_us": 64.71,
-        "ops_per_sec": 15452.8
+        "median_us": 66.54,
+        "ops_per_sec": 15028.6
       },
       "stochelo_native": {
-        "median_us": 19.21,
-        "ops_per_sec": 52060.7
+        "median_us": 16.68,
+        "ops_per_sec": 59936.7
       },
-      "speedup_x": 3.37
+      "speedup_x": 3.99
     },
     "model_save_update_fields": {
       "django_stock": {
-        "median_us": 59.11,
-        "ops_per_sec": 16917.9
+        "median_us": 59.48,
+        "ops_per_sec": 16812.4
       },
       "stochelo_native": {
-        "median_us": 17.15,
-        "ops_per_sec": 58312.9
+        "median_us": 15.15,
+        "ops_per_sec": 66004.3
       },
-      "speedup_x": 3.45
+      "speedup_x": 3.93
     },
     "model_refresh_from_db": {
       "django_stock": {
-        "median_us": 81.18,
-        "ops_per_sec": 12317.6
+        "median_us": 82.92,
+        "ops_per_sec": 12059.5
       },
       "stochelo_native": {
-        "median_us": 10.04,
-        "ops_per_sec": 99561.1
+        "median_us": 9.79,
+        "ops_per_sec": 102189.4
       },
-      "speedup_x": 8.09
+      "speedup_x": 8.47
     }
   }
 }

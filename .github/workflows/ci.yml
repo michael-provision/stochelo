@@ -302,4 +302,4 @@ jobs:
             bulk_create update delete aggregation expressions \
             expressions_case expressions_window defer select_for_update \
             distinct_on_fields many_to_many proxy_models transactions \
-            filtered_relation
+            filtered_relation async
