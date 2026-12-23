@@ -243,6 +243,7 @@ from stochelo.wire import (
     try_execute_wire_count,
     try_execute_wire_exists,
     try_execute_wire_get_pk,
+    try_execute_wire_model_select,
     try_execute_wire_plan_aggregate,
     try_execute_wire_plan_count,
     try_execute_wire_plan_exists,
@@ -6329,6 +6330,16 @@ def _patched_in_bulk(
             if is_empty:
                 record_native_execution(empty_short_circuit=True)
                 return {}
+            wire_ok, wire_objs = try_execute_wire_model_select(
+                conn, schema, db_alias, sql_str, params
+            )
+            if wire_ok and wire_objs is not None:
+                if self._known_related_objects and wire_objs:
+                    _apply_known_related_objects(self, wire_objs)
+                key_att = field_spec.attname
+                result = {getattr(obj, key_att): obj for obj in wire_objs}
+                record_native_execution()
+                return result
             with conn.cursor() as cursor:
                 cursor.execute(sql_str, resolve_db_params(params, conn))
                 rows = cursor.fetchall()

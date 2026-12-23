@@ -65,10 +65,14 @@ from stochelo.schema import (
 from stochelo.telemetry import record_fallback_execution, record_native_execution
 from stochelo.wire import (
     _field_hybrid_wire_coercion,
+    _get_base_cols_wire_coercions_hybrid,
     _get_model_wire_meta_hybrid,
     _hydrate_wire_rows_from_db,
     _wire_tz_cache_key,
     can_pipeline_pg_batch,
+    is_direct_driver_enabled,
+    try_execute_wire_coerced_rows,
+    try_execute_wire_model_select,
     try_execute_wire_pipelined_batch,
     try_execute_wire_plan_models,
 )
@@ -611,36 +615,43 @@ def _prefetch_forward_fk(
             else:
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
-                    with conn.cursor() as cursor:
-                        cursor.execute(sql_str, resolve_db_params(params, conn))
-                        rows = cursor.fetchall()
-                    bool_mask, converters = (
-                        resolve_colref_converters(
-                            target_schema, target_schema.select_refs, base_joins, conn
-                        )
-                        if target_schema.is_mti
-                        else resolve_column_converters(target_schema, target_schema.columns, conn)
+                    wire_ok, wire_objs = try_execute_wire_model_select(
+                        conn, target_schema, db_alias, sql_str, params
                     )
-                    if converters:
-                        rows = apply_row_converters(rows, converters, conn)
-                    if can_hydrate_model_natively(target_schema):
-                        hydrated_objs = hydrate_models(
-                            target_schema.model,
-                            ModelState,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
-                        )
+                    if wire_ok and wire_objs is not None:
+                        hydrated_objs = wire_objs
+                        record_native_execution(empty_short_circuit=False)
                     else:
-                        hydrated_objs = hydrate_models_from_db(
-                            target_schema.model,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
+                        with conn.cursor() as cursor:
+                            cursor.execute(sql_str, resolve_db_params(params, conn))
+                            rows = cursor.fetchall()
+                        bool_mask, converters = (
+                            resolve_colref_converters(
+                                target_schema, target_schema.select_refs, base_joins, conn
+                            )
+                            if target_schema.is_mti
+                            else resolve_column_converters(target_schema, target_schema.columns, conn)
                         )
-                    record_native_execution(empty_short_circuit=False)
+                        if converters:
+                            rows = apply_row_converters(rows, converters, conn)
+                        if can_hydrate_model_natively(target_schema):
+                            hydrated_objs = hydrate_models(
+                                target_schema.model,
+                                ModelState,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        else:
+                            hydrated_objs = hydrate_models_from_db(
+                                target_schema.model,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
@@ -779,36 +790,43 @@ def _prefetch_reverse_o2o(
             else:
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
-                    with conn.cursor() as cursor:
-                        cursor.execute(sql_str, resolve_db_params(params, conn))
-                        rows = cursor.fetchall()
-                    bool_mask, converters = (
-                        resolve_colref_converters(
-                            target_schema, target_schema.select_refs, base_joins, conn
-                        )
-                        if target_schema.is_mti
-                        else resolve_column_converters(target_schema, target_schema.columns, conn)
+                    wire_ok, wire_objs = try_execute_wire_model_select(
+                        conn, target_schema, db_alias, sql_str, params
                     )
-                    if converters:
-                        rows = apply_row_converters(rows, converters, conn)
-                    if can_hydrate_model_natively(target_schema):
-                        hydrated_objs = hydrate_models(
-                            target_schema.model,
-                            ModelState,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
-                        )
+                    if wire_ok and wire_objs is not None:
+                        hydrated_objs = wire_objs
+                        record_native_execution(empty_short_circuit=False)
                     else:
-                        hydrated_objs = hydrate_models_from_db(
-                            target_schema.model,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
+                        with conn.cursor() as cursor:
+                            cursor.execute(sql_str, resolve_db_params(params, conn))
+                            rows = cursor.fetchall()
+                        bool_mask, converters = (
+                            resolve_colref_converters(
+                                target_schema, target_schema.select_refs, base_joins, conn
+                            )
+                            if target_schema.is_mti
+                            else resolve_column_converters(target_schema, target_schema.columns, conn)
                         )
-                    record_native_execution(empty_short_circuit=False)
+                        if converters:
+                            rows = apply_row_converters(rows, converters, conn)
+                        if can_hydrate_model_natively(target_schema):
+                            hydrated_objs = hydrate_models(
+                                target_schema.model,
+                                ModelState,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        else:
+                            hydrated_objs = hydrate_models_from_db(
+                                target_schema.model,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
@@ -968,36 +986,43 @@ def _prefetch_reverse_fk(
             else:
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
-                    with conn.cursor() as cursor:
-                        cursor.execute(sql_str, resolve_db_params(params, conn))
-                        rows = cursor.fetchall()
-                    bool_mask, converters = (
-                        resolve_colref_converters(
-                            target_schema, target_schema.select_refs, base_joins, conn
-                        )
-                        if target_schema.is_mti
-                        else resolve_column_converters(target_schema, target_schema.columns, conn)
+                    wire_ok, wire_children = try_execute_wire_model_select(
+                        conn, target_schema, db_alias, sql_str, params
                     )
-                    if converters:
-                        rows = apply_row_converters(rows, converters, conn)
-                    if can_hydrate_model_natively(target_schema):
-                        all_children = hydrate_models(
-                            target_schema.model,
-                            ModelState,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
-                        )
+                    if wire_ok and wire_children is not None:
+                        all_children = wire_children
+                        record_native_execution(empty_short_circuit=False)
                     else:
-                        all_children = hydrate_models_from_db(
-                            target_schema.model,
-                            db_alias,
-                            target_schema.attnames,
-                            list(bool_mask),
-                            rows,
+                        with conn.cursor() as cursor:
+                            cursor.execute(sql_str, resolve_db_params(params, conn))
+                            rows = cursor.fetchall()
+                        bool_mask, converters = (
+                            resolve_colref_converters(
+                                target_schema, target_schema.select_refs, base_joins, conn
+                            )
+                            if target_schema.is_mti
+                            else resolve_column_converters(target_schema, target_schema.columns, conn)
                         )
-                    record_native_execution(empty_short_circuit=False)
+                        if converters:
+                            rows = apply_row_converters(rows, converters, conn)
+                        if can_hydrate_model_natively(target_schema):
+                            all_children = hydrate_models(
+                                target_schema.model,
+                                ModelState,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        else:
+                            all_children = hydrate_models_from_db(
+                                target_schema.model,
+                                db_alias,
+                                target_schema.attnames,
+                                list(bool_mask),
+                                rows,
+                            )
+                        record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
@@ -1389,48 +1414,106 @@ def _prefetch_m2m(
             )
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_str, resolve_db_params(params, conn))
-                    rows = cursor.fetchall()
                 key_col_idx = len(target_cols)
-                bool_mask, base_converters = (
-                    resolve_colref_converters(
-                        target_schema,
-                        [(s.parent_join_key, s.column) for s in target_specs]
-                        if has_m2m_deferred
-                        else target_schema.select_refs,
-                        joins_by_key,
-                        conn,
+                wire_used = False
+                wire_rows_out: list[tuple[Any, ...]] | None = None
+                wire_dbapi_fb = False
+                wire_hybrid_convs: list[tuple[int, Any, list[Any]]] = []
+                if is_direct_driver_enabled() and not target_schema.is_mti:
+                    tz_key = (
+                        _wire_tz_cache_key(conn)
+                        if (target_schema.has_tz_sensitive_field or src_spec.is_datetime)
+                        else None
                     )
-                    if target_schema.is_mti
-                    else resolve_column_converters(target_schema, target_cols, conn)
-                )
-                converters = base_converters
-                if not _is_fast_pk_spec(src_spec):
-                    _, src_conv_entry = resolve_field_converter(cur_schema, m2m.source_col, conn)
-                    if src_conv_entry is not None:
-                        converters = list(base_converters) + [
-                            (key_col_idx, src_conv_entry[0], src_conv_entry[1])
-                        ]
-                if converters:
-                    rows = apply_row_converters(rows, converters, conn)
-                if can_hydrate_model_natively(target_schema):
-                    all_targets = hydrate_models(
-                        target_schema.model,
-                        ModelState,
-                        db_alias,
-                        target_attnames,
-                        list(bool_mask),
-                        rows,
-                    )
+                    if has_m2m_deferred:
+                        t_exec_items = tuple(("col", (None, s.column)) for s in target_specs)
+                        c_vals = _get_base_cols_wire_coercions_hybrid(
+                            target_schema, t_exec_items, conn, tz_key
+                        )
+                        t_ok = bool(c_vals is not None and c_vals[0])
+                        base_c_b = c_vals[1] if t_ok and c_vals is not None else b""
+                        base_c_convs = c_vals[2] if t_ok and c_vals is not None else ()
+                    else:
+                        t_ok, base_c_b, _, base_c_convs = _get_model_wire_meta_hybrid(
+                            target_schema, conn, tz_key
+                        )
+                    if t_ok:
+                        key_res = _field_hybrid_wire_coercion(
+                            src_spec, cur_schema.table, conn, tz_key
+                        )
+                        if key_res is not None:
+                            key_tag, key_conv_entry = key_res
+                            full_c_b = base_c_b + bytes((key_tag,))
+                            wire_hybrid_convs = list(base_c_convs)
+                            if key_conv_entry is not None:
+                                wire_hybrid_convs.append(
+                                    (key_col_idx, key_conv_entry[0], key_conv_entry[1])
+                                )
+                            wire_used, wire_rows_out, wire_dbapi_fb = (
+                                try_execute_wire_coerced_rows(conn, full_c_b, sql_str, params)
+                            )
+                if wire_used and wire_rows_out is not None and not wire_dbapi_fb:
+                    rows = wire_rows_out
+                    if wire_hybrid_convs and rows:
+                        rows = apply_row_converters(rows, wire_hybrid_convs, conn)
+                    if can_hydrate_model_natively(target_schema):
+                        all_targets = hydrate_models(
+                            target_schema.model,
+                            ModelState,
+                            db_alias,
+                            target_attnames,
+                            [False] * len(target_attnames),
+                            rows,
+                        )
+                    else:
+                        all_targets = _hydrate_wire_rows_from_db(
+                            target_schema.model, db_alias, target_attnames, (), [], rows
+                        )
                 else:
-                    all_targets = hydrate_models_from_db(
-                        target_schema.model,
-                        db_alias,
-                        target_attnames,
-                        list(bool_mask),
-                        rows,
+                    if wire_used and wire_rows_out is not None:
+                        rows = wire_rows_out
+                    else:
+                        with conn.cursor() as cursor:
+                            cursor.execute(sql_str, resolve_db_params(params, conn))
+                            rows = cursor.fetchall()
+                    bool_mask, base_converters = (
+                        resolve_colref_converters(
+                            target_schema,
+                            [(s.parent_join_key, s.column) for s in target_specs]
+                            if has_m2m_deferred
+                            else target_schema.select_refs,
+                            joins_by_key,
+                            conn,
+                        )
+                        if target_schema.is_mti
+                        else resolve_column_converters(target_schema, target_cols, conn)
                     )
+                    converters = base_converters
+                    if not _is_fast_pk_spec(src_spec):
+                        _, src_conv_entry = resolve_field_converter(cur_schema, m2m.source_col, conn)
+                        if src_conv_entry is not None:
+                            converters = list(base_converters) + [
+                                (key_col_idx, src_conv_entry[0], src_conv_entry[1])
+                            ]
+                    if converters:
+                        rows = apply_row_converters(rows, converters, conn)
+                    if can_hydrate_model_natively(target_schema):
+                        all_targets = hydrate_models(
+                            target_schema.model,
+                            ModelState,
+                            db_alias,
+                            target_attnames,
+                            list(bool_mask),
+                            rows,
+                        )
+                    else:
+                        all_targets = hydrate_models_from_db(
+                            target_schema.model,
+                            db_alias,
+                            target_attnames,
+                            list(bool_mask),
+                            rows,
+                        )
                 m2m_rows = rows
                 m2m_key_col_idx = key_col_idx
                 record_native_execution(empty_short_circuit=False)

@@ -519,7 +519,7 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
         assert len(ctx.captured_queries) == 2
         assert stochelo.get_wire_telemetry().direct_wire_executions == 0
 
-        # 8. execute_wrappers bypass
+        # 8. execute_wrappers bypasses fused SQL-less plan and stays on direct wire
         wrapped_calls = []
 
         def _wrapper(execute, sql, params, many, context):
@@ -531,7 +531,9 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
             got_w = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
         assert got_w.pk == pub_book.pk
         assert len(wrapped_calls) == 1
-        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+        wsnap_wrap = stochelo.get_wire_telemetry()
+        assert wsnap_wrap.direct_wire_executions == 1
+        assert wsnap_wrap.direct_wire_fallbacks == 0
 
         # 9. DEBUG=True bypass
         stochelo.reset_wire_telemetry()

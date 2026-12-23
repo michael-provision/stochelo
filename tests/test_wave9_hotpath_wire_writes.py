@@ -679,7 +679,9 @@ def _run_direct_wire_write_suite(alias: str, is_pg: bool, *, sqlite_path: str | 
             c_art.save(using=alias, update_fields=["score"])
             c_art.refresh_from_db(using=alias)
         assert len(wrapper_sqls) == 2
-        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+        wsnap_wrap = stochelo.get_wire_telemetry()
+        assert wsnap_wrap.direct_wire_executions == 2
+        assert wsnap_wrap.direct_wire_fallbacks == 0
 
         # 8. IntegrityError propagation over direct wire (and PG diagnostics check)
         with pytest.raises(IntegrityError) as exc_info:
