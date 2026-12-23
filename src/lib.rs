@@ -3608,7 +3608,6 @@ pub(crate) mod py_bindings {
                 })
                 .collect();
             next.order_by_explicit = true;
-            next.reversed = false;
             next
         }
 
@@ -3668,7 +3667,6 @@ pub(crate) mod py_bindings {
             }
             next.order_by = terms;
             next.order_by_explicit = true;
-            next.reversed = false;
             Ok(next)
         }
 
@@ -4148,7 +4146,6 @@ pub(crate) mod py_bindings {
                     descending,
                 })
                 .collect();
-            next.plan.reversed = false;
             next
         }
 

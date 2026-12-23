@@ -465,7 +465,7 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
         assert stochelo.get_telemetry().native_executions == 2
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # DateField + timedelta falls back
+        # DateField + timedelta runs natively in Wave 14
         stochelo.reset_telemetry()
         shifted = list(
             Metric.objects.filter(recorded_on__isnull=False)
@@ -473,7 +473,8 @@ def test_slice4_sound_fallbacks_preserve_django_semantics():
             .order_by("id")
         )
         assert shifted[0].next_day.replace(tzinfo=None) == datetime.datetime(2026, 1, 2, 0, 0)
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # Nullable compound expression under exclude runs natively with exact Django 3VL
         stochelo.reset_telemetry()

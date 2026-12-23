@@ -258,7 +258,7 @@ def test_datetime_lookups_and_extracts_sqlite():
     for q in queries:
         _compare_stock_vs_native(q, expect_native=True)
 
-    # USE_TZ=True: DateField remains native, DateTimeField falls back safely to Django.
+    # USE_TZ=True: both DateField and DateTimeField lookups run natively in Wave 14.
     with override_settings(USE_TZ=True):
         _compare_stock_vs_native(
             lambda: list(S12Event.objects.filter(event_date__year=2024).values_list("title", flat=True)),
@@ -266,8 +266,7 @@ def test_datetime_lookups_and_extracts_sqlite():
         )
         _compare_stock_vs_native(
             lambda: list(S12Event.objects.filter(event_dt__hour=14).values_list("title", flat=True)),
-            expect_native=False,
-            expect_fallback=True,
+            expect_native=True,
         )
 
 

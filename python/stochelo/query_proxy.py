@@ -316,13 +316,15 @@ def drop_valid_tracked_query(qs: Any) -> bool:
     return False
 
 
-def _make_mutator_wrapper(method_name: str, orig_method: Any) -> Any:
+def _make_mutator_wrapper(method_name: str, _orig_method: Any) -> Any:
     def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         tracker = _TRACKERS.get(self)
         if tracker is not None and tracker.suppressed_depth > 0:
-            return orig_method(self, *args, **kwargs)
+            return getattr(sql.Query, method_name).__get__(self, sql.Query)(
+                *args, **kwargs
+            )
         invalidate_tracked_query(self)
-        return orig_method(self, *args, **kwargs)
+        return getattr(self, method_name)(*args, **kwargs)
 
     _wrapped.__name__ = method_name
     return _wrapped

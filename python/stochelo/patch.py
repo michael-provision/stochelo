@@ -3920,6 +3920,7 @@ def _resolve_for_update_exec(
     *,
     schema: ModelNativeSchema | None = None,
     select_items: tuple[tuple[str, Any], ...] = (),
+    joins_by_key: dict[str, JoinEdge] | None = None,
     for_exists: bool = False,
 ) -> tuple[bool, tuple[bool, bool, bool, list[str | None]] | None, str | None]:
     if for_update is None or not conn.features.has_select_for_update:
@@ -3955,6 +3956,10 @@ def _resolve_for_update_exec(
                 if name == "self":
                     of_join_keys.append(None)
                 elif name in sr_set:
+                    if conn.queries_logged and joins_by_key is not None:
+                        edge = joins_by_key.get(name)
+                        if edge is not None and edge.target_schema.is_mti:
+                            return False, None, "model_inheritance_or_proxy"
                     of_join_keys.append(name)
                 else:
                     return False, None, "has_joins_or_relations"
@@ -4522,6 +4527,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
                 select_related_keys,
                 schema=schema,
                 select_items=self._native_select_items,
+                joins_by_key=joins_by_key,
             )
             if not ok_fu:
                 ok = False
@@ -5429,6 +5435,7 @@ def _try_direct_first_or_last(
         select_related_keys,
         schema=schema,
         select_items=self._native_select_items,
+        joins_by_key=joins_by_key,
     )
     if not ok_fu:
         return False, None
@@ -5554,12 +5561,9 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
             "earliest() and latest() require either fields as positional "
             "arguments or 'get_latest_by' in the model's Meta."
         )
-    was_reversed = plan.is_reversed()
     ordered = self.order_by(*order_by)
     if ordered._native_plan is None:
         return _ORIG_METHODS["earliest"](self, *fields)
-    if was_reversed:
-        ordered = ordered.reverse()
     return ordered[:1].get()
 
 
@@ -5583,13 +5587,10 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
             "earliest() and latest() require either fields as positional "
             "arguments or 'get_latest_by' in the model's Meta."
         )
-    was_reversed = plan.is_reversed()
     ordered = self.order_by(*order_by)
     if ordered._native_plan is None:
         return _ORIG_METHODS["latest"](self, *fields)
-    if not was_reversed:
-        ordered = ordered.reverse()
-    return ordered[:1].get()
+    return ordered.reverse()[:1].get()
 
 
 def _patched_contains(self: QuerySet, obj: Any) -> bool:

@@ -234,7 +234,7 @@ def test_use_tz_utc_datetime_extracts_native_and_non_utc_falls_back():
         assert snap.fallback_executions == 0, f"Unexpected UTC USE_TZ fallbacks: {snap}"
         assert snap.native_executions == 3
 
-        # Activating a non-UTC timezone forces safe fallback matching Django.
+        # Activating a non-UTC timezone runs natively in Wave 14 with exact Django parity.
         stochelo.reset_telemetry()
         with timezone.override("America/New_York"):
             res = list(
@@ -242,4 +242,10 @@ def test_use_tz_utc_datetime_extracts_native_and_non_utc_falls_back():
             )
             assert len(res) == 1
         snap_ny = stochelo.get_telemetry()
-        assert snap_ny.fallback_executions >= 1
+        assert snap_ny.native_executions == 1
+        assert snap_ny.fallback_executions == 0
+    with timezone.override("America/New_York"):
+        stock_ny = list(
+            TrackedRecord.objects.annotate(yr=ExtractYear("created_at")).values_list("yr", flat=True)
+        )
+    assert res == stock_ny
