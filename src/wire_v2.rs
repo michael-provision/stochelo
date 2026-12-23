@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use std::error::Error as StdError;
 #[cfg(any(feature = "python", test))]
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 #[cfg(any(feature = "python", test))]
 use std::task::Poll;
-#[cfg(any(feature = "python", test))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "python")]
 use futures_util::TryStreamExt;
@@ -80,7 +80,69 @@ where
 }
 
 const MAX_CACHED_STMTS: usize = 512;
-const MAX_ASYNC_PG_CONNS_PER_DSN: usize = 16;
+const DEFAULT_ASYNC_POOL_MAX_SIZE: usize = 16;
+const DEFAULT_ASYNC_POOL_IDLE_TIMEOUT_SECS: f64 = 300.0;
+const DEFAULT_ASYNC_POOL_MAX_LIFETIME_SECS: f64 = 3600.0;
+const DEFAULT_ASYNC_POOL_ACQUIRE_TIMEOUT_SECS: f64 = 30.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsyncPgPoolConfig {
+    pub max_size: usize,
+    pub idle_timeout_secs: Option<f64>,
+    pub max_lifetime_secs: Option<f64>,
+    pub acquire_timeout_secs: Option<f64>,
+}
+
+impl Default for AsyncPgPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_size: DEFAULT_ASYNC_POOL_MAX_SIZE,
+            idle_timeout_secs: Some(DEFAULT_ASYNC_POOL_IDLE_TIMEOUT_SECS),
+            max_lifetime_secs: Some(DEFAULT_ASYNC_POOL_MAX_LIFETIME_SECS),
+            acquire_timeout_secs: Some(DEFAULT_ASYNC_POOL_ACQUIRE_TIMEOUT_SECS),
+        }
+    }
+}
+
+pub fn validate_async_pool_config(
+    max_size: usize,
+    idle_timeout_secs: Option<f64>,
+    max_lifetime_secs: Option<f64>,
+    acquire_timeout_secs: Option<f64>,
+) -> Result<AsyncPgPoolConfig, String> {
+    if max_size < 1 {
+        return Err("max_size must be >= 1".to_string());
+    }
+    for (name, opt) in [
+        ("idle_timeout_secs", idle_timeout_secs),
+        ("max_lifetime_secs", max_lifetime_secs),
+        ("acquire_timeout_secs", acquire_timeout_secs),
+    ] {
+        if let Some(secs) = opt
+            && (!secs.is_finite() || secs <= 0.0)
+        {
+            return Err(format!("{name} must be a positive finite number or None"));
+        }
+    }
+    Ok(AsyncPgPoolConfig {
+        max_size,
+        idle_timeout_secs,
+        max_lifetime_secs,
+        acquire_timeout_secs,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AsyncPgPoolStatsSnapshot {
+    pub max_size: usize,
+    pub idle_connections: usize,
+    pub in_use_connections: usize,
+    pub total_connects: u64,
+    pub total_checkouts: u64,
+    pub total_idle_evictions: u64,
+    pub total_lifetime_evictions: u64,
+    pub total_acquire_timeouts: u64,
+}
 
 #[cfg(any(feature = "python", test))]
 pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
@@ -177,6 +239,7 @@ pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
 
 #[cfg(any(feature = "python", test))]
 struct SqliteSessionCore {
+    owner_pid: u32,
     conn: Option<SqliteConnection>,
     sql_cache: HashMap<String, (String, usize)>,
     #[cfg(feature = "python")]
@@ -185,7 +248,25 @@ struct SqliteSessionCore {
 }
 
 #[cfg(any(feature = "python", test))]
+impl Drop for SqliteSessionCore {
+    fn drop(&mut self) {
+        if std::process::id() != self.owner_pid {
+            self.discard_inherited_after_fork();
+        }
+    }
+}
+
+#[cfg(any(feature = "python", test))]
 impl SqliteSessionCore {
+    fn discard_inherited_after_fork(&mut self) {
+        if std::process::id() != self.owner_pid {
+            if let Some(c) = self.conn.take() {
+                std::mem::forget(c);
+            }
+            self.sql_cache.clear();
+        }
+    }
+
     fn open(path: &str, uri: bool, timeout_ms: u64) -> Result<Self, rusqlite::Error> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -201,6 +282,7 @@ impl SqliteSessionCore {
         conn.busy_timeout(Duration::from_millis(timeout_ms))?;
         conn.set_prepared_statement_cache_capacity(MAX_CACHED_STMTS);
         Ok(Self {
+            owner_pid: std::process::id(),
             conn: Some(conn),
             sql_cache: HashMap::new(),
             #[cfg(feature = "python")]
@@ -898,7 +980,8 @@ pub(crate) fn try_local_savepoint_rollback(
 
 #[cfg(feature = "python")]
 struct PgSessionCore {
-    runtime: TokioRuntime,
+    owner_pid: u32,
+    runtime: std::mem::ManuallyDrop<TokioRuntime>,
     client: Option<AsyncPgClient>,
     conn_handle: Option<tokio::task::JoinHandle<()>>,
     stmts: PgStmtCache,
@@ -917,7 +1000,43 @@ struct PgSessionCore {
 }
 
 #[cfg(feature = "python")]
+impl Drop for PgSessionCore {
+    fn drop(&mut self) {
+        if std::process::id() != self.owner_pid {
+            self.discard_inherited_after_fork();
+        } else {
+            self.stmts.clear();
+            self.client = None;
+            self.conn_handle = None;
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.runtime);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "python")]
 impl PgSessionCore {
+    fn discard_inherited_after_fork(&mut self) {
+        if std::process::id() != self.owner_pid {
+            if let Some(c) = self.client.take() {
+                std::mem::forget(c);
+            }
+            if let Some(h) = self.conn_handle.take() {
+                std::mem::forget(h);
+            }
+            let old_stmts = std::mem::take(&mut self.stmts);
+            std::mem::forget(old_stmts);
+            self.pending_savepoint_ops.clear();
+            self.known_savepoints.clear();
+            self.savepoints_tracked = true;
+            self.in_tx = false;
+            self.tx_aborted = false;
+            self.tz_changed_in_tx = false;
+            self.io_errored = true;
+        }
+    }
+
     fn connect(
         dsn: &str,
         isolation_level_sql: Option<String>,
@@ -948,7 +1067,8 @@ impl PgSessionCore {
             None => "BEGIN".to_string(),
         };
         Ok(Self {
-            runtime,
+            owner_pid: std::process::id(),
+            runtime: std::mem::ManuallyDrop::new(runtime),
             client: Some(client),
             conn_handle: Some(conn_handle),
             stmts: PgStmtCache::default(),
@@ -1441,6 +1561,8 @@ struct AsyncPgClientEntry {
     total_stmts: usize,
     prepare_threshold: Option<usize>,
     hit_counts: HashMap<(String, Vec<u32>), usize>,
+    created_at: Instant,
+    last_used_at: Instant,
 }
 
 impl AsyncPgClientEntry {
@@ -1452,12 +1574,15 @@ impl AsyncPgClientEntry {
             .batch_execute("SET TIME ZONE 'UTC'")
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+        let now = Instant::now();
         Ok(Self {
             client,
             stmts: HashMap::new(),
             total_stmts: 0,
             prepare_threshold,
             hit_counts: HashMap::new(),
+            created_at: now,
+            last_used_at: now,
         })
     }
 
@@ -1573,11 +1698,53 @@ impl AsyncPgClientEntry {
     }
 }
 
+#[derive(Default)]
+struct AsyncPgPoolCounters {
+    idle_connections: AtomicUsize,
+    in_use_connections: AtomicUsize,
+    total_connects: AtomicU64,
+    total_checkouts: AtomicU64,
+    total_idle_evictions: AtomicU64,
+    total_lifetime_evictions: AtomicU64,
+    total_acquire_timeouts: AtomicU64,
+}
+
+impl AsyncPgPoolCounters {
+    fn reset_cumulative(&self) {
+        self.total_connects.store(0, Ordering::Relaxed);
+        self.total_checkouts.store(0, Ordering::Relaxed);
+        self.total_idle_evictions.store(0, Ordering::Relaxed);
+        self.total_lifetime_evictions.store(0, Ordering::Relaxed);
+        self.total_acquire_timeouts.store(0, Ordering::Relaxed);
+    }
+}
+
+struct AsyncPoolInUseGuard<'a> {
+    counters: &'a AsyncPgPoolCounters,
+}
+
+impl<'a> AsyncPoolInUseGuard<'a> {
+    fn new(counters: &'a AsyncPgPoolCounters) -> Self {
+        counters.in_use_connections.fetch_add(1, Ordering::Relaxed);
+        Self { counters }
+    }
+}
+
+impl Drop for AsyncPoolInUseGuard<'_> {
+    fn drop(&mut self) {
+        self.counters
+            .in_use_connections
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct AsyncPgDsnPool {
     dsn: String,
     prepare_threshold: Option<usize>,
+    config: AsyncPgPoolConfig,
     semaphore: Arc<Semaphore>,
     idle: TokioMutex<Vec<AsyncPgClientEntry>>,
+    counters: AsyncPgPoolCounters,
 }
 
 impl AsyncPgDsnPool {
@@ -1586,32 +1753,151 @@ impl AsyncPgDsnPool {
     }
 
     pub fn with_prepare_threshold(dsn: String, prepare_threshold: Option<usize>) -> Self {
+        let config = current_async_pool_config();
+        Self::with_config(dsn, prepare_threshold, config)
+    }
+
+    pub fn with_config(
+        dsn: String,
+        prepare_threshold: Option<usize>,
+        config: AsyncPgPoolConfig,
+    ) -> Self {
         Self {
             dsn,
             prepare_threshold,
-            semaphore: Arc::new(Semaphore::new(MAX_ASYNC_PG_CONNS_PER_DSN)),
+            config,
+            semaphore: Arc::new(Semaphore::new(config.max_size)),
             idle: TokioMutex::new(Vec::new()),
+            counters: AsyncPgPoolCounters::default(),
+        }
+    }
+
+    fn is_lifetime_expired(&self, entry: &AsyncPgClientEntry, now: Instant) -> bool {
+        self.config.max_lifetime_secs.is_some_and(|secs| {
+            now.saturating_duration_since(entry.created_at) >= Duration::from_secs_f64(secs)
+        })
+    }
+
+    fn is_idle_expired(&self, entry: &AsyncPgClientEntry, now: Instant) -> bool {
+        self.config.idle_timeout_secs.is_some_and(|secs| {
+            now.saturating_duration_since(entry.last_used_at) >= Duration::from_secs_f64(secs)
+        })
+    }
+
+    fn evict_expired_idle(&self, guard: &mut Vec<AsyncPgClientEntry>, now: Instant) {
+        let mut i = 0;
+        while i < guard.len() {
+            let entry = &guard[i];
+            if entry.client.is_closed() {
+                guard.swap_remove(i);
+                self.counters
+                    .idle_connections
+                    .fetch_sub(1, Ordering::Relaxed);
+            } else if self.is_lifetime_expired(entry, now) {
+                guard.swap_remove(i);
+                self.counters
+                    .idle_connections
+                    .fetch_sub(1, Ordering::Relaxed);
+                self.counters
+                    .total_lifetime_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if self.is_idle_expired(entry, now) {
+                guard.swap_remove(i);
+                self.counters
+                    .idle_connections
+                    .fetch_sub(1, Ordering::Relaxed);
+                self.counters
+                    .total_idle_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    async fn acquire_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, WireError> {
+        match self.config.acquire_timeout_secs {
+            Some(secs) => {
+                let dur = Duration::from_secs_f64(secs);
+                match tokio::time::timeout(dur, self.semaphore.acquire()).await {
+                    Ok(Ok(permit)) => Ok(permit),
+                    Ok(Err(e)) => Err(WireError::ConnectionFailed(e.to_string())),
+                    Err(_) => {
+                        self.counters
+                            .total_acquire_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        Err(WireError::AcquireTimeout(format!(
+                            "async PostgreSQL pool acquire timed out after {secs:.3}s (max_size={})",
+                            self.config.max_size
+                        )))
+                    }
+                }
+            }
+            None => self
+                .semaphore
+                .acquire()
+                .await
+                .map_err(|e| WireError::ConnectionFailed(e.to_string())),
         }
     }
 
     async fn checkout(&self) -> Result<AsyncPgClientEntry, WireError> {
         {
             let mut guard = self.idle.lock().await;
-            while let Some(entry) = guard.pop() {
-                if !entry.client.is_closed() {
-                    return Ok(entry);
+            let now = Instant::now();
+            while let Some(mut entry) = guard.pop() {
+                self.counters
+                    .idle_connections
+                    .fetch_sub(1, Ordering::Relaxed);
+                if entry.client.is_closed() {
+                    continue;
                 }
+                if self.is_lifetime_expired(&entry, now) {
+                    self.counters
+                        .total_lifetime_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if self.is_idle_expired(&entry, now) {
+                    self.counters
+                        .total_idle_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                entry.last_used_at = now;
+                self.counters
+                    .total_checkouts
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(entry);
             }
         }
-        AsyncPgClientEntry::connect(&self.dsn, self.prepare_threshold).await
+        let entry = AsyncPgClientEntry::connect(&self.dsn, self.prepare_threshold).await?;
+        self.counters.total_connects.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .total_checkouts
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(entry)
     }
 
-    async fn checkin(&self, entry: AsyncPgClientEntry) {
-        if !entry.client.is_closed() {
-            let mut guard = self.idle.lock().await;
-            if guard.len() < MAX_ASYNC_PG_CONNS_PER_DSN {
-                guard.push(entry);
-            }
+    async fn checkin(&self, mut entry: AsyncPgClientEntry) {
+        let now = Instant::now();
+        if entry.client.is_closed() {
+            return;
+        }
+        if self.is_lifetime_expired(&entry, now) {
+            self.counters
+                .total_lifetime_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        entry.last_used_at = now;
+        let mut guard = self.idle.lock().await;
+        self.evict_expired_idle(&mut guard, now);
+        if guard.len() < self.config.max_size {
+            guard.push(entry);
+            self.counters
+                .idle_connections
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1620,11 +1906,8 @@ impl AsyncPgDsnPool {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+        let _permit = self.acquire_permit().await?;
+        let _in_use = AsyncPoolInUseGuard::new(&self.counters);
 
         let param_oids = infer_wire_param_oids_inline(params);
         let oids_slice = param_oids.as_slice();
@@ -1708,20 +1991,216 @@ impl AsyncPgDsnPool {
     }
 }
 
-static ASYNC_PG_RUNTIME: LazyLock<TokioRuntime> = LazyLock::new(|| {
+struct PidAsyncRuntimeSlot {
+    owner_pid: u32,
+    runtime: Option<Arc<TokioRuntime>>,
+}
+
+static ASYNC_PG_RUNTIME: LazyLock<RwLock<PidAsyncRuntimeSlot>> = LazyLock::new(|| {
+    RwLock::new(PidAsyncRuntimeSlot {
+        owner_pid: 0,
+        runtime: None,
+    })
+});
+
+fn build_async_pg_runtime() -> Result<TokioRuntime, WireError> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("stochelo-tokio")
         .enable_all()
         .build()
-        .expect("failed to initialize stochelo tokio runtime")
-});
+        .map_err(|e| WireError::ConnectionFailed(format!("failed to initialize tokio runtime: {e}")))
+}
+
+pub fn get_async_pg_runtime() -> Result<Arc<TokioRuntime>, WireError> {
+    let pid = std::process::id();
+    if let Ok(guard) = ASYNC_PG_RUNTIME.read()
+        && guard.owner_pid == pid
+        && let Some(rt) = &guard.runtime
+    {
+        return Ok(Arc::clone(rt));
+    }
+    let mut guard = ASYNC_PG_RUNTIME
+        .write()
+        .map_err(|_| WireError::ConnectionFailed("async runtime lock poisoned".to_string()))?;
+    if guard.owner_pid == pid
+        && let Some(rt) = &guard.runtime
+    {
+        return Ok(Arc::clone(rt));
+    }
+    if let Some(old_rt) = guard.runtime.take()
+        && guard.owner_pid != pid
+    {
+        std::mem::forget(old_rt);
+    }
+    let rt = Arc::new(build_async_pg_runtime()?);
+    guard.owner_pid = pid;
+    guard.runtime = Some(Arc::clone(&rt));
+    Ok(rt)
+}
+
+pub fn reset_async_pg_runtime_after_fork() {
+    let pid = std::process::id();
+    if let Ok(mut guard) = ASYNC_PG_RUNTIME.write()
+        && guard.owner_pid != pid
+    {
+        if let Some(old_rt) = guard.runtime.take() {
+            std::mem::forget(old_rt);
+        }
+        guard.owner_pid = pid;
+    }
+}
+
+static ASYNC_PG_POOL_CONFIG: LazyLock<RwLock<AsyncPgPoolConfig>> =
+    LazyLock::new(|| RwLock::new(AsyncPgPoolConfig::default()));
+
+pub fn current_async_pool_config() -> AsyncPgPoolConfig {
+    ASYNC_PG_POOL_CONFIG
+        .read()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
 
 type AsyncPgPoolKey = (String, Option<usize>);
 type AsyncPgPoolMap = HashMap<AsyncPgPoolKey, Arc<AsyncPgDsnPool>>;
 
-static ASYNC_PG_POOLS: LazyLock<Mutex<AsyncPgPoolMap>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct ArchivedPoolTotals {
+    total_connects: u64,
+    total_checkouts: u64,
+    total_idle_evictions: u64,
+    total_lifetime_evictions: u64,
+    total_acquire_timeouts: u64,
+}
+
+struct PidAsyncPgPoolRegistry {
+    owner_pid: u32,
+    pools: AsyncPgPoolMap,
+    archived: ArchivedPoolTotals,
+}
+
+impl PidAsyncPgPoolRegistry {
+    fn new() -> Self {
+        Self {
+            owner_pid: std::process::id(),
+            pools: HashMap::new(),
+            archived: ArchivedPoolTotals::default(),
+        }
+    }
+
+    fn ensure_current_pid(&mut self) {
+        let pid = std::process::id();
+        if self.owner_pid != pid {
+            let old_pools = std::mem::take(&mut self.pools);
+            std::mem::forget(old_pools);
+            self.archived = ArchivedPoolTotals::default();
+            self.owner_pid = pid;
+        }
+    }
+
+    fn archive_and_clear(&mut self) {
+        self.ensure_current_pid();
+        for pool in self.pools.values() {
+            self.archived.total_connects += pool.counters.total_connects.load(Ordering::Relaxed);
+            self.archived.total_checkouts += pool.counters.total_checkouts.load(Ordering::Relaxed);
+            self.archived.total_idle_evictions +=
+                pool.counters.total_idle_evictions.load(Ordering::Relaxed);
+            self.archived.total_lifetime_evictions += pool
+                .counters
+                .total_lifetime_evictions
+                .load(Ordering::Relaxed);
+            self.archived.total_acquire_timeouts += pool
+                .counters
+                .total_acquire_timeouts
+                .load(Ordering::Relaxed);
+        }
+        self.pools.clear();
+    }
+
+    fn reset_after_fork(&mut self) {
+        let pid = std::process::id();
+        if self.owner_pid != pid {
+            let old_pools = std::mem::take(&mut self.pools);
+            std::mem::forget(old_pools);
+            self.archived = ArchivedPoolTotals::default();
+            self.owner_pid = pid;
+        } else {
+            self.archive_and_clear();
+        }
+    }
+}
+
+static ASYNC_PG_POOLS: LazyLock<Mutex<PidAsyncPgPoolRegistry>> =
+    LazyLock::new(|| Mutex::new(PidAsyncPgPoolRegistry::new()));
+
+pub fn configure_async_pg_pool(
+    max_size: usize,
+    idle_timeout_secs: Option<f64>,
+    max_lifetime_secs: Option<f64>,
+    acquire_timeout_secs: Option<f64>,
+) -> Result<(), String> {
+    let cfg = validate_async_pool_config(
+        max_size,
+        idle_timeout_secs,
+        max_lifetime_secs,
+        acquire_timeout_secs,
+    )?;
+    let changed = {
+        let mut guard = ASYNC_PG_POOL_CONFIG
+            .write()
+            .map_err(|_| "async pool config lock poisoned".to_string())?;
+        let changed = *guard != cfg;
+        *guard = cfg;
+        changed
+    };
+    if changed {
+        close_all_async_pg_pools();
+    }
+    Ok(())
+}
+
+pub fn get_async_pg_pool_stats() -> AsyncPgPoolStatsSnapshot {
+    let cfg = current_async_pool_config();
+    let mut snap = AsyncPgPoolStatsSnapshot {
+        max_size: cfg.max_size,
+        ..AsyncPgPoolStatsSnapshot::default()
+    };
+    if let Ok(mut reg) = ASYNC_PG_POOLS.lock() {
+        reg.ensure_current_pid();
+        snap.total_connects = reg.archived.total_connects;
+        snap.total_checkouts = reg.archived.total_checkouts;
+        snap.total_idle_evictions = reg.archived.total_idle_evictions;
+        snap.total_lifetime_evictions = reg.archived.total_lifetime_evictions;
+        snap.total_acquire_timeouts = reg.archived.total_acquire_timeouts;
+        for pool in reg.pools.values() {
+            snap.idle_connections += pool.counters.idle_connections.load(Ordering::Relaxed);
+            snap.in_use_connections += pool.counters.in_use_connections.load(Ordering::Relaxed);
+            snap.total_connects += pool.counters.total_connects.load(Ordering::Relaxed);
+            snap.total_checkouts += pool.counters.total_checkouts.load(Ordering::Relaxed);
+            snap.total_idle_evictions +=
+                pool.counters.total_idle_evictions.load(Ordering::Relaxed);
+            snap.total_lifetime_evictions += pool
+                .counters
+                .total_lifetime_evictions
+                .load(Ordering::Relaxed);
+            snap.total_acquire_timeouts += pool
+                .counters
+                .total_acquire_timeouts
+                .load(Ordering::Relaxed);
+        }
+    }
+    snap
+}
+
+pub fn reset_async_pg_pool_stats() {
+    if let Ok(mut reg) = ASYNC_PG_POOLS.lock() {
+        reg.ensure_current_pid();
+        reg.archived = ArchivedPoolTotals::default();
+        for pool in reg.pools.values() {
+            pool.counters.reset_cumulative();
+        }
+    }
+}
 
 pub fn get_async_pg_pool(dsn: &str) -> Result<Arc<AsyncPgDsnPool>, WireError> {
     get_async_pg_pool_with_threshold(dsn, Some(0))
@@ -1731,24 +2210,33 @@ pub fn get_async_pg_pool_with_threshold(
     dsn: &str,
     prepare_threshold: Option<usize>,
 ) -> Result<Arc<AsyncPgDsnPool>, WireError> {
-    let mut pools = ASYNC_PG_POOLS
+    let config = current_async_pool_config();
+    let mut reg = ASYNC_PG_POOLS
         .lock()
         .map_err(|_| WireError::ConnectionFailed("async pool lock poisoned".to_string()))?;
+    reg.ensure_current_pid();
     let key = (dsn.to_owned(), prepare_threshold);
-    if let Some(pool) = pools.get(&key) {
+    if let Some(pool) = reg.pools.get(&key) {
         return Ok(Arc::clone(pool));
     }
-    let pool = Arc::new(AsyncPgDsnPool::with_prepare_threshold(
+    let pool = Arc::new(AsyncPgDsnPool::with_config(
         dsn.to_owned(),
         prepare_threshold,
+        config,
     ));
-    pools.insert(key, Arc::clone(&pool));
+    reg.pools.insert(key, Arc::clone(&pool));
     Ok(pool)
 }
 
 pub fn close_all_async_pg_pools() {
-    if let Ok(mut pools) = ASYNC_PG_POOLS.lock() {
-        pools.clear();
+    if let Ok(mut reg) = ASYNC_PG_POOLS.lock() {
+        reg.archive_and_clear();
+    }
+}
+
+pub fn reset_async_pg_pools_after_fork() {
+    if let Ok(mut reg) = ASYNC_PG_POOLS.lock() {
+        reg.reset_after_fork();
     }
 }
 
@@ -1767,7 +2255,8 @@ pub fn run_async_pg_query_with_threshold(
     params: &[WireParam],
 ) -> Result<Vec<PgRow>, WireError> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)?;
-    ASYNC_PG_RUNTIME.block_on(pool.query_rows(django_sql, params))
+    let rt = get_async_pg_runtime()?;
+    rt.block_on(pool.query_rows(django_sql, params))
 }
 
 #[cfg(feature = "python")]
@@ -1937,7 +2426,7 @@ mod py_wire_v2 {
         private::BytesMut, FromSql, IsNull, Kind as PgKind, ToSql, Type as PgType,
     };
     use postgres::Row as PgRow;
-    use pyo3::exceptions::{PyRuntimeError, PyValueError};
+    use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
     use pyo3::ffi;
     use pyo3::prelude::*;
     use pyo3::sync::PyOnceLock;
@@ -2159,6 +2648,17 @@ mod py_wire_v2 {
         if let Ok(exc_cls) = sqlite3_mod.getattr(cls_name) {
             if let Ok(val) = exc_cls.call1((msg.clone(),)) {
                 return PyErr::from_value(val);
+            }
+        }
+        PyRuntimeError::new_err(msg)
+    }
+
+    fn sqlite_operational_err_to_py(py: Python<'_>, msg: String) -> PyErr {
+        if let Ok(sqlite3_mod) = py.import("sqlite3") {
+            if let Ok(exc_cls) = sqlite3_mod.getattr("OperationalError") {
+                if let Ok(val) = exc_cls.call1((msg.clone(),)) {
+                    return PyErr::from_value(val);
+                }
             }
         }
         PyRuntimeError::new_err(msg)
@@ -3091,7 +3591,40 @@ mod py_wire_v2 {
 
     #[pyclass]
     pub struct RustSqliteSession {
+        owner_pid: u32,
         inner: Mutex<SqliteSessionCore>,
+    }
+
+    impl RustSqliteSession {
+        #[inline]
+        fn discard_if_forked(&self) -> bool {
+            if std::process::id() != self.owner_pid {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.discard_inherited_after_fork();
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        #[inline]
+        fn ensure_owner_pid(&self, py: Python<'_>) -> PyResult<()> {
+            let pid = std::process::id();
+            if pid != self.owner_pid {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.discard_inherited_after_fork();
+                }
+                return Err(sqlite_operational_err_to_py(
+                    py,
+                    format!(
+                        "SQLite session created in PID {} cannot be used in forked child PID {pid}",
+                        self.owner_pid
+                    ),
+                ));
+            }
+            Ok(())
+        }
     }
 
     #[pymethods]
@@ -3102,8 +3635,18 @@ mod py_wire_v2 {
             let core = SqliteSessionCore::open(path, uri, timeout_ms)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             Ok(Self {
+                owner_pid: std::process::id(),
                 inner: Mutex::new(core),
             })
+        }
+
+        #[getter]
+        fn owner_pid(&self) -> u32 {
+            self.owner_pid
+        }
+
+        fn discard_after_fork(&self) {
+            let _ = self.discard_if_forked();
         }
 
         #[staticmethod]
@@ -3114,6 +3657,9 @@ mod py_wire_v2 {
 
         #[getter]
         fn in_transaction(&self) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(false);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -3127,6 +3673,9 @@ mod py_wire_v2 {
 
         #[getter]
         fn isolation_level(&self) -> PyResult<Option<String>> {
+            if self.discard_if_forked() {
+                return Ok(None);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -3135,7 +3684,8 @@ mod py_wire_v2 {
         }
 
         #[setter]
-        fn set_isolation_level(&self, level: Option<String>) -> PyResult<()> {
+        fn set_isolation_level(&self, py: Python<'_>, level: Option<String>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3145,6 +3695,9 @@ mod py_wire_v2 {
         }
 
         fn is_closed(&self) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(true);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -3153,6 +3706,9 @@ mod py_wire_v2 {
         }
 
         fn close(&self) -> PyResult<()> {
+            if self.discard_if_forked() {
+                return Ok(());
+            }
             let mut guard = self
                 .inner
                 .lock()
@@ -3164,6 +3720,7 @@ mod py_wire_v2 {
 
         #[pyo3(signature = (mode=None))]
         fn begin(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3172,6 +3729,7 @@ mod py_wire_v2 {
         }
 
         fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3182,6 +3740,7 @@ mod py_wire_v2 {
         }
 
         fn commit(&self, py: Python<'_>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3190,6 +3749,7 @@ mod py_wire_v2 {
         }
 
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3197,7 +3757,8 @@ mod py_wire_v2 {
             guard.rollback_tx().map_err(|e| sqlite_err_to_py(py, e))
         }
 
-        fn getlimit(&self, _py: Python<'_>, category: i32) -> PyResult<i32> {
+        fn getlimit(&self, py: Python<'_>, category: i32) -> PyResult<i32> {
+            self.ensure_owner_pid(py)?;
             let guard = self
                 .inner
                 .lock()
@@ -3220,6 +3781,7 @@ mod py_wire_v2 {
             func: Py<PyAny>,
             deterministic: bool,
         ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let guard = self
                 .inner
                 .lock()
@@ -3264,6 +3826,7 @@ mod py_wire_v2 {
             nargs: i32,
             agg_cls: Py<PyAny>,
         ) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             let guard = self
                 .inner
                 .lock()
@@ -3296,6 +3859,7 @@ mod py_wire_v2 {
             i64,
             Option<i64>,
         )> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3406,6 +3970,7 @@ mod py_wire_v2 {
             sql: &str,
             param_list: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3441,6 +4006,7 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let field_count = attnames.len();
             let keys = get_wire_common_keys(py);
             let key_state = keys.state.as_ptr();
@@ -3532,6 +4098,7 @@ mod py_wire_v2 {
             base_use_inline: bool,
             relations: &Bound<'py, PyList>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let base_count = base_attnames.len();
             let keys = get_wire_common_keys(py);
             let key_state = keys.state.as_ptr();
@@ -3614,6 +4181,7 @@ mod py_wire_v2 {
             field_names: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let field_count = field_names.len();
             let mut cache = WirePyCache::new(py)?;
             let mut stack_ptrs: [*mut ffi::PyObject; 32] = [std::ptr::null_mut(); 32];
@@ -3683,6 +4251,7 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             flat: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
             let Ok(mut guard) = self.inner.lock() else {
@@ -3743,7 +4312,13 @@ mod py_wire_v2 {
             Ok(Some(result))
         }
 
-        fn exec_count(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<i64>> {
+        fn exec_count(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<Option<i64>> {
+            self.ensure_owner_pid(py)?;
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
@@ -3766,7 +4341,13 @@ mod py_wire_v2 {
             Ok(res.ok())
         }
 
-        fn exec_exists(&self, sql: &str, params: &Bound<'_, PyTuple>) -> PyResult<Option<bool>> {
+        fn exec_exists(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<Option<bool>> {
+            self.ensure_owner_pid(py)?;
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
@@ -3790,6 +4371,7 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             empty_defaults: &Bound<'py, PyTuple>,
         ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.ensure_owner_pid(py)?;
             let col_count = aliases.len();
             let mut cache = WirePyCache::new(py)?;
             let out_dict = PyDict::new(py);
@@ -3856,6 +4438,7 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             returning_single: bool,
         ) -> PyResult<Option<(i64, Py<PyAny>)>> {
+            self.ensure_owner_pid(py)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -3922,6 +4505,7 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
             let mut guard = self
@@ -4006,6 +4590,7 @@ mod py_wire_v2 {
             use_inline_setattr: bool,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let compiled = plan.compile_select_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
@@ -4061,6 +4646,7 @@ mod py_wire_v2 {
             limit_one: Option<(Option<String>, bool)>,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Sqlite,
@@ -4118,6 +4704,7 @@ mod py_wire_v2 {
             limit_one: Option<(Option<String>, bool)>,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Sqlite,
@@ -4163,6 +4750,7 @@ mod py_wire_v2 {
             limit_one: Option<(Option<String>, bool)>,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Sqlite,
@@ -4205,6 +4793,7 @@ mod py_wire_v2 {
             plan: &NativeQueryPlan,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<i64>> {
+            self.ensure_owner_pid(py)?;
             let compiled = plan.compile_count_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
                 return Ok(Some(0));
@@ -4245,6 +4834,7 @@ mod py_wire_v2 {
             plan: &NativeQueryPlan,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<bool>> {
+            self.ensure_owner_pid(py)?;
             let compiled = plan.compile_exists_compiled(Dialect::Sqlite);
             if compiled.empty_result_set {
                 return Ok(Some(false));
@@ -4284,6 +4874,7 @@ mod py_wire_v2 {
             elide_empty: bool,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.ensure_owner_pid(py)?;
             let col_count = aliases.len();
             if col_count != empty_defaults.len() || col_count != col_coercions.len() {
                 return Ok(None);
@@ -4392,6 +4983,7 @@ mod py_wire_v2 {
             use_inline_setattr: bool,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let compiled =
                 plan.compile_select_limit_one_compiled(Dialect::Sqlite, override_col, override_desc);
             if compiled.empty_result_set {
@@ -4449,6 +5041,7 @@ mod py_wire_v2 {
             use_inline_setattr: bool,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
@@ -4495,6 +5088,7 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid(py)?;
             let Ok(mut guard) = self.inner.lock() else {
                 return Ok(None);
             };
@@ -5399,6 +5993,7 @@ mod py_wire_v2 {
     enum PgExecErr {
         LockPoisoned,
         Closed,
+        Forked { owner_pid: u32, current_pid: u32 },
         ParamCount(usize, usize),
         Pg(postgres::Error),
     }
@@ -5407,6 +6002,15 @@ mod py_wire_v2 {
         match err {
             PgExecErr::LockPoisoned => PyRuntimeError::new_err("pg session lock poisoned"),
             PgExecErr::Closed => PyRuntimeError::new_err("PostgreSQL session is closed"),
+            PgExecErr::Forked {
+                owner_pid,
+                current_pid,
+            } => pg_operational_err_to_py(
+                py,
+                format!(
+                    "PostgreSQL session created in PID {owner_pid} cannot be used in forked child PID {current_pid}"
+                ),
+            ),
             PgExecErr::ParamCount(expected, got) => {
                 PyValueError::new_err(format!("expected {expected} params, got {got}"))
             }
@@ -5786,8 +6390,38 @@ mod py_wire_v2 {
 
     #[pyclass]
     pub struct RustPgSession {
+        owner_pid: u32,
         inner: Mutex<PgSessionCore>,
         tz_is_utc: AtomicBool,
+    }
+
+    impl RustPgSession {
+        #[inline]
+        fn discard_if_forked(&self) -> bool {
+            if std::process::id() != self.owner_pid {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.discard_inherited_after_fork();
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        #[inline]
+        fn ensure_owner_pid(&self) -> Result<(), PgExecErr> {
+            let pid = std::process::id();
+            if pid != self.owner_pid {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.discard_inherited_after_fork();
+                }
+                return Err(PgExecErr::Forked {
+                    owner_pid: self.owner_pid,
+                    current_pid: pid,
+                });
+            }
+            Ok(())
+        }
     }
 
     #[pymethods]
@@ -5811,13 +6445,26 @@ mod py_wire_v2 {
                 })?;
             let tz_is_utc = AtomicBool::new(core.timezone_name == "UTC");
             Ok(Self {
+                owner_pid: std::process::id(),
                 inner: Mutex::new(core),
                 tz_is_utc,
             })
         }
 
         #[getter]
+        fn owner_pid(&self) -> u32 {
+            self.owner_pid
+        }
+
+        fn discard_after_fork(&self) {
+            let _ = self.discard_if_forked();
+        }
+
+        #[getter]
         fn autocommit(&self) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(false);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -5827,6 +6474,8 @@ mod py_wire_v2 {
 
         #[setter]
         fn set_autocommit(&self, py: Python<'_>, val: bool) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let needs_flush = {
                 let mut guard = self
                     .inner
@@ -5858,6 +6507,9 @@ mod py_wire_v2 {
 
         #[getter]
         fn in_transaction(&self) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(false);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -5867,6 +6519,9 @@ mod py_wire_v2 {
 
         #[getter]
         fn pending_savepoint_count(&self) -> PyResult<usize> {
+            if self.discard_if_forked() {
+                return Ok(0);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -5903,6 +6558,9 @@ mod py_wire_v2 {
         }
 
         fn is_closed(&self) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(true);
+            }
             let guard = self
                 .inner
                 .lock()
@@ -5914,6 +6572,9 @@ mod py_wire_v2 {
         }
 
         fn close(&self, py: Python<'_>) -> PyResult<()> {
+            if self.discard_if_forked() {
+                return Ok(());
+            }
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 guard.stmts.clear();
@@ -5939,6 +6600,8 @@ mod py_wire_v2 {
         }
 
         fn commit(&self, py: Python<'_>) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 if guard.in_tx {
@@ -6026,6 +6689,8 @@ mod py_wire_v2 {
         }
 
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 guard.pending_savepoint_ops.clear();
@@ -6061,6 +6726,8 @@ mod py_wire_v2 {
         }
 
         fn queue_savepoint(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let immediate = {
                 let mut guard = self
                     .inner
@@ -6086,6 +6753,8 @@ mod py_wire_v2 {
         }
 
         fn queue_savepoint_commit(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let immediate = {
                 let mut guard = self
                     .inner
@@ -6118,6 +6787,8 @@ mod py_wire_v2 {
         }
 
         fn exec_savepoint_rollback(&self, py: Python<'_>, sid: &str) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             {
                 let mut guard = self
                     .inner
@@ -6248,6 +6919,8 @@ mod py_wire_v2 {
         }
 
         fn flush_pending_control(&self, py: Python<'_>) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             {
                 let guard = self
                     .inner
@@ -6298,6 +6971,8 @@ mod py_wire_v2 {
         }
 
         fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let is_rb_sp = is_rollback_to_savepoint(sql);
             let touches_sp = contains_ascii_ignore_case(sql, "savepoint");
             py.detach(|| {
@@ -6397,6 +7072,9 @@ mod py_wire_v2 {
         }
 
         fn is_usable(&self, py: Python<'_>) -> PyResult<bool> {
+            if self.discard_if_forked() {
+                return Ok(false);
+            }
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                 Ok(guard.is_usable())
@@ -6417,6 +7095,8 @@ mod py_wire_v2 {
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let kw = first_sql_keyword(sql);
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
 
@@ -7397,6 +8077,8 @@ mod py_wire_v2 {
             sql: &str,
             param_list: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let mut rows_py: Vec<Bound<'_, PySequence>> = Vec::new();
             let mut slot_hints: Vec<Option<u32>> = Vec::new();
             let mut expected_len: Option<usize> = None;
@@ -7688,6 +8370,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7726,6 +8410,8 @@ mod py_wire_v2 {
             base_use_inline: bool,
             relations: &Bound<'py, PyList>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7759,6 +8445,8 @@ mod py_wire_v2 {
             field_names: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7782,6 +8470,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             flat: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7803,6 +8493,8 @@ mod py_wire_v2 {
             sql: &str,
             params: &Bound<'_, PyTuple>,
         ) -> PyResult<Option<i64>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7824,6 +8516,8 @@ mod py_wire_v2 {
             sql: &str,
             params: &Bound<'_, PyTuple>,
         ) -> PyResult<Option<bool>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7849,6 +8543,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             empty_defaults: &Bound<'py, PyTuple>,
         ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -7911,6 +8607,8 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             returning_single: bool,
         ) -> PyResult<Option<(i64, Py<PyAny>)>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -8374,6 +9072,8 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let Ok(wire_params) = extract_wire_params(params) else {
                 return Ok(None);
             };
@@ -8693,6 +9393,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = plan.compile_select_compiled(Dialect::Postgres);
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
@@ -8744,6 +9446,8 @@ mod py_wire_v2 {
             relations: &Bound<'py, PyList>,
             limit_one: Option<(Option<String>, bool)>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Postgres,
@@ -8797,6 +9501,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             limit_one: Option<(Option<String>, bool)>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Postgres,
@@ -8840,6 +9546,8 @@ mod py_wire_v2 {
             flat: bool,
             limit_one: Option<(Option<String>, bool)>,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = match limit_one {
                 Some((override_col, override_desc)) => plan.compile_select_limit_one_compiled(
                     Dialect::Postgres,
@@ -8879,6 +9587,8 @@ mod py_wire_v2 {
             py: Python<'_>,
             plan: &NativeQueryPlan,
         ) -> PyResult<Option<i64>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = plan.compile_count_compiled(Dialect::Postgres);
             if compiled.empty_result_set {
                 return Ok(Some(0));
@@ -8911,6 +9621,8 @@ mod py_wire_v2 {
             py: Python<'_>,
             plan: &NativeQueryPlan,
         ) -> PyResult<Option<bool>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = plan.compile_exists_compiled(Dialect::Postgres);
             if compiled.empty_result_set {
                 return Ok(Some(false));
@@ -8950,6 +9662,8 @@ mod py_wire_v2 {
             empty_defaults: &Bound<'py, PyTuple>,
             elide_empty: bool,
         ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let col_count = aliases.len();
             if col_count != empty_defaults.len() || col_count != col_coercions.len() {
                 return Ok(None);
@@ -9059,6 +9773,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let compiled = plan.compile_select_limit_one_compiled(
                 Dialect::Postgres,
                 override_col,
@@ -9114,6 +9830,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             use_inline_setattr: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let pk_is_null = pk_val.is_none();
             let mut pg_sql = String::with_capacity(256);
             if build_get_pk_sql_from_py(
@@ -9175,6 +9893,8 @@ mod py_wire_v2 {
             pk_val: &Bound<'py, PyAny>,
             col_coercions: &[u8],
         ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let pk_is_null = pk_val.is_none();
             let mut pg_sql = String::with_capacity(256);
             if build_get_pk_sql_from_py(
@@ -9222,6 +9942,8 @@ mod py_wire_v2 {
             py: Python<'py>,
             items: &Bound<'py, PyList>,
         ) -> PyResult<Option<(Bound<'py, PyList>, usize)>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
             let total = items.len();
             if total == 0 {
                 return Ok(Some((PyList::empty(py), 0)));
@@ -9446,6 +10168,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         hydrate_pg_rows_to_models(
@@ -9487,6 +10210,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         hydrate_pg_rows_to_models_with_relations(
@@ -9521,6 +10245,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         Ok(decode_pg_count(&pg_rows))
@@ -9545,6 +10270,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         Ok(Some(!pg_rows.is_empty()))
@@ -9572,6 +10298,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         hydrate_pg_rows_to_values(py, &pg_rows, field_names, col_coercions)
@@ -9599,6 +10326,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
@@ -9730,6 +10458,7 @@ mod py_wire_v2 {
             run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
         }) {
             Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
             Err(_) => return Ok(None),
         };
         let col_count = aliases.len();
@@ -9801,6 +10530,7 @@ mod py_wire_v2 {
             })
             .map_err(|e| match e {
                 super::AsyncPgWriteErr::Pg(pg_err) => pg_err_to_py(py, pg_err),
+                super::AsyncPgWriteErr::AcquireTimeout(msg) => PyTimeoutError::new_err(msg),
                 super::AsyncPgWriteErr::Fallback => PyRuntimeError::new_err("async write fallback"),
             });
         match outcome {
@@ -9839,6 +10569,7 @@ mod py_wire_v2 {
             })
             .map_err(|e| match e {
                 super::AsyncPgWriteErr::Pg(pg_err) => pg_err_to_py(py, pg_err),
+                super::AsyncPgWriteErr::AcquireTimeout(msg) => PyTimeoutError::new_err(msg),
                 super::AsyncPgWriteErr::Fallback => PyRuntimeError::new_err("async write fallback"),
             })?;
         match outcome {
@@ -9899,6 +10630,7 @@ mod py_wire_v2 {
             })
             .map_err(|e| match e {
                 super::AsyncPgWriteErr::Pg(pg_err) => pg_err_to_py(py, pg_err),
+                super::AsyncPgWriteErr::AcquireTimeout(msg) => PyTimeoutError::new_err(msg),
                 super::AsyncPgWriteErr::Fallback => PyRuntimeError::new_err("async batch fallback"),
             })?;
         let Some(results) = outcome else {
@@ -9992,6 +10724,7 @@ mod py_wire_v2 {
             })
             .map_err(|e| match e {
                 super::AsyncPgWriteErr::Pg(pg_err) => pg_err_to_py(py, pg_err),
+                super::AsyncPgWriteErr::AcquireTimeout(msg) => PyTimeoutError::new_err(msg),
                 super::AsyncPgWriteErr::Fallback => PyRuntimeError::new_err("async uoc fallback"),
             })?;
         match outcome {
@@ -10465,6 +11198,7 @@ impl PgSessionCore {
 pub(crate) enum AsyncPgWriteErr {
     Fallback,
     Pg(postgres::Error),
+    AcquireTimeout(String),
 }
 
 #[cfg(feature = "python")]
@@ -10635,17 +11369,23 @@ impl AsyncPgClientEntry {
 
 #[cfg(feature = "python")]
 impl AsyncPgDsnPool {
+    async fn acquire_permit_write(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, AsyncPgWriteErr> {
+        self.acquire_permit().await.map_err(|e| match e {
+            WireError::AcquireTimeout(msg) => AsyncPgWriteErr::AcquireTimeout(msg),
+            _ => AsyncPgWriteErr::Fallback,
+        })
+    }
+
     async fn execute_write(
         &self,
         django_sql: &str,
         params: &[WireParam],
         returning_single: bool,
     ) -> Result<AsyncWriteOutcome, AsyncPgWriteErr> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| AsyncPgWriteErr::Fallback)?;
+        let _permit = self.acquire_permit_write().await?;
+        let _in_use = AsyncPoolInUseGuard::new(&self.counters);
         let param_oids = infer_wire_param_oids_inline(params);
         let oids_slice = param_oids.as_slice();
 
@@ -10677,6 +11417,12 @@ impl AsyncPgDsnPool {
                         }
                         return Err(AsyncPgWriteErr::Pg(e));
                     }
+                    Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                        if !entry.client.is_closed() {
+                            self.checkin(entry).await;
+                        }
+                        return Err(AsyncPgWriteErr::AcquireTimeout(msg));
+                    }
                 }
             }
             let (stmt, expected_params) = match entry.get_or_prepare_pg(django_sql, oids_slice).await
@@ -10694,6 +11440,12 @@ impl AsyncPgDsnPool {
                         self.checkin(entry).await;
                     }
                     return Err(AsyncPgWriteErr::Pg(e));
+                }
+                Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                    if !entry.client.is_closed() {
+                        self.checkin(entry).await;
+                    }
+                    return Err(AsyncPgWriteErr::AcquireTimeout(msg));
                 }
             };
             if expected_params != params.len() {
@@ -10795,11 +11547,8 @@ impl AsyncPgDsnPool {
         if statements.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| AsyncPgWriteErr::Fallback)?;
+        let _permit = self.acquire_permit_write().await?;
+        let _in_use = AsyncPoolInUseGuard::new(&self.counters);
         let mut entry = self
             .checkout()
             .await
@@ -10855,6 +11604,16 @@ impl AsyncPgDsnPool {
                         }
                         return Err(AsyncPgWriteErr::Pg(e));
                     }
+                    Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                        if atomic && !entry.client.is_closed() {
+                            if entry.client.batch_execute("ROLLBACK").await.is_ok() {
+                                self.checkin(entry).await;
+                            }
+                        } else if !entry.client.is_closed() {
+                            self.checkin(entry).await;
+                        }
+                        return Err(AsyncPgWriteErr::AcquireTimeout(msg));
+                    }
                 }
             }
             if atomic
@@ -10895,6 +11654,12 @@ impl AsyncPgDsnPool {
                         self.checkin(entry).await;
                     }
                     return Err(AsyncPgWriteErr::Pg(e));
+                }
+                Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                    if !entry.client.is_closed() {
+                        self.checkin(entry).await;
+                    }
+                    return Err(AsyncPgWriteErr::AcquireTimeout(msg));
                 }
             }
         }
@@ -10982,11 +11747,8 @@ impl AsyncPgDsnPool {
         pk_col_idx: usize,
         update_spec: Option<(&str, &[WireParam])>,
     ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| AsyncPgWriteErr::Fallback)?;
+        let _permit = self.acquire_permit_write().await?;
+        let _in_use = AsyncPoolInUseGuard::new(&self.counters);
         let mut entry = self
             .checkout()
             .await
@@ -11020,6 +11782,14 @@ impl AsyncPgDsnPool {
                         self.checkin(entry).await;
                     }
                     return Err(AsyncPgWriteErr::Pg(e));
+                }
+                Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                    if !entry.client.is_closed()
+                        && entry.client.batch_execute("ROLLBACK").await.is_ok()
+                    {
+                        self.checkin(entry).await;
+                    }
+                    return Err(AsyncPgWriteErr::AcquireTimeout(msg));
                 }
             };
             if rows.len() != 1 || update_spec.is_none() {
@@ -11063,6 +11833,14 @@ impl AsyncPgDsnPool {
                     }
                     return Err(AsyncPgWriteErr::Pg(e));
                 }
+                Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                    if !entry.client.is_closed()
+                        && entry.client.batch_execute("ROLLBACK").await.is_ok()
+                    {
+                        self.checkin(entry).await;
+                    }
+                    return Err(AsyncPgWriteErr::AcquireTimeout(msg));
+                }
             };
             if let Err(e) = entry.client.batch_execute("COMMIT").await {
                 if !entry.client.is_closed() {
@@ -11093,6 +11871,12 @@ impl AsyncPgDsnPool {
                     self.checkin(entry).await;
                 }
                 return Err(AsyncPgWriteErr::Pg(e));
+            }
+            Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                if !entry.client.is_closed() {
+                    self.checkin(entry).await;
+                }
+                return Err(AsyncPgWriteErr::AcquireTimeout(msg));
             }
         };
         if sel_expected != select_params.len() {
@@ -11169,6 +11953,13 @@ impl AsyncPgDsnPool {
                 }
                 return Err(AsyncPgWriteErr::Pg(e));
             }
+            Err(AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                if !entry.client.is_closed() && entry.client.batch_execute("ROLLBACK").await.is_ok()
+                {
+                    self.checkin(entry).await;
+                }
+                return Err(AsyncPgWriteErr::AcquireTimeout(msg));
+            }
         };
         if upd_expected != full_upd_params.len() {
             if !entry.client.is_closed() && entry.client.batch_execute("ROLLBACK").await.is_ok() {
@@ -11222,7 +12013,8 @@ pub(crate) fn run_async_pg_write(
 ) -> Result<AsyncWriteOutcome, AsyncPgWriteErr> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)
         .map_err(|_| AsyncPgWriteErr::Fallback)?;
-    ASYNC_PG_RUNTIME.block_on(pool.execute_write(django_sql, params, returning_single))
+    let rt = get_async_pg_runtime().map_err(|_| AsyncPgWriteErr::Fallback)?;
+    rt.block_on(pool.execute_write(django_sql, params, returning_single))
 }
 
 #[cfg(feature = "python")]
@@ -11234,7 +12026,8 @@ pub(crate) fn run_async_pg_write_returning(
 ) -> Result<Option<Vec<PgRow>>, AsyncPgWriteErr> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)
         .map_err(|_| AsyncPgWriteErr::Fallback)?;
-    ASYNC_PG_RUNTIME.block_on(pool.execute_write_returning(django_sql, params))
+    let rt = get_async_pg_runtime().map_err(|_| AsyncPgWriteErr::Fallback)?;
+    rt.block_on(pool.execute_write_returning(django_sql, params))
 }
 
 #[cfg(feature = "python")]
@@ -11246,7 +12039,8 @@ pub(crate) fn run_async_pg_write_batch(
 ) -> Result<Option<Vec<AsyncBatchResult>>, AsyncPgWriteErr> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)
         .map_err(|_| AsyncPgWriteErr::Fallback)?;
-    ASYNC_PG_RUNTIME.block_on(pool.execute_write_batch(statements, atomic))
+    let rt = get_async_pg_runtime().map_err(|_| AsyncPgWriteErr::Fallback)?;
+    rt.block_on(pool.execute_write_batch(statements, atomic))
 }
 
 #[cfg(feature = "python")]
@@ -11260,7 +12054,8 @@ pub(crate) fn run_async_pg_select_for_update_and_write(
 ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)
         .map_err(|_| AsyncPgWriteErr::Fallback)?;
-    ASYNC_PG_RUNTIME.block_on(pool.execute_select_for_update_and_write(
+    let rt = get_async_pg_runtime().map_err(|_| AsyncPgWriteErr::Fallback)?;
+    rt.block_on(pool.execute_select_for_update_and_write(
         select_sql,
         select_params,
         pk_col_idx,
@@ -11769,5 +12564,70 @@ mod tests {
             std::future::ready(Ok::<i32, &'static str>(3)),
         ];
         assert_eq!(rt.block_on(pipeline_all(futs)), vec![Ok(1), Err("boom"), Ok(3)]);
+    }
+
+    #[test]
+    fn async_pool_config_validation_and_acquire_timeout() {
+        assert!(validate_async_pool_config(0, Some(300.0), Some(3600.0), Some(30.0)).is_err());
+        assert!(validate_async_pool_config(1, Some(0.0), Some(3600.0), Some(30.0)).is_err());
+        assert!(validate_async_pool_config(1, Some(-1.0), Some(3600.0), Some(30.0)).is_err());
+        assert!(validate_async_pool_config(1, Some(f64::NAN), Some(3600.0), Some(30.0)).is_err());
+        assert!(validate_async_pool_config(1, Some(f64::INFINITY), None, None).is_err());
+        assert!(validate_async_pool_config(1, None, Some(0.0), None).is_err());
+        assert!(validate_async_pool_config(1, None, None, Some(-0.5)).is_err());
+
+        let valid = validate_async_pool_config(2, Some(0.2), Some(0.4), Some(0.05)).unwrap();
+        assert_eq!(valid.max_size, 2);
+        assert_eq!(valid.idle_timeout_secs, Some(0.2));
+        assert_eq!(valid.max_lifetime_secs, Some(0.4));
+        assert_eq!(valid.acquire_timeout_secs, Some(0.05));
+
+        let pool = AsyncPgDsnPool::with_config(
+            "host=127.0.0.1 port=59999 dbname=unused".to_string(),
+            Some(0),
+            valid,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _p1 = pool.acquire_permit().await.unwrap();
+            let _g1 = AsyncPoolInUseGuard::new(&pool.counters);
+            let _p2 = pool.acquire_permit().await.unwrap();
+            let _g2 = AsyncPoolInUseGuard::new(&pool.counters);
+            assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 2);
+
+            let err = pool.acquire_permit().await.unwrap_err();
+            assert!(matches!(err, WireError::AcquireTimeout(_)));
+            assert_eq!(
+                pool.counters.total_acquire_timeouts.load(Ordering::Relaxed),
+                1
+            );
+        });
+        assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn async_pool_registry_pid_mismatch_forgets_and_resets_stats() {
+        let mut reg = PidAsyncPgPoolRegistry::new();
+        assert_eq!(reg.owner_pid, std::process::id());
+        let p = Arc::new(AsyncPgDsnPool::new("host=localhost port=5432 dbname=test".to_string()));
+        p.counters.total_connects.fetch_add(3, Ordering::Relaxed);
+        reg.pools
+            .insert(("host=localhost port=5432 dbname=test".to_string(), Some(0)), p);
+        reg.archived.total_checkouts = 5;
+
+        reg.owner_pid = std::process::id().wrapping_add(1);
+        reg.ensure_current_pid();
+        assert_eq!(reg.owner_pid, std::process::id());
+        assert!(reg.pools.is_empty());
+        assert_eq!(reg.archived.total_checkouts, 0);
+    }
+
+    #[test]
+    fn sqlite_session_core_records_owner_pid() {
+        let core = SqliteSessionCore::open(":memory:", true, 5000).unwrap();
+        assert_eq!(core.owner_pid, std::process::id());
     }
 }

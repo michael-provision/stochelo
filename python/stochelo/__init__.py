@@ -5,10 +5,14 @@ from stochelo._native import (
 )
 from stochelo.apps import StocheloConfig
 from stochelo.async_wire import (
+    AsyncPoolStats,
     AsyncWireTelemetrySnapshot,
     alist,
+    configure_async_pool,
     get_async_wire_telemetry,
+    get_pool_stats,
     reset_async_wire_telemetry,
+    reset_pool_stats,
 )
 from stochelo.patch import install, is_installed, patch_django, uninstall
 from stochelo.queryset import StocheloManager, StocheloQuerySet
@@ -37,10 +41,12 @@ from stochelo.wire import (
     enable_direct_driver,
     get_wire_telemetry,
     is_direct_driver_enabled,
+    reset_after_fork,
     reset_wire_telemetry,
 )
 
 __all__ = [
+    "AsyncPoolStats",
     "AsyncWireTelemetrySnapshot",
     "ShadowMismatchError",
     "ShadowTelemetrySnapshot",
@@ -52,6 +58,7 @@ __all__ = [
     "alist",
     "clear_plan_cache",
     "close_direct_connections",
+    "configure_async_pool",
     "direct_driver",
     "disable_direct_driver",
     "disable_shadow_check",
@@ -59,6 +66,7 @@ __all__ = [
     "enable_shadow_check",
     "get_async_wire_telemetry",
     "get_plan_cache_stats",
+    "get_pool_stats",
     "get_shadow_telemetry",
     "get_telemetry",
     "get_telemetry_hook",
@@ -68,8 +76,10 @@ __all__ = [
     "is_installed",
     "is_shadow_enabled",
     "patch_django",
+    "reset_after_fork",
     "reset_async_wire_telemetry",
     "reset_plan_cache_stats",
+    "reset_pool_stats",
     "reset_shadow_telemetry",
     "reset_telemetry",
     "reset_wire_telemetry",

@@ -191,6 +191,7 @@ pub enum WireError {
     CoercionFailed,
     ConnectionFailed(String),
     QueryFailed(String),
+    AcquireTimeout(String),
 }
 
 /// Rewrites Django `%s`-parameterized SQL into SQLite (`?`) or PostgreSQL (`$1, $2, ...`)
@@ -2098,14 +2099,49 @@ impl PgConnEntry {
     }
 }
 
-#[derive(Default)]
 pub struct WireConnectionPool {
+    owner_pid: u32,
     sqlite: HashMap<String, SqliteConnEntry>,
     postgres: HashMap<(String, Option<usize>), PgConnEntry>,
 }
 
+impl Default for WireConnectionPool {
+    fn default() -> Self {
+        Self {
+            owner_pid: std::process::id(),
+            sqlite: HashMap::new(),
+            postgres: HashMap::new(),
+        }
+    }
+}
+
 impl WireConnectionPool {
+    pub fn ensure_current_pid(&mut self) {
+        let pid = std::process::id();
+        if self.owner_pid != pid {
+            let old_sqlite = std::mem::take(&mut self.sqlite);
+            let old_postgres = std::mem::take(&mut self.postgres);
+            std::mem::forget(old_sqlite);
+            std::mem::forget(old_postgres);
+            self.owner_pid = pid;
+        }
+    }
+
+    pub fn reset_after_fork(&mut self) {
+        let pid = std::process::id();
+        if self.owner_pid != pid {
+            let old_sqlite = std::mem::take(&mut self.sqlite);
+            let old_postgres = std::mem::take(&mut self.postgres);
+            std::mem::forget(old_sqlite);
+            std::mem::forget(old_postgres);
+            self.owner_pid = pid;
+        } else {
+            self.close_all();
+        }
+    }
+
     pub fn close_all(&mut self) {
+        self.ensure_current_pid();
         self.sqlite.clear();
         self.postgres.clear();
     }
@@ -2241,9 +2277,22 @@ impl WireConnectionPool {
 static WIRE_POOL: LazyLock<Mutex<WireConnectionPool>> =
     LazyLock::new(|| Mutex::new(WireConnectionPool::default()));
 
+#[cfg(feature = "python")]
+pub(crate) fn lock_wire_pool() -> Option<std::sync::MutexGuard<'static, WireConnectionPool>> {
+    let mut pool = WIRE_POOL.lock().ok()?;
+    pool.ensure_current_pid();
+    Some(pool)
+}
+
 pub fn close_all_wire_connections() {
     if let Ok(mut pool) = WIRE_POOL.lock() {
         pool.close_all();
+    }
+}
+
+pub fn reset_wire_pool_after_fork() {
+    if let Ok(mut pool) = WIRE_POOL.lock() {
+        pool.reset_after_fork();
     }
 }
 
@@ -2272,7 +2321,7 @@ pub mod py_wire {
         WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
         COERCE_DURATION, COERCE_FLOAT, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY, COERCE_NONE,
-        COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, WIRE_POOL,
+        COERCE_STR, COERCE_TIME, COERCE_UUID, MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, lock_wire_pool,
     };
     use postgres::types::Type as PgType;
     use postgres::Row as PgRow;
@@ -4094,7 +4143,7 @@ pub mod py_wire {
             }
         }
 
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4441,7 +4490,7 @@ pub mod py_wire {
             }
         }
 
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4573,7 +4622,7 @@ pub mod py_wire {
         }
 
         let result = PyList::empty(py);
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4661,7 +4710,7 @@ pub mod py_wire {
         let result = PyList::empty(py);
         let field_count = col_coercions.len();
 
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4748,7 +4797,7 @@ pub mod py_wire {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4825,7 +4874,7 @@ pub mod py_wire {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -4884,7 +4933,7 @@ pub mod py_wire {
         }
 
         let out_dict = PyDict::new(py);
-        let Ok(mut pool) = WIRE_POOL.lock() else {
+        let Some(mut pool) = lock_wire_pool() else {
             return Ok(None);
         };
 
@@ -5685,5 +5734,22 @@ mod tests {
         assert_eq!(untyped.len(), params.len());
         assert_eq!(untyped[2].1.oid(), 0);
         assert!(matches!(untyped[2].0.encode_format(&untyped[2].1), Format::Text));
+    }
+
+    #[test]
+    fn wire_pool_pid_mismatch_forgets_parent_state_and_updates_owner_pid() {
+        let mut pool = WireConnectionPool::default();
+        assert_eq!(pool.owner_pid, std::process::id());
+        pool.owner_pid = std::process::id().wrapping_add(1);
+        pool.ensure_current_pid();
+        assert_eq!(pool.owner_pid, std::process::id());
+        assert!(pool.sqlite.is_empty());
+        assert!(pool.postgres.is_empty());
+
+        pool.owner_pid = std::process::id().wrapping_add(2);
+        pool.reset_after_fork();
+        assert_eq!(pool.owner_pid, std::process::id());
+        assert!(pool.sqlite.is_empty());
+        assert!(pool.postgres.is_empty());
     }
 }

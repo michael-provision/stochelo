@@ -121,6 +121,10 @@ def test_appconfig_attributes_and_settings_validation():
         "SHADOW_ON_MISMATCH": "log",
         "SHADOW_RETURN_NATIVE": False,
         "TELEMETRY_HOOK": None,
+        "ASYNC_POOL_MAX_SIZE": 16,
+        "ASYNC_POOL_IDLE_TIMEOUT": 300.0,
+        "ASYNC_POOL_MAX_LIFETIME": 3600.0,
+        "ASYNC_POOL_ACQUIRE_TIMEOUT": 30.0,
     }
 
     assert parse_stochelo_settings(None) == defaults

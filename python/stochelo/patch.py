@@ -202,14 +202,20 @@ from stochelo.async_wire import (
     patched_aaggregate_impl,
     patched_abulk_create_impl,
     patched_abulk_update_impl,
+    patched_acontains_impl,
     patched_acount_impl,
     patched_acreate_impl,
     patched_adelete_impl,
+    patched_aearliest_impl,
     patched_aexists_impl,
     patched_afirst_impl,
     patched_aget_impl,
     patched_aget_or_create_impl,
+    patched_ain_bulk_impl,
+    patched_aiter_impl,
+    patched_aiterator_impl,
     patched_alast_impl,
+    patched_alatest_impl,
     patched_aupdate_impl,
     patched_aupdate_or_create_impl,
     patched_model_adelete_impl,
@@ -226,6 +232,7 @@ from stochelo.oplog import (
 from stochelo.wire import (
     LazyCursor,
     is_debug_or_logged,
+    register_fork_handler,
     try_execute_wire_aggregate,
     try_execute_wire_count,
     try_execute_wire_exists,
@@ -7740,6 +7747,37 @@ async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]
     return await patched_aaggregate_impl(self, _ORIG_METHODS["aaggregate"], *args, **kwargs)
 
 
+def _patched_aiter(self: QuerySet):
+    return patched_aiter_impl(self, _ORIG_METHODS["__aiter__"])
+
+
+async def _patched_aiterator(self: QuerySet, chunk_size=2000):
+    async for item in patched_aiterator_impl(
+        self, _ORIG_METHODS["aiterator"], chunk_size=chunk_size
+    ):
+        yield item
+
+
+async def _patched_ain_bulk(
+    self: QuerySet, id_list=None, *, field_name="pk"
+) -> dict[Any, Any]:
+    return await patched_ain_bulk_impl(
+        self, _ORIG_METHODS["ain_bulk"], id_list=id_list, field_name=field_name
+    )
+
+
+async def _patched_aearliest(self: QuerySet, *fields) -> Any:
+    return await patched_aearliest_impl(self, _ORIG_METHODS["aearliest"], *fields)
+
+
+async def _patched_alatest(self: QuerySet, *fields) -> Any:
+    return await patched_alatest_impl(self, _ORIG_METHODS["alatest"], *fields)
+
+
+async def _patched_acontains(self: QuerySet, obj: Any) -> bool:
+    return await patched_acontains_impl(self, _ORIG_METHODS["acontains"], obj)
+
+
 async def _patched_acreate(self: QuerySet, **kwargs) -> Any:
     return await patched_acreate_impl(self, _ORIG_METHODS["acreate"], **kwargs)
 
@@ -7855,6 +7893,7 @@ async def _patched_model_arefresh_from_db(
 
 def install() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    register_fork_handler()
     if _INSTALLED:
         return
 
@@ -7927,6 +7966,12 @@ def install() -> None:
         "afirst": _patched_afirst,
         "alast": _patched_alast,
         "aaggregate": _patched_aaggregate,
+        "__aiter__": _patched_aiter,
+        "aiterator": _patched_aiterator,
+        "ain_bulk": _patched_ain_bulk,
+        "aearliest": _patched_aearliest,
+        "alatest": _patched_alatest,
+        "acontains": _patched_acontains,
         "acreate": _patched_acreate,
         "aupdate": _patched_aupdate,
         "adelete": _patched_adelete,

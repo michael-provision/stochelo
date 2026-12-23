@@ -9,6 +9,7 @@ from decimal import Decimal
 import getpass
 import itertools
 import os
+import sys
 import threading
 from typing import Any, Iterator
 import uuid
@@ -33,6 +34,7 @@ from django.utils.functional import empty as _EMPTY_SETTING
 from stochelo._native import (
     async_wire_close_pools,
     hydrate_models,
+    reset_after_fork as _native_reset_after_fork,
     wire_close_connections,
     wire_exec_aggregate,
     wire_exec_count,
@@ -100,6 +102,8 @@ _PG_UTC_TZ_KEY: tuple[Any, ...] = ("postgresql", True, _UTC, "UTC")
 
 _DIRECT_DRIVER_ENABLED = False
 _PG_DSN_CACHE: dict[tuple[str, ...], str] = {}
+_FORK_HOOK_REGISTERED = False
+_FORK_LEAKED_CONNECTIONS: list[Any] = []
 _WIRE_PER_SCHEMA_CACHE_MAX = 128
 _WIRE_ITEMS_CACHE_MAX = 256
 _WIRE_RETURNING_CACHE_MAX = 64
@@ -3937,3 +3941,90 @@ def try_execute_wire_pipelined_batch(
     if executed_count > 0:
         _WIRE_TELEMETRY.record_pipelined_batch(executed_count)
     return True, out_list
+
+
+def _detach_connection_wrapper_after_fork(wrapper: Any) -> None:
+    wdict = getattr(wrapper, "__dict__", None)
+    if wdict is None:
+        return
+
+    rust_session = wdict.get("_stochelo_rust_session")
+    if rust_session is not None and hasattr(rust_session, "discard_after_fork"):
+        try:
+            rust_session.discard_after_fork()
+        except Exception:
+            pass
+
+    sqlite_session = wdict.get("_stochelo_sqlite_session")
+    if sqlite_session is not None and hasattr(sqlite_session, "discard_after_fork"):
+        try:
+            sqlite_session.discard_after_fork()
+        except Exception:
+            pass
+
+    old_conn = wdict.get("connection")
+    if old_conn is not None:
+        inner_sess = getattr(old_conn, "_session", None)
+        if inner_sess is not None and hasattr(inner_sess, "discard_after_fork"):
+            try:
+                inner_sess.discard_after_fork()
+            except Exception:
+                pass
+        else:
+            # Retain non-Rust DBAPI handles in child without closing or GC-finalizing
+            # so inherited sockets do not send Terminate on parent connections.
+            _FORK_LEAKED_CONNECTIONS.append(old_conn)
+
+    if "_stochelo_rust_session" in wdict or hasattr(wrapper, "_stochelo_rust_session"):
+        wrapper._stochelo_rust_session = None
+    if "_stochelo_sqlite_session" in wdict or hasattr(wrapper, "_stochelo_sqlite_session"):
+        wrapper._stochelo_sqlite_session = None
+
+    wrapper.connection = None
+    wrapper.in_atomic_block = False
+    wrapper.closed_in_transaction = False
+    wrapper.needs_rollback = False
+    wrapper.rollback_exc = None
+    wrapper.savepoint_ids = []
+    wrapper.savepoint_state = 0
+    wrapper.atomic_blocks = []
+    wrapper.run_on_commit = []
+    wrapper.autocommit = False
+    wrapper.health_check_done = False
+    wrapper.close_at = None
+    wrapper.errors_occurred = False
+    wrapper._thread_ident = _THREAD_GET_IDENT()
+    wrapper._thread_sharing_lock = threading.Lock()
+    wrapper._thread_sharing_count = 0
+
+
+def reset_after_fork() -> None:
+    _native_reset_after_fork()
+    _PG_DSN_CACHE.clear()
+    _WIRE_TELEMETRY._lock = threading.Lock()
+
+    async_mod = sys.modules.get("stochelo.async_wire")
+    if async_mod is not None:
+        reset_async = getattr(async_mod, "_reset_after_fork_python", None)
+        if reset_async is not None:
+            reset_async()
+
+    try:
+        if settings.configured:
+            from django.db import connections as _django_connections
+
+            for wrapper in _django_connections.all(initialized_only=True):
+                _detach_connection_wrapper_after_fork(wrapper)
+    except Exception:
+        pass
+
+
+def register_fork_handler() -> None:
+    global _FORK_HOOK_REGISTERED
+    if _FORK_HOOK_REGISTERED or not hasattr(os, "register_at_fork"):
+        return
+    _FORK_HOOK_REGISTERED = True
+    os.register_at_fork(after_in_child=reset_after_fork)
+
+
+register_fork_handler()
