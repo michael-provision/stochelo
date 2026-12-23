@@ -12088,6 +12088,47 @@ mod py_wire_v2 {
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (dsn, sql, params, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, prepare_threshold=Some(0)))]
+    pub fn async_wire_exec_models_with_key<'py>(
+        py: Python<'py>,
+        dsn: &str,
+        sql: &str,
+        params: &Bound<'py, PyTuple>,
+        model_cls: &Bound<'py, PyAny>,
+        state_cls: &Bound<'py, PyAny>,
+        db_alias: &Bound<'py, PyString>,
+        attnames: &Bound<'py, PyTuple>,
+        col_coercions: &[u8],
+        use_inline_setattr: bool,
+        prepare_threshold: Option<i64>,
+    ) -> PyResult<Option<(Bound<'py, PyList>, Bound<'py, PyList>)>> {
+        let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
+        let Ok(wire_params) = extract_wire_params(params) else {
+            return Ok(None);
+        };
+        let dsn_owned = dsn.to_owned();
+        let sql_owned = sql.to_owned();
+        let pg_rows = match py.detach(move || {
+            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
+        }) {
+            Ok(r) => r,
+            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
+            Err(_) => return Ok(None),
+        };
+        hydrate_pg_rows_to_models_with_key(
+            py,
+            &pg_rows,
+            model_cls,
+            state_cls,
+            db_alias,
+            attnames,
+            col_coercions,
+            use_inline_setattr,
+        )
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (dsn, sql, params, aliases, col_coercions, empty_defaults, prepare_threshold=Some(0)))]
     pub fn async_wire_exec_aggregate<'py>(
         py: Python<'py>,
@@ -12410,6 +12451,7 @@ mod py_wire_v2 {
         m.add_class::<RustPgSession>()?;
         m.add_function(wrap_pyfunction!(async_wire_exec_models, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_models_with_relations, m)?)?;
+        m.add_function(wrap_pyfunction!(async_wire_exec_models_with_key, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_count, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_exists, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_values, m)?)?;

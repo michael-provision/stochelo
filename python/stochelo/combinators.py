@@ -10,10 +10,12 @@ from django.db.models.query import (
     FlatValuesListIterable,
     MAX_GET_RESULTS,
     ModelIterable,
+    NamedValuesListIterable,
     QuerySet,
     ValuesIterable,
     ValuesListIterable,
 )
+from django.db.models.utils import create_namedtuple_class
 
 from stochelo._native import (
     NativeCombinatorPlan,
@@ -21,6 +23,7 @@ from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
     hydrate_models,
+    hydrate_named_values_list,
     hydrate_values,
     hydrate_values_list,
 )
@@ -422,7 +425,13 @@ def _combinator_item_kind(
 
 def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) -> bool:
     p_iter = primary._iterable_class
-    if p_iter not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
+    if p_iter not in (
+        ModelIterable,
+        ValuesIterable,
+        ValuesListIterable,
+        FlatValuesListIterable,
+        NamedValuesListIterable,
+    ):
         return False
     p_items = getattr(primary, "_native_select_items", ())
     p_concrete = primary.model._meta.concrete_model
@@ -1018,9 +1027,9 @@ def apply_combinator_values_list(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if named or comb_plan.is_sliced() or qs._fields is not None:
+    if comb_plan.is_sliced() or qs._fields is not None:
         clone = qs._chain()
-        materialize_fn(clone, "has_unsupported_lookup" if named else "has_annotations_or_expressions")
+        materialize_fn(clone, "has_annotations_or_expressions")
         return orig_values_list(clone, *fields, flat=flat, named=named)
 
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
@@ -1030,10 +1039,10 @@ def apply_combinator_values_list(
             clone = qs._chain()
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values_list(clone, *fields, flat=flat, named=named)
-        p_br = br.values_list(*fields, flat=flat)
+        p_br = br.values_list(*fields, flat=flat, named=named)
         if getattr(p_br, "_native_plan", None) is None:
             clone = qs._chain()
-            materialize_fn(clone, "has_annotations_or_expressions")
+            materialize_fn(clone, "has_unsupported_lookup" if named else "has_annotations_or_expressions")
             return orig_values_list(clone, *fields, flat=flat, named=named)
         projected.append(p_br)
 
@@ -1161,7 +1170,13 @@ def execute_combinator_fetch(
         orig_fetch_all(qs)
         return
 
-    if iterable_cls not in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable):
+    if iterable_cls not in (
+        ModelIterable,
+        ValuesIterable,
+        ValuesListIterable,
+        FlatValuesListIterable,
+        NamedValuesListIterable,
+    ):
         record_fallback_execution("has_custom_init_or_signals")
         orig_fetch_all(qs)
         return
@@ -1253,6 +1268,9 @@ def execute_combinator_fetch(
         qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)
     elif iterable_cls is FlatValuesListIterable:
         qs._result_cache = hydrate_values_list(bool_mask, True, rows)
+    elif iterable_cls is NamedValuesListIterable:
+        tuple_cls = create_namedtuple_class(*qs._native_select_keys)
+        qs._result_cache = hydrate_named_values_list(tuple_cls, bool_mask, rows)
     else:
         qs._result_cache = hydrate_values_list(bool_mask, False, rows)
 
@@ -1384,6 +1402,7 @@ def execute_combinator_explain(
         ValuesIterable,
         ValuesListIterable,
         FlatValuesListIterable,
+        NamedValuesListIterable,
     ):
         record_fallback_execution("has_custom_init_or_signals")
         return orig_explain(qs, format=explain_format, **options)

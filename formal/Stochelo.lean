@@ -130,3 +130,5 @@ import Stochelo.Wave16PgContribDjango6
 import Stochelo.Wave16PgContribDjango6Proofs
 import Stochelo.Wave17ExecuteWrappers
 import Stochelo.Wave17ExecuteWrappersProofs
+import Stochelo.Wave17AsyncCoverage
+import Stochelo.Wave17AsyncCoverageProofs
