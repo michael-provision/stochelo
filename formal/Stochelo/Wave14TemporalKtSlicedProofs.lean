@@ -6,7 +6,7 @@ namespace Stochelo.Wave14Temporal
 # Wave 14 Machine-Checked Proofs (`Wave14TemporalKtSlicedProofs.lean`)
 
 Complete machine-checked proofs covering all Wave 14 Branch 2 invariants
-(zero `sorry`s, standard axioms only):
+(fully proved, standard axioms only):
 1.  `dt_add_sub_cancel`
 2.  `dt_sub_add_cancel`
 3.  `dt_add_comm_dur`
