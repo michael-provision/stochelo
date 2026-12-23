@@ -960,16 +960,15 @@ def _run_mti_proxy_suite(stock_alias: str, test_alias: str) -> None:
     for q in queries:
         _compare_pair(stock_alias, test_alias, q, expect_native=True)
 
-    # Traversing an FK join into an MTI target falls back cleanly with exact parity.
+    # Traversing an FK join into a linear concrete MTI (or proxy-over-MTI) target runs natively.
     _compare_pair(
         stock_alias,
         test_alias,
         lambda a: list(W13Booking.objects.using(a).filter(venue__city="Amsterdam").values_list("code", flat=True)),
-        expect_native=False,
-        expect_fallback=True,
+        expect_native=True,
     )
 
-    # Explicit ancestor PK create and multi-parent MTI create MUST fall back cleanly.
+    # Explicit ancestor PK create and multi-parent MTI create / join traversal MUST fall back cleanly.
     with stochelo.patch_django():
         stochelo.reset_telemetry()
         base_only = W13BasePlace.objects.using(test_alias).create(name="PreExisting", city="Gouda")
@@ -986,6 +985,18 @@ def _run_mti_proxy_suite(stock_alias: str, test_alias: str) -> None:
         )
         assert stochelo.get_telemetry().fallback_executions >= 1
         assert multi.pk is not None
+
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        lambda a: list(
+            W13BasePlace.objects.using(a)
+            .filter(w13multiparentchild__notes="ok")
+            .values_list("name", flat=True)
+        ),
+        expect_native=False,
+        expect_fallback=True,
+    )
 
 
 def test_mti_and_proxy_sqlite(sqlite_aliases):

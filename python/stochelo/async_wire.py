@@ -264,7 +264,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
             return False, None
         for jk in select_related_keys:
-            if not can_hydrate_model_natively(joins_by_key[jk].target_schema):
+            t_schema = joins_by_key[jk].target_schema
+            if t_schema.is_mti or not can_hydrate_model_natively(t_schema):
                 _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
                 return False, None
         if selected_annotations or select_related_keys:

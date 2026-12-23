@@ -204,6 +204,7 @@ class ReverseRelSpec:
     target_fk_name: str
     target_fk_field: models.ForeignKey
     source_join_key: str | None = None
+    is_parent_link: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,73 @@ class JoinEdge:
     is_multi_valued: bool
     cache_name: str
     reverse_cache_name: str | None
+    is_mti_parent: bool = False
+    is_parent_link_reverse: bool = False
+
+
+def resolve_mti_join_key(
+    base_join_key: str | None,
+    field_parent_join_key: str | None,
+) -> str | None:
+    if field_parent_join_key is None:
+        return base_join_key
+    if base_join_key is None:
+        return field_parent_join_key
+    suffix = (
+        field_parent_join_key[6:]
+        if field_parent_join_key.startswith("__mti_")
+        else field_parent_join_key
+    )
+    return f"{base_join_key}__ptr_{suffix}"
+
+
+def logical_parent_join_key(
+    parent_join_key: str | None,
+    joins_by_key: dict[str, JoinEdge],
+) -> str | None:
+    cur = parent_join_key
+    while cur is not None:
+        edge = joins_by_key.get(cur)
+        if edge is None or not edge.is_mti_parent:
+            break
+        cur = edge.parent_join_key
+    return cur
+
+
+def can_join_mti_target(target_schema: "ModelNativeSchema", join_col: str) -> bool:
+    if not target_schema.is_mti:
+        return True
+    return bool(target_schema.parent_joins) and join_col in target_schema.local_fields_by_column
+
+
+def build_mti_target_parent_edges(
+    target_schema: "ModelNativeSchema",
+    target_join_key: str,
+    *,
+    path_is_left: bool,
+) -> list[JoinEdge]:
+    if not target_schema.is_mti:
+        return []
+    out: list[JoinEdge] = []
+    prev_key = target_join_key
+    for depth, p_edge in enumerate(target_schema.parent_joins):
+        ptr_key = f"{target_join_key}__ptr_{depth}"
+        out.append(
+            JoinEdge(
+                join_key=ptr_key,
+                parent_join_key=prev_key,
+                left_col=p_edge.left_col,
+                target_schema=p_edge.target_schema,
+                right_col=p_edge.right_col,
+                nullable=path_is_left,
+                is_multi_valued=False,
+                cache_name=p_edge.cache_name,
+                reverse_cache_name=None,
+                is_mti_parent=True,
+            )
+        )
+        prev_key = ptr_key
+    return out
 
 
 @dataclass
@@ -380,16 +448,24 @@ def _chain_target_ordering(
     descending: bool,
     edges_by_key: dict[str, JoinEdge],
     out_ordering: list[tuple[str | None, str, bool]],
+    *,
+    path_is_left: bool = False,
 ) -> None:
+    eff_left = path_is_left or fk_edge.nullable
     if fk_edge.join_key not in edges_by_key:
         edges_by_key[fk_edge.join_key] = fk_edge
+    if target_schema.is_mti:
+        for p_edge in build_mti_target_parent_edges(
+            target_schema, prefix_key, path_is_left=eff_left
+        ):
+            if p_edge.join_key not in edges_by_key:
+                edges_by_key[p_edge.join_key] = p_edge
     for sub_edge in target_schema.default_ordering_edges:
         chained_jk = f"{prefix_key}__{sub_edge.join_key}"
-        chained_parent = (
-            prefix_key
-            if sub_edge.parent_join_key is None
-            else f"{prefix_key}__{sub_edge.parent_join_key}"
-        )
+        if sub_edge.parent_join_key is None or sub_edge.parent_join_key.startswith("__mti_"):
+            chained_parent = resolve_mti_join_key(prefix_key, sub_edge.parent_join_key)
+        else:
+            chained_parent = f"{prefix_key}__{sub_edge.parent_join_key}"
         if chained_jk not in edges_by_key:
             edges_by_key[chained_jk] = JoinEdge(
                 join_key=chained_jk,
@@ -397,13 +473,17 @@ def _chain_target_ordering(
                 left_col=sub_edge.left_col,
                 target_schema=sub_edge.target_schema,
                 right_col=sub_edge.right_col,
-                nullable=sub_edge.nullable,
+                nullable=(eff_left or sub_edge.nullable) if sub_edge.is_mti_parent else sub_edge.nullable,
                 is_multi_valued=False,
                 cache_name=sub_edge.cache_name,
                 reverse_cache_name=sub_edge.reverse_cache_name,
+                is_mti_parent=sub_edge.is_mti_parent,
             )
     for t_jk, t_col, t_desc in target_schema.default_ordering:
-        eff_jk = prefix_key if t_jk is None else f"{prefix_key}__{t_jk}"
+        if t_jk is None or t_jk.startswith("__mti_"):
+            eff_jk = resolve_mti_join_key(prefix_key, t_jk)
+        else:
+            eff_jk = f"{prefix_key}__{t_jk}"
         out_ordering.append((eff_jk, t_col, t_desc ^ descending))
 
 
@@ -458,7 +538,9 @@ def _resolve_default_ordering(
                 if fk_spec.target_model in building:
                     return _fail()
                 target_schema = get_native_schema(fk_spec.target_model)
-                if target_schema is None or target_schema.is_mti:
+                if target_schema is None or not can_join_mti_target(
+                    target_schema, fk_spec.target_join_col
+                ):
                     return _fail()
                 _record_ord_dep(fk_spec.target_model, target_schema)
                 if target_schema.has_unsupported_default_ordering:
@@ -519,10 +601,10 @@ def _resolve_default_ordering(
             target_schema = building.get(fk.target_model)
             if target_schema is None:
                 target_schema = get_native_schema(fk.target_model)
-            if target_schema is None or target_schema.is_mti:
+            if target_schema is None or not can_join_mti_target(target_schema, fk.target_join_col):
                 return _fail()
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
-            edge_parent_key = fk.parent_join_key if cur_key is None else cur_key
+            edge_parent_key = resolve_mti_join_key(cur_key, fk.parent_join_key)
             hop_edges.append(
                 JoinEdge(
                     join_key=next_key,
@@ -536,6 +618,14 @@ def _resolve_default_ordering(
                     reverse_cache_name=fk.reverse_cache_name,
                 )
             )
+            if target_schema.is_mti:
+                hop_edges.extend(
+                    build_mti_target_parent_edges(
+                        target_schema,
+                        next_key,
+                        path_is_left=any(e.nullable for e in hop_edges),
+                    )
+                )
             cur_schema = target_schema
             cur_key = next_key
 
@@ -546,7 +636,9 @@ def _resolve_default_ordering(
             if leaf_fk.target_model in building:
                 return _fail()
             leaf_target = get_native_schema(leaf_fk.target_model)
-            if leaf_target is None or leaf_target.is_mti:
+            if leaf_target is None or not can_join_mti_target(
+                leaf_target, leaf_fk.target_join_col
+            ):
                 return _fail()
             _record_ord_dep(leaf_fk.target_model, leaf_target)
             if leaf_target.has_unsupported_default_ordering:
@@ -554,8 +646,9 @@ def _resolve_default_ordering(
             for edge in hop_edges:
                 if edge.join_key not in edges_by_key:
                     edges_by_key[edge.join_key] = edge
+            leaf_fk_parent_jk = resolve_mti_join_key(cur_key, leaf_fk.parent_join_key)
             if not leaf_target.default_ordering:
-                default_ordering.append((cur_key, leaf_fk.fk_col, descending))
+                default_ordering.append((leaf_fk_parent_jk, leaf_fk.fk_col, descending))
             elif (
                 len(leaf_target.default_ordering) == 1
                 and leaf_target.default_ordering[0][0] is None
@@ -563,7 +656,7 @@ def _resolve_default_ordering(
             ):
                 default_ordering.append(
                     (
-                        cur_key,
+                        leaf_fk_parent_jk,
                         leaf_fk.fk_col,
                         leaf_target.default_ordering[0][2] ^ descending,
                     )
@@ -572,7 +665,7 @@ def _resolve_default_ordering(
                 leaf_key = f"{cur_key}__{leaf_fk.fk_name}"
                 leaf_edge = JoinEdge(
                     join_key=leaf_key,
-                    parent_join_key=cur_key,
+                    parent_join_key=leaf_fk_parent_jk,
                     left_col=leaf_fk.fk_col,
                     target_schema=leaf_target,
                     right_col=leaf_fk.target_join_col,
@@ -588,13 +681,18 @@ def _resolve_default_ordering(
                     descending,
                     edges_by_key,
                     default_ordering,
+                    path_is_left=any(e.nullable for e in hop_edges),
                 )
             continue
 
         leaf_spec = cur_schema.fields_by_lookup_name.get(leaf)
         if leaf_spec is None:
             return _fail()
-        if leaf_spec.column == hop_edges[-1].right_col:
+        if (
+            leaf_spec.parent_join_key is None
+            and not hop_edges[-1].is_mti_parent
+            and leaf_spec.column == hop_edges[-1].right_col
+        ):
             for edge in hop_edges[:-1]:
                 if edge.join_key not in edges_by_key:
                     edges_by_key[edge.join_key] = edge
@@ -606,7 +704,9 @@ def _resolve_default_ordering(
         for edge in hop_edges:
             if edge.join_key not in edges_by_key:
                 edges_by_key[edge.join_key] = edge
-        default_ordering.append((cur_key, leaf_spec.column, descending))
+        default_ordering.append(
+            (resolve_mti_join_key(cur_key, leaf_spec.parent_join_key), leaf_spec.column, descending)
+        )
 
     return default_ordering, list(edges_by_key.values()), False, ordering_deps
 
@@ -1668,6 +1768,7 @@ def _get_relation_maps(
                 target_fk_name=fk_field.name,
                 target_fk_field=fk_field,
                 source_join_key=src_jk,
+                is_parent_link=bool(getattr(fk_field.remote_field, "parent_link", False)),
             )
             by_query_name[qname] = spec
             by_accessor[accessor] = spec
@@ -1676,12 +1777,13 @@ def _get_relation_maps(
             through = getattr(rel, "through", None)
             if through is None or through._meta.proxy or through._meta.concrete_model is not through:
                 continue
-            if rel.hidden:
-                continue
-            accessor = rel.get_accessor_name()
-            if not accessor or accessor.endswith("+"):
+            is_hidden = bool(rel.hidden)
+            accessor = None if is_hidden else rel.get_accessor_name()
+            if not is_hidden and (not accessor or accessor.endswith("+")):
                 continue
             qname = rel.name
+            if is_hidden and (not isinstance(qname, str) or not qname or qname == "+"):
+                continue
             related_model = rel.related_model
             if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
                 continue
@@ -1710,10 +1812,12 @@ def _get_relation_maps(
             )
             if schema.is_mti and from_target.model not in schema.parent_join_key_by_model:
                 continue
+            eff_qname = qname or accessor
+            assert eff_qname is not None
             spec = M2MRelSpec(
-                query_name=qname or accessor,
-                accessor_name=accessor,
-                cache_name=rel.cache_name,
+                query_name=eff_qname,
+                accessor_name=accessor or "",
+                cache_name=rel.cache_name if not is_hidden and rel.cache_name else eff_qname,
                 reverse_query_name=m2m_field.name,
                 source_col=from_target.column,
                 source_attname=from_target.attname,
@@ -1727,8 +1831,9 @@ def _get_relation_maps(
                 source_join_key=src_jk_m2m_r,
                 is_auto_created=bool(through._meta.auto_created),
             )
-            m2m_by_accessor[accessor] = spec
-            if qname and not qname.endswith("+"):
+            if not is_hidden and accessor:
+                m2m_by_accessor[accessor] = spec
+            if qname and (is_hidden or not qname.endswith("+")):
                 m2m_by_query_name[qname] = spec
 
     for m2m_field in m2m_fields:
@@ -1760,7 +1865,7 @@ def _get_relation_maps(
         ):
             continue
         rev_qname = m2m_field.related_query_name()
-        if not rev_qname or rev_qname.endswith("+"):
+        if not rev_qname or rev_qname == "+":
             rev_qname = None
         src_jk_m2m_f = (
             schema.parent_join_key_by_model.get(from_target.model) if schema.is_mti else None
@@ -2074,7 +2179,9 @@ def get_target_rust_schema(
     model: type[models.Model],
 ) -> tuple[ModelNativeSchema, RustSchemaMeta] | None:
     target_schema = get_native_schema(model)
-    if target_schema is None or target_schema.is_mti:
+    if target_schema is None:
+        return None
+    if target_schema.is_mti and not target_schema.parent_joins:
         return None
     return target_schema, get_rust_schema_meta(target_schema)
 
@@ -2160,7 +2267,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             continue
         t_model = fk_spec.target_model
         t_meta = t_model._meta
-        if t_meta.abstract or (not t_meta.proxy and t_meta.parents):
+        if t_meta.abstract:
             continue
         forward_fk_payload.append(
             (
@@ -2187,7 +2294,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
     for rev in rev_by_qname.values():
         t_model = rev.target_model
         t_meta = t_model._meta
-        if t_meta.abstract or (not t_meta.proxy and t_meta.parents):
+        if t_meta.abstract:
             continue
         reverse_fk_payload.append(
             (
@@ -2216,7 +2323,6 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             th_meta.abstract
             or (not th_meta.proxy and th_meta.parents)
             or t_meta.abstract
-            or (not t_meta.proxy and t_meta.parents)
         ):
             continue
         m2m_rel_payload.append(
@@ -2240,6 +2346,23 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
             )
         )
 
+    mti_parent_payload: list[tuple[Any, ...]] = []
+    if schema.is_mti and schema.parent_joins:
+        for depth, p_edge in enumerate(schema.parent_joins):
+            p_model = p_edge.target_schema.model
+            mti_parent_payload.append(
+                (
+                    depth,
+                    p_edge.left_col,
+                    p_edge.right_col,
+                    p_edge.target_schema.table,
+                    p_edge.cache_name,
+                    p_model,
+                    p_model.__dict__,
+                    p_model._meta,
+                )
+            )
+
     return RustSchemaMeta(
         schema.table,
         schema.is_mti,
@@ -2257,6 +2380,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
         JoinEdge,
         get_target_rust_schema,
         settings,
+        mti_parent_payload,
     )
 
 

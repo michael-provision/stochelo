@@ -28,11 +28,14 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
+    build_mti_target_parent_edges,
+    can_join_mti_target,
     can_hydrate_model_natively,
     get_m2m_rels_by_query_name,
     get_native_schema,
     hydrate_models_from_db,
     resolve_colref_converters,
+    resolve_mti_join_key,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
 
@@ -58,8 +61,9 @@ def resolve_m2m_hop_edges(
     allow_multi_valued: bool,
     for_select_related: bool,
 ) -> tuple[list[JoinEdge] | None, ModelNativeSchema | None, str | None, str | None]:
-    """Resolve an auto-created ManyToMany relation segment into 2-hop join edges
-    (`base -> through -> target`). Returns `(None, None, None, None)` if `seg` is not an M2M."""
+    """Resolve a ManyToMany relation segment into 2-hop join edges
+    (`base -> through -> target`), plus chained MTI ancestor edges when the target
+    is a linear concrete MTI model. Returns `(None, None, None, None)` if `seg` is not an M2M."""
     m2m = get_m2m_rels_by_query_name(cur_schema).get(seg)
     if m2m is None:
         return None, None, None, None
@@ -67,12 +71,17 @@ def resolve_m2m_hop_edges(
         return None, None, None, "has_joins_or_relations"
     through_schema = get_native_schema(m2m.through_model)
     target_schema = get_native_schema(m2m.target_model)
-    if through_schema is None or target_schema is None or through_schema.is_mti or target_schema.is_mti:
+    if (
+        through_schema is None
+        or target_schema is None
+        or through_schema.is_mti
+        or not can_join_mti_target(target_schema, m2m.target_pk_col)
+    ):
         return None, None, None, "model_inheritance_or_proxy"
 
     next_key = seg if cur_key is None else f"{cur_key}__{seg}"
     through_key = f"{next_key}__through"
-    edge_parent_key = m2m.source_join_key if cur_key is None else cur_key
+    edge_parent_key = resolve_mti_join_key(cur_key, m2m.source_join_key)
     edge_through = JoinEdge(
         join_key=through_key,
         parent_join_key=edge_parent_key,
@@ -95,7 +104,12 @@ def resolve_m2m_hop_edges(
         cache_name=m2m.cache_name,
         reverse_cache_name=None,
     )
-    return [edge_through, edge_target], target_schema, next_key, None
+    out_edges: list[JoinEdge] = [edge_through, edge_target]
+    if target_schema.is_mti:
+        out_edges.extend(
+            build_mti_target_parent_edges(target_schema, next_key, path_is_left=True)
+        )
+    return out_edges, target_schema, next_key, None
 
 
 def build_antijoin_exists_filter(
@@ -105,17 +119,28 @@ def build_antijoin_exists_filter(
     value: Any,
     leaf_filter_builder: Callable[[str | None], tuple[NativeFilter | None, str | None]],
     negated_mv_roots: set[str] | None,
+    target_join_key: str | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     """Compile a negated multi-valued relation predicate into a correlated `EXISTS(...)`
     subquery (matching Django's `split_exclude` for both positive and NULL/IS NULL lookups)."""
     if outer_schema.is_mti or not edges or not any(e.is_multi_valued for e in edges):
         return None, "has_joins_or_relations"
 
+    eff_target_jk = target_join_key
+    if eff_target_jk is None:
+        for edge in reversed(edges):
+            if not edge.is_mti_parent:
+                eff_target_jk = edge.join_key
+                break
+        if eff_target_jk is None:
+            eff_target_jk = edges[-1].join_key
+
     matches_null = (lookup_name == "isnull" and value is True) or (
         lookup_name == "exact" and value is None
     )
     has_extra_on = any(getattr(e, "extra_on", None) is not None for e in edges)
-    use_outer_subq = matches_null or has_extra_on or not edges[0].is_multi_valued
+    has_mti_parent = any(e.is_mti_parent for e in edges)
+    use_outer_subq = matches_null or has_extra_on or has_mti_parent or not edges[0].is_multi_valued
 
     if not use_outer_subq:
         first_edge = edges[0]
@@ -138,11 +163,11 @@ def build_antijoin_exists_filter(
                     edge.target_schema.table,
                     edge.right_col,
                     edge.nullable,
-                    [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                    [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                     p_key,
                     getattr(edge, "extra_on", None),
                 )
-            leaf_filter, reason = leaf_filter_builder(edges[-1].join_key)
+            leaf_filter, reason = leaf_filter_builder(eff_target_jk)
             if reason is not None or leaf_filter is None:
                 return None, reason or "has_unsupported_lookup"
         sub_plan = sub_plan.with_filter(NativeFilter.combine_and(corr, leaf_filter), False)
@@ -155,7 +180,7 @@ def build_antijoin_exists_filter(
                 edge.target_schema.table,
                 edge.right_col,
                 edge.nullable,
-                [(s.column, s.nullable) for s in edge.target_schema.concrete_fields],
+                [(s.column, s.nullable) for s in edge.target_schema.local_concrete_fields],
                 edge.parent_join_key,
                 getattr(edge, "extra_on", None),
             )
@@ -164,7 +189,7 @@ def build_antijoin_exists_filter(
             "exact",
             NativeExpr.outer_col(outer_schema.pk_column, None),
         )
-        leaf_filter, reason = leaf_filter_builder(edges[-1].join_key)
+        leaf_filter, reason = leaf_filter_builder(eff_target_jk)
         if reason is not None or leaf_filter is None:
             return None, reason or "has_unsupported_lookup"
         sub_plan = sub_plan.with_filter(NativeFilter.combine_and(corr, leaf_filter), False)
@@ -598,6 +623,8 @@ def materialize_combinator_query(qs: QuerySet, reason: str) -> Any:
     qs._native_plan = None
     qs._native_ops = _OPS_EMPTY
     qs._native_fallback_reason = reason
+    if reason != "direct_query_access":
+        primary_query._stochelo_fallback_reason = reason
     qs._query = primary_query
     return primary_query
 

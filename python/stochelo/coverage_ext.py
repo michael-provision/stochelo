@@ -497,6 +497,7 @@ def build_mti_parent_chain(
                 is_multi_valued=False,
                 cache_name=ptr_field.name,
                 reverse_cache_name=None,
+                is_mti_parent=True,
             )
         )
         join_key_by_model[parent_model] = join_key
@@ -2989,23 +2990,27 @@ def _stream_native_iterator(
                     model_items.append(("expr", (alias, ann.scalar)))
             ann_aliases = tuple(ann_names_list)
 
+            from stochelo.schema import logical_parent_join_key, resolve_mti_join_key
+
             key_to_rel_idx: dict[str, int] = {}
             extra_group_cols: list[tuple[str | None, str]] = []
             for idx, join_key in enumerate(select_related_keys):
                 edge = joins_by_key[join_key]
                 key_to_rel_idx[join_key] = idx
+                logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
                 parent_rel_idx = (
                     None
-                    if edge.parent_join_key is None
-                    else key_to_rel_idx.get(edge.parent_join_key)
+                    if logical_pjk is None
+                    else key_to_rel_idx.get(logical_pjk)
                 )
                 col_start = len(model_items)
                 t_specs = rel_specs_by_key[join_key]
                 rel_offsets.append((join_key, edge, col_start, parent_rel_idx, t_specs))
                 for t_spec in t_specs:
-                    model_items.append(("col", (join_key, t_spec.column)))
+                    eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                    model_items.append(("col", (eff_col_jk, t_spec.column)))
                     if plan.has_group_by():
-                        extra_group_cols.append((join_key, t_spec.column))
+                        extra_group_cols.append((eff_col_jk, t_spec.column))
             exec_items = tuple(model_items)
             exec_plan = plan.with_select_items(patch_mod._to_rust_select_items(exec_items))
             if plan.has_group_by() and (extra_group_cols or is_deferred_active):

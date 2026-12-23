@@ -112,3 +112,5 @@ import Stochelo.Wave14QueryProxyBitwiseUnion
 import Stochelo.Wave14QueryProxyBitwiseUnionProofs
 import Stochelo.Wave14TemporalKtSliced
 import Stochelo.Wave14TemporalKtSlicedProofs
+import Stochelo.Wave14MtiJoinsRecursiveM2m
+import Stochelo.Wave14MtiJoinsRecursiveM2mProofs

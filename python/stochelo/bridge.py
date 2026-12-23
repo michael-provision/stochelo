@@ -89,6 +89,8 @@ from stochelo.schema import (
     FieldSpec,
     JoinEdge,
     ModelNativeSchema,
+    build_mti_target_parent_edges,
+    can_join_mti_target,
     compute_auto_now_value,
     get_m2m_rels_by_query_name,
     get_native_schema,
@@ -96,6 +98,7 @@ from stochelo.schema import (
     get_reverse_rels_by_query_name,
     get_rust_schema_meta,
     resolve_const_db_default,
+    resolve_mti_join_key,
 )
 from stochelo.windows import (
     _merge_win_flags,
@@ -1294,10 +1297,10 @@ def resolve_join_path(
             if for_select_related and fk.is_parent_link:
                 return None, None, None, False, "model_inheritance_or_proxy"
             target_schema = get_native_schema(fk.target_model)
-            if target_schema is None or target_schema.is_mti:
+            if target_schema is None or not can_join_mti_target(target_schema, fk.target_join_col):
                 return None, None, None, False, "model_inheritance_or_proxy"
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
-            edge_parent_key = fk.parent_join_key if cur_key is None else cur_key
+            edge_parent_key = resolve_mti_join_key(cur_key, fk.parent_join_key)
             edges.append(
                 JoinEdge(
                     join_key=next_key,
@@ -1311,6 +1314,14 @@ def resolve_join_path(
                     reverse_cache_name=fk.reverse_cache_name,
                 )
             )
+            if target_schema.is_mti:
+                edges.extend(
+                    build_mti_target_parent_edges(
+                        target_schema,
+                        next_key,
+                        path_is_left=any(e.nullable for e in edges),
+                    )
+                )
             cur_schema = target_schema
             cur_key = next_key
             continue
@@ -1327,11 +1338,11 @@ def resolve_join_path(
                     return None, None, None, False, "has_joins_or_relations"
                 has_multi_valued = True
             target_schema = get_native_schema(rev.target_model)
-            if target_schema is None or target_schema.is_mti:
+            if target_schema is None or not can_join_mti_target(target_schema, rev.target_fk_col):
                 return None, None, None, False, "model_inheritance_or_proxy"
             rel_hop_schemas.append(cur_schema)
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
-            edge_parent_key = rev.source_join_key if cur_key is None else cur_key
+            edge_parent_key = resolve_mti_join_key(cur_key, rev.source_join_key)
             edges.append(
                 JoinEdge(
                     join_key=next_key,
@@ -1343,8 +1354,17 @@ def resolve_join_path(
                     is_multi_valued=(not rev.is_one_to_one),
                     cache_name=rev.cache_name,
                     reverse_cache_name=(rev.target_fk_name if rev.is_one_to_one else None),
+                    is_parent_link_reverse=rev.is_parent_link,
                 )
             )
+            if target_schema.is_mti:
+                edges.extend(
+                    build_mti_target_parent_edges(
+                        target_schema,
+                        next_key,
+                        path_is_left=True,
+                    )
+                )
             cur_schema = target_schema
             cur_key = next_key
             continue
@@ -1392,13 +1412,15 @@ def resolve_join_path(
 
 
 def _trim_m2m_pk_hop(
-    edges: list[JoinEdge],
+    edges: list[JoinEdge] | tuple[JoinEdge, ...],
     target_schema: ModelNativeSchema,
-) -> tuple[list[JoinEdge], str, str]:
+    target_join_key: str | None = None,
+) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, str]:
     """When projecting or counting the PK of an auto-created M2M target, trim the redundant
     second join to the target table and reference `through.to_col` directly."""
     if (
         len(edges) >= 2
+        and not edges[-1].is_mti_parent
         and not isinstance(edges[-1], FilteredJoinEdge)
         and getattr(edges[-1], "extra_on", None) is None
         and edges[-2].is_multi_valued
@@ -1409,7 +1431,8 @@ def _trim_m2m_pk_hop(
         and edges[-1].left_col in edges[-2].target_schema.fields_by_column
     ):
         return edges[:-1], edges[-2].join_key, edges[-1].left_col
-    return edges, edges[-1].join_key, target_schema.pk_column
+    eff_jk = target_join_key if target_join_key is not None else edges[-1].join_key
+    return edges, eff_jk, target_schema.pk_column
 
 
 def _rewrite_filtered_rel_expr(
@@ -1524,6 +1547,8 @@ def build_native_filtered_relation(
     )
     if reason is not None or not rel_edges or target_schema is None:
         return None, reason or "has_joins_or_relations"
+    if target_schema.is_mti or any(e.is_mti_parent for e in rel_edges):
+        return None, "model_inheritance_or_proxy"
 
     last_edge = rel_edges[-1]
     is_m2m_final = (
@@ -2880,7 +2905,12 @@ def _resolve_json_col_and_prefix(
             target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
             if target_spec is not None and _is_standard_json_field(target_spec):
                 _record_edges(required_joins, edges)
-                return target_spec, (join_key, target_spec.column), [], None
+                return (
+                    target_spec,
+                    (resolve_mti_join_key(join_key, target_spec.parent_join_key), target_spec.column),
+                    [],
+                    None,
+                )
 
     base_spec = schema.fields_by_lookup_name.get(parts[0])
     if (
@@ -2910,7 +2940,12 @@ def _resolve_json_col_and_prefix(
         ):
             continue
         _record_edges(required_joins, j_edges)
-        return j_spec, (j_key, j_spec.column), parts[split_idx + 1 :], None
+        return (
+            j_spec,
+            (resolve_mti_join_key(j_key, j_spec.parent_join_key), j_spec.column),
+            parts[split_idx + 1 :],
+            None,
+        )
 
     return None, None, None, "has_joins_or_relations"
 
@@ -3251,9 +3286,10 @@ def build_native_scalar_expr(
                         return None, "has_annotations_or_expressions"
                     _record_edges(target_ctx.required_joins, edges)
                     eff_nullable = any(e.nullable for e in edges) or target_spec.nullable
+                    eff_jk = resolve_mti_join_key(join_key, target_spec.parent_join_key)
                     return (
                         ScalarExprMeta(
-                            native_expr=NativeExpr.outer_col(target_spec.column, join_key, depth),
+                            native_expr=NativeExpr.outer_col(target_spec.column, eff_jk, depth),
                             value_kind=kind,
                             is_col=True,
                             nullable=eff_nullable,
@@ -3339,21 +3375,24 @@ def build_native_scalar_expr(
                     last_edge = edges[-1]
                     parent_schema = schema if len(edges) == 1 else edges[-2].target_schema
                     is_trimmed_fk = (
-                        not isinstance(last_edge, FilteredJoinEdge)
+                        target_spec.parent_join_key is None
+                        and not last_edge.is_mti_parent
+                        and not isinstance(last_edge, FilteredJoinEdge)
                         and last_edge.cache_name in parent_schema.forward_fks_by_name
                         and target_spec.column == last_edge.right_col
                     )
                     col_target_nullable = (
                         last_edge.nullable if is_trimmed_fk else target_spec.nullable
                     )
+                    eff_jk = resolve_mti_join_key(join_key, target_spec.parent_join_key)
                     return (
                         ScalarExprMeta(
-                            native_expr=NativeExpr.col(target_spec.column, join_key),
+                            native_expr=NativeExpr.col(target_spec.column, eff_jk),
                             value_kind=kind,
                             is_col=True,
                             nullable=eff_nullable,
-                            col_ref=(join_key, target_spec.column),
-                            ungrouped_col_refs=((join_key, target_spec.column),),
+                            col_ref=(eff_jk, target_spec.column),
+                            ungrouped_col_refs=((eff_jk, target_spec.column),),
                             col_target_nullable=col_target_nullable,
                         ),
                         None,
@@ -3375,7 +3414,9 @@ def build_native_scalar_expr(
             ):
                 pk_spec = target_schema_full.pk_spec
                 kind = _field_value_kind(pk_spec)
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_full, target_schema_full)
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                    edges_full, target_schema_full, join_key_full
+                )
                 _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
@@ -3424,8 +3465,9 @@ def build_native_scalar_expr(
                 if j_spec is None or j_spec.is_foreign_key:
                     continue
                 j_kind = _field_value_kind(j_spec)
+                eff_j_jk = resolve_mti_join_key(j_key, j_spec.parent_join_key)
                 applied = apply_transform_chain_to_expr(
-                    NativeExpr.col(j_spec.column, j_key),
+                    NativeExpr.col(j_spec.column, eff_j_jk),
                     j_kind,
                     j_spec.field,
                     parts[split_idx + 1 :],
@@ -3441,7 +3483,7 @@ def build_native_scalar_expr(
                             is_col=False,
                             nullable=eff_nullable,
                             coerce_kind=tf_coerce,
-                            ungrouped_col_refs=((j_key, j_spec.column),),
+                            ungrouped_col_refs=((eff_j_jk, j_spec.column),),
                         ),
                         None,
                     )
@@ -3489,7 +3531,7 @@ def build_native_scalar_expr(
             if reason is None and edges is not None and target_schema is not None and join_key is not None:
                 pk_spec = target_schema.pk_spec
                 kind = _field_value_kind(pk_spec)
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges, target_schema)
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges, target_schema, join_key)
                 _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
@@ -6379,7 +6421,8 @@ def _build_atom_filter(
         return _build_lookup_atom(target_spec, lookup_name, value, jk)
 
     def _finalize_joined_atom(
-        edges: list[JoinEdge],
+        edges: list[JoinEdge] | tuple[JoinEdge, ...],
+        target_join_key: str,
         has_mv: bool,
         lookup_name: str,
         build_fn: Any,
@@ -6389,7 +6432,13 @@ def _build_atom_filter(
                 if not can_antijoin or _mv_edges_overlap(edges, sticky_multi_valued_joins):
                     return None, None, None, "has_joins_or_relations"
                 wf, aj_reason = build_antijoin_exists_filter(
-                    schema, edges, lookup_name, value, build_fn, negated_mv_roots
+                    schema,
+                    edges,
+                    lookup_name,
+                    value,
+                    build_fn,
+                    negated_mv_roots,
+                    target_join_key=target_join_key,
                 )
                 return wf, None, None, aj_reason
             if not _check_multi_valued_allowed(edges, under_negation, existing_multi_valued_joins):
@@ -6403,7 +6452,7 @@ def _build_atom_filter(
                     )
                 ):
                     return None, None, None, "has_joins_or_relations"
-        wf, atom_reason = build_fn(edges[-1].join_key)
+        wf, atom_reason = build_fn(target_join_key)
         if atom_reason is not None:
             return None, None, None, atom_reason
         _record_edges(required_joins, edges)
@@ -6428,6 +6477,7 @@ def _build_atom_filter(
                 if is_expr_rhs:
                     return _finalize_joined_atom(
                         edges,
+                        join_key,
                         has_mv,
                         "exact",
                         lambda jk: _build_col_vs_expr_filter(
@@ -6445,6 +6495,7 @@ def _build_atom_filter(
                     )
                 return _finalize_joined_atom(
                     edges,
+                    join_key,
                     has_mv,
                     "exact",
                     lambda jk: _build_reverse_rel_atom(target_schema, jk, "exact", value),
@@ -6470,7 +6521,8 @@ def _build_atom_filter(
                 and part1 in target_schema.fields_by_lookup_name
             ):
                 target_spec = target_schema.fields_by_lookup_name[part1]
-                wf, reason = _build_field_filter(target_spec, part1, "exact", fk_jk)
+                eff_fk_jk = resolve_mti_join_key(fk_jk, target_spec.parent_join_key)
+                wf, reason = _build_field_filter(target_spec, part1, "exact", eff_fk_jk)
                 if reason is not None:
                     return None, None, None, reason
                 _record_edges(required_joins, edges_fk)
@@ -6545,9 +6597,15 @@ def _build_atom_filter(
         target_spec = target_schema1.fields_by_lookup_name[parts[-1]]
         return _finalize_joined_atom(
             edges1,
+            join_key1,
             has_mv1,
             "exact",
-            lambda jk: _build_field_filter(target_spec, parts[-1], "exact", jk),
+            lambda jk: _build_field_filter(
+                target_spec,
+                parts[-1],
+                "exact",
+                resolve_mti_join_key(jk, target_spec.parent_join_key),
+            ),
         )
 
     # Priority 2: parts[:-1] is a join path ending in a reverse/M2M relation + lookup (e.g. profile__isnull=True, books__in=[...], books__in=qs)
@@ -6569,6 +6627,7 @@ def _build_atom_filter(
                 )
                 return _finalize_joined_atom(
                     edges1,
+                    join_key1,
                     has_mv1,
                     "in",
                     lambda jk: _build_reverse_rel_in_subquery(
@@ -6586,6 +6645,7 @@ def _build_atom_filter(
             if parts[-1] == "exact" and is_expr_rhs and not isinstance(value, QuerySet):
                 return _finalize_joined_atom(
                     edges1,
+                    join_key1,
                     has_mv1,
                     "exact",
                     lambda jk: _build_col_vs_expr_filter(
@@ -6604,6 +6664,7 @@ def _build_atom_filter(
             if not is_expr_rhs and not is_subq_rhs:
                 return _finalize_joined_atom(
                     edges1,
+                    join_key1,
                     has_mv1,
                     parts[-1],
                     lambda jk: _build_reverse_rel_atom(target_schema1, jk, parts[-1], value),
@@ -6629,9 +6690,15 @@ def _build_atom_filter(
             ):
                 return _finalize_joined_atom(
                     edges2,
+                    join_key2,
                     has_mv2,
                     lookup_name,
-                    lambda jk: _build_field_filter(target_spec, target_field_name, lookup_name, jk),
+                    lambda jk: _build_field_filter(
+                        target_spec,
+                        target_field_name,
+                        lookup_name,
+                        resolve_mti_join_key(jk, target_spec.parent_join_key),
+                    ),
                 )
 
     # Priority 3b: joined JSON nested path or joined date/datetime transform + lookup
@@ -6654,6 +6721,7 @@ def _build_atom_filter(
             if t_spec_j.is_json and len(tail_j) >= 2:
                 return _finalize_joined_atom(
                     edges_j,
+                    join_key_j,
                     has_mv_j,
                     tail_j[-1],
                     lambda jk, sp=t_spec_j, tl=tail_j: build_json_path_filter(
@@ -6661,7 +6729,7 @@ def _build_atom_filter(
                         sp,
                         tl,
                         _coerce_ext_in_value(tl[-1], value),
-                        jk,
+                        resolve_mti_join_key(jk, sp.parent_join_key),
                         schema=schema,
                         annotations=annotations,
                         required_joins=required_joins,
@@ -6673,19 +6741,20 @@ def _build_atom_filter(
             if has_supported_transform(t_spec_j.field, tail_j[0]):
                 return _finalize_joined_atom(
                     edges_j,
+                    join_key_j,
                     has_mv_j,
                     tail_j[-1],
                     lambda jk, sp=t_spec_j, tl=tail_j: build_transform_chain_filter(
                         sys.modules[__name__],
                         schema,
                         sp,
-                        NativeExpr.col(sp.column, jk),
+                        NativeExpr.col(sp.column, resolve_mti_join_key(jk, sp.parent_join_key)),
                         _field_value_kind(sp),
                         sp.field,
                         sp.nullable,
                         tl,
                         _coerce_ext_in_value(tl[-1], value),
-                        jk,
+                        resolve_mti_join_key(jk, sp.parent_join_key),
                         annotations,
                         required_joins,
                         under_negation,
@@ -6709,6 +6778,7 @@ def _build_atom_filter(
             if is_expr_rhs:
                 return _finalize_joined_atom(
                     edges3,
+                    join_key3,
                     has_mv3,
                     "exact",
                     lambda jk: _build_col_vs_expr_filter(
@@ -6726,6 +6796,7 @@ def _build_atom_filter(
                 )
             return _finalize_joined_atom(
                 edges3,
+                join_key3,
                 has_mv3,
                 "exact",
                 lambda jk: _build_reverse_rel_atom(target_schema3, jk, "exact", value),
@@ -7465,7 +7536,13 @@ def build_native_order_by(
                     target_spec.is_foreign_key and target_field_name == target_spec.name
                 ):
                     _record_edges(required_joins, edges)
-                    items.append(("col", (join_key, target_spec.column), descending))
+                    items.append(
+                        (
+                            "col",
+                            (resolve_mti_join_key(join_key, target_spec.parent_join_key), target_spec.column),
+                            descending,
+                        )
+                    )
                     continue
             j_spec, j_col_ref, j_path, j_reason = _resolve_json_col_and_prefix(
                 schema,
@@ -7490,7 +7567,7 @@ def build_native_order_by(
             target_schema = get_native_schema(fk_spec.target_model)
             if (
                 target_schema is None
-                or target_schema.is_mti
+                or not can_join_mti_target(target_schema, fk_spec.target_join_col)
                 or target_schema.has_unsupported_default_ordering
             ):
                 return None, {}, "has_joins_or_relations", False
@@ -7520,28 +7597,46 @@ def build_native_order_by(
                     cache_name=fk_spec.fk_name,
                     reverse_cache_name=fk_spec.reverse_cache_name,
                 )
-                chained_edges = [edge]
+                chained_edges: list[JoinEdge] = [edge]
+                if target_schema.is_mti:
+                    chained_edges.extend(
+                        build_mti_target_parent_edges(
+                            target_schema, fk_spec.fk_name, path_is_left=fk_spec.nullable
+                        )
+                    )
                 for sub_edge in target_schema.default_ordering_edges:
+                    if sub_edge.parent_join_key is None or sub_edge.parent_join_key.startswith(
+                        "__mti_"
+                    ):
+                        chained_parent = resolve_mti_join_key(
+                            fk_spec.fk_name, sub_edge.parent_join_key
+                        )
+                    else:
+                        chained_parent = f"{fk_spec.fk_name}__{sub_edge.parent_join_key}"
                     chained_edges.append(
                         JoinEdge(
                             join_key=f"{fk_spec.fk_name}__{sub_edge.join_key}",
-                            parent_join_key=(
-                                fk_spec.fk_name
-                                if sub_edge.parent_join_key is None
-                                else f"{fk_spec.fk_name}__{sub_edge.parent_join_key}"
-                            ),
+                            parent_join_key=chained_parent,
                             left_col=sub_edge.left_col,
                             target_schema=sub_edge.target_schema,
                             right_col=sub_edge.right_col,
-                            nullable=sub_edge.nullable,
+                            nullable=(
+                                (fk_spec.nullable or sub_edge.nullable)
+                                if sub_edge.is_mti_parent
+                                else sub_edge.nullable
+                            ),
                             is_multi_valued=False,
                             cache_name=sub_edge.cache_name,
                             reverse_cache_name=sub_edge.reverse_cache_name,
+                            is_mti_parent=sub_edge.is_mti_parent,
                         )
                     )
                 _record_edges(required_joins, chained_edges)
                 for t_jk, t_col, t_desc in target_schema.default_ordering:
-                    eff_jk = fk_spec.fk_name if t_jk is None else f"{fk_spec.fk_name}__{t_jk}"
+                    if t_jk is None or t_jk.startswith("__mti_"):
+                        eff_jk = resolve_mti_join_key(fk_spec.fk_name, t_jk)
+                    else:
+                        eff_jk = f"{fk_spec.fk_name}__{t_jk}"
                     items.append(("col", (eff_jk, t_col), t_desc ^ descending))
             continue
 
@@ -7601,7 +7696,9 @@ def build_native_distinct_fields(
             if target_spec is None:
                 return None, {}, "distinct_on_fields"
             _record_edges(required_joins, edges)
-            targets.append(("col", (join_key, target_spec.column)))
+            targets.append(
+                ("col", (resolve_mti_join_key(join_key, target_spec.parent_join_key), target_spec.column))
+            )
             continue
         spec = schema.fields_by_lookup_name.get(item)
         if spec is None:
@@ -7671,7 +7768,15 @@ def build_native_select_fields(
                 if target_spec is not None:
                     _record_edges(required_joins, edges)
                     out_keys.append(item)
-                    out_items.append(("col", (join_key, target_spec.column)))
+                    out_items.append(
+                        (
+                            "col",
+                            (
+                                resolve_mti_join_key(join_key, target_spec.parent_join_key),
+                                target_spec.column,
+                            ),
+                        )
+                    )
                     continue
             edges_rel, target_schema_rel, join_key_rel, _, reason_rel = resolve_join_path(
                 schema,
@@ -7686,7 +7791,9 @@ def build_native_select_fields(
                 and target_schema_rel is not None
                 and join_key_rel is not None
             ):
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_rel, target_schema_rel)
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                    edges_rel, target_schema_rel, join_key_rel
+                )
                 _record_edges(required_joins, trimmed_edges)
                 out_keys.append(item)
                 out_items.append(("col", (eff_jk, eff_col)))
@@ -7728,7 +7835,9 @@ def build_native_select_fields(
             and target_schema_rev is not None
             and join_key_rev is not None
         ):
-            trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges_rev, target_schema_rev)
+            trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                edges_rev, target_schema_rev, join_key_rev
+            )
             _record_edges(required_joins, trimmed_edges)
             out_keys.append(item)
             out_items.append(("col", (eff_jk, eff_col)))

@@ -37,6 +37,7 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     resolve_db_params,
 )
+from stochelo.coverage_ext import make_initial_plan
 from stochelo.schema import (
     FieldSpec,
     ForwardFkSpec,
@@ -48,8 +49,11 @@ from stochelo.schema import (
     get_native_schema,
     get_reverse_rels_by_accessor,
     hydrate_models_from_db,
+    logical_parent_join_key,
+    resolve_colref_converters,
     resolve_column_converters,
     resolve_field_converter,
+    resolve_mti_join_key,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
 from stochelo.wire import try_execute_wire_plan_models
@@ -282,7 +286,7 @@ def _is_compatible_custom_qs(
         selected_set = {(s.parent_join_key, s.column) for s in base_specs}
         for jk in select_related_keys:
             for t_spec in rel_specs_by_key[jk]:
-                selected_set.add((jk, t_spec.column))
+                selected_set.add((resolve_mti_join_key(jk, t_spec.parent_join_key), t_spec.column))
         if any(ref not in selected_set for ref in plan.effective_order_refs()):
             return False
     if getattr(qs, "_native_for_update", None) is not None:
@@ -360,8 +364,10 @@ def _make_cached_rev_fk_qs(
         plan = base_plan.with_empty()
         ops = _push_op(base_ops, "empty", None)
     else:
+        fk_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+        fk_parent_jk = fk_spec.parent_join_key if fk_spec is not None else None
         plan = base_plan.with_filter(
-            NativeFilter.atom(rev.target_fk_col, "exact", prepped_parent_pk, None), False
+            NativeFilter.atom(rev.target_fk_col, "exact", prepped_parent_pk, fk_parent_jk), False
         )
         ops = _push_op(base_ops, "filter", (False, (), {rev.target_fk_attname: parent_pk}))
     if preserve_qs_state and source_qs is not None:
@@ -461,6 +467,7 @@ def _prefetch_forward_fk(
         return False, [], ()
 
     source_qs: QuerySet | None = None
+    base_joins: dict[str, Any] = {}
     if custom_qs is not None:
         if not _is_compatible_custom_qs(
             custom_qs,
@@ -482,7 +489,7 @@ def _prefetch_forward_fk(
         if _is_plain_manager(mgr):
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
-            base_plan = NativeQueryPlan(target_schema.native_schema)
+            base_plan, base_joins = make_initial_plan(target_schema)
             base_ops = _OPS_EMPTY
             extra_lookups = ()
         else:
@@ -549,7 +556,9 @@ def _prefetch_forward_fk(
     by_key: dict[Any, Model] = {}
     hydrated_objs: list[Model] = []
     if unique_keys:
-        in_filter = NativeFilter.atom(fk.target_join_col, "in", prepped_keys, None)
+        in_filter = NativeFilter.atom(
+            fk.target_join_col, "in", prepped_keys, target_spec.parent_join_key
+        )
         exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
         if _qs_needs_rich_exec(source_qs, base_plan):
             assert source_qs is not None
@@ -587,8 +596,12 @@ def _prefetch_forward_fk(
                     with conn.cursor() as cursor:
                         cursor.execute(sql_str, resolve_db_params(params, conn))
                         rows = cursor.fetchall()
-                    bool_mask, converters = resolve_column_converters(
-                        target_schema, target_schema.columns, conn
+                    bool_mask, converters = (
+                        resolve_colref_converters(
+                            target_schema, target_schema.select_refs, base_joins, conn
+                        )
+                        if target_schema.is_mti
+                        else resolve_column_converters(target_schema, target_schema.columns, conn)
                     )
                     if converters:
                         rows = apply_row_converters(rows, converters, conn)
@@ -648,6 +661,7 @@ def _prefetch_reverse_o2o(
         return False, [], ()
 
     source_qs: QuerySet | None = None
+    base_joins: dict[str, Any] = {}
     if custom_qs is not None:
         if not _is_compatible_custom_qs(
             custom_qs,
@@ -669,7 +683,7 @@ def _prefetch_reverse_o2o(
         if _is_plain_manager(mgr):
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
-            base_plan = NativeQueryPlan(target_schema.native_schema)
+            base_plan, base_joins = make_initial_plan(target_schema)
             base_ops = _OPS_EMPTY
             extra_lookups = ()
         else:
@@ -741,7 +755,9 @@ def _prefetch_reverse_o2o(
     by_key: dict[Any, Model] = {}
     hydrated_objs: list[Model] = []
     if unique_keys:
-        in_filter = NativeFilter.atom(rev.target_fk_col, "in", prepped_keys, None)
+        in_filter = NativeFilter.atom(
+            rev.target_fk_col, "in", prepped_keys, target_fk_spec.parent_join_key
+        )
         exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
         if _qs_needs_rich_exec(source_qs, base_plan):
             assert source_qs is not None
@@ -779,8 +795,12 @@ def _prefetch_reverse_o2o(
                     with conn.cursor() as cursor:
                         cursor.execute(sql_str, resolve_db_params(params, conn))
                         rows = cursor.fetchall()
-                    bool_mask, converters = resolve_column_converters(
-                        target_schema, target_schema.columns, conn
+                    bool_mask, converters = (
+                        resolve_colref_converters(
+                            target_schema, target_schema.select_refs, base_joins, conn
+                        )
+                        if target_schema.is_mti
+                        else resolve_column_converters(target_schema, target_schema.columns, conn)
                     )
                     if converters:
                         rows = apply_row_converters(rows, converters, conn)
@@ -836,6 +856,7 @@ def _prefetch_reverse_fk(
         return False, [], ()
 
     source_qs: QuerySet | None = None
+    base_joins: dict[str, Any] = {}
     if custom_qs is not None:
         if not _is_compatible_custom_qs(
             custom_qs,
@@ -860,7 +881,7 @@ def _prefetch_reverse_fk(
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
             base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
-            base_plan = NativeQueryPlan(target_schema.native_schema)
+            base_plan, base_joins = make_initial_plan(target_schema)
             base_ops = _OPS_EMPTY
             extra_lookups = ()
             order_explicit = False
@@ -965,7 +986,9 @@ def _prefetch_reverse_fk(
     all_children: list[Model] = []
     grouped: dict[Any, list[Model]] = {}
     if unique_keys:
-        in_filter = NativeFilter.atom(rev.target_fk_col, "in", prepped_keys, None)
+        in_filter = NativeFilter.atom(
+            rev.target_fk_col, "in", prepped_keys, target_fk_spec.parent_join_key
+        )
         exec_plan = base_plan.with_filter(in_filter, False)
         if needs_rich_exec:
             assert source_qs is not None
@@ -994,7 +1017,7 @@ def _prefetch_reverse_fk(
             exec_plan, _ = attach_default_ordering_joins(
                 exec_plan,
                 target_schema,
-                getattr(source_qs, "_native_joins", {}) if source_qs is not None else {},
+                getattr(source_qs, "_native_joins", {}) if source_qs is not None else base_joins,
                 bool(order_explicit),
                 getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
@@ -1020,8 +1043,12 @@ def _prefetch_reverse_fk(
                     with conn.cursor() as cursor:
                         cursor.execute(sql_str, resolve_db_params(params, conn))
                         rows = cursor.fetchall()
-                    bool_mask, converters = resolve_column_converters(
-                        target_schema, target_schema.columns, conn
+                    bool_mask, converters = (
+                        resolve_colref_converters(
+                            target_schema, target_schema.select_refs, base_joins, conn
+                        )
+                        if target_schema.is_mti
+                        else resolve_column_converters(target_schema, target_schema.columns, conn)
                     )
                     if converters:
                         rows = apply_row_converters(rows, converters, conn)
@@ -1103,6 +1130,7 @@ def _prefetch_m2m(
         return False, [], ()
 
     source_qs: QuerySet | None = None
+    base_joins: dict[str, Any] = {}
     if custom_qs is not None:
         if not _is_compatible_custom_qs(
             custom_qs,
@@ -1127,7 +1155,7 @@ def _prefetch_m2m(
             if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
                 return False, [], ()
             base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
-            base_plan = NativeQueryPlan(target_schema.native_schema)
+            base_plan, base_joins = make_initial_plan(target_schema)
             base_ops = _OPS_EMPTY
             extra_lookups = ()
             order_explicit = False
@@ -1164,6 +1192,9 @@ def _prefetch_m2m(
         return False, [], ()
     src_spec = cur_schema.fields_by_column.get(m2m.source_col)
     if src_spec is None or not _is_supported_pk_spec(src_spec):
+        return False, [], ()
+    target_pk_spec = target_schema.fields_by_column.get(m2m.target_pk_col)
+    if target_pk_spec is None:
         return False, [], ()
 
     uncached: list[Model] = []
@@ -1222,7 +1253,7 @@ def _prefetch_m2m(
         m2m.through_to_col,
         False,
         [(m2m.through_from_col, False), (m2m.through_to_col, False)],
-        None,
+        target_pk_spec.parent_join_key,
     )
 
     m2m_deferred = (
@@ -1235,7 +1266,9 @@ def _prefetch_m2m(
         getattr(source_qs, "_native_select_related", ()) if source_qs is not None else ()
     )
     joins_by_key = (
-        dict(getattr(source_qs, "_native_joins", {})) if source_qs is not None else {}
+        dict(getattr(source_qs, "_native_joins", {}))
+        if source_qs is not None
+        else dict(base_joins)
     )
     if source_qs is not None:
         if any(
@@ -1293,18 +1326,20 @@ def _prefetch_m2m(
             for idx, join_key in enumerate(select_related_keys):
                 edge = joins_by_key[join_key]
                 key_to_rel_idx[join_key] = idx
+                logical_pjk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
                 parent_rel_idx = (
                     None
-                    if edge.parent_join_key is None
-                    else key_to_rel_idx.get(edge.parent_join_key)
+                    if logical_pjk is None
+                    else key_to_rel_idx.get(logical_pjk)
                 )
                 col_start = len(model_items)
                 t_specs = rel_specs_by_key[join_key]
                 rel_offsets.append((join_key, edge, col_start, parent_rel_idx, t_specs))
                 for t_spec in t_specs:
-                    model_items.append(("col", (join_key, t_spec.column)))
+                    eff_col_jk = resolve_mti_join_key(join_key, t_spec.parent_join_key)
+                    model_items.append(("col", (eff_col_jk, t_spec.column)))
                     if base_plan.has_group_by():
-                        extra_group_cols.append((join_key, t_spec.column))
+                        extra_group_cols.append((eff_col_jk, t_spec.column))
 
             key_col_idx = len(model_items)
             model_items.append(("col", ("__m2m__", m2m.through_from_col)))
@@ -1441,12 +1476,15 @@ def _prefetch_m2m(
             if has_m2m_deferred:
                 target_cols = tuple(s.column for s in target_specs)
                 target_attnames = tuple(s.attname for s in target_specs)
+                select_cols = [(s.parent_join_key, s.column) for s in target_specs] + [
+                    ("__m2m__", m2m.through_from_col)
+                ]
             else:
                 target_cols = target_schema.columns
                 target_attnames = target_schema.attnames
-            select_cols = [(None, col) for col in target_cols] + [
-                ("__m2m__", m2m.through_from_col)
-            ]
+                select_cols = list(target_schema.select_refs) + [
+                    ("__m2m__", m2m.through_from_col)
+                ]
             exec_plan = joined_plan.with_select_columns(select_cols).with_filter(in_filter, False)
             exec_plan, _ = attach_default_ordering_joins(
                 exec_plan,
@@ -1461,8 +1499,17 @@ def _prefetch_m2m(
                     cursor.execute(sql_str, resolve_db_params(params, conn))
                     rows = cursor.fetchall()
                 key_col_idx = len(target_cols)
-                bool_mask, base_converters = resolve_column_converters(
-                    target_schema, target_cols, conn
+                bool_mask, base_converters = (
+                    resolve_colref_converters(
+                        target_schema,
+                        [(s.parent_join_key, s.column) for s in target_specs]
+                        if has_m2m_deferred
+                        else target_schema.select_refs,
+                        joins_by_key,
+                        conn,
+                    )
+                    if target_schema.is_mti
+                    else resolve_column_converters(target_schema, target_cols, conn)
                 )
                 converters = base_converters
                 if not _is_fast_pk_spec(src_spec):
@@ -1655,7 +1702,7 @@ def run_native_prefetch_related(
                 handled = False
                 break
             cur_schema = get_native_schema(cur_model)
-            if cur_schema is None or cur_schema.is_mti:
+            if cur_schema is None:
                 handled = False
                 break
 
@@ -1677,7 +1724,7 @@ def run_native_prefetch_related(
             fk = cur_schema.forward_fks_by_name.get(attr_name)
             if fk is not None:
                 target_schema = get_native_schema(fk.target_model)
-                if target_schema is None or target_schema.is_mti:
+                if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
                     handled = False
                     break
                 ok, next_objs, extra_lkps = _prefetch_forward_fk(
@@ -1702,7 +1749,7 @@ def run_native_prefetch_related(
             rev = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
             if rev is not None:
                 target_schema = get_native_schema(rev.target_model)
-                if target_schema is None or target_schema.is_mti:
+                if target_schema is None or (target_schema.is_mti and not target_schema.parent_joins):
                     handled = False
                     break
                 if rev.is_one_to_one:
@@ -1739,9 +1786,15 @@ def run_native_prefetch_related(
                 continue
 
             m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
-            if m2m is not None and m2m.is_auto_created:
+            if m2m is not None:
+                through_schema = get_native_schema(m2m.through_model)
                 target_schema = get_native_schema(m2m.target_model)
-                if target_schema is None or target_schema.is_mti:
+                if (
+                    through_schema is None
+                    or through_schema.is_mti
+                    or target_schema is None
+                    or (target_schema.is_mti and not target_schema.parent_joins)
+                ):
                     handled = False
                     break
                 ok, next_objs, extra_lkps = _prefetch_m2m(
