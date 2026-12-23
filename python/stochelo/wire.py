@@ -74,7 +74,23 @@ _SQLITE_DECIMAL_MAX_DIGITS = 38
 
 _PRIMITIVE_VALUE_KINDS = frozenset({"int", "float", "str", "bool", "null"})
 _FAST_PRIMITIVE_TAGS = frozenset({1, 2, 3, 4})
-_PG_TLS_REQUIRED_MODES = frozenset({"require", "verify-ca", "verify-full"})
+_PG_DSN_OPTION_SPECS: tuple[tuple[str, str | None], ...] = (
+    ("sslmode", "PGSSLMODE"),
+    ("sslrootcert", "PGSSLROOTCERT"),
+    ("sslcert", "PGSSLCERT"),
+    ("sslkey", "PGSSLKEY"),
+    ("connect_timeout", "PGCONNECT_TIMEOUT"),
+    ("application_name", "PGAPPNAME"),
+    ("options", "PGOPTIONS"),
+    ("keepalives", None),
+    ("keepalives_idle", None),
+    ("keepalives_interval", None),
+    ("keepalives_count", None),
+    ("keepalives_retries", None),
+    ("target_session_attrs", "PGTARGETSESSIONATTRS"),
+    ("tcp_user_timeout", None),
+    ("channel_binding", "PGCHANNELBINDING"),
+)
 _UTC = datetime.timezone.utc
 _SQLITE_NO_TZ_KEY: tuple[Any, ...] = ("sqlite", False, None, None)
 _SQLITE_UTC_TZ_KEY: tuple[Any, ...] = ("sqlite", True, _UTC, "UTC")
@@ -82,7 +98,7 @@ _PG_NO_TZ_UTC_KEY: tuple[Any, ...] = ("postgresql", False, "UTC", None)
 _PG_UTC_TZ_KEY: tuple[Any, ...] = ("postgresql", True, _UTC, "UTC")
 
 _DIRECT_DRIVER_ENABLED = False
-_PG_DSN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
+_PG_DSN_CACHE: dict[tuple[str, ...], str] = {}
 _WIRE_PER_SCHEMA_CACHE_MAX = 128
 _WIRE_ITEMS_CACHE_MAX = 256
 _WIRE_RETURNING_CACHE_MAX = 64
@@ -295,33 +311,68 @@ def _quote_pg_dsn_value(val: str) -> str:
     return f"'{escaped}'"
 
 
+def resolve_pg_prepare_threshold(
+    settings_dict: dict[str, Any],
+) -> tuple[int | None, str | None]:
+    options = settings_dict.get("OPTIONS") or {}
+    if "prepare_threshold" not in options:
+        return 0, None
+    val = options["prepare_threshold"]
+    if val is None:
+        return None, None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None, "invalid_prepare_threshold"
+    return val, None
+
+
 def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | None]:
     options = settings_dict.get("OPTIONS") or {}
-    if options:
-        sslmode = str(options.get("sslmode") or "").lower()
-        if sslmode in _PG_TLS_REQUIRED_MODES:
-            return None, "pg_tls_required"
-        if options.get("options") or options.get("service"):
-            return None, "pg_custom_options"
+    if options and options.get("service"):
+        return None, "pg_custom_options"
 
     raw_host = settings_dict.get("HOST")
     if raw_host:
         host = os.fspath(raw_host) if isinstance(raw_host, (str, os.PathLike)) else str(raw_host)
     else:
         host = os.environ.get("PGHOST") or "localhost"
+    socket_port: str | None = None
     if host.startswith("/"):
-        if os.path.basename(host).startswith(".s.PGSQL."):
+        base = os.path.basename(host)
+        if base.startswith(".s.PGSQL."):
+            suffix = base[len(".s.PGSQL.") :]
+            if suffix.isdigit():
+                socket_port = suffix
             host = os.path.dirname(host) or "/"
         else:
             host = host.rstrip("/") or "/"
-    port = str(settings_dict.get("PORT") or os.environ.get("PGPORT") or "5432")
+    raw_port = settings_dict.get("PORT")
+    if raw_port is not None and str(raw_port) != "":
+        port = str(raw_port)
+    elif socket_port is not None:
+        port = socket_port
+    else:
+        port = os.environ.get("PGPORT") or "5432"
     dbname = str(settings_dict.get("NAME") or os.environ.get("PGDATABASE") or "")
     user = str(settings_dict.get("USER") or os.environ.get("PGUSER") or getpass.getuser())
     password = str(settings_dict.get("PASSWORD") or os.environ.get("PGPASSWORD") or "")
     if not dbname:
         return None, "missing_dbname"
 
-    cache_key = (host, port, dbname, user, password)
+    extra_vals: list[tuple[str, str]] = []
+    cache_parts: list[str] = [host, port, dbname, user, password]
+    for opt_key, env_key in _PG_DSN_OPTION_SPECS:
+        raw_val = options.get(opt_key)
+        if raw_val is None and env_key is not None:
+            raw_val = os.environ.get(env_key)
+        if raw_val is None:
+            cache_parts.append("")
+            continue
+        val_str = os.fspath(raw_val) if isinstance(raw_val, os.PathLike) else str(raw_val)
+        cache_parts.append(val_str)
+        if val_str != "":
+            extra_vals.append((opt_key, val_str))
+
+    cache_key = tuple(cache_parts)
     dsn = _PG_DSN_CACHE.get(cache_key)
     if dsn is None:
         parts = [
@@ -332,6 +383,8 @@ def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | Non
         ]
         if password:
             parts.append(f"password={_quote_pg_dsn_value(password)}")
+        for opt_key, val_str in extra_vals:
+            parts.append(f"{opt_key}={_quote_pg_dsn_value(val_str)}")
         dsn = " ".join(parts)
         _PG_DSN_CACHE[cache_key] = dsn
     return dsn, None
@@ -358,6 +411,8 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
             return None
         if conn._thread_ident != _THREAD_GET_IDENT():
             conn.validate_thread_sharing()
+        if conn.health_check_enabled and not conn.health_check_done:
+            conn.close_if_health_check_failed()
         if conn.connection is None:
             conn.ensure_connection()
         if conn.needs_rollback:
@@ -376,6 +431,9 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
         return None
     if conn._thread_ident != _THREAD_GET_IDENT():
         conn.validate_thread_sharing()
+    if conn.health_check_enabled and not conn.health_check_done:
+        conn.close_if_health_check_failed()
+        session = cdict.get("_stochelo_rust_session")
     if cdict.get("connection") is None:
         conn.ensure_connection()
         session = cdict.get("_stochelo_rust_session")
@@ -403,6 +461,8 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     if conn._thread_ident != _THREAD_GET_IDENT():
         conn.validate_thread_sharing()
     cdict = getattr(conn, "__dict__", _EMPTY_DICT)
+    if conn.health_check_enabled and not conn.health_check_done:
+        conn.close_if_health_check_failed()
     if cdict.get("connection") is None:
         conn.ensure_connection()
     if conn.needs_rollback:
@@ -411,6 +471,15 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     if session is None:
         return None, "missing_unified_session"
     return session, None
+
+
+def _resolve_wire_pg_prepare_threshold(conn: Any) -> int | None:
+    if conn.vendor != "postgresql":
+        return 0
+    threshold, err = resolve_pg_prepare_threshold(conn.settings_dict)
+    if err is not None:
+        return 0
+    return threshold
 
 
 def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]:
@@ -453,6 +522,9 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
     dsn, err = resolve_pg_dsn(settings_dict)
     if err is not None or dsn is None:
         return None, None, err
+    _, pt_err = resolve_pg_prepare_threshold(settings_dict)
+    if pt_err is not None:
+        return None, None, pt_err
     return "postgresql", dsn, None
 
 
@@ -1635,6 +1707,7 @@ def try_execute_wire_select(
                     resolved_params,
                     coercions_b,
                     False,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
             if rows is None:
                 _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -1677,6 +1750,7 @@ def try_execute_wire_select(
                     schema.attnames,
                     coercions_b,
                     use_inline,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
         else:
             if unified_session is not None:
@@ -1694,6 +1768,7 @@ def try_execute_wire_select(
                     resolved_params,
                     coercions_b,
                     False,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
             result = (
                 _hydrate_wire_rows_from_db(qs.model, db_alias, schema.attnames, (), [], rows)
@@ -1780,6 +1855,7 @@ def try_execute_wire_select(
                         base_coercions_b,
                         base_use_inline,
                         rel_payload,
+                        _resolve_wire_pg_prepare_threshold(conn),
                     )
                 if result is None:
                     _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -1801,6 +1877,7 @@ def try_execute_wire_select(
                     resolved_params,
                     all_coercions_b,
                     False,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
             if rows is None:
                 _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -1882,6 +1959,7 @@ def try_execute_wire_select(
                 resolved_params,
                 coercions_b,
                 False,
+                _resolve_wire_pg_prepare_threshold(conn),
             )
         if rows is None:
             _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -1996,6 +2074,7 @@ def try_execute_wire_select(
                     resolved_params,
                     coercions_b,
                     False,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
             if rows is None:
                 _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -2105,6 +2184,7 @@ def try_execute_wire_select(
                     base_coercions_b,
                     base_use_inline,
                     rel_payload,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
         else:
             if unified_session is not None:
@@ -2130,6 +2210,7 @@ def try_execute_wire_select(
                     base_attnames,
                     coercions_b,
                     base_use_inline,
+                    _resolve_wire_pg_prepare_threshold(conn),
                 )
     elif iterable_cls is ValuesIterable:
         if unified_session is not None:
@@ -2147,6 +2228,7 @@ def try_execute_wire_select(
                 resolved_params,
                 qs._native_select_keys,
                 coercions_b,
+                _resolve_wire_pg_prepare_threshold(conn),
             )
     elif iterable_cls is FlatValuesListIterable:
         if unified_session is not None:
@@ -2164,6 +2246,7 @@ def try_execute_wire_select(
                 resolved_params,
                 coercions_b,
                 True,
+                _resolve_wire_pg_prepare_threshold(conn),
             )
     else:
         if unified_session is not None:
@@ -2181,6 +2264,7 @@ def try_execute_wire_select(
                 resolved_params,
                 coercions_b,
                 False,
+                _resolve_wire_pg_prepare_threshold(conn),
             )
 
     if result is None:
@@ -2225,7 +2309,9 @@ def try_execute_wire_count(
     if unified_session is not None:
         result = unified_session.exec_count(sql_str, resolved_params)
     else:
-        result = wire_exec_count(vendor, target, sql_str, resolved_params)
+        result = wire_exec_count(
+            vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
+        )
 
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -2269,7 +2355,9 @@ def try_execute_wire_exists(
     if unified_session is not None:
         result = unified_session.exec_exists(sql_str, resolved_params)
     else:
-        result = wire_exec_exists(vendor, target, sql_str, resolved_params)
+        result = wire_exec_exists(
+            vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
+        )
 
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -2359,6 +2447,7 @@ def try_execute_wire_aggregate(
             aliases_tup,
             coercions_b,
             empty_defaults_tup,
+            _resolve_wire_pg_prepare_threshold(conn),
         )
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
@@ -2533,6 +2622,7 @@ def try_execute_wire_model_select(
                 attnames,
                 coercions_b,
                 use_inline,
+                _resolve_wire_pg_prepare_threshold(conn),
             )
         if result is None:
             return False, None
@@ -2542,7 +2632,15 @@ def try_execute_wire_model_select(
     if unified_session is not None:
         rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
     else:
-        rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+        rows = wire_exec_values_list(
+            vendor,
+            target,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            False,
+            _resolve_wire_pg_prepare_threshold(conn),
+        )
     if rows is None:
         return False, None
     if custom_converters:
@@ -2607,7 +2705,15 @@ def try_execute_wire_rows(
     if unified_session is not None:
         rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
     else:
-        rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+        rows = wire_exec_values_list(
+            vendor,
+            target,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            False,
+            _resolve_wire_pg_prepare_threshold(conn),
+        )
     if rows is None:
         return False, None
     if custom_converters:
@@ -3732,7 +3838,15 @@ def try_execute_wire_values_list(
         if unified_session is not None:
             rows = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, False)
         else:
-            rows = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, False)
+            rows = wire_exec_values_list(
+                vendor,
+                target,
+                sql_str,
+                resolved_params,
+                coercions_b,
+                False,
+                _resolve_wire_pg_prepare_threshold(conn),
+            )
         if rows is None:
             return False, None
         rows = apply_row_converters(rows, list(custom_converters), conn)
@@ -3744,7 +3858,15 @@ def try_execute_wire_values_list(
     if unified_session is not None:
         out = unified_session.exec_values_list(sql_str, resolved_params, coercions_b, flat)
     else:
-        out = wire_exec_values_list(vendor, target, sql_str, resolved_params, coercions_b, flat)
+        out = wire_exec_values_list(
+            vendor,
+            target,
+            sql_str,
+            resolved_params,
+            coercions_b,
+            flat,
+            _resolve_wire_pg_prepare_threshold(conn),
+        )
     if out is None:
         return False, None
     _WIRE_EXEC_INC()

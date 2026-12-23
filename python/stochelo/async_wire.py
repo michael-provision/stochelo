@@ -36,6 +36,7 @@ from stochelo.wire import (
     is_direct_driver_enabled,
     record_external_wire_execution,
     resolve_pg_dsn,
+    resolve_pg_prepare_threshold,
 )
 
 _ASYNC_MAX_WORKERS = 16
@@ -135,40 +136,46 @@ def _get_async_executor() -> ThreadPoolExecutor:
     return _ASYNC_EXECUTOR
 
 
-def _resolve_async_pg_target(qs: QuerySet) -> tuple[str | None, Any, str | None]:
+def _resolve_async_pg_target(
+    qs: QuerySet,
+) -> tuple[str | None, Any, int | None, str | None]:
     if not is_direct_driver_enabled():
-        return None, None, "direct_driver_disabled"
+        return None, None, 0, "direct_driver_disabled"
 
     db_alias = qs.db
     sub_dbs = getattr(qs, "_native_subquery_dbs", ())
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
-        return None, None, "cross_db_subquery"
+        return None, None, 0, "cross_db_subquery"
 
     conn = connections[db_alias]
     if conn.vendor != "postgresql":
-        return None, conn, "non_postgres_vendor"
+        return None, conn, 0, "non_postgres_vendor"
 
     if conn.in_atomic_block:
-        return None, conn, "in_atomic_block"
+        return None, conn, 0, "in_atomic_block"
 
     if conn.connection is not None:
         autocommit = bool(conn.autocommit)
     else:
         autocommit = bool(conn.settings_dict.get("AUTOCOMMIT", True))
     if not autocommit:
-        return None, conn, "autocommit_disabled"
+        return None, conn, 0, "autocommit_disabled"
 
     if conn.force_debug_cursor or conn.queries_logged:
-        return None, conn, "debug_cursor_or_queries_logged"
+        return None, conn, 0, "debug_cursor_or_queries_logged"
 
     if getattr(conn, "execute_wrappers", None):
-        return None, conn, "execute_wrappers_active"
+        return None, conn, 0, "execute_wrappers_active"
 
     dsn, err = resolve_pg_dsn(conn.settings_dict)
     if err is not None or dsn is None:
-        return None, conn, err or "dsn_unavailable"
+        return None, conn, 0, err or "dsn_unavailable"
 
-    return dsn, conn, None
+    prepare_threshold, pt_err = resolve_pg_prepare_threshold(conn.settings_dict)
+    if pt_err is not None:
+        return None, conn, 0, pt_err
+
+    return dsn, conn, prepare_threshold, None
 
 
 def _to_rust_select_items(items: tuple[tuple[str, Any], ...]) -> list[tuple[str, Any]]:
@@ -246,7 +253,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_iterable")
         return False, None
 
-    dsn, conn, reason = _resolve_async_pg_target(qs)
+    dsn, conn, prepare_threshold, reason = _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
@@ -349,6 +356,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             schema.attnames,
             coercions_b,
             use_inline,
+            prepare_threshold,
         )
     else:
         coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
@@ -397,6 +405,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                     base_coercions_b,
                     base_use_inline,
                     rel_payload,
+                    prepare_threshold,
                 )
             else:
                 result = await loop.run_in_executor(
@@ -411,6 +420,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                     base_attnames,
                     coercions_b,
                     base_use_inline,
+                    prepare_threshold,
                 )
         elif iterable_cls is ValuesIterable:
             result = await loop.run_in_executor(
@@ -421,6 +431,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 params,
                 qs._native_select_keys,
                 coercions_b,
+                prepare_threshold,
             )
         elif iterable_cls is FlatValuesListIterable:
             result = await loop.run_in_executor(
@@ -431,6 +442,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 params,
                 coercions_b,
                 True,
+                prepare_threshold,
             )
         else:
             result = await loop.run_in_executor(
@@ -441,6 +453,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 params,
                 coercions_b,
                 False,
+                prepare_threshold,
             )
 
     if result is None:
@@ -484,7 +497,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, 0
 
-    dsn, conn, reason = _resolve_async_pg_target(qs)
+    dsn, conn, prepare_threshold, reason = _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
@@ -533,6 +546,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         dsn,
         sql_str,
         params,
+        prepare_threshold,
     )
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -579,7 +593,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
         return False, False
 
-    dsn, conn, reason = _resolve_async_pg_target(qs)
+    dsn, conn, prepare_threshold, reason = _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
@@ -636,6 +650,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         dsn,
         sql_str,
         params,
+        prepare_threshold,
     )
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")

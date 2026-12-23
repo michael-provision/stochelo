@@ -114,3 +114,5 @@ import Stochelo.Wave14TemporalKtSliced
 import Stochelo.Wave14TemporalKtSlicedProofs
 import Stochelo.Wave14MtiJoinsRecursiveM2m
 import Stochelo.Wave14MtiJoinsRecursiveM2mProofs
+import Stochelo.Wave15PgProdHardening
+import Stochelo.Wave15PgProdHardeningProofs

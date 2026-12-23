@@ -78,17 +78,66 @@ _ISOLATION_LEVEL_SQL = {
 }
 
 
-def _normalize_pg_host(raw_host: Any) -> str:
+_PG_DSN_OPTION_SPECS: tuple[tuple[str, str | None], ...] = (
+    ("sslmode", "PGSSLMODE"),
+    ("sslrootcert", "PGSSLROOTCERT"),
+    ("sslcert", "PGSSLCERT"),
+    ("sslkey", "PGSSLKEY"),
+    ("connect_timeout", "PGCONNECT_TIMEOUT"),
+    ("application_name", "PGAPPNAME"),
+    ("options", "PGOPTIONS"),
+    ("keepalives", None),
+    ("keepalives_idle", None),
+    ("keepalives_interval", None),
+    ("keepalives_count", None),
+    ("keepalives_retries", None),
+    ("target_session_attrs", "PGTARGETSESSIONATTRS"),
+    ("tcp_user_timeout", None),
+    ("channel_binding", "PGCHANNELBINDING"),
+)
+
+
+def _normalize_pg_host_and_port(raw_host: Any, raw_port: Any) -> tuple[str, str]:
     if raw_host:
         host = os.fspath(raw_host) if isinstance(raw_host, (str, os.PathLike)) else str(raw_host)
     else:
         host = os.environ.get("PGHOST") or "localhost"
+    socket_port: str | None = None
     if host.startswith("/"):
-        if os.path.basename(host).startswith(".s.PGSQL."):
-            return os.path.dirname(host) or "/"
-        stripped = host.rstrip("/")
-        return stripped or "/"
+        base = os.path.basename(host)
+        if base.startswith(".s.PGSQL."):
+            suffix = base[len(".s.PGSQL.") :]
+            if suffix.isdigit():
+                socket_port = suffix
+            host = os.path.dirname(host) or "/"
+        else:
+            host = host.rstrip("/") or "/"
+    if raw_port is not None and str(raw_port) != "":
+        port = str(raw_port)
+    elif socket_port is not None:
+        port = socket_port
+    else:
+        port = os.environ.get("PGPORT") or "5432"
+    return host, port
+
+
+def _normalize_pg_host(raw_host: Any) -> str:
+    host, _ = _normalize_pg_host_and_port(raw_host, None)
     return host
+
+
+def _resolve_pg_prepare_threshold(options: Mapping[str, Any]) -> int | None:
+    if "prepare_threshold" not in options:
+        return 0
+    val = options["prepare_threshold"]
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ImproperlyConfigured(
+            f"Invalid prepare_threshold {val!r} specified. "
+            "Use None or a non-negative integer."
+        )
+    return val
 
 
 def _quote_pg_dsn_value(val: str) -> str:
@@ -388,8 +437,10 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         super().__init__(settings_dict, alias=alias)
 
     def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
-        host = _normalize_pg_host(conn_params.get("host"))
-        port = str(conn_params.get("port") or os.environ.get("PGPORT") or "5432")
+        options = self.settings_dict.get("OPTIONS") or {}
+        host, port = _normalize_pg_host_and_port(
+            conn_params.get("host"), conn_params.get("port")
+        )
         dbname = str(conn_params.get("dbname") or os.environ.get("PGDATABASE") or "postgres")
         user = str(conn_params.get("user") or os.environ.get("PGUSER") or getpass.getuser())
         password = str(conn_params.get("password") or os.environ.get("PGPASSWORD") or "")
@@ -401,6 +452,18 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         ]
         if password:
             parts.append(f"password={_quote_pg_dsn_value(password)}")
+        for opt_key, env_key in _PG_DSN_OPTION_SPECS:
+            raw_val = options.get(opt_key)
+            if raw_val is None:
+                raw_val = conn_params.get(opt_key)
+            if raw_val is None and env_key is not None:
+                raw_val = os.environ.get(env_key)
+            if raw_val is None:
+                continue
+            val_str = os.fspath(raw_val) if isinstance(raw_val, os.PathLike) else str(raw_val)
+            if val_str == "":
+                continue
+            parts.append(f"{opt_key}={_quote_pg_dsn_value(val_str)}")
         return " ".join(parts)
 
     @async_unsafe
@@ -421,8 +484,13 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                     f"specified. Use one of the psycopg.IsolationLevel values."
                 ) from err
 
+        prepare_threshold = _resolve_pg_prepare_threshold(options)
         dsn = self._build_rust_pg_dsn(conn_params)
-        session = RustPgSession(dsn, isolation_level=iso_sql)
+        session = RustPgSession(
+            dsn,
+            isolation_level=iso_sql,
+            prepare_threshold=prepare_threshold,
+        )
         self._stochelo_rust_session = session
         return _RustPgDbapiConnection(session, self)
 
@@ -445,6 +513,8 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             return None
         if self._thread_ident != _thread.get_ident():
             self.validate_thread_sharing()
+        if self.health_check_enabled and not self.health_check_done:
+            self.close_if_health_check_failed()
         if self.connection is None:
             self.ensure_connection()
         if self.needs_rollback:
@@ -484,9 +554,12 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             self._stochelo_rust_session = None
 
     def is_usable(self):
-        if self._stochelo_rust_session is None:
+        if self.connection is None or self._stochelo_rust_session is None:
             return False
-        return self._stochelo_rust_session.ping()
+        try:
+            return bool(self._stochelo_rust_session.is_usable())
+        except Exception:
+            return False
 
     def make_debug_cursor(self, cursor):
         if self._stochelo_rust_session is not None:
