@@ -202,7 +202,14 @@ def _quote_pg_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _parse_simple_truncate_sql(sql: str) -> tuple[list[str], bool] | None:
+def _strip_trailing_kw(rest: str, kw: str) -> str | None:
+    klen = len(kw)
+    if len(rest) > klen and rest[-klen:].upper() == kw and rest[-(klen + 1)].isspace():
+        return rest[:-klen].rstrip()
+    return None
+
+
+def _parse_truncate_flush_sql(sql: str) -> tuple[list[str], bool, bool] | None:
     s = sql.strip()
     if s.endswith(";"):
         s = s[:-1].rstrip()
@@ -212,9 +219,26 @@ def _parse_simple_truncate_sql(sql: str) -> tuple[list[str], bool] | None:
     if not rest:
         return None
     cascade = False
-    if len(rest) >= 8 and rest[-7:].upper() == "CASCADE" and rest[-8].isspace():
+    stripped = _strip_trailing_kw(rest, "CASCADE")
+    if stripped is not None:
         cascade = True
-        rest = rest[:-7].rstrip()
+        rest = stripped
+    else:
+        stripped = _strip_trailing_kw(rest, "RESTRICT")
+        if stripped is not None:
+            rest = stripped
+    restart_identity = False
+    stripped_ident = _strip_trailing_kw(rest, "IDENTITY")
+    if stripped_ident is not None:
+        stripped_restart = _strip_trailing_kw(stripped_ident, "RESTART")
+        if stripped_restart is not None:
+            restart_identity = True
+            rest = stripped_restart
+        else:
+            stripped_continue = _strip_trailing_kw(stripped_ident, "CONTINUE")
+            if stripped_continue is None:
+                return None
+            rest = stripped_continue
     if not rest:
         return None
     tables: list[str] = []
@@ -253,7 +277,56 @@ def _parse_simple_truncate_sql(sql: str) -> tuple[list[str], bool] | None:
         i += 1
         if i >= n:
             return None
-    return (tables, cascade) if tables else None
+    return (tables, restart_identity, cascade) if tables else None
+
+
+def _parse_simple_truncate_sql(sql: str) -> tuple[list[str], bool] | None:
+    parsed = _parse_truncate_flush_sql(sql)
+    if parsed is None:
+        return None
+    tables, restart_identity, cascade = parsed
+    if restart_identity:
+        return None
+    return (tables, cascade)
+
+
+def _is_standalone_setval_sql(sql: str) -> bool:
+    s = sql.strip()
+    if s.endswith(";"):
+        s = s[:-1].rstrip()
+    if len(s) < 15 or s[:6].upper() != "SELECT" or not s[6].isspace():
+        return False
+    rest = s[6:].lstrip()
+    if len(rest) < 8 or rest[:6].upper() != "SETVAL":
+        return False
+    after_fn = rest[6:].lstrip()
+    if not after_fn.startswith("("):
+        return False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if s[i] == quote:
+                    if i + 1 < n and s[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+        elif ch == ";":
+            return False
+        elif ch == "-" and i + 1 < n and s[i + 1] == "-":
+            return False
+        elif ch == "/" and i + 1 < n and s[i + 1] == "*":
+            return False
+        else:
+            i += 1
+    return True
 
 
 def _resolve_wrapper_tz(wrapper: "DatabaseWrapper") -> tuple[bool, Any]:
@@ -357,7 +430,14 @@ class RustPgOperations(DjangoPgDatabaseOperations):
     def __init__(self, connection):
         super().__init__(connection)
         self._flush_meta_cache: (
-            tuple[int, int, frozenset[str], dict[str, tuple[str, ...]]] | None
+            tuple[
+                int,
+                int,
+                frozenset[str],
+                dict[str, tuple[str, ...]],
+                dict[str, tuple[tuple[str, str, int, int], ...]],
+            ]
+            | None
         ) = None
 
     def compose_sql(self, sql, params):
@@ -374,20 +454,30 @@ class RustPgOperations(DjangoPgDatabaseOperations):
 
     def _get_delete_safe_flush_meta(
         self, session: RustPgSession
-    ) -> tuple[frozenset[str], dict[str, tuple[str, ...]]]:
+    ) -> tuple[
+        frozenset[str],
+        dict[str, tuple[str, ...]],
+        dict[str, tuple[tuple[str, str, int, int], ...]],
+    ]:
         sid = session.session_id
         epoch = session.ddl_epoch
         cached = self._flush_meta_cache
         if cached is not None and cached[0] == sid and cached[1] == epoch:
-            return cached[2], cached[3]
-        safe_list, fk_edges = session.get_delete_safe_flush_metadata()
+            return cached[2], cached[3], cached[4]
+        safe_list, fk_edges, seq_rows = session.get_delete_safe_flush_metadata()
         safe_set = frozenset(safe_list)
         incoming: dict[str, list[str]] = {}
         for ref_table, src_table in fk_edges:
             incoming.setdefault(ref_table, []).append(src_table)
         incoming_frozen = {k: tuple(v) for k, v in incoming.items()}
-        self._flush_meta_cache = (sid, epoch, safe_set, incoming_frozen)
-        return safe_set, incoming_frozen
+        table_seqs: dict[str, list[tuple[str, str, int, int]]] = {}
+        for tbl_name, seq_schema, seq_name, start_val, seq_oid in seq_rows:
+            table_seqs.setdefault(tbl_name, []).append(
+                (seq_schema, seq_name, start_val, seq_oid)
+            )
+        table_seqs_frozen = {k: tuple(v) for k, v in table_seqs.items()}
+        self._flush_meta_cache = (sid, epoch, safe_set, incoming_frozen, table_seqs_frozen)
+        return safe_set, incoming_frozen, table_seqs_frozen
 
     def execute_sql_flush(self, sql_list):
         if not sql_list:
@@ -414,46 +504,80 @@ class RustPgOperations(DjangoPgDatabaseOperations):
             super().execute_sql_flush(sql_list)
             return
 
-        if len(sql_list) == 1:
-            parsed = _parse_simple_truncate_sql(sql_list[0])
-            if parsed is not None:
-                target_tables, has_cascade = parsed
-                with conn.wrap_database_errors:
-                    safe_tables, incoming_fks = self._get_delete_safe_flush_meta(session)
-                    target_set = set(target_tables)
-                    if has_cascade:
-                        closure = set(target_set)
-                        stack = list(target_set)
-                        while stack:
-                            tbl = stack.pop()
-                            for ref in incoming_fks.get(tbl, ()):
-                                if ref not in closure:
-                                    closure.add(ref)
-                                    stack.append(ref)
-                        can_delete = all(t in safe_tables for t in closure)
-                        check_tables = sorted(closure)
-                    else:
-                        can_delete = all(
-                            t in safe_tables
-                            and all(ref in target_set for ref in incoming_fks.get(t, ()))
-                            for t in target_set
+        parsed = _parse_truncate_flush_sql(sql_list[0])
+        if parsed is not None and (
+            len(sql_list) == 1
+            or all(_is_standalone_setval_sql(stmt) for stmt in sql_list[1:])
+        ):
+            target_tables, restart_identity, has_cascade = parsed
+            extra_setvals = list(sql_list[1:]) if len(sql_list) > 1 else []
+            with conn.wrap_database_errors:
+                safe_tables, incoming_fks, table_seqs = self._get_delete_safe_flush_meta(session)
+                target_set = set(target_tables)
+                if has_cascade:
+                    closure = set(target_set)
+                    stack = list(target_set)
+                    while stack:
+                        tbl = stack.pop()
+                        for ref in incoming_fks.get(tbl, ()):
+                            if ref not in closure:
+                                closure.add(ref)
+                                stack.append(ref)
+                    can_delete = all(t in safe_tables for t in closure)
+                    check_tables = sorted(closure)
+                else:
+                    can_delete = all(
+                        t in safe_tables
+                        and all(ref in target_set for ref in incoming_fks.get(t, ()))
+                        for t in target_set
+                    )
+                    check_tables = sorted(target_set)
+                if can_delete and check_tables:
+                    check_seqs: list[tuple[str, str, int, int]] = []
+                    if restart_identity:
+                        seen_oids: set[int] = set()
+                        for tbl in check_tables:
+                            for seq_entry in table_seqs.get(tbl, ()):
+                                seq_oid = seq_entry[3]
+                                if seq_oid not in seen_oids:
+                                    seen_oids.add(seq_oid)
+                                    check_seqs.append(seq_entry)
+                    if check_seqs:
+                        nonempty_flags, advanced_flags = session.check_flush_state(
+                            check_tables, check_seqs
                         )
-                        check_tables = sorted(target_set)
-                    if can_delete and check_tables:
-                        nonempty_flags = session.check_nonempty_tables(check_tables)
-                        nonempty = [
-                            tbl
-                            for tbl, has_rows in zip(check_tables, nonempty_flags)
-                            if has_rows
+                        advanced_seqs = [
+                            (seq_schema, seq_name)
+                            for (seq_schema, seq_name, _, _), is_adv in zip(
+                                check_seqs, advanced_flags
+                            )
+                            if is_adv
                         ]
-                        if not nonempty:
-                            return
-                        quoted = [_quote_pg_ident(t) for t in nonempty]
-                        lock_sql = f"LOCK TABLE {', '.join(quoted)} IN ACCESS EXCLUSIVE MODE"
-                        batch = [lock_sql, "SET CONSTRAINTS ALL DEFERRED"]
-                        batch.extend(f"DELETE FROM {q}" for q in quoted)
-                        session.exec_sql_flush_batch(batch)
+                    else:
+                        nonempty_flags = session.check_nonempty_tables(check_tables)
+                        advanced_seqs = []
+                    nonempty = [
+                        tbl
+                        for tbl, has_rows in zip(check_tables, nonempty_flags)
+                        if has_rows
+                    ]
+                    if not nonempty and not advanced_seqs and not extra_setvals:
                         return
+                    batch: list[str] = []
+                    if nonempty:
+                        quoted = [_quote_pg_ident(t) for t in nonempty]
+                        batch.append(
+                            f"LOCK TABLE {', '.join(quoted)} IN ACCESS EXCLUSIVE MODE"
+                        )
+                        batch.append("SET CONSTRAINTS ALL DEFERRED")
+                        batch.extend(f"DELETE FROM {q}" for q in quoted)
+                    for seq_schema, seq_name in advanced_seqs:
+                        batch.append(
+                            f"ALTER SEQUENCE {_quote_pg_ident(seq_schema)}.{_quote_pg_ident(seq_name)} RESTART"
+                        )
+                    batch.extend(extra_setvals)
+                    session.exec_sql_flush_batch(batch)
+                    return
 
         with conn.wrap_database_errors:
             session.exec_sql_flush_batch(list(sql_list))

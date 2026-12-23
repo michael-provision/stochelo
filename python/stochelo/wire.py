@@ -737,6 +737,10 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
         conn.validate_no_broken_transaction()
     session = cdict.get("_stochelo_rust_session")
     if session is None:
+        if conn.vendor == "sqlite":
+            options = conn.settings_dict.get("OPTIONS")
+            if options and options.get("factory") is not None:
+                return None, "sqlite_custom_factory"
         return None, "missing_unified_session"
     if not _session_matches_vendor(session, conn.vendor):
         return None, "vendor_session_mismatch"
@@ -773,6 +777,9 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
 
     settings_dict = conn.settings_dict
     if vendor == "sqlite":
+        options = settings_dict.get("OPTIONS")
+        if options and options.get("factory") is not None:
+            return None, None, "sqlite_custom_factory"
         raw_name = settings_dict.get("NAME")
         if not raw_name:
             return None, None, "memory_sqlite"

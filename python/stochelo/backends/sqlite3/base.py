@@ -360,6 +360,12 @@ class RustSqliteOperations(DjangoSQLiteDatabaseOperations):
             session.exec_sql_flush_batch(list(sql_list))
 
 
+def _has_custom_sqlite_factory(options: Mapping[str, Any] | None) -> bool:
+    if not options:
+        return False
+    return options.get("factory") is not None
+
+
 class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
     Database = Database
     ops_class = RustSqliteOperations
@@ -370,10 +376,15 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         super().__init__(settings_dict, alias=alias)
 
     def get_database_version(self):
+        if _has_custom_sqlite_factory(self.settings_dict.get("OPTIONS")):
+            return super().get_database_version()
         return RustSqliteSession.sqlite_version_info()
 
     @async_unsafe
     def get_new_connection(self, conn_params):
+        if conn_params.get("factory") is not None:
+            self._stochelo_rust_session = None
+            return super().get_new_connection(conn_params)
         raw_db = conn_params["database"]
         db_path = os.fspath(raw_db)
         uri = bool(conn_params.get("uri", True))
@@ -413,6 +424,8 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         return conn
 
     def create_cursor(self, name=None):
+        if self._stochelo_rust_session is None:
+            return super().create_cursor(name=name)
         return self.connection.cursor()
 
     def _fast_control_session(self) -> RustSqliteSession | None:
@@ -469,6 +482,8 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
             self._stochelo_rust_session = None
 
     def is_usable(self):
-        if self._stochelo_rust_session is None:
+        if self._stochelo_rust_session is not None:
+            return not self._stochelo_rust_session.is_closed()
+        if self.connection is None:
             return False
-        return not self._stochelo_rust_session.is_closed()
+        return super().is_usable()

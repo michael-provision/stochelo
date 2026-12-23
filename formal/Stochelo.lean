@@ -138,3 +138,5 @@ import Stochelo.Wave18ProdFixes
 import Stochelo.Wave18ProdFixesProofs
 import Stochelo.Wave19MigFlush
 import Stochelo.Wave19MigFlushProofs
+import Stochelo.Wave20SeqFlush
+import Stochelo.Wave20SeqFlushProofs

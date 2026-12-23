@@ -9,17 +9,19 @@ hundreds of migrations) while preserving exact Django 6.0 semantics:
 2. Lightweight ``StateApps.clone``, ``ModelState.clone``, and
    ``ProjectState.clone`` replacing ``copy.deepcopy`` and redundant
    validation loops with direct object allocation.
-3. Mutation-safe deconstruction caching in ``Field.clone`` for standard
-   unbound built-in Django field classes, with deep-copied mutable containers
-   to prevent cross-clone aliasing.
+3. Direct zero-deconstruction ``Field.clone`` for standard built-in Django
+   field classes (both bound and unbound), with isolated copies of mutable
+   containers to prevent cross-clone aliasing.
 4. Bounded LRU prefix-checkpoint cache with cached rendered ``StateApps``
    templates for ``MigrationGraph.make_state``,
    ``MigrationExecutor._create_project_state``,
    ``MigrationExecutor._migrate_all_backwards``, and
    ``MigrationExecutor._migrate_all_forwards``.
-5. Surgical single-model rendering, no-op skipping, and deferred metadata
-   flushing inside ``Migration.apply`` and ``Migration.unapply`` (plus
-   skipping dead post-final ``mutate_state`` in ``_migrate_all_backwards``).
+5. Surgical single-model rendering, no-op skipping, deferred metadata
+   flushing, and connected-component incremental flushing inside
+   ``Migration.apply``, ``Migration.unapply``, and
+   ``ProjectState.clear_delayed_apps_cache`` (plus skipping dead post-final
+   ``mutate_state`` in ``_migrate_all_backwards``).
 6. Reverse-reference indexing for ``get_references`` and
    ``field_is_referenced`` (without populating ``ProjectState._relations``),
    plus skipping unused ``field_is_referenced`` scans in ``alter_field`` when
@@ -40,6 +42,7 @@ import weakref
 
 from django.apps.registry import Apps, apps as global_apps
 from django.conf import settings
+from django.core.files.storage import default_storage
 from django.db import models
 from django.db.migrations import (
     state as django_state,
@@ -91,6 +94,7 @@ from django.db.migrations.utils import (
 from django.db.models import NOT_PROVIDED
 from django.db.models.fields import Field
 from django.db.models.fields.composite import CompositePrimaryKey
+from django.db.models.fields.files import FileField, ImageField
 from django.db.models.fields.json import JSONField
 from django.db.models.fields.related import (
     ForeignKey,
@@ -99,8 +103,10 @@ from django.db.models.fields.related import (
     OneToOneField,
     RECURSIVE_RELATIONSHIP_CONSTANT,
 )
+from django.db.models.utils import make_model_tuple
 from django.db.migrations.writer import SettingsReference
 from django.db.transaction import atomic
+from django.utils.choices import CallableChoiceIterator
 
 __all__ = [
     "clear_migrations_caches",
@@ -111,6 +117,7 @@ __all__ = [
 
 _OBJ_NEW = object.__new__
 _SENTINEL = object()
+_EMPTY_STR = ""
 
 _INSTALLED = False
 _ORIG: dict[str, Any] = {}
@@ -122,7 +129,6 @@ _CHECKPOINT_LENGTHS: dict[int, int] = defaultdict(int)
 _CACHE_LOCK = threading.RLock()
 
 _CACHE_GENERATION = 0
-_FIELD_CLONE_GEN = 0
 _GLOBAL_SWAPPABLE_GEN = 0
 
 
@@ -191,40 +197,6 @@ _STRUCTURAL_OPTION_KEYS = frozenset(
         "order_with_respect_to",
         "default_related_name",
         "managed",
-    }
-)
-
-_FAST_CLONE_FIELD_CLASSES = frozenset(
-    {
-        models.AutoField,
-        models.BigAutoField,
-        models.SmallAutoField,
-        models.IntegerField,
-        models.BigIntegerField,
-        models.SmallIntegerField,
-        models.PositiveIntegerField,
-        models.PositiveSmallIntegerField,
-        models.PositiveBigIntegerField,
-        models.FloatField,
-        models.DecimalField,
-        models.CharField,
-        models.TextField,
-        models.SlugField,
-        models.EmailField,
-        models.URLField,
-        models.UUIDField,
-        models.BooleanField,
-        models.DateField,
-        models.DateTimeField,
-        models.TimeField,
-        models.DurationField,
-        models.BinaryField,
-        models.GenericIPAddressField,
-        JSONField,
-        ForeignKey,
-        OneToOneField,
-        ManyToManyField,
-        ForeignObject,
     }
 )
 
@@ -552,6 +524,9 @@ def _fast_state_apps_clone(self: StateApps) -> StateApps:
         clone_sw._swappable_map = sw_cache._swappable_map.copy()
         clone_sw._swappable_settings_snap = sw_cache._swappable_settings_snap
         clone_dict["_stochelo_swappable_cache"] = clone_sw
+    real_by_key = self.__dict__.get("_stochelo_real_models_by_key")
+    if real_by_key is not None:
+        clone_dict["_stochelo_real_models_by_key"] = real_by_key
     clone.__dict__ = clone_dict
     return clone
 
@@ -601,10 +576,13 @@ def _fast_project_state_clone(self: ProjectState) -> ProjectState:
         cp_ref = sd.get("_stochelo_checkpoint_ref")
         if cp_ref is not None:
             nd["_stochelo_checkpoint_ref"] = cp_ref
-    if sd.get("_stochelo_surgical_dirty"):
-        nd["_stochelo_surgical_dirty"] = True
     if sd.get("_stochelo_needs_full_flush"):
         nd["_stochelo_needs_full_flush"] = True
+    if sd.get("_stochelo_flush_on_apps_access"):
+        nd["_stochelo_flush_on_apps_access"] = True
+    dirty = sd.get("_stochelo_dirty_models")
+    if dirty is not None:
+        nd["_stochelo_dirty_models"] = set(dirty) if dirty else set()
     deferred = sd.get("_stochelo_deferred_models")
     if deferred:
         nd["_stochelo_deferred_models"] = set(deferred)
@@ -620,31 +598,8 @@ def _fast_project_state_clone(self: ProjectState) -> ProjectState:
 
 
 # ---------------------------------------------------------------------------
-# 3. Safe, mutation-proof fast Field.clone()
+# 3. Direct zero-deconstruction fast Field.clone()
 # ---------------------------------------------------------------------------
-
-
-def _is_immutable_value(val: Any) -> bool:
-    t = type(val)
-    if t in _IMMUTABLE_EXACT_TYPES or val is NOT_PROVIDED:
-        return True
-    if t is tuple or t is frozenset:
-        return all(_is_immutable_value(item) for item in val)
-    return isinstance(val, type)
-
-
-def _is_cacheable_kwarg_value(val: Any) -> bool:
-    if _is_immutable_value(val):
-        return True
-    t = type(val)
-    if t is list or t is set:
-        return all(_is_cacheable_kwarg_value(item) for item in val)
-    if t is dict:
-        return all(
-            _is_immutable_value(k) and _is_cacheable_kwarg_value(v)
-            for k, v in val.items()
-        )
-    return False
 
 
 def _copy_mutable_containers(val: Any) -> Any:
@@ -662,200 +617,381 @@ def _copy_mutable_containers(val: Any) -> Any:
     return val
 
 
-def _snapshot_dict_values(
-    d: dict[str, Any],
-    *,
-    skip_keys: frozenset[str] = frozenset(),
-    allow_ref: Any = None,
-) -> tuple[tuple[str, ...], tuple[tuple[int, Any], ...], int] | None:
-    """Capture a fast verifiable snapshot of a field or remote_field __dict__.
-
-    Each entry is ``(kind, value)``:
-      - ``0``: compare by identity (``cur is snap``)
-      - ``1``: empty list (``type(cur) is list and not cur``)
-      - ``2``: list of immutable values (stored as tuple; compare elementwise)
-      - ``3``: empty dict (``type(cur) is dict and not cur``)
-      - ``4``: dict of immutable key-value pairs
-    Returns ``None`` if any attribute contains an unsupported mutable container.
-    """
-    keys: list[str] = []
-    snaps: list[tuple[int, Any]] = []
-    skipped_count = 0
-    imm = _IMMUTABLE_EXACT_TYPES
-    for k, v in d.items():
-        if k in skip_keys:
-            skipped_count += 1
-            continue
-        keys.append(k)
-        if allow_ref is not None and v is allow_ref:
-            snaps.append((0, v))
-            continue
-        t = type(v)
-        if t in imm or v is NOT_PROVIDED:
-            snaps.append((0, v))
-        elif t is list:
-            if not v:
-                snaps.append((1, None))
-            elif all(_is_immutable_value(item) for item in v):
-                snaps.append((2, tuple(v)))
-            else:
-                return None
-        elif t is dict:
-            if not v:
-                snaps.append((3, None))
-            elif all(
-                _is_immutable_value(dk) and _is_immutable_value(dv)
-                for dk, dv in v.items()
-            ):
-                snaps.append((4, tuple(v.items())))
-            else:
-                return None
-        elif (t is tuple or t is frozenset) and all(_is_immutable_value(item) for item in v):
-            snaps.append((0, v))
-        elif isinstance(v, type):
-            snaps.append((0, v))
+def _build_base_field_kwargs(fdict: dict[str, Any]) -> dict[str, Any]:
+    """Build Field.deconstruct() base kwargs directly from ``field.__dict__``."""
+    kw: dict[str, Any] = {}
+    v = fdict["_verbose_name"]
+    if v is not None:
+        kw["verbose_name"] = v
+    v = fdict["primary_key"]
+    if v is not False:
+        kw["primary_key"] = v
+    v = fdict["max_length"]
+    if v is not None:
+        kw["max_length"] = v
+    v = fdict["_unique"]
+    if v is not False:
+        kw["unique"] = v
+    v = fdict["blank"]
+    if v is not False:
+        kw["blank"] = v
+    v = fdict["null"]
+    if v is not False:
+        kw["null"] = v
+    v = fdict["db_index"]
+    if v is not False:
+        kw["db_index"] = v
+    v = fdict["default"]
+    if v is not NOT_PROVIDED:
+        kw["default"] = v
+    v = fdict["db_default"]
+    if v is not NOT_PROVIDED:
+        kw["db_default"] = v
+    v = fdict["editable"]
+    if v is not True:
+        kw["editable"] = v
+    v = fdict["serialize"]
+    if v is not True:
+        kw["serialize"] = v
+    v = fdict["unique_for_date"]
+    if v is not None:
+        kw["unique_for_date"] = v
+    v = fdict["unique_for_month"]
+    if v is not None:
+        kw["unique_for_month"] = v
+    v = fdict["unique_for_year"]
+    if v is not None:
+        kw["unique_for_year"] = v
+    v = fdict["_choices"]
+    if v is not None:
+        if isinstance(v, CallableChoiceIterator):
+            kw["choices"] = v.func
+        elif type(v) is list or type(v) is dict:
+            kw["choices"] = _copy_mutable_containers(v)
         else:
-            return None
-    return tuple(keys), tuple(snaps), skipped_count
+            kw["choices"] = v
+    v = fdict["help_text"]
+    if v is not _EMPTY_STR:
+        kw["help_text"] = v
+    v = fdict["db_column"]
+    if v is not None:
+        kw["db_column"] = v
+    v = fdict["db_comment"]
+    if v is not None:
+        kw["db_comment"] = v
+    v = fdict["_db_tablespace"]
+    if v is not None:
+        kw["db_tablespace"] = v
+    v = fdict["auto_created"]
+    if v is not False:
+        kw["auto_created"] = v
+    v = fdict["_validators"]
+    if v:
+        kw["validators"] = list(v)
+    v = fdict["_error_messages"]
+    if v is not None:
+        kw["error_messages"] = (
+            _copy_mutable_containers(v) if type(v) is dict else v
+        )
+    return kw
 
 
-_FIELD_SKIP_SNAP_KEYS = frozenset({"_stochelo_clone_cache", "validators"})
+def _clone_base_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    return cls(**_build_base_field_kwargs(fdict))
 
 
-def _verify_dict_snapshot(
-    d: dict[str, Any],
-    keys: tuple[str, ...],
-    snaps: tuple[tuple[int, Any], ...],
-    expected_len: int,
-) -> bool:
-    if len(d) != expected_len:
-        return False
-    for k, (kind, snap) in zip(keys, snaps):
-        cur = d.get(k, _SENTINEL)
-        if cur is _SENTINEL:
-            return False
-        if kind == 0:
-            if cur is not snap:
-                return False
-        elif kind == 1:
-            if type(cur) is not list or cur:
-                return False
-        elif kind == 2:
-            if type(cur) is not list or len(cur) != len(snap):
-                return False
-            for a, b in zip(cur, snap):
-                if type(a) is not type(b) or a != b:
-                    return False
-        elif kind == 3:
-            if type(cur) is not dict or cur:
-                return False
+def _clone_auto_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    del kw["blank"]
+    kw["primary_key"] = True
+    return cls(**kw)
+
+
+def _clone_char_or_text_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    db_collation = fdict["db_collation"]
+    if db_collation:
+        kw["db_collation"] = db_collation
+    return cls(**kw)
+
+
+def _clone_url_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    db_collation = fdict["db_collation"]
+    if db_collation:
+        kw["db_collation"] = db_collation
+    if kw.get("max_length") == 200:
+        del kw["max_length"]
+    return cls(**kw)
+
+
+def _clone_slug_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    db_collation = fdict["db_collation"]
+    if db_collation:
+        kw["db_collation"] = db_collation
+    if kw.get("max_length") == 50:
+        del kw["max_length"]
+    if fdict["db_index"] is False:
+        kw["db_index"] = False
+    else:
+        del kw["db_index"]
+    allow_unicode = fdict["allow_unicode"]
+    if allow_unicode is not False:
+        kw["allow_unicode"] = allow_unicode
+    return cls(**kw)
+
+
+def _clone_decimal_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    max_digits = fdict["max_digits"]
+    if max_digits is not None:
+        kw["max_digits"] = max_digits
+    decimal_places = fdict["decimal_places"]
+    if decimal_places is not None:
+        kw["decimal_places"] = decimal_places
+    return cls(**kw)
+
+
+def _clone_uuid_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    del kw["max_length"]
+    return cls(**kw)
+
+
+def _clone_date_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    auto_now = fdict["auto_now"]
+    auto_now_add = fdict["auto_now_add"]
+    if auto_now:
+        kw["auto_now"] = True
+    if auto_now_add:
+        kw["auto_now_add"] = True
+    if auto_now or auto_now_add:
+        del kw["editable"]
+        del kw["blank"]
+    return cls(**kw)
+
+
+def _clone_time_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    auto_now = fdict["auto_now"]
+    auto_now_add = fdict["auto_now_add"]
+    if auto_now is not False:
+        kw["auto_now"] = auto_now
+    if auto_now_add is not False:
+        kw["auto_now_add"] = auto_now_add
+    if auto_now or auto_now_add:
+        del kw["blank"]
+        del kw["editable"]
+    return cls(**kw)
+
+
+def _clone_binary_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    if fdict["editable"]:
+        kw["editable"] = True
+    else:
+        del kw["editable"]
+    return cls(**kw)
+
+
+def _clone_generic_ip_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    unpack_ipv4 = fdict["unpack_ipv4"]
+    if unpack_ipv4 is not False:
+        kw["unpack_ipv4"] = unpack_ipv4
+    protocol = fdict["protocol"]
+    if protocol != "both":
+        kw["protocol"] = protocol
+    if kw.get("max_length") == fdict["max_length"]:
+        del kw["max_length"]
+    return cls(**kw)
+
+
+def _clone_json_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    encoder = fdict["encoder"]
+    if encoder is not None:
+        kw["encoder"] = encoder
+    decoder = fdict["decoder"]
+    if decoder is not None:
+        kw["decoder"] = decoder
+    return cls(**kw)
+
+
+def _clone_file_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    if kw.get("max_length") == 100:
+        del kw["max_length"]
+    kw["upload_to"] = fdict["upload_to"]
+    storage = fdict.get("_storage_callable", fdict["storage"])
+    if storage is not default_storage:
+        kw["storage"] = storage
+    return cls(**kw)
+
+
+def _clone_image_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    if kw.get("max_length") == 100:
+        del kw["max_length"]
+    kw["upload_to"] = fdict["upload_to"]
+    storage = fdict.get("_storage_callable", fdict["storage"])
+    if storage is not default_storage:
+        kw["storage"] = storage
+    width_field = fdict["width_field"]
+    if width_field:
+        kw["width_field"] = width_field
+    height_field = fdict["height_field"]
+    if height_field:
+        kw["height_field"] = height_field
+    return cls(**kw)
+
+
+def _populate_related_base_kwargs(
+    kw: dict[str, Any], fdict: dict[str, Any], rf: Any
+) -> Any:
+    lct = fdict["_limit_choices_to"]
+    if lct:
+        kw["limit_choices_to"] = (
+            _copy_mutable_containers(lct) if type(lct) is dict else lct
+        )
+    rn = fdict["_related_name"]
+    if rn is not None:
+        kw["related_name"] = rn
+    rqn = fdict["_related_query_name"]
+    if rqn is not None:
+        kw["related_query_name"] = rqn
+
+    rf_model = rf.model
+    if isinstance(rf_model, str):
+        if "." in rf_model:
+            app_label, model_name = rf_model.split(".")
+            to_val: Any = f"{app_label}.{model_name.lower()}"
         else:
-            if type(cur) is not dict or len(cur) != len(snap):
-                return False
-            for dk, dv in snap:
-                cv = cur.get(dk, _SENTINEL)
-                if cv is _SENTINEL or type(cv) is not type(dv) or cv != dv:
-                    return False
-    return True
+            to_val = rf_model.lower()
+        to_str = rf_model
+    else:
+        to_meta = rf_model._meta
+        to_val = to_meta.label_lower
+        to_str = to_meta.label
+
+    if fdict.get("swappable", True):
+        sw_setting = global_apps.get_swappable_settings_name(to_str)
+        if sw_setting is not None:
+            if hasattr(to_val, "setting_name") and to_val.setting_name != sw_setting:
+                return _SENTINEL
+            to_val = SettingsReference(to_val, sw_setting)
+    kw["to"] = to_val
+    return rf_model
 
 
-def _copy_args_kwargs(
-    args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    new_args = tuple(_copy_mutable_containers(item) for item in args)
-    new_kwargs = {k: _copy_mutable_containers(v) for k, v in kwargs.items()}
-    return new_args, new_kwargs
+def _clone_foreign_key(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    rf = fdict["remote_field"]
+    rf_model = _populate_related_base_kwargs(kw, fdict, rf)
+    if rf_model is _SENTINEL:
+        return _ORIG["Field.clone"](self)
+    kw["on_delete"] = rf.on_delete
+    if rf.parent_link:
+        kw["parent_link"] = rf.parent_link
+    if fdict["db_index"]:
+        del kw["db_index"]
+    else:
+        kw["db_index"] = False
+    db_constraint = fdict["db_constraint"]
+    if db_constraint is not True:
+        kw["db_constraint"] = db_constraint
+    to_meta = getattr(rf_model, "_meta", None)
+    rf_fn = rf.field_name
+    if rf_fn and (not to_meta or (to_meta.pk and rf_fn != to_meta.pk.name)):
+        kw["to_field"] = rf_fn
+    if cls is OneToOneField:
+        kw.pop("unique", None)
+    return cls(**kw)
+
+
+def _clone_foreign_object(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    rf = fdict["remote_field"]
+    rf_model = _populate_related_base_kwargs(kw, fdict, rf)
+    if rf_model is _SENTINEL:
+        return _ORIG["Field.clone"](self)
+    kw["on_delete"] = rf.on_delete
+    kw["from_fields"] = fdict["from_fields"]
+    kw["to_fields"] = fdict["to_fields"]
+    if rf.parent_link:
+        kw["parent_link"] = rf.parent_link
+    return cls(**kw)
+
+
+def _clone_m2m_field(self: Field, cls: type, fdict: dict[str, Any]) -> Field:
+    kw = _build_base_field_kwargs(fdict)
+    rf = fdict["remote_field"]
+    rf_model = _populate_related_base_kwargs(kw, fdict, rf)
+    if rf_model is _SENTINEL:
+        return _ORIG["Field.clone"](self)
+    db_table = fdict["db_table"]
+    if db_table is not None:
+        kw["db_table"] = db_table
+    if rf.db_constraint is not True:
+        kw["db_constraint"] = rf.db_constraint
+    through = getattr(rf, "through", None)
+    if through is not None:
+        if isinstance(through, str):
+            kw["through"] = through
+        elif not through._meta.auto_created:
+            kw["through"] = through._meta.label
+    through_fields = getattr(rf, "through_fields", None)
+    if through_fields:
+        kw["through_fields"] = through_fields
+    return cls(**kw)
+
+
+_DIRECT_CLONE_HANDLERS: dict[type, Any] = {
+    models.AutoField: _clone_auto_field,
+    models.BigAutoField: _clone_auto_field,
+    models.SmallAutoField: _clone_auto_field,
+    models.IntegerField: _clone_base_field,
+    models.BigIntegerField: _clone_base_field,
+    models.SmallIntegerField: _clone_base_field,
+    models.PositiveIntegerField: _clone_base_field,
+    models.PositiveSmallIntegerField: _clone_base_field,
+    models.PositiveBigIntegerField: _clone_base_field,
+    models.FloatField: _clone_base_field,
+    models.BooleanField: _clone_base_field,
+    models.DurationField: _clone_base_field,
+    models.DecimalField: _clone_decimal_field,
+    models.CharField: _clone_char_or_text_field,
+    models.TextField: _clone_char_or_text_field,
+    models.EmailField: _clone_char_or_text_field,
+    models.URLField: _clone_url_field,
+    models.SlugField: _clone_slug_field,
+    models.UUIDField: _clone_uuid_field,
+    models.DateField: _clone_date_field,
+    models.DateTimeField: _clone_date_field,
+    models.TimeField: _clone_time_field,
+    models.BinaryField: _clone_binary_field,
+    models.GenericIPAddressField: _clone_generic_ip_field,
+    JSONField: _clone_json_field,
+    FileField: _clone_file_field,
+    ImageField: _clone_image_field,
+    ForeignKey: _clone_foreign_key,
+    OneToOneField: _clone_foreign_key,
+    ForeignObject: _clone_foreign_object,
+    ManyToManyField: _clone_m2m_field,
+}
 
 
 def _fast_field_clone(self: Field) -> Field:
     cls = type(self)
-    fdict = self.__dict__
-    if cls not in _FAST_CLONE_FIELD_CLASSES or "model" in fdict:
+    handler = _DIRECT_CLONE_HANDLERS.get(cls)
+    if handler is None:
         return _ORIG["Field.clone"](self)
-
-    rf = fdict.get("remote_field")
-    is_rel = rf is not None
-    sw_sig = _global_swappable_signature() if is_rel else None
-
-    cached = fdict.get("_stochelo_clone_cache")
-    if cached is not None:
-        (
-            c_gen,
-            c_sw_sig,
-            c_keys,
-            c_snaps,
-            c_len,
-            c_rf_keys,
-            c_rf_snaps,
-            c_rf_len,
-            c_args,
-            c_kwargs,
-            c_has_mutable,
-        ) = cached
-        if (
-            c_gen == _FIELD_CLONE_GEN
-            and c_sw_sig == sw_sig
-            and _verify_dict_snapshot(fdict, c_keys, c_snaps, c_len)
-            and (
-                not is_rel
-                or (
-                    c_rf_keys is not None
-                    and _verify_dict_snapshot(rf.__dict__, c_rf_keys, c_rf_snaps, c_rf_len)
-                )
-            )
-        ):
-            if c_has_mutable:
-                call_args, call_kwargs = _copy_args_kwargs(c_args, c_kwargs)
-                return cls(*call_args, **call_kwargs)
-            return cls(*c_args, **c_kwargs)
-
-    # Cache miss or uncacheable mutation: run stock deconstruct()
-    _, _, args, kwargs = self.deconstruct()
-    args_tuple = tuple(args)
-
-    all_cacheable = all(_is_cacheable_kwarg_value(a) for a in args_tuple) and all(
-        _is_cacheable_kwarg_value(v) for v in kwargs.values()
-    )
-    if all_cacheable:
-        dict_snap = _snapshot_dict_values(
-            fdict, skip_keys=_FIELD_SKIP_SNAP_KEYS, allow_ref=rf
-        )
-        if dict_snap is not None:
-            rf_snap = (
-                _snapshot_dict_values(rf.__dict__, allow_ref=self)
-                if is_rel
-                else (None, None, 0)
-            )
-            if not is_rel or rf_snap is not None:
-                has_mutable = any(
-                    not _is_immutable_value(a) for a in args_tuple
-                ) or any(not _is_immutable_value(v) for v in kwargs.values())
-                if has_mutable:
-                    stored_args, stored_kwargs = _copy_args_kwargs(args_tuple, kwargs)
-                else:
-                    stored_args, stored_kwargs = args_tuple, dict(kwargs)
-                # Account for "_stochelo_clone_cache" being present on subsequent hits.
-                has_cache_already = "_stochelo_clone_cache" in fdict
-                expected_fdict_len = len(fdict) + (0 if has_cache_already else 1)
-                expected_rf_len = len(rf.__dict__) if is_rel else 0
-                fdict["_stochelo_clone_cache"] = (
-                    _FIELD_CLONE_GEN,
-                    sw_sig,
-                    dict_snap[0],
-                    dict_snap[1],
-                    expected_fdict_len,
-                    rf_snap[0] if rf_snap is not None else None,
-                    rf_snap[1] if rf_snap is not None else None,
-                    expected_rf_len,
-                    stored_args,
-                    stored_kwargs,
-                    has_mutable,
-                )
-                if has_mutable:
-                    call_args, call_kwargs = _copy_args_kwargs(stored_args, stored_kwargs)
-                    return cls(*call_args, **call_kwargs)
-
-    return cls(*args_tuple, **kwargs)
+    try:
+        return handler(self, cls, self.__dict__)
+    except KeyError:
+        return _ORIG["Field.clone"](self)
 
 
 # ---------------------------------------------------------------------------
@@ -1300,6 +1436,10 @@ class _CachedProjectStateApps:
         sd = instance.__dict__
         existing = sd.get("apps")
         if existing is not None:
+            if "_stochelo_flush_on_apps_access" in sd:
+                sd.pop("_stochelo_flush_on_apps_access", None)
+                _flush_surgical_state(instance, render_now=True)
+                return sd["apps"]
             return existing
 
         cp_entry: _CheckpointEntry | None = sd.get("_stochelo_checkpoint_ref")
@@ -1315,16 +1455,48 @@ class _CachedProjectStateApps:
                 if tmpl_apps is not None:
                     apps_obj = tmpl_apps.clone()
                     sd["apps"] = apps_obj
+                    instance.is_delayed = False
+                    sd["_stochelo_dirty_models"] = set()
+                    sd.pop("_stochelo_deferred_models", None)
+                    sd.pop("_stochelo_needs_full_flush", None)
                     return apps_obj
                 apps_obj = StateApps(instance.real_apps, instance.models)
                 cp_entry.template_apps = apps_obj.clone()
                 sd["apps"] = apps_obj
+                instance.is_delayed = False
+                sd["_stochelo_dirty_models"] = set()
+                sd.pop("_stochelo_deferred_models", None)
+                sd.pop("_stochelo_needs_full_flush", None)
                 return apps_obj
             sd.pop("_stochelo_checkpoint_ref", None)
 
         apps_obj = StateApps(instance.real_apps, instance.models)
         sd["apps"] = apps_obj
+        instance.is_delayed = False
+        sd["_stochelo_dirty_models"] = set()
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
         return apps_obj
+
+    def __set__(self, instance: ProjectState, value: Any) -> None:
+        sd = instance.__dict__
+        sd["apps"] = value
+        sd.pop("_stochelo_flush_on_apps_access", None)
+        sd.pop("_stochelo_dirty_models", None)
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
+
+    def __delete__(self, instance: ProjectState) -> None:
+        sd = instance.__dict__
+        if "apps" not in sd:
+            raise AttributeError(
+                f"'{type(instance).__name__}' object has no attribute 'apps'"
+            )
+        del sd["apps"]
+        sd.pop("_stochelo_flush_on_apps_access", None)
+        sd.pop("_stochelo_dirty_models", None)
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
 
 
 def _patched_make_state(
@@ -1392,19 +1564,46 @@ def _patched_ps_add_model(self: ProjectState, model_state: ModelState) -> None:
         self.__dict__["_stochelo_rev_refs_nmodels"] = len(self.models)
 
 
+def _mark_dirty_model(state: ProjectState, model_key: tuple[str, str]) -> None:
+    sd = state.__dict__
+    dirty = sd.get("_stochelo_dirty_models")
+    if dirty is None:
+        dirty = set()
+        sd["_stochelo_dirty_models"] = dirty
+    dirty.add(model_key)
+
+
 def _patched_ps_remove_model(
     self: ProjectState, app_label: str, model_name: str
 ) -> None:
     _invalidate_state_checkpoint(self)
-    has_rev_refs = "_stochelo_rev_refs" in self.__dict__
-    old_ms = self.models.get((app_label, model_name)) if has_rev_refs else None
+    sd = self.__dict__
+    has_rev_refs = "_stochelo_rev_refs" in sd
+    has_apps = "apps" in sd
+    model_key = (app_label, model_name)
+    old_ms = self.models.get(model_key) if (has_rev_refs or has_apps) else None
     _ORIG["ProjectState.remove_model"](self, app_label, model_name)
-    if has_rev_refs and old_ms is not None:
-        if any(getattr(f, "remote_field", None) for f in old_ms.fields.values()):
-            rev_refs = _get_mutable_rev_refs(self)
-            assert rev_refs is not None
-            _rev_refs_remove_model(rev_refs, (app_label, model_name), old_ms)
-        self.__dict__["_stochelo_rev_refs_nmodels"] = len(self.models)
+    if old_ms is not None:
+        if has_apps:
+            for field in old_ms.fields.values():
+                rf = getattr(field, "remote_field", None)
+                if rf is not None:
+                    rel_model = rf.model
+                    if rel_model != RECURSIVE_RELATIONSHIP_CONSTANT:
+                        tkey = _django_resolve_relation(rel_model, app_label, model_name)
+                        if tkey != model_key:
+                            _mark_dirty_model(self, tkey)
+                    through = getattr(rf, "through", None)
+                    if through and through != RECURSIVE_RELATIONSHIP_CONSTANT:
+                        thkey = _django_resolve_relation(through, app_label, model_name)
+                        if thkey != model_key:
+                            _mark_dirty_model(self, thkey)
+        if has_rev_refs:
+            if any(getattr(f, "remote_field", None) for f in old_ms.fields.values()):
+                rev_refs = _get_mutable_rev_refs(self)
+                assert rev_refs is not None
+                _rev_refs_remove_model(rev_refs, model_key, old_ms)
+            sd["_stochelo_rev_refs_nmodels"] = len(self.models)
 
 
 def _patched_ps_rename_model(
@@ -1514,6 +1713,41 @@ def _patched_ps_rename_field(
     self.__dict__.pop("_stochelo_rev_refs_shared", None)
 
 
+def _patched_ps_reload_model(
+    self: ProjectState, app_label: str, model_name: str, delay: bool = False
+) -> None:
+    if "apps" in self.__dict__:
+        if delay:
+            _mark_dirty_model(self, (app_label, model_name))
+        _ORIG["ProjectState.reload_model"](self, app_label, model_name, delay=delay)
+
+
+def _patched_ps_reload_models(
+    self: ProjectState, models_list: Any, delay: bool = True
+) -> None:
+    if "apps" in self.__dict__:
+        if delay:
+            for app_label, model_name in models_list:
+                _mark_dirty_model(self, (app_label, model_name))
+        _ORIG["ProjectState.reload_models"](self, models_list, delay=delay)
+
+
+def _patched_ps_clear_delayed_apps_cache(self: ProjectState) -> None:
+    sd = self.__dict__
+    if "apps" not in sd:
+        sd.pop("_stochelo_dirty_models", None)
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
+        return
+    if (
+        self.is_delayed
+        or sd.get("_stochelo_dirty_models")
+        or sd.get("_stochelo_deferred_models")
+        or sd.get("_stochelo_needs_full_flush")
+    ):
+        _flush_surgical_state(self, render_now=True)
+
+
 def _make_checkpoint_invalidating_wrapper(orig_key: str):
     def _wrapped(self: ProjectState, *args: Any, **kwargs: Any) -> Any:
         _invalidate_state_checkpoint(self)
@@ -1618,20 +1852,264 @@ def _surgical_render_single_model(
     if state_apps._pending_operations:
         return False
     state.is_delayed = True
-    state.__dict__["_stochelo_surgical_dirty"] = True
+    _mark_dirty_model(state, model_key)
     return True
 
 
-def _flush_surgical_state(state: ProjectState, *, render_now: bool = True) -> None:
+def _get_real_models_by_key(state_apps: StateApps) -> dict[tuple[str, str], ModelState]:
+    sd = state_apps.__dict__
+    by_key = sd.get("_stochelo_real_models_by_key")
+    if by_key is None:
+        by_key = {
+            (ms.app_label, ms.name_lower): ms for ms in state_apps.real_models
+        }
+        sd["_stochelo_real_models_by_key"] = by_key
+    return by_key
+
+
+def _resolve_base_key(base: Any, app_label: str) -> tuple[str, str] | None:
+    if isinstance(base, str):
+        if "." in base:
+            b_app, b_name = base.split(".", 1)
+            return b_app, b_name.lower()
+        return app_label, base.lower()
+    if isinstance(base, type) and issubclass(base, models.Model) and base is not models.Model:
+        return base._meta.app_label, base._meta.model_name
+    return None
+
+
+def _compute_dirty_closure(
+    state: ProjectState,
+    state_apps: StateApps,
+    seeds: set[tuple[str, str]],
+) -> set[tuple[str, str]] | None:
+    """Compute the full connected component of models related to ``seeds``.
+
+    Traverses both the currently rendered ``state_apps`` graph and the target
+    ``state.models`` graph across forward/reverse relations, M2M through models,
+    inheritance bases/subclasses, proxy concrete models, and swapped targets.
+    Returns ``None`` to request a full ``StateApps`` rebuild if an unsupported
+    edge is encountered.
+    """
+    rev_refs = _get_or_build_rev_refs(state)
+    all_models = state_apps.all_models
+    state_models = state.models
+
+    # Index concrete/proxy inheritance edges (usually a small fraction of models).
+    base_to_children: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for mkey, ms in state_models.items():
+        bases = ms.bases
+        if bases == (models.Model,):
+            continue
+        for base in bases:
+            bkey = _resolve_base_key(base, mkey[0])
+            if bkey is not None:
+                children = base_to_children.get(bkey)
+                if children is None:
+                    base_to_children[bkey] = [mkey]
+                else:
+                    children.append(mkey)
+    for ms in state_apps.real_models:
+        bases = ms.bases
+        if bases == (models.Model,):
+            continue
+        mkey = (ms.app_label, ms.name_lower)
+        for base in bases:
+            bkey = _resolve_base_key(base, mkey[0])
+            if bkey is not None:
+                children = base_to_children.get(bkey)
+                if children is None:
+                    base_to_children[bkey] = [mkey]
+                else:
+                    children.append(mkey)
+
+    seen: set[tuple[str, str]] = set(seeds)
+    queue: list[tuple[str, str]] = list(seeds)
+
+    def _enqueue(key: tuple[str, str]) -> None:
+        if key not in seen:
+            seen.add(key)
+            queue.append(key)
+
+    while queue:
+        mkey = queue.pop()
+        app_label, model_name = mkey
+
+        # 1. Edges from the currently rendered model class in state_apps.
+        app_dict = all_models.get(app_label)
+        old_model = app_dict.get(model_name) if app_dict is not None else None
+        if old_model is not None:
+            opts = old_model._meta
+            for sub in old_model.__subclasses__():
+                if (
+                    issubclass(sub, models.Model)
+                    and getattr(sub._meta, "apps", None) is state_apps
+                ):
+                    _enqueue((sub._meta.app_label, sub._meta.model_name))
+            for parent in opts.parents:
+                _enqueue((parent._meta.app_label, parent._meta.model_name))
+            if opts.proxy:
+                cm = opts.concrete_model
+                if cm is not None and cm is not old_model:
+                    _enqueue((cm._meta.app_label, cm._meta.model_name))
+            swapped = opts.swapped
+            if swapped:
+                _enqueue(make_model_tuple(swapped))
+            for f in opts.local_fields:
+                if f.is_relation:
+                    rm = f.related_model
+                    if rm is not None and not isinstance(rm, str):
+                        _enqueue((rm._meta.app_label, rm._meta.model_name))
+            for f in opts.local_many_to_many:
+                rm = f.related_model
+                if rm is not None and not isinstance(rm, str):
+                    _enqueue((rm._meta.app_label, rm._meta.model_name))
+                through = getattr(f.remote_field, "through", None)
+                if through is not None and not isinstance(through, str):
+                    _enqueue((through._meta.app_label, through._meta.model_name))
+            for f in opts.private_fields:
+                if getattr(f, "is_relation", False):
+                    rm = getattr(f, "related_model", None)
+                    if rm is not None and not isinstance(rm, str):
+                        _enqueue((rm._meta.app_label, rm._meta.model_name))
+
+        # 2. Edges from the target ModelState in state.models.
+        ms = state_models.get(mkey)
+        if ms is not None:
+            bases = ms.bases
+            if bases != (models.Model,):
+                for base in bases:
+                    bkey = _resolve_base_key(base, app_label)
+                    if bkey is not None:
+                        _enqueue(bkey)
+            for field in ms.fields.values():
+                rf = getattr(field, "remote_field", None)
+                if rf is None:
+                    continue
+                rel_model = rf.model
+                if rel_model != RECURSIVE_RELATIONSHIP_CONSTANT:
+                    if not (isinstance(rel_model, str) or hasattr(rel_model, "_meta")):
+                        return None
+                    _enqueue(_django_resolve_relation(rel_model, app_label, model_name))
+                through = getattr(rf, "through", None)
+                if through and through != RECURSIVE_RELATIONSHIP_CONSTANT:
+                    if not (isinstance(through, str) or hasattr(through, "_meta")):
+                        return None
+                    _enqueue(_django_resolve_relation(through, app_label, model_name))
+
+        # 3. Incoming relations from state.models via reverse-reference index.
+        incoming = rev_refs.get(mkey)
+        if incoming:
+            for src_key in incoming:
+                _enqueue(src_key)
+
+        # 4. Subclasses in state.models and state_apps.real_models.
+        children = base_to_children.get(mkey)
+        if children:
+            for child_key in children:
+                _enqueue(child_key)
+
+    return seen
+
+
+def _flush_full_rebuild(state: ProjectState, *, render_now: bool) -> None:
     sd = state.__dict__
-    dirty = sd.pop("_stochelo_surgical_dirty", False)
-    deferred = sd.pop("_stochelo_deferred_models", None)
+    sd.pop("apps", None)
+    sd.pop("_stochelo_checkpoint_ref", None)
+    sd.pop("_stochelo_dirty_models", None)
+    sd.pop("_stochelo_deferred_models", None)
+    sd.pop("_stochelo_needs_full_flush", None)
+    sd.pop("_stochelo_flush_on_apps_access", None)
+    if render_now:
+        _ = state.apps
+
+
+def _flush_surgical_state(state: ProjectState, *, render_now: bool = True) -> None:
+    """Incrementally reconcile any surgical, deferred, or delayed models in ``state.apps``.
+
+    When ``state.apps`` is already materialized and the dirty set is known,
+    only the connected component of dirty models is unregistered and re-rendered
+    instead of reconstructing the entire ``StateApps`` registry from scratch.
+    """
+    sd = state.__dict__
+    sd.pop("_stochelo_flush_on_apps_access", None)
+    if "apps" not in sd:
+        sd.pop("_stochelo_dirty_models", None)
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
+        return
+
     needs_full = sd.pop("_stochelo_needs_full_flush", False)
-    if dirty or deferred or needs_full:
-        sd.pop("apps", None)
-        sd.pop("_stochelo_checkpoint_ref", None)
-        if render_now:
-            _ = state.apps
+    dirty = sd.get("_stochelo_dirty_models")
+    deferred = sd.get("_stochelo_deferred_models")
+
+    if needs_full:
+        _flush_full_rebuild(state, render_now=render_now)
+        return
+
+    has_dirty = bool(dirty)
+    has_deferred = bool(deferred)
+    if not has_dirty and not has_deferred:
+        if state.is_delayed:
+            # Delay was set outside tracked mutators: fall back safely.
+            _flush_full_rebuild(state, render_now=render_now)
+        return
+
+    seeds: set[tuple[str, str]] = set()
+    if has_dirty:
+        assert dirty is not None
+        seeds.update(dirty)
+    if has_deferred:
+        assert deferred is not None
+        seeds.update(deferred)
+
+    state_apps: StateApps = sd["apps"]
+    closure = _compute_dirty_closure(state, state_apps, seeds)
+    if closure is None:
+        _flush_full_rebuild(state, render_now=render_now)
+        return
+
+    states_to_render: list[ModelState] = []
+    if state_apps.real_models:
+        real_by_key = _get_real_models_by_key(state_apps)
+        for mkey in closure:
+            rms = real_by_key.get(mkey)
+            if rms is not None:
+                states_to_render.append(rms)
+    state_models = state.models
+    for mkey in closure:
+        ms = state_models.get(mkey)
+        if ms is not None:
+            states_to_render.append(ms)
+
+    with state_apps.bulk_update():
+        for rel_app_label, rel_model_name in closure:
+            state_apps.unregister_model(rel_app_label, rel_model_name)
+        state_apps.render_multiple(states_to_render)
+
+    if state_apps._pending_operations:
+        _flush_full_rebuild(state, render_now=render_now)
+        return
+
+    state.is_delayed = False
+    sd["_stochelo_dirty_models"] = set()
+    sd.pop("_stochelo_deferred_models", None)
+
+
+def _mark_flush_on_apps_access_if_dirty(state: ProjectState) -> None:
+    sd = state.__dict__
+    if "apps" not in sd:
+        sd.pop("_stochelo_dirty_models", None)
+        sd.pop("_stochelo_deferred_models", None)
+        sd.pop("_stochelo_needs_full_flush", None)
+        sd.pop("_stochelo_flush_on_apps_access", None)
+        return
+    if (
+        sd.get("_stochelo_dirty_models")
+        or sd.get("_stochelo_deferred_models")
+        or sd.get("_stochelo_needs_full_flush")
+    ):
+        sd["_stochelo_flush_on_apps_access"] = True
 
 
 def _flush_deferred_model_if_needed(
@@ -1690,13 +2168,33 @@ def _apply_deferred_noop_state(
             for obj in ms.options["constraints"]
         ]
     state.is_delayed = True
-    state.__dict__["_stochelo_surgical_dirty"] = True
+    _mark_dirty_model(state, model_key)
     deferred = state.__dict__.get("_stochelo_deferred_models")
     if deferred is None:
         deferred = set()
         state.__dict__["_stochelo_deferred_models"] = deferred
     deferred.add(model_key)
     return model_key
+
+
+def _relation_target_key_if_ready(
+    field: Field, model_key: tuple[str, str], state_apps: StateApps
+) -> tuple[bool, tuple[str, str] | None]:
+    """Check whether a non-M2M relation field's target is already in ``state_apps``."""
+    if field.many_to_many:
+        return False, None
+    rf = getattr(field, "remote_field", None)
+    if rf is None or getattr(rf, "parent_link", False):
+        return False, None
+    rel_model = rf.model
+    if rel_model == RECURSIVE_RELATIONSHIP_CONSTANT:
+        return True, model_key
+    target_key = _django_resolve_relation(rel_model, *model_key)
+    if target_key == model_key:
+        return True, model_key
+    if target_key[1] not in state_apps.all_models.get(target_key[0], ()):
+        return False, None
+    return True, target_key
 
 
 def _classify_surgical_op(
@@ -1708,13 +2206,18 @@ def _classify_surgical_op(
       - ``"runsql_noop"``: RunSQL with empty state_operations
       - ``"deferred_noop"``: AlterModelOptions / AlterModelManagers / AlterConstraint
       - ``"surgical_meta"``: model-local index/constraint/together/comment op
-      - ``"surgical_field"``: non-relational, non-PK, unreferenced Add/Alter/RemoveField
+      - ``"surgical_field"``: non-M2M, non-PK, unreferenced Add/Alter/RemoveField
       - ``"surgical_create"``: standalone leaf CreateModel with already-present targets
-      - ``"full"``: anything else (flush surgical state and run stock path)
+      - ``"full"``: anything else (incrementally flush dirty models and run stock path)
     """
     op_type = type(op)
     if op_type is RunSQL and not op.state_operations:
         return "runsql_noop", None
+
+    if "apps" not in state.__dict__:
+        return "full", None
+    state_apps: StateApps = state.__dict__["apps"]
+
     if op_type in _DEFERRED_NOOP_OP_TYPES:
         model_key = (
             (app_label, op.model_name_lower)
@@ -1724,10 +2227,6 @@ def _classify_surgical_op(
         if model_key in state.models:
             return "deferred_noop", model_key
         return "full", None
-
-    if "apps" not in state.__dict__:
-        return "full", None
-    state_apps: StateApps = state.__dict__["apps"]
 
     if op_type in _METADATA_SURGICAL_OP_TYPES:
         model_key = (
@@ -1754,11 +2253,17 @@ def _classify_surgical_op(
             return "full", None
         if op_type is AddField:
             f = op.field
-            if f.is_relation or f.primary_key or getattr(f, "generated", False):
+            if f.primary_key or getattr(f, "generated", False):
                 return "full", None
+            if f.is_relation:
+                ready, _ = _relation_target_key_if_ready(f, model_key, state_apps)
+                if not ready:
+                    return "full", None
             return "surgical_field", model_key
         old_f = ms.fields.get(op.name)
-        if old_f is None or old_f.is_relation or old_f.primary_key:
+        if old_f is None or old_f.primary_key or old_f.many_to_many:
+            return "full", None
+        if old_f.is_relation and getattr(old_f.remote_field, "parent_link", False):
             return "full", None
         if ms.options.get("order_with_respect_to") == op.name:
             return "full", None
@@ -1766,7 +2271,15 @@ def _classify_surgical_op(
             return "full", None
         if op_type is AlterField:
             new_f = op.field
-            if new_f.is_relation or new_f.primary_key or getattr(new_f, "generated", False):
+            if new_f.primary_key or new_f.many_to_many or getattr(new_f, "generated", False):
+                return "full", None
+            if new_f.is_relation:
+                ready, _ = _relation_target_key_if_ready(new_f, model_key, state_apps)
+                if not ready:
+                    return "full", None
+                if old_f.unique and new_f.unique:
+                    return "full", None
+            elif old_f.is_relation and old_f.unique and new_f.unique:
                 return "full", None
             if _fast_field_is_referenced(state, model_key, (op.name, new_f)):
                 return "full", None
@@ -1787,17 +2300,36 @@ def _classify_surgical_op(
             if f.many_to_many:
                 return "full", None
             if f.is_relation:
-                rel_model = f.remote_field.model
-                if rel_model == RECURSIVE_RELATIONSHIP_CONSTANT:
-                    continue
-                target_key = _django_resolve_relation(rel_model, *model_key)
-                if target_key == model_key:
-                    continue
-                if target_key[1] not in state_apps.all_models.get(target_key[0], ()):
+                ready, _ = _relation_target_key_if_ready(f, model_key, state_apps)
+                if not ready:
                     return "full", None
         return "surgical_create", model_key
 
     return "full", None
+
+
+def _flush_deferred_targets_for_surgical_op(
+    op: Any, kind: str, model_key: tuple[str, str], state: ProjectState
+) -> None:
+    deferred: set[tuple[str, str]] | None = state.__dict__.get("_stochelo_deferred_models")
+    if not deferred:
+        return
+    if kind == "surgical_create":
+        for _, f in op.fields:
+            if f.is_relation and not f.many_to_many:
+                rel_model = f.remote_field.model
+                if rel_model != RECURSIVE_RELATIONSHIP_CONSTANT:
+                    tkey = _django_resolve_relation(rel_model, *model_key)
+                    if tkey in deferred:
+                        _flush_deferred_model_if_needed(state, tkey)
+    elif kind == "surgical_field" and type(op) in (AddField, AlterField):
+        f = op.field
+        if f.is_relation and not f.many_to_many:
+            rel_model = f.remote_field.model
+            if rel_model != RECURSIVE_RELATIONSHIP_CONSTANT:
+                tkey = _django_resolve_relation(rel_model, *model_key)
+                if tkey in deferred:
+                    _flush_deferred_model_if_needed(state, tkey)
 
 
 def _apply_surgical_state_forwards(
@@ -1807,8 +2339,21 @@ def _apply_surgical_state_forwards(
     surgically render only ``model_key`` in ``state.apps``.
     """
     _invalidate_state_checkpoint(state)
+    # Record any old relation target before mutation so future incremental
+    # flushes remove stale reverse descriptors from the old target model.
+    if kind == "surgical_field" and type(op) in (AlterField, RemoveField):
+        old_ms = state.models.get(model_key)
+        if old_ms is not None:
+            old_f = old_ms.fields.get(op.name)
+            if old_f is not None and getattr(old_f, "remote_field", None) is not None:
+                rel_model = old_f.remote_field.model
+                if rel_model != RECURSIVE_RELATIONSHIP_CONSTANT:
+                    old_tkey = _django_resolve_relation(rel_model, *model_key)
+                    if old_tkey != model_key:
+                        _mark_dirty_model(state, old_tkey)
+
     # Temporarily detach apps while mutating ProjectState.models so stock
-    # state_forwards updates models + _relations without triggering a 120-model reload.
+    # state_forwards updates models + _relations without triggering a full reload.
     saved_apps = state.__dict__.pop("apps")
     try:
         op.state_forwards(app_label, state)
@@ -1862,6 +2407,7 @@ def _patched_migration_apply(
     schema_editor: Any,
     collect_sql: bool = False,
 ) -> ProjectState:
+    project_state.__dict__.pop("_stochelo_flush_on_apps_access", None)
     for operation in self.operations:
         if collect_sql:
             schema_editor.collected_sql.append("--")
@@ -1898,6 +2444,9 @@ def _patched_migration_apply(
         elif kind in ("surgical_meta", "surgical_field", "surgical_create"):
             assert model_key is not None
             _flush_deferred_model_if_needed(project_state, model_key)
+            _flush_deferred_targets_for_surgical_op(
+                operation, kind, model_key, project_state
+            )
             old_state = project_state.clone()
             ok = _apply_surgical_state_forwards(
                 operation, kind, model_key, self.app_label, project_state
@@ -1913,17 +2462,20 @@ def _patched_migration_apply(
                 backwards=False,
             )
         else:
-            # Flush any surgical / deferred dirtiness before non-surgical operations.
-            if (
-                project_state.__dict__.get("_stochelo_surgical_dirty")
-                or project_state.__dict__.get("_stochelo_deferred_models")
-                or project_state.__dict__.get("_stochelo_needs_full_flush")
+            # Incrementally reconcile any dirty/delayed models before non-surgical
+            # operations so RunPython, SeparateDatabaseAndState, and structural DDL
+            # see a consistent StateApps and keep project_state clean afterward.
+            sd = project_state.__dict__
+            if "apps" in sd and (
+                project_state.is_delayed
+                or sd.get("_stochelo_dirty_models")
+                or sd.get("_stochelo_deferred_models")
+                or sd.get("_stochelo_needs_full_flush")
             ):
-                _flush_surgical_state(
-                    project_state, render_now=("apps" in project_state.__dict__)
-                )
+                _flush_surgical_state(project_state, render_now=True)
             old_state = project_state.clone()
-            operation.state_forwards(self.app_label, project_state)
+            if type(operation) is not RunPython:
+                operation.state_forwards(self.app_label, project_state)
             _run_db_op(
                 self,
                 operation,
@@ -1936,9 +2488,10 @@ def _patched_migration_apply(
         if collect_sql and collected_sql_before == len(schema_editor.collected_sql):
             schema_editor.collected_sql.append("-- (no-op)")
 
-    # Never leak a surgically-dirty StateApps outside a forward batch.
+    # Never leak a surgically-dirty StateApps outside a forward batch, while
+    # avoiding eager flushes when callers never access the returned state.apps.
     if not _SURGICAL_STATE.in_forward_batch:
-        _flush_surgical_state(project_state, render_now=False)
+        _mark_flush_on_apps_access_if_dirty(project_state)
     return project_state
 
 
@@ -1987,6 +2540,9 @@ def _patched_migration_unapply(
         elif kind in ("surgical_meta", "surgical_field", "surgical_create"):
             assert model_key is not None
             _flush_deferred_model_if_needed(cur_state, model_key)
+            _flush_deferred_targets_for_surgical_op(
+                operation, kind, model_key, cur_state
+            )
             old_state = cur_state
             next_state = cur_state.clone()
             ok = _apply_surgical_state_forwards(
@@ -1997,10 +2553,12 @@ def _patched_migration_unapply(
             to_run.append((operation, old_state, next_state))
             cur_state = next_state
         else:
+            csd = cur_state.__dict__
             if has_apps and (
-                cur_state.__dict__.get("_stochelo_surgical_dirty")
-                or cur_state.__dict__.get("_stochelo_deferred_models")
-                or cur_state.__dict__.get("_stochelo_needs_full_flush")
+                cur_state.is_delayed
+                or csd.get("_stochelo_dirty_models")
+                or csd.get("_stochelo_deferred_models")
+                or csd.get("_stochelo_needs_full_flush")
             ):
                 _flush_surgical_state(cur_state, render_now=True)
             old_state = cur_state.clone()
@@ -2066,7 +2624,7 @@ def _patched_migrate_all_forwards(
     finally:
         _SURGICAL_STATE.in_forward_batch = prev_in_batch
     if not prev_in_batch:
-        _flush_surgical_state(state, render_now=False)
+        _mark_flush_on_apps_access_if_dirty(state)
     return state
 
 
@@ -2143,13 +2701,12 @@ def _patched_migrate_all_backwards(
 
 
 def clear_migrations_caches() -> None:
-    """Clear all migration prefix checkpoints, rendered templates, and field caches."""
-    global _CACHE_GENERATION, _FIELD_CLONE_GEN, _GLOBAL_SWAPPABLE_GEN
+    """Clear all migration prefix checkpoints and rendered templates."""
+    global _CACHE_GENERATION, _GLOBAL_SWAPPABLE_GEN
     with _CACHE_LOCK:
         _CHECKPOINTS.clear()
         _CHECKPOINT_LENGTHS.clear()
         _CACHE_GENERATION += 1
-        _FIELD_CLONE_GEN += 1
         _GLOBAL_SWAPPABLE_GEN += 1
     sw_cache = global_apps.__dict__.get("_stochelo_swappable_cache")
     if sw_cache is not None:
@@ -2184,6 +2741,11 @@ def install_migrations_accel() -> None:
 
     _ORIG["ProjectState.clone"] = ProjectState.__dict__["clone"]
     _ORIG["ProjectState.apps"] = ProjectState.__dict__["apps"]
+    _ORIG["ProjectState.clear_delayed_apps_cache"] = ProjectState.__dict__[
+        "clear_delayed_apps_cache"
+    ]
+    _ORIG["ProjectState.reload_model"] = ProjectState.__dict__["reload_model"]
+    _ORIG["ProjectState.reload_models"] = ProjectState.__dict__["reload_models"]
     _ORIG["ProjectState.add_model"] = ProjectState.__dict__["add_model"]
     _ORIG["ProjectState.remove_model"] = ProjectState.__dict__["remove_model"]
     _ORIG["ProjectState.rename_model"] = ProjectState.__dict__["rename_model"]
@@ -2243,6 +2805,9 @@ def install_migrations_accel() -> None:
 
     ProjectState.clone = _fast_project_state_clone  # type: ignore[assignment]
     ProjectState.apps = _CachedProjectStateApps()  # type: ignore[assignment]
+    ProjectState.clear_delayed_apps_cache = _patched_ps_clear_delayed_apps_cache  # type: ignore[assignment]
+    ProjectState.reload_model = _patched_ps_reload_model  # type: ignore[assignment]
+    ProjectState.reload_models = _patched_ps_reload_models  # type: ignore[assignment]
     ProjectState.add_model = _patched_ps_add_model  # type: ignore[assignment]
     ProjectState.remove_model = _patched_ps_remove_model  # type: ignore[assignment]
     ProjectState.rename_model = _patched_ps_rename_model  # type: ignore[assignment]
@@ -2318,6 +2883,9 @@ def uninstall_migrations_accel() -> None:
 
     ProjectState.clone = _ORIG["ProjectState.clone"]
     ProjectState.apps = _ORIG["ProjectState.apps"]
+    ProjectState.clear_delayed_apps_cache = _ORIG["ProjectState.clear_delayed_apps_cache"]
+    ProjectState.reload_model = _ORIG["ProjectState.reload_model"]
+    ProjectState.reload_models = _ORIG["ProjectState.reload_models"]
     ProjectState.add_model = _ORIG["ProjectState.add_model"]
     ProjectState.remove_model = _ORIG["ProjectState.remove_model"]
     ProjectState.rename_model = _ORIG["ProjectState.rename_model"]

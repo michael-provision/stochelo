@@ -484,6 +484,284 @@ pub(crate) fn is_pg_no_row_ddl_or_control_keyword(kw: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
+fn skip_pg_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+#[cfg(any(feature = "python", test))]
+fn read_pg_keyword(sql: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    let pos = skip_pg_ws_and_comments(bytes, i);
+    if pos >= bytes.len() {
+        return None;
+    }
+    let b = bytes[pos];
+    if !(b.is_ascii_alphabetic() || b == b'_') {
+        return None;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some((&sql[pos..end], end))
+}
+
+#[cfg(any(feature = "python", test))]
+fn read_pg_ident(bytes: &[u8], i: usize) -> Option<usize> {
+    let pos = skip_pg_ws_and_comments(bytes, i);
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b'"' {
+        let mut cur = pos + 1;
+        let mut has_char = false;
+        while cur < bytes.len() {
+            if bytes[cur] == b'"' {
+                if cur + 1 < bytes.len() && bytes[cur + 1] == b'"' {
+                    has_char = true;
+                    cur += 2;
+                } else {
+                    return if has_char { Some(cur + 1) } else { None };
+                }
+            } else {
+                has_char = true;
+                cur += 1;
+            }
+        }
+        return None;
+    }
+    let b = bytes[pos];
+    if !(b.is_ascii_alphabetic() || b == b'_' || b >= 0x80) {
+        return None;
+    }
+    let mut cur = pos + 1;
+    while cur < bytes.len()
+        && (bytes[cur].is_ascii_alphanumeric()
+            || bytes[cur] == b'_'
+            || bytes[cur] == b'$'
+            || bytes[cur] >= 0x80)
+    {
+        cur += 1;
+    }
+    Some(cur)
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn is_pg_alter_sequence_restart_only(stmt: &str) -> bool {
+    let bytes = stmt.as_bytes();
+    let Some((kw1, after_alter)) = read_pg_keyword(stmt, 0) else {
+        return false;
+    };
+    if !kw1.eq_ignore_ascii_case("ALTER") {
+        return false;
+    }
+    let Some((kw2, mut pos)) = read_pg_keyword(stmt, after_alter) else {
+        return false;
+    };
+    if !kw2.eq_ignore_ascii_case("SEQUENCE") {
+        return false;
+    }
+    let next_start = skip_pg_ws_and_comments(bytes, pos);
+    if next_start < bytes.len() && bytes[next_start] != b'"' {
+        if let Some((maybe_if, after_if)) = read_pg_keyword(stmt, next_start) {
+            if maybe_if.eq_ignore_ascii_case("IF") {
+                if let Some((maybe_exists, after_exists)) = read_pg_keyword(stmt, after_if) {
+                    if maybe_exists.eq_ignore_ascii_case("EXISTS") {
+                        pos = after_exists;
+                    }
+                }
+            }
+        }
+    }
+    let Some(after_ident1) = read_pg_ident(bytes, pos) else {
+        return false;
+    };
+    pos = skip_pg_ws_and_comments(bytes, after_ident1);
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        let Some(after_ident2) = read_pg_ident(bytes, pos + 1) else {
+            return false;
+        };
+        pos = after_ident2;
+    }
+    let Some((kw_restart, after_restart)) = read_pg_keyword(stmt, pos) else {
+        return false;
+    };
+    if !kw_restart.eq_ignore_ascii_case("RESTART") {
+        return false;
+    }
+    pos = skip_pg_ws_and_comments(bytes, after_restart);
+    let mut require_int = false;
+    if pos < bytes.len() && (bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+        if let Some((kw_with, after_with)) = read_pg_keyword(stmt, pos) {
+            if kw_with.eq_ignore_ascii_case("WITH") {
+                require_int = true;
+                pos = skip_pg_ws_and_comments(bytes, after_with);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if require_int
+        || (pos < bytes.len()
+            && (bytes[pos] == b'+' || bytes[pos] == b'-' || bytes[pos].is_ascii_digit()))
+    {
+        if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+            pos += 1;
+        }
+        let digit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == digit_start {
+            return false;
+        }
+        pos = skip_pg_ws_and_comments(bytes, pos);
+    }
+    if pos < bytes.len() && bytes[pos] == b';' {
+        pos = skip_pg_ws_and_comments(bytes, pos + 1);
+    }
+    pos == bytes.len()
+}
+
+#[cfg(any(feature = "python", test))]
+fn find_pg_stmt_end(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b == b';' {
+            return i;
+        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'\'' || b == b'"' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'$' {
+            if let Some(tag_end) = match_pg_dollar_tag(bytes, i) {
+                let tag = &bytes[i..tag_end];
+                i = tag_end;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn build_pg_nonempty_chunk_sqls(tables: &[String]) -> Vec<(String, usize)> {
+    const MAX_COLS_PER_QUERY: usize = 1000;
+    let mut chunk_sqls = Vec::with_capacity(tables.len().div_ceil(MAX_COLS_PER_QUERY));
+    for chunk in tables.chunks(MAX_COLS_PER_QUERY) {
+        let mut sql = String::with_capacity(chunk.len() * 32 + 8);
+        sql.push_str("SELECT ");
+        for (idx, tbl) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str("EXISTS(SELECT 1 FROM ");
+            sql.push_str(&quote_pg_savepoint_ident(tbl));
+            sql.push(')');
+        }
+        chunk_sqls.push((sql, chunk.len()));
+    }
+    chunk_sqls
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn build_pg_advanced_seq_direct_chunk_sqls(
+    sequences: &[(String, String, i64, u32)],
+) -> Vec<(String, usize)> {
+    const MAX_COLS_PER_QUERY: usize = 1000;
+    let mut chunk_sqls = Vec::with_capacity(sequences.len().div_ceil(MAX_COLS_PER_QUERY));
+    for chunk in sequences.chunks(MAX_COLS_PER_QUERY) {
+        let mut sql = String::with_capacity(chunk.len() * 84 + 8);
+        sql.push_str("SELECT ");
+        for (idx, (seq_schema, seq_name, start_val, _)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str("(SELECT is_called IS DISTINCT FROM false OR last_value IS DISTINCT FROM ");
+            sql.push_str(&start_val.to_string());
+            sql.push_str(" FROM ");
+            sql.push_str(&quote_pg_savepoint_ident(seq_schema));
+            sql.push('.');
+            sql.push_str(&quote_pg_savepoint_ident(seq_name));
+            sql.push(')');
+        }
+        chunk_sqls.push((sql, chunk.len()));
+    }
+    chunk_sqls
+}
+
+#[cfg(any(feature = "python", test))]
 pub(crate) fn multi_stmt_invalidates_prepared(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -553,8 +831,12 @@ pub(crate) fn multi_stmt_invalidates_prepared(sql: &str) -> bool {
                 i += 1;
             }
             let kw = &sql[start..i];
-            if kw.eq_ignore_ascii_case("DROP")
-                || kw.eq_ignore_ascii_case("ALTER")
+            if kw.eq_ignore_ascii_case("ALTER") {
+                let stmt_end = find_pg_stmt_end(bytes, start);
+                if !is_pg_alter_sequence_restart_only(&sql[start..stmt_end]) {
+                    return true;
+                }
+            } else if kw.eq_ignore_ascii_case("DROP")
                 || kw.eq_ignore_ascii_case("DISCARD")
                 || kw.eq_ignore_ascii_case("DEALLOCATE")
                 || kw.eq_ignore_ascii_case("PREPARE")
@@ -573,8 +855,10 @@ pub(crate) fn multi_stmt_invalidates_prepared(sql: &str) -> bool {
 
 #[cfg(any(feature = "python", test))]
 pub(crate) fn stmt_keyword_may_change_ddl(kw: &str, sql: &str) -> bool {
+    if kw.eq_ignore_ascii_case("ALTER") {
+        return !is_pg_alter_sequence_restart_only(sql);
+    }
     if kw.eq_ignore_ascii_case("CREATE")
-        || kw.eq_ignore_ascii_case("ALTER")
         || kw.eq_ignore_ascii_case("DROP")
         || kw.eq_ignore_ascii_case("DO")
         || kw.eq_ignore_ascii_case("DISCARD")
@@ -672,8 +956,12 @@ pub(crate) fn multi_stmt_may_change_ddl(sql: &str) -> bool {
                 i += 1;
             }
             let kw = &sql[start..i];
-            if kw.eq_ignore_ascii_case("CREATE")
-                || kw.eq_ignore_ascii_case("ALTER")
+            if kw.eq_ignore_ascii_case("ALTER") {
+                let stmt_end = find_pg_stmt_end(bytes, start);
+                if !is_pg_alter_sequence_restart_only(&sql[start..stmt_end]) {
+                    return true;
+                }
+            } else if kw.eq_ignore_ascii_case("CREATE")
                 || kw.eq_ignore_ascii_case("DROP")
                 || kw.eq_ignore_ascii_case("DO")
                 || kw.eq_ignore_ascii_case("DISCARD")
@@ -3044,26 +3332,28 @@ mod py_wire_v2 {
     use rusqlite::{ErrorCode as SqliteErrorCode, Row as SqliteRow};
 
     use super::{
-        build_pg_control_batch, build_pg_prepare_types, close_all_async_pg_pools,
+        build_pg_advanced_seq_direct_chunk_sqls, build_pg_control_batch,
+        build_pg_nonempty_chunk_sqls, build_pg_prepare_types, close_all_async_pg_pools,
         contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_nd,
         decode_pg_binary_hstore, decode_pg_binary_range, decode_pg_binary_tsvector, encode_pg_inet,
         encode_pg_numeric_vec, encode_wire_params_unnamed, encode_wire_params_untyped_text,
         first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
         format_pg_range_text_wire, has_multiple_sql_statements, infer_wire_param_oids_inline,
         invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
-        is_pg_no_row_ddl_or_control_keyword, is_pg_prepare_type_mismatch, is_rollback_to_savepoint,
-        is_valid_ymd, join_sql_flush_batch, map_sqlite_wire_err, multi_stmt_invalidates_prepared,
-        multi_stmt_may_change_ddl, parse_iso_date, parse_iso_datetime, parse_iso_time,
-        parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name,
-        pg_interval_to_dsu, pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid,
-        pipeline_all, pipeline_ordered, push_pg_array_text_str, quote_pg_savepoint_ident,
-        rewrite_django_sql, run_async_pg_query_with_threshold, scalar_oid_to_array_oid,
-        stmt_keyword_may_change_ddl, try_elide_pending_savepoint_commit,
-        try_local_savepoint_rollback, widen_pg_int_oid, widen_pg_param_oid, ymdhmsu_to_pg_micros,
-        Limit, OpenCursorEntry, ParamOids, PendingControlOp, PgColDesc, PgCoreConnectErr,
-        PgDbapiBoundParam, PgRawBytes, PgSessionCore, PgSqlMode, PgUnnamedParam, PgWireQueryErr,
-        SimpleQueryMessage, SqliteBackup, SqliteBackupStepResult, SqliteConnection,
-        SqliteDatabaseName, SqliteOwnedData, SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
+        is_pg_alter_sequence_restart_only, is_pg_no_row_ddl_or_control_keyword,
+        is_pg_prepare_type_mismatch, is_rollback_to_savepoint, is_valid_ymd, join_sql_flush_batch,
+        map_sqlite_wire_err, multi_stmt_invalidates_prepared, multi_stmt_may_change_ddl,
+        parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
+        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
+        pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid, pipeline_all,
+        pipeline_ordered, push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
+        run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
+        try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
+        widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
+        PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
+        PgSessionCore, PgSqlMode, PgUnnamedParam, PgWireQueryErr, SimpleQueryMessage, SqliteBackup,
+        SqliteBackupStepResult, SqliteConnection, SqliteDatabaseName, SqliteOwnedData,
+        SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
     };
     use crate::ir::Dialect;
     use crate::pg_copy::py_pg_copy::{
@@ -7675,6 +7965,34 @@ mod py_wire_v2 {
         WHERE fk.contype = 'f' \
           AND pg_catalog.pg_table_is_visible(ref_c.oid)";
 
+    const PG_FLUSH_TABLE_SEQUENCES_SQL: &str = "SELECT DISTINCT \
+        c.relname::text, \
+        sn.nspname::text, \
+        sc.relname::text, \
+        sq.seqstart, \
+        sc.oid \
+        FROM pg_catalog.pg_class c \
+        JOIN pg_catalog.pg_depend d \
+          ON d.refobjid = c.oid \
+         AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+         AND d.classid = 'pg_catalog.pg_class'::regclass \
+         AND d.deptype IN ('a', 'i') \
+        JOIN pg_catalog.pg_class sc \
+          ON sc.oid = d.objid \
+         AND sc.relkind = 'S' \
+        JOIN pg_catalog.pg_namespace sn \
+          ON sn.oid = sc.relnamespace \
+        JOIN pg_catalog.pg_sequence sq \
+          ON sq.seqrelid = sc.oid \
+        WHERE c.relkind IN ('r', 'p', 'f') \
+          AND pg_catalog.pg_table_is_visible(c.oid)";
+
+    const PG_FLUSH_ADVANCED_SEQS_PG18_SQL: &str = "SELECT sq.seqrelid \
+        FROM pg_catalog.pg_sequence sq \
+        CROSS JOIN LATERAL pg_catalog.pg_get_sequence_data(sq.seqrelid) sd \
+        WHERE sq.seqrelid = ANY($1::oid[]) \
+          AND (sd.is_called IS DISTINCT FROM false OR sd.last_value IS DISTINCT FROM sq.seqstart)";
+
     const PG_INTROSPECT_CONSTRAINTS_SQL: &str = "SELECT \
         c.conname::text, \
         array(\
@@ -7761,7 +8079,24 @@ mod py_wire_v2 {
         Ok(out)
     }
 
-    type PgFlushMetadata = (Vec<String>, Vec<(String, String)>);
+    type PgOwnedSequenceMeta = (String, String, String, i64, u32);
+    type PgSeqCheckSpec = (String, String, i64, u32);
+    type PgFlushMetadata = (Vec<String>, Vec<(String, String)>, Vec<PgOwnedSequenceMeta>);
+
+    #[inline]
+    fn record_pg_query_err(
+        e: tokio_postgres::Error,
+        in_tx: bool,
+        tx_aborted: &mut bool,
+        io_errored: &mut bool,
+    ) -> PgExecErr {
+        if in_tx && e.as_db_error().is_some() {
+            *tx_aborted = true;
+        } else if e.as_db_error().is_none() {
+            *io_errored = true;
+        }
+        PgExecErr::Pg(e)
+    }
 
     #[pyclass]
     pub struct RustPgSession {
@@ -7798,6 +8133,354 @@ mod py_wire_v2 {
                 });
             }
             Ok(())
+        }
+
+        fn run_flush_state_check(
+            &self,
+            tables: &[String],
+            sequences: &[PgSeqCheckSpec],
+        ) -> Result<(Vec<bool>, Vec<bool>), PgExecErr> {
+            if tables.is_empty() && sequences.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let table_chunks = build_pg_nonempty_chunk_sqls(tables);
+            let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+            let use_prepared = guard.prepare_threshold.is_some();
+            let use_pg18_seq_data = guard.server_version >= 180000;
+            let needs_begin = !guard.autocommit && !guard.in_tx;
+            let ctrl = build_pg_control_batch(
+                needs_begin,
+                &guard.begin_sql,
+                &guard.pending_savepoint_ops,
+            );
+            guard.pending_savepoint_ops.clear();
+            let PgSessionCore {
+                runtime,
+                client,
+                stmts,
+                in_tx,
+                tx_aborted,
+                io_errored,
+                ..
+            } = &mut *guard;
+            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+
+            let seq_direct_chunks: Vec<(String, usize)> = if !sequences.is_empty() && !use_pg18_seq_data
+            {
+                build_pg_advanced_seq_direct_chunk_sqls(sequences)
+            } else {
+                Vec::new()
+            };
+            let seq_oids: Vec<u32> = if !sequences.is_empty() && use_pg18_seq_data {
+                sequences.iter().map(|(_, _, _, oid)| *oid).collect()
+            } else {
+                Vec::new()
+            };
+            let need_pg18_seq_query = !seq_oids.is_empty();
+            let oid_array_param_oids: [u32; 1] = [PgType::OID_ARRAY.oid()];
+
+            let all_bool_chunks: Vec<(&str, usize)> = table_chunks
+                .iter()
+                .map(|(s, n)| (s.as_str(), *n))
+                .chain(seq_direct_chunks.iter().map(|(s, n)| (s.as_str(), *n)))
+                .collect();
+
+            if use_prepared {
+                let mut bool_stmts: Vec<Option<tokio_postgres::Statement>> = all_bool_chunks
+                    .iter()
+                    .map(|(sql, _)| {
+                        stmts
+                            .get(sql, PgSqlMode::Native, &[])
+                            .map(|e| e.stmt.clone())
+                    })
+                    .collect();
+                let mut pg18_seq_stmt = if need_pg18_seq_query {
+                    stmts
+                        .get(
+                            PG_FLUSH_ADVANCED_SEQS_PG18_SQL,
+                            PgSqlMode::Native,
+                            &oid_array_param_oids,
+                        )
+                        .map(|e| e.stmt.clone())
+                } else {
+                    None
+                };
+
+                let missing_bool_indices: Vec<usize> = bool_stmts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| if s.is_none() { Some(i) } else { None })
+                    .collect();
+                let missing_pg18_seq = need_pg18_seq_query && pg18_seq_stmt.is_none();
+
+                let mut pending_ctrl = ctrl;
+                if !missing_bool_indices.is_empty() || missing_pg18_seq {
+                    if let Some(ctrl_sql) = pending_ctrl.take() {
+                        match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                return Err(record_pg_query_err(e, *in_tx, tx_aborted, io_errored));
+                            }
+                        }
+                    }
+                    let bool_prep_futs: Vec<_> = missing_bool_indices
+                        .iter()
+                        .map(|&idx| client.prepare(all_bool_chunks[idx].0))
+                        .collect();
+                    let (bool_prep_res, seq_prep_res) = if missing_pg18_seq {
+                        let (br, sr) = runtime.block_on(pipeline_ordered(
+                            pipeline_all(bool_prep_futs),
+                            client.prepare_typed(
+                                PG_FLUSH_ADVANCED_SEQS_PG18_SQL,
+                                &[PgType::OID_ARRAY],
+                            ),
+                        ));
+                        (br, Some(sr))
+                    } else {
+                        (runtime.block_on(pipeline_all(bool_prep_futs)), None)
+                    };
+                    for (&idx, res) in missing_bool_indices.iter().zip(bool_prep_res.into_iter()) {
+                        let st = res
+                            .map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                        stmts.insert(
+                            all_bool_chunks[idx].0,
+                            PgSqlMode::Native,
+                            &[],
+                            st.clone(),
+                            0,
+                        );
+                        bool_stmts[idx] = Some(st);
+                    }
+                    if let Some(sr) = seq_prep_res {
+                        let st = sr
+                            .map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                        stmts.insert(
+                            PG_FLUSH_ADVANCED_SEQS_PG18_SQL,
+                            PgSqlMode::Native,
+                            &oid_array_param_oids,
+                            st.clone(),
+                            1,
+                        );
+                        pg18_seq_stmt = Some(st);
+                    }
+                }
+
+                let resolved_bool_stmts: Vec<tokio_postgres::Statement> = bool_stmts
+                    .into_iter()
+                    .map(|s| s.expect("prepared bool chunk"))
+                    .collect();
+
+                let (bool_results, pg18_seq_res) = match (pending_ctrl, pg18_seq_stmt.as_ref()) {
+                    (Some(ctrl_sql), Some(seq_st)) => {
+                        let bool_futs: Vec<_> = resolved_bool_stmts
+                            .iter()
+                            .map(|st| client.query_one(st, &[]))
+                            .collect();
+                        let (b_res, (br, sr)) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            pipeline_ordered(
+                                pipeline_all(bool_futs),
+                                client.query(seq_st, &[&seq_oids]),
+                            ),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                return Err(record_pg_query_err(e, *in_tx, tx_aborted, io_errored));
+                            }
+                        }
+                        (br, Some(sr))
+                    }
+                    (Some(ctrl_sql), None) => {
+                        let bool_futs: Vec<_> = resolved_bool_stmts
+                            .iter()
+                            .map(|st| client.query_one(st, &[]))
+                            .collect();
+                        let (b_res, br) = runtime.block_on(pipeline_ordered(
+                            client.batch_execute(&ctrl_sql),
+                            pipeline_all(bool_futs),
+                        ));
+                        match b_res {
+                            Ok(()) => {
+                                if needs_begin {
+                                    *in_tx = true;
+                                }
+                            }
+                            Err(e) => {
+                                return Err(record_pg_query_err(e, *in_tx, tx_aborted, io_errored));
+                            }
+                        }
+                        (br, None)
+                    }
+                    (None, Some(seq_st)) => {
+                        let bool_futs: Vec<_> = resolved_bool_stmts
+                            .iter()
+                            .map(|st| client.query_one(st, &[]))
+                            .collect();
+                        let (br, sr) = runtime.block_on(pipeline_ordered(
+                            pipeline_all(bool_futs),
+                            client.query(seq_st, &[&seq_oids]),
+                        ));
+                        (br, Some(sr))
+                    }
+                    (None, None) => {
+                        let bool_futs: Vec<_> = resolved_bool_stmts
+                            .iter()
+                            .map(|st| client.query_one(st, &[]))
+                            .collect();
+                        (runtime.block_on(pipeline_all(bool_futs)), None)
+                    }
+                };
+
+                let mut table_flags = Vec::with_capacity(tables.len());
+                let mut seq_direct_flags = Vec::with_capacity(if !use_pg18_seq_data {
+                    sequences.len()
+                } else {
+                    0
+                });
+                let table_chunk_count = table_chunks.len();
+                for (chunk_idx, (res, &(_, count))) in
+                    bool_results.into_iter().zip(all_bool_chunks.iter()).enumerate()
+                {
+                    let row =
+                        res.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let target = if chunk_idx < table_chunk_count {
+                        &mut table_flags
+                    } else {
+                        &mut seq_direct_flags
+                    };
+                    for col_idx in 0..count {
+                        target.push(row.get::<usize, bool>(col_idx));
+                    }
+                }
+                let seq_flags = if let Some(sr) = pg18_seq_res {
+                    let rows =
+                        sr.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let adv_oids: HashSet<u32> =
+                        rows.iter().map(|r| r.get::<usize, u32>(0)).collect();
+                    sequences
+                        .iter()
+                        .map(|(_, _, _, oid)| adv_oids.contains(oid))
+                        .collect()
+                } else {
+                    seq_direct_flags
+                };
+                return Ok((table_flags, seq_flags));
+            }
+
+            let (bool_results, pg18_seq_res) = match (ctrl, need_pg18_seq_query) {
+                (Some(ctrl_sql), true) => {
+                    let bool_futs: Vec<_> = all_bool_chunks
+                        .iter()
+                        .map(|(sql, _)| client.query_typed_one(*sql, &[]))
+                        .collect();
+                    let (b_res, (br, sr)) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(&ctrl_sql),
+                        pipeline_ordered(
+                            pipeline_all(bool_futs),
+                            client.query_typed(
+                                PG_FLUSH_ADVANCED_SEQS_PG18_SQL,
+                                &[(&seq_oids, PgType::OID_ARRAY)],
+                            ),
+                        ),
+                    ));
+                    match b_res {
+                        Ok(()) => {
+                            if needs_begin {
+                                *in_tx = true;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(record_pg_query_err(e, *in_tx, tx_aborted, io_errored));
+                        }
+                    }
+                    (br, Some(sr))
+                }
+                (Some(ctrl_sql), false) => {
+                    let bool_futs: Vec<_> = all_bool_chunks
+                        .iter()
+                        .map(|(sql, _)| client.query_typed_one(*sql, &[]))
+                        .collect();
+                    let (b_res, br) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(&ctrl_sql),
+                        pipeline_all(bool_futs),
+                    ));
+                    match b_res {
+                        Ok(()) => {
+                            if needs_begin {
+                                *in_tx = true;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(record_pg_query_err(e, *in_tx, tx_aborted, io_errored));
+                        }
+                    }
+                    (br, None)
+                }
+                (None, true) => {
+                    let bool_futs: Vec<_> = all_bool_chunks
+                        .iter()
+                        .map(|(sql, _)| client.query_typed_one(*sql, &[]))
+                        .collect();
+                    let (br, sr) = runtime.block_on(pipeline_ordered(
+                        pipeline_all(bool_futs),
+                        client.query_typed(
+                            PG_FLUSH_ADVANCED_SEQS_PG18_SQL,
+                            &[(&seq_oids, PgType::OID_ARRAY)],
+                        ),
+                    ));
+                    (br, Some(sr))
+                }
+                (None, false) => {
+                    let bool_futs: Vec<_> = all_bool_chunks
+                        .iter()
+                        .map(|(sql, _)| client.query_typed_one(*sql, &[]))
+                        .collect();
+                    (runtime.block_on(pipeline_all(bool_futs)), None)
+                }
+            };
+
+            let mut table_flags = Vec::with_capacity(tables.len());
+            let mut seq_direct_flags = Vec::with_capacity(if !use_pg18_seq_data {
+                sequences.len()
+            } else {
+                0
+            });
+            let table_chunk_count = table_chunks.len();
+            for (chunk_idx, (res, &(_, count))) in
+                bool_results.into_iter().zip(all_bool_chunks.iter()).enumerate()
+            {
+                let row = res.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                let target = if chunk_idx < table_chunk_count {
+                    &mut table_flags
+                } else {
+                    &mut seq_direct_flags
+                };
+                for col_idx in 0..count {
+                    target.push(row.get::<usize, bool>(col_idx));
+                }
+            }
+            let seq_flags = if let Some(sr) = pg18_seq_res {
+                let rows =
+                    sr.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                let adv_oids: HashSet<u32> =
+                    rows.iter().map(|r| r.get::<usize, u32>(0)).collect();
+                sequences
+                    .iter()
+                    .map(|(_, _, _, oid)| adv_oids.contains(oid))
+                    .collect()
+            } else {
+                seq_direct_flags
+            };
+            Ok((table_flags, seq_flags))
         }
     }
 
@@ -8632,7 +9315,7 @@ mod py_wire_v2 {
 
             if no_params && !is_multi_stmt && is_pg_no_row_ddl_or_control_keyword(kw) {
                 let clear_stmts = kw.eq_ignore_ascii_case("DROP")
-                    || kw.eq_ignore_ascii_case("ALTER")
+                    || (kw.eq_ignore_ascii_case("ALTER") && !is_pg_alter_sequence_restart_only(sql))
                     || kw.eq_ignore_ascii_case("DISCARD")
                     || kw.eq_ignore_ascii_case("PREPARE")
                     || kw.eq_ignore_ascii_case("DEALLOCATE")
@@ -10037,134 +10720,70 @@ mod py_wire_v2 {
                 } = &mut *guard;
                 let client = client.as_ref().ok_or(PgExecErr::Closed)?;
 
-                let (rows_safe, rows_fk) = if use_prepared {
-                    let s1 = stmts
-                        .get(PG_FLUSH_SAFE_TABLES_SQL, PgSqlMode::Native, &[])
-                        .map(|e| e.stmt.clone());
-                    let s2 = stmts
-                        .get(PG_FLUSH_FK_EDGES_SQL, PgSqlMode::Native, &[])
-                        .map(|e| e.stmt.clone());
-                    let (stmt1, stmt2, pending_ctrl) = match (s1, s2) {
-                        (Some(a), Some(b)) => (a, b, ctrl),
-                        (opt_a, opt_b) => {
-                            if let Some(ctrl_sql) = ctrl {
-                                match runtime.block_on(client.batch_execute(&ctrl_sql)) {
-                                    Ok(()) => {
-                                        if needs_begin {
-                                            *in_tx = true;
-                                        }
+                let meta_sqls = [
+                    PG_FLUSH_SAFE_TABLES_SQL,
+                    PG_FLUSH_FK_EDGES_SQL,
+                    PG_FLUSH_TABLE_SEQUENCES_SQL,
+                ];
+                let (rows_safe, rows_fk, rows_seqs) = if use_prepared {
+                    let mut cached: [Option<tokio_postgres::Statement>; 3] = [
+                        stmts
+                            .get(meta_sqls[0], PgSqlMode::Native, &[])
+                            .map(|e| e.stmt.clone()),
+                        stmts
+                            .get(meta_sqls[1], PgSqlMode::Native, &[])
+                            .map(|e| e.stmt.clone()),
+                        stmts
+                            .get(meta_sqls[2], PgSqlMode::Native, &[])
+                            .map(|e| e.stmt.clone()),
+                    ];
+                    let missing: Vec<usize> = cached
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| if s.is_none() { Some(i) } else { None })
+                        .collect();
+                    let mut pending_ctrl = ctrl;
+                    if !missing.is_empty() {
+                        if let Some(ctrl_sql) = pending_ctrl.take() {
+                            match runtime.block_on(client.batch_execute(&ctrl_sql)) {
+                                Ok(()) => {
+                                    if needs_begin {
+                                        *in_tx = true;
                                     }
-                                    Err(e) => {
-                                        if *in_tx && e.as_db_error().is_some() {
-                                            *tx_aborted = true;
-                                        } else if e.as_db_error().is_none() {
-                                            *io_errored = true;
-                                        }
-                                        return Err(PgExecErr::Pg(e));
-                                    }
+                                }
+                                Err(e) => {
+                                    return Err(record_pg_query_err(
+                                        e,
+                                        *in_tx,
+                                        tx_aborted,
+                                        io_errored,
+                                    ));
                                 }
                             }
-                            let (a, b) = match (opt_a, opt_b) {
-                                (None, None) => {
-                                    let (p1, p2) = runtime.block_on(pipeline_ordered(
-                                        client.prepare(PG_FLUSH_SAFE_TABLES_SQL),
-                                        client.prepare(PG_FLUSH_FK_EDGES_SQL),
-                                    ));
-                                    let st1 = match p1 {
-                                        Ok(s) => s,
-                                        Err(e) => {
-                                            if *in_tx && e.as_db_error().is_some() {
-                                                *tx_aborted = true;
-                                            } else if e.as_db_error().is_none() {
-                                                *io_errored = true;
-                                            }
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    };
-                                    let st2 = match p2 {
-                                        Ok(s) => s,
-                                        Err(e) => {
-                                            if *in_tx && e.as_db_error().is_some() {
-                                                *tx_aborted = true;
-                                            } else if e.as_db_error().is_none() {
-                                                *io_errored = true;
-                                            }
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    };
-                                    stmts.insert(
-                                        PG_FLUSH_SAFE_TABLES_SQL,
-                                        PgSqlMode::Native,
-                                        &[],
-                                        st1.clone(),
-                                        0,
-                                    );
-                                    stmts.insert(
-                                        PG_FLUSH_FK_EDGES_SQL,
-                                        PgSqlMode::Native,
-                                        &[],
-                                        st2.clone(),
-                                        0,
-                                    );
-                                    (st1, st2)
-                                }
-                                (None, Some(b)) => {
-                                    let st1 = match runtime
-                                        .block_on(client.prepare(PG_FLUSH_SAFE_TABLES_SQL))
-                                    {
-                                        Ok(s) => s,
-                                        Err(e) => {
-                                            if *in_tx && e.as_db_error().is_some() {
-                                                *tx_aborted = true;
-                                            } else if e.as_db_error().is_none() {
-                                                *io_errored = true;
-                                            }
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    };
-                                    stmts.insert(
-                                        PG_FLUSH_SAFE_TABLES_SQL,
-                                        PgSqlMode::Native,
-                                        &[],
-                                        st1.clone(),
-                                        0,
-                                    );
-                                    (st1, b)
-                                }
-                                (Some(a), None) => {
-                                    let st2 = match runtime
-                                        .block_on(client.prepare(PG_FLUSH_FK_EDGES_SQL))
-                                    {
-                                        Ok(s) => s,
-                                        Err(e) => {
-                                            if *in_tx && e.as_db_error().is_some() {
-                                                *tx_aborted = true;
-                                            } else if e.as_db_error().is_none() {
-                                                *io_errored = true;
-                                            }
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    };
-                                    stmts.insert(
-                                        PG_FLUSH_FK_EDGES_SQL,
-                                        PgSqlMode::Native,
-                                        &[],
-                                        st2.clone(),
-                                        0,
-                                    );
-                                    (a, st2)
-                                }
-                                (Some(a), Some(b)) => (a, b),
-                            };
-                            (a, b, None)
                         }
+                        let prep_futs: Vec<_> =
+                            missing.iter().map(|&idx| client.prepare(meta_sqls[idx])).collect();
+                        let prep_res = runtime.block_on(pipeline_all(prep_futs));
+                        for (&idx, res) in missing.iter().zip(prep_res.into_iter()) {
+                            let st = res.map_err(|e| {
+                                record_pg_query_err(e, *in_tx, tx_aborted, io_errored)
+                            })?;
+                            stmts.insert(meta_sqls[idx], PgSqlMode::Native, &[], st.clone(), 0);
+                            cached[idx] = Some(st);
+                        }
+                    }
+                    let [Some(stmt1), Some(stmt2), Some(stmt3)] = cached else {
+                        unreachable!("prepared flush metadata statements");
                     };
-                    if let Some(ctrl_sql) = pending_ctrl {
-                        let (b_res, (q1, q2)) = runtime.block_on(pipeline_ordered(
+                    let (q1, (q2, q3)) = if let Some(ctrl_sql) = pending_ctrl {
+                        let (b_res, triple) = runtime.block_on(pipeline_ordered(
                             client.batch_execute(&ctrl_sql),
                             pipeline_ordered(
                                 client.query(&stmt1, &[]),
-                                client.query(&stmt2, &[]),
+                                pipeline_ordered(
+                                    client.query(&stmt2, &[]),
+                                    client.query(&stmt3, &[]),
+                                ),
                             ),
                         ));
                         match b_res {
@@ -10174,73 +10793,41 @@ mod py_wire_v2 {
                                 }
                             }
                             Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
+                                return Err(record_pg_query_err(
+                                    e,
+                                    *in_tx,
+                                    tx_aborted,
+                                    io_errored,
+                                ));
                             }
                         }
-                        let r1 = match q1 {
-                            Ok(r) => r,
-                            Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
-                            }
-                        };
-                        let r2 = match q2 {
-                            Ok(r) => r,
-                            Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
-                            }
-                        };
-                        (r1, r2)
+                        triple
                     } else {
-                        let (q1, q2) = runtime.block_on(pipeline_ordered(
+                        runtime.block_on(pipeline_ordered(
                             client.query(&stmt1, &[]),
-                            client.query(&stmt2, &[]),
-                        ));
-                        let r1 = match q1 {
-                            Ok(r) => r,
-                            Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
-                            }
-                        };
-                        let r2 = match q2 {
-                            Ok(r) => r,
-                            Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
-                            }
-                        };
-                        (r1, r2)
-                    }
+                            pipeline_ordered(
+                                client.query(&stmt2, &[]),
+                                client.query(&stmt3, &[]),
+                            ),
+                        ))
+                    };
+                    let r1 =
+                        q1.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let r2 =
+                        q2.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let r3 =
+                        q3.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    (r1, r2, r3)
                 } else {
-                    let (q1, q2) = if let Some(ctrl_sql) = ctrl {
-                        let (b_res, pair) = runtime.block_on(pipeline_ordered(
+                    let (q1, (q2, q3)) = if let Some(ctrl_sql) = ctrl {
+                        let (b_res, triple) = runtime.block_on(pipeline_ordered(
                             client.batch_execute(&ctrl_sql),
                             pipeline_ordered(
                                 client.query_typed(PG_FLUSH_SAFE_TABLES_SQL, &[]),
-                                client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                                pipeline_ordered(
+                                    client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                                    client.query_typed(PG_FLUSH_TABLE_SEQUENCES_SQL, &[]),
+                                ),
                             ),
                         ));
                         match b_res {
@@ -10250,44 +10837,31 @@ mod py_wire_v2 {
                                 }
                             }
                             Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
+                                return Err(record_pg_query_err(
+                                    e,
+                                    *in_tx,
+                                    tx_aborted,
+                                    io_errored,
+                                ));
                             }
                         }
-                        pair
+                        triple
                     } else {
                         runtime.block_on(pipeline_ordered(
                             client.query_typed(PG_FLUSH_SAFE_TABLES_SQL, &[]),
-                            client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                            pipeline_ordered(
+                                client.query_typed(PG_FLUSH_FK_EDGES_SQL, &[]),
+                                client.query_typed(PG_FLUSH_TABLE_SEQUENCES_SQL, &[]),
+                            ),
                         ))
                     };
-                    let r1 = match q1 {
-                        Ok(r) => r,
-                        Err(e) => {
-                            if *in_tx && e.as_db_error().is_some() {
-                                *tx_aborted = true;
-                            } else if e.as_db_error().is_none() {
-                                *io_errored = true;
-                            }
-                            return Err(PgExecErr::Pg(e));
-                        }
-                    };
-                    let r2 = match q2 {
-                        Ok(r) => r,
-                        Err(e) => {
-                            if *in_tx && e.as_db_error().is_some() {
-                                *tx_aborted = true;
-                            } else if e.as_db_error().is_none() {
-                                *io_errored = true;
-                            }
-                            return Err(PgExecErr::Pg(e));
-                        }
-                    };
-                    (r1, r2)
+                    let r1 =
+                        q1.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let r2 =
+                        q2.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    let r3 =
+                        q3.map_err(|e| record_pg_query_err(e, *in_tx, tx_aborted, io_errored))?;
+                    (r1, r2, r3)
                 };
 
                 let mut safe_tables = Vec::with_capacity(rows_safe.len());
@@ -10301,7 +10875,17 @@ mod py_wire_v2 {
                 for row in &rows_fk {
                     fk_edges.push((row.get::<_, String>(0), row.get::<_, String>(1)));
                 }
-                Ok((safe_tables, fk_edges))
+                let mut table_seqs = Vec::with_capacity(rows_seqs.len());
+                for row in &rows_seqs {
+                    table_seqs.push((
+                        row.get::<_, String>(0),
+                        row.get::<_, String>(1),
+                        row.get::<_, String>(2),
+                        row.get::<_, i64>(3),
+                        row.get::<_, u32>(4),
+                    ));
+                }
+                Ok((safe_tables, fk_edges, table_seqs))
             })
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
@@ -10316,128 +10900,41 @@ mod py_wire_v2 {
             if tables.is_empty() {
                 return Ok(Vec::new());
             }
-            const MAX_COLS_PER_QUERY: usize = 1000;
-            let mut chunk_sqls: Vec<(String, usize)> =
-                Vec::with_capacity(tables.len().div_ceil(MAX_COLS_PER_QUERY));
-            for chunk in tables.chunks(MAX_COLS_PER_QUERY) {
-                let mut sql = String::with_capacity(chunk.len() * 32 + 8);
-                sql.push_str("SELECT ");
-                for (idx, tbl) in chunk.iter().enumerate() {
-                    if idx > 0 {
-                        sql.push_str(", ");
-                    }
-                    sql.push_str("EXISTS(SELECT 1 FROM ");
-                    sql.push_str(&quote_pg_savepoint_ident(tbl));
-                    sql.push(')');
-                }
-                chunk_sqls.push((sql, chunk.len()));
+            let (flags, _) = py
+                .detach(|| self.run_flush_state_check(&tables, &[]))
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            Ok(flags)
+        }
+
+        fn check_advanced_sequences(
+            &self,
+            py: Python<'_>,
+            sequences: Vec<PgSeqCheckSpec>,
+        ) -> PyResult<Vec<bool>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            if sequences.is_empty() {
+                return Ok(Vec::new());
             }
-            let total_tables = tables.len();
-            py.detach(|| {
-                let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                let needs_begin = !guard.autocommit && !guard.in_tx;
-                let ctrl = build_pg_control_batch(
-                    needs_begin,
-                    &guard.begin_sql,
-                    &guard.pending_savepoint_ops,
-                );
-                guard.pending_savepoint_ops.clear();
-                let PgSessionCore {
-                    runtime,
-                    client,
-                    in_tx,
-                    tx_aborted,
-                    io_errored,
-                    ..
-                } = &mut *guard;
-                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+            let (_, flags) = py
+                .detach(|| self.run_flush_state_check(&[], &sequences))
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            Ok(flags)
+        }
 
-                if chunk_sqls.len() == 1 {
-                    let (ref sql, count) = chunk_sqls[0];
-                    let row_res = if let Some(ctrl_sql) = ctrl {
-                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                            client.batch_execute(&ctrl_sql),
-                            client.query_typed_one(sql, &[]),
-                        ));
-                        match b_res {
-                            Ok(()) => {
-                                if needs_begin {
-                                    *in_tx = true;
-                                }
-                            }
-                            Err(e) => {
-                                if *in_tx && e.as_db_error().is_some() {
-                                    *tx_aborted = true;
-                                } else if e.as_db_error().is_none() {
-                                    *io_errored = true;
-                                }
-                                return Err(PgExecErr::Pg(e));
-                            }
-                        }
-                        q_res
-                    } else {
-                        runtime.block_on(client.query_typed_one(sql, &[]))
-                    };
-                    let row = match row_res {
-                        Ok(r) => r,
-                        Err(e) => {
-                            if *in_tx && e.as_db_error().is_some() {
-                                *tx_aborted = true;
-                            } else if e.as_db_error().is_none() {
-                                *io_errored = true;
-                            }
-                            return Err(PgExecErr::Pg(e));
-                        }
-                    };
-                    let mut out = Vec::with_capacity(count);
-                    for idx in 0..count {
-                        out.push(row.get::<usize, bool>(idx));
-                    }
-                    return Ok(out);
-                }
-
-                if let Some(ctrl_sql) = ctrl {
-                    match runtime.block_on(client.batch_execute(&ctrl_sql)) {
-                        Ok(()) => {
-                            if needs_begin {
-                                *in_tx = true;
-                            }
-                        }
-                        Err(e) => {
-                            if *in_tx && e.as_db_error().is_some() {
-                                *tx_aborted = true;
-                            } else if e.as_db_error().is_none() {
-                                *io_errored = true;
-                            }
-                            return Err(PgExecErr::Pg(e));
-                        }
-                    }
-                }
-                let futs: Vec<_> = chunk_sqls
-                    .iter()
-                    .map(|(sql, _)| client.query_typed_one(sql, &[]))
-                    .collect();
-                let results = runtime.block_on(pipeline_all(futs));
-                let mut out = Vec::with_capacity(total_tables);
-                for (res, (_, count)) in results.into_iter().zip(chunk_sqls.iter()) {
-                    let row = match res {
-                        Ok(r) => r,
-                        Err(e) => {
-                            if *in_tx && e.as_db_error().is_some() {
-                                *tx_aborted = true;
-                            } else if e.as_db_error().is_none() {
-                                *io_errored = true;
-                            }
-                            return Err(PgExecErr::Pg(e));
-                        }
-                    };
-                    for idx in 0..*count {
-                        out.push(row.get::<usize, bool>(idx));
-                    }
-                }
-                Ok(out)
-            })
-            .map_err(|e| pg_exec_err_to_py(py, e))
+        fn check_flush_state(
+            &self,
+            py: Python<'_>,
+            tables: Vec<String>,
+            sequences: Vec<PgSeqCheckSpec>,
+        ) -> PyResult<(Vec<bool>, Vec<bool>)> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            if tables.is_empty() && sequences.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            py.detach(|| self.run_flush_state_check(&tables, &sequences))
+                .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
         #[pyo3(signature = (table_name, default_am="btree", index_suffix="idx"))]
@@ -16611,6 +17108,88 @@ mod tests {
                 "DELETE FROM \"b\";;".to_string(),
             ]),
             "DELETE FROM \"a\"; DELETE FROM \"b\""
+        );
+    }
+
+    #[test]
+    fn alter_sequence_restart_preserves_prepared_and_ddl_epoch() {
+        assert!(is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART"
+        ));
+        assert!(is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART;"
+        ));
+        assert!(is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE IF EXISTS \"public\".\"t1_id_seq\" RESTART WITH 1;"
+        ));
+        assert!(is_pg_alter_sequence_restart_only(
+            "/* flush */ ALTER SEQUENCE \"s\".\"my\"\"seq\" RESTART -10 -- done"
+        ));
+        assert!(is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"if\" RESTART"
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" START WITH 100"
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART OWNED BY NONE"
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RENAME TO \"t2_id_seq\""
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART WITH"
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART; DROP TABLE \"t1\""
+        ));
+        assert!(!is_pg_alter_sequence_restart_only(
+            "ALTER TABLE \"t1\" ADD COLUMN z int"
+        ));
+
+        let flush_batch = "BEGIN; LOCK TABLE \"t1\" IN ACCESS EXCLUSIVE MODE; \
+            SET CONSTRAINTS ALL DEFERRED; DELETE FROM \"t1\"; \
+            ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART; \
+            ALTER SEQUENCE \"public\".\"t2_id_seq\" RESTART; COMMIT;";
+        assert!(!multi_stmt_invalidates_prepared(flush_batch));
+        assert!(!multi_stmt_may_change_ddl(flush_batch));
+        assert!(!stmt_keyword_may_change_ddl(
+            "ALTER",
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART"
+        ));
+        assert!(stmt_keyword_may_change_ddl(
+            "ALTER",
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" START WITH 50"
+        ));
+        assert!(multi_stmt_invalidates_prepared(
+            "DELETE FROM \"t1\"; ALTER SEQUENCE \"public\".\"t1_id_seq\" START WITH 50;"
+        ));
+        assert!(multi_stmt_may_change_ddl(
+            "DELETE FROM \"t1\"; ALTER SEQUENCE \"public\".\"t1_id_seq\" START WITH 50;"
+        ));
+        assert!(multi_stmt_invalidates_prepared(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART; ALTER TABLE \"t1\" ADD COLUMN c int;"
+        ));
+        assert!(multi_stmt_may_change_ddl(
+            "ALTER SEQUENCE \"public\".\"t1_id_seq\" RESTART; ALTER TABLE \"t1\" ADD COLUMN c int;"
+        ));
+
+        let direct_chunks = build_pg_advanced_seq_direct_chunk_sqls(&[
+            ("public".to_string(), "t1_id_seq".to_string(), 1, 100),
+            ("custom".to_string(), "s\"2".to_string(), -10, 101),
+        ]);
+        assert_eq!(direct_chunks.len(), 1);
+        assert_eq!(direct_chunks[0].1, 2);
+        assert_eq!(
+            direct_chunks[0].0,
+            "SELECT (SELECT is_called IS DISTINCT FROM false OR last_value IS DISTINCT FROM 1 FROM \"public\".\"t1_id_seq\"), \
+            (SELECT is_called IS DISTINCT FROM false OR last_value IS DISTINCT FROM -10 FROM \"custom\".\"s\"\"2\")"
+        );
+        let tbl_chunks = build_pg_nonempty_chunk_sqls(&["a".to_string(), "b\"c".to_string()]);
+        assert_eq!(tbl_chunks.len(), 1);
+        assert_eq!(
+            tbl_chunks[0].0,
+            "SELECT EXISTS(SELECT 1 FROM \"a\"), EXISTS(SELECT 1 FROM \"b\"\"c\")"
         );
     }
 
