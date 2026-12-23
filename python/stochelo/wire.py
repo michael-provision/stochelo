@@ -1,4 +1,5 @@
 import _thread
+import asyncio
 from collections import Counter
 from contextlib import contextmanager
 import contextvars
@@ -141,6 +142,8 @@ class WireTelemetrySnapshot:
     direct_wire_executions: int
     direct_wire_fallbacks: int
     fallback_reasons: dict[str, int] = field(default_factory=dict)
+    pipelined_batches: int = 0
+    pipelined_queries: int = 0
 
 
 class _WireTelemetryStore:
@@ -150,9 +153,18 @@ class _WireTelemetryStore:
         self._exec_inc = self._exec_counter.__next__
         self._fallbacks = 0
         self._reasons: Counter[str] = Counter()
+        self._pipelined_batches = 0
+        self._pipelined_queries = 0
 
     def record_execution(self) -> None:
         self._exec_inc()
+
+    def record_pipelined_batch(self, query_count: int) -> None:
+        for _ in range(query_count):
+            self._exec_inc()
+        with self._lock:
+            self._pipelined_batches += 1
+            self._pipelined_queries += query_count
 
     def record_fallback(self, reason: str) -> None:
         with self._lock:
@@ -165,6 +177,8 @@ class _WireTelemetryStore:
                 direct_wire_executions=int(repr(self._exec_counter)[6:-1]),
                 direct_wire_fallbacks=self._fallbacks,
                 fallback_reasons=dict(self._reasons),
+                pipelined_batches=self._pipelined_batches,
+                pipelined_queries=self._pipelined_queries,
             )
 
     def reset(self) -> None:
@@ -175,6 +189,8 @@ class _WireTelemetryStore:
             _WIRE_EXEC_INC = self._exec_inc
             self._fallbacks = 0
             self._reasons.clear()
+            self._pipelined_batches = 0
+            self._pipelined_queries = 0
 
 
 _WIRE_TELEMETRY = _WireTelemetryStore()
@@ -390,7 +406,24 @@ def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | Non
     return dsn, None
 
 
+_GET_RUNNING_LOOP = getattr(asyncio, "_get_running_loop", None)
+
+
+def _is_async_unsafe_active() -> bool:
+    if _GET_RUNNING_LOOP is not None:
+        if _GET_RUNNING_LOOP() is None:
+            return False
+    else:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+    return not os.environ.get("DJANGO_ALLOW_ASYNC_UNSAFE")
+
+
 def _get_unified_session_fast(conn: Any) -> Any | None:
+    if _is_async_unsafe_active():
+        return None
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     cdict = getattr(conn, "__dict__", _EMPTY_DICT)
@@ -443,6 +476,8 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
 
 
 def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
+    if _is_async_unsafe_active():
+        return None, "async_context_unsafe"
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     if conn.force_debug_cursor:
@@ -483,6 +518,8 @@ def _resolve_wire_pg_prepare_threshold(conn: Any) -> int | None:
 
 
 def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]:
+    if _is_async_unsafe_active():
+        return None, None, "async_context_unsafe"
     vendor = conn.vendor
     if vendor not in ("sqlite", "postgresql"):
         return None, None, "unsupported_vendor"
@@ -3871,3 +3908,32 @@ def try_execute_wire_values_list(
         return False, None
     _WIRE_EXEC_INC()
     return True, out
+
+
+def can_pipeline_pg_batch(conn: Any) -> bool:
+    if not _DIRECT_DRIVER_ENABLED or conn.vendor != "postgresql":
+        return False
+    if not _is_unified_conn(conn):
+        return False
+    session = _get_unified_session_fast(conn)
+    return session is not None and hasattr(session, "exec_pipelined_batch")
+
+
+def try_execute_wire_pipelined_batch(
+    conn: Any,
+    items: list[tuple[Any, int, tuple[Any, ...]]],
+) -> tuple[bool, list[Any] | None]:
+    if not _DIRECT_DRIVER_ENABLED or conn.vendor != "postgresql":
+        return False, None
+    if not _is_unified_conn(conn):
+        return False, None
+    session = _get_unified_session_fast(conn)
+    if session is None or not hasattr(session, "exec_pipelined_batch"):
+        return False, None
+    res = session.exec_pipelined_batch(items)
+    if res is None:
+        return False, None
+    out_list, executed_count = res
+    if executed_count > 0:
+        _WIRE_TELEMETRY.record_pipelined_batch(executed_count)
+    return True, out_list

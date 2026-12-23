@@ -148,6 +148,7 @@ jobs:
             tests/test_wave14_query_proxy_bitwise_union.py \
             tests/test_wave14_temporal_kt_sliced.py \
             tests/test_wave14_mti_joins_recursive_m2m.py \
+            tests/test_wave15_async_and_pipelined_prefetch.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -279,6 +280,7 @@ jobs:
             tests/test_wave14_temporal_kt_sliced.py \
             tests/test_wave14_mti_joins_recursive_m2m.py \
             tests/test_wave15_pg_prod_hardening.py \
+            tests/test_wave15_async_and_pipelined_prefetch.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

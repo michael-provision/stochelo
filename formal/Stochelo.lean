@@ -116,3 +116,5 @@ import Stochelo.Wave14MtiJoinsRecursiveM2m
 import Stochelo.Wave14MtiJoinsRecursiveM2mProofs
 import Stochelo.Wave15PgProdHardening
 import Stochelo.Wave15PgProdHardeningProofs
+import Stochelo.Wave15AsyncAndPipelinedPrefetch
+import Stochelo.Wave15AsyncAndPipelinedPrefetchProofs
