@@ -122,3 +122,5 @@ import Stochelo.Wave15FastSavePlanCache
 import Stochelo.Wave15FastSavePlanCacheProofs
 import Stochelo.Wave16ForkPoolAsync
 import Stochelo.Wave16ForkPoolAsyncProofs
+import Stochelo.Wave16FastPrefetch
+import Stochelo.Wave16FastPrefetchProofs

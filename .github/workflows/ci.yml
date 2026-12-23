@@ -151,6 +151,7 @@ jobs:
             tests/test_wave15_async_and_pipelined_prefetch.py \
             tests/test_wave15_fast_save_plan_cache.py \
             tests/test_wave16_fork_pool_async.py \
+            tests/test_wave16_fast_prefetch.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -285,6 +286,7 @@ jobs:
             tests/test_wave15_async_and_pipelined_prefetch.py \
             tests/test_wave15_fast_save_plan_cache.py \
             tests/test_wave16_fork_pool_async.py \
+            tests/test_wave16_fast_prefetch.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="

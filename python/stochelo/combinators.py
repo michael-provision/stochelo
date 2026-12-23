@@ -1,3 +1,4 @@
+import json
 from typing import Any, Callable
 
 from django.db import DatabaseError, NotSupportedError, connections
@@ -1343,3 +1344,66 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
 
     record_native_execution(empty_short_circuit=False)
     return row is not None
+
+
+def format_explain_rows(rows: Any, explain_format: str | None) -> str:
+    is_json = bool(explain_format and explain_format.lower() == "json")
+    lines: list[str] = []
+    for row in rows:
+        if isinstance(row, str):
+            lines.append(row)
+        elif is_json:
+            lines.append(" ".join(c if isinstance(c, str) else json.dumps(c) for c in row))
+        else:
+            lines.append(" ".join(str(c) for c in row))
+    return "\n".join(lines)
+
+
+def execute_combinator_explain(
+    qs: QuerySet,
+    orig_explain: Any,
+    explain_format: str | None,
+    options: dict[str, Any],
+) -> str:
+    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    db_alias = qs.db
+    sub_dbs = getattr(qs, "_native_subquery_dbs", ())
+    if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+        record_fallback_execution("cross_db_subquery")
+        return orig_explain(qs, format=explain_format, **options)
+    conn = connections[db_alias]
+    iterable_cls = qs._iterable_class
+    if schema is None or conn.vendor not in SUPPORTED_VENDORS:
+        record_fallback_execution(
+            "unsupported_vendor" if schema is not None else "model_inheritance_or_proxy"
+        )
+        return orig_explain(qs, format=explain_format, **options)
+    if iterable_cls not in (
+        ModelIterable,
+        ValuesIterable,
+        ValuesListIterable,
+        FlatValuesListIterable,
+    ):
+        record_fallback_execution("has_custom_init_or_signals")
+        return orig_explain(qs, format=explain_format, **options)
+
+    err_code, is_empty, sql_str, params = comb_plan.compile_select(conn.vendor)
+    if err_code is not None:
+        _raise_combinator_compile_error(err_code)
+
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return ""
+
+    prefix = conn.ops.explain_query_prefix(explain_format, **options)
+    explain_sql = f"{prefix} {sql_str}"
+
+    from stochelo.bridge import resolve_db_params
+
+    with conn.cursor() as cursor:
+        cursor.execute(explain_sql, resolve_db_params(params, conn))
+        rows = cursor.fetchall()
+
+    record_native_execution(empty_short_circuit=False)
+    return format_explain_rows(rows, explain_format)

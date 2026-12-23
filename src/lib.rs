@@ -5,6 +5,7 @@ pub mod fast_agg;
 pub mod fast_create;
 pub mod fast_filter;
 pub mod fast_json;
+pub mod fast_prefetch;
 pub mod fast_save;
 pub mod hydrate;
 pub mod ir;
@@ -2382,6 +2383,40 @@ pub(crate) mod py_bindings {
             }
         }
 
+        pub(crate) fn clone_with_empty_for_prefetch(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.force_empty = true;
+            next
+        }
+
+        pub(crate) fn clone_with_eq_filter_for_prefetch(
+            &self,
+            py: Python<'_>,
+            join_key: Option<&str>,
+            col: &str,
+            val: &Bound<'_, PyAny>,
+        ) -> PyResult<Self> {
+            let mut next = self.clone_with_py(py);
+            let lookup = if val.is_none() {
+                Lookup::IsNull(true)
+            } else {
+                let param = py_to_sql_param(val, &mut next.opaque_values)?;
+                Lookup::Exact(param)
+            };
+            let atom = FilterNode::Atom {
+                col_ref: ColRef {
+                    join_key: join_key.map(str::to_owned),
+                    col: col.to_owned(),
+                },
+                lookup,
+            };
+            next.filter = match next.filter {
+                FilterNode::AlwaysTrue => atom,
+                existing => FilterNode::And(Box::new(existing), Box::new(atom)),
+            };
+            Ok(next)
+        }
+
         pub(crate) fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
             let subq = SubqueryPlan {
                 schema: (*self.schema).clone(),
@@ -4452,6 +4487,7 @@ pub(crate) mod py_bindings {
         crate::fast_agg::py_fast_agg::register_fast_agg(m)?;
         crate::fast_create::py_fast_create::register_fast_create(m)?;
         crate::fast_save::py_fast_save::register_fast_save(m)?;
+        crate::fast_prefetch::py_fast_prefetch::register_fast_prefetch(m)?;
         crate::plan_cache::py_plan_cache::register_plan_cache(m)?;
         crate::fast_json::register_fast_json(m)?;
         m.add_function(wrap_pyfunction!(wire_rewrite_sql, m)?)?;

@@ -26,9 +26,16 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
-    hydrate_and_group_by_key,
+    attach_prefetch_forward_fk,
+    attach_prefetch_m2m,
+    attach_prefetch_reverse_fk,
+    attach_prefetch_reverse_o2o,
+    ensure_prefetched_caches,
+    extract_unique_nonnull_attr,
     hydrate_models,
     hydrate_models_with_relations,
+    partition_uncached_prefetch,
+    validate_fast_prefetch_keys,
 )
 from stochelo.bridge import (
     _prep_scalar_value,
@@ -351,101 +358,134 @@ def _copy_prefetch_lookups(qs: QuerySet) -> tuple[Any, ...]:
     return tuple(copy.copy(lkp) for lkp in raw)
 
 
-def _make_cached_rev_fk_qs(
-    base_qs_cls: type[QuerySet],
+def _partition_uncached(
+    instances: list[Model],
+    cur_model: type[Model],
+    cache_name: str,
+    to_attr: str | None,
+    *,
+    is_multi: bool,
+) -> tuple[list[Model], list[Model]]:
+    if to_attr is not None:
+        is_cp = isinstance(getattr(cur_model, to_attr, None), cached_property)
+        return partition_uncached_prefetch(instances, 2, to_attr, is_cp, is_multi)
+    return partition_uncached_prefetch(
+        instances, 1 if is_multi else 0, cache_name, False, is_multi
+    )
+
+
+def _extract_and_prep_keys(
+    uncached: list[Model],
+    attr_name: str,
+    key_spec: FieldSpec,
+    *,
+    need_exact_map: bool,
+) -> tuple[bool, list[Any], list[Any], dict[Any, Any] | None]:
+    unique_keys = extract_unique_nonnull_attr(uncached, attr_name)
+    if not unique_keys:
+        return True, unique_keys, unique_keys, None
+    if key_spec.is_fast_int and validate_fast_prefetch_keys(
+        unique_keys, True, key_spec.int_min, key_spec.int_max
+    ):
+        return True, unique_keys, unique_keys, None
+    if key_spec.is_fast_str and validate_fast_prefetch_keys(unique_keys, False):
+        return True, unique_keys, unique_keys, None
+    prepped_in_list: list[Any] = []
+    prepped_exact_by_key: dict[Any, Any] | None = {} if need_exact_map else None
+    for val in unique_keys:
+        ok_in, p_in = _prep_prefetch_key(key_spec, val, "in")
+        if not ok_in:
+            return False, [], [], None
+        prepped_in_list.append(p_in)
+        if prepped_exact_by_key is not None:
+            ok_ex, p_ex = _prep_prefetch_key(key_spec, val, "exact")
+            if not ok_ex:
+                return False, [], [], None
+            prepped_exact_by_key[val] = p_ex
+    return True, unique_keys, prepped_in_list, prepped_exact_by_key
+
+
+def _build_prefetch_qs_template_dict(
     source_qs: QuerySet | None,
-    base_plan: NativeQueryPlan,
-    base_ops: Any,
     target_schema: ModelNativeSchema,
-    rev: ReverseRelSpec,
-    parent_obj: Model,
-    parent_pk: Any,
-    prepped_parent_pk: Any,
-    vals: list[Model],
     db_alias: str,
     order_explicit: bool,
     preserve_qs_state: bool,
-) -> QuerySet:
-    from stochelo.patch import _clone_native_queryset, _init_native_qs_shell
-
-    if parent_pk is None:
-        plan = base_plan.with_empty()
-        ops = _push_op(base_ops, "empty", None)
-    else:
-        fk_spec = target_schema.fields_by_column.get(rev.target_fk_col)
-        fk_parent_jk = fk_spec.parent_join_key if fk_spec is not None else None
-        plan = base_plan.with_filter(
-            NativeFilter.atom(rev.target_fk_col, "exact", prepped_parent_pk, fk_parent_jk), False
-        )
-        ops = _push_op(base_ops, "filter", (False, (), {rev.target_fk_attname: parent_pk}))
+) -> tuple[dict[str, Any], bool]:
     if preserve_qs_state and source_qs is not None:
-        qs = _clone_native_queryset(source_qs, plan, ops)
-        qs._db = db_alias
-        qs._hints = {"instance": parent_obj}
-        qs._prefetch_related_lookups = ()
-    else:
-        qs = _init_native_qs_shell(
-            base_qs_cls,
-            target_schema,
-            plan,
-            ops,
-            db_alias,
-            hints={"instance": parent_obj},
-            order_explicit=order_explicit,
+        from stochelo.patch import (
+            _MASK_CLONE_MUTABLE,
+            _MASK_STICKY_FILTER,
+            _MASK_STICKY_MV,
         )
-    qs._result_cache = vals
-    qs._prefetch_done = True
-    return qs
 
+        d = source_qs.__dict__.copy()
+        d["_db"] = db_alias
+        d["_query"] = None
+        d["_prefetch_related_lookups"] = ()
+        d["_prefetch_done"] = True
+        d["_defer_next_filter"] = False
+        d["_deferred_filter"] = None
+        d.pop("_native_fallback_reason", None)
+        mask = d.get("_native_state_mask", 0)
+        if mask & (_MASK_STICKY_FILTER | _MASK_STICKY_MV):
+            was_sticky = bool(d.pop("_native_filter_is_sticky", False))
+            mask &= ~_MASK_STICKY_FILTER
+            if not was_sticky and (mask & _MASK_STICKY_MV):
+                d.pop("_native_sticky_used_mv", None)
+                mask &= ~_MASK_STICKY_MV
+            d["_native_state_mask"] = mask
+        if source_qs._sticky_filter:
+            d["_native_filter_is_sticky"] = True
+            d["_sticky_filter"] = False
+            d["_native_state_mask"] = mask | _MASK_STICKY_FILTER
+        copy_mutable = bool(
+            (d.get("_native_state_mask", 0) & _MASK_CLONE_MUTABLE)
+            or ("_native_order_joins" in d and d["_native_order_joins"])
+        )
+        return d, copy_mutable
 
-def _make_cached_m2m_qs(
-    base_qs_cls: type[QuerySet],
-    source_qs: QuerySet | None,
-    base_plan: NativeQueryPlan,
-    base_ops: Any,
-    target_schema: ModelNativeSchema,
-    m2m: M2MRelSpec,
-    parent_obj: Model,
-    parent_pk: Any,
-    prepped_parent_pk: Any,
-    vals: list[Model],
-    db_alias: str,
-    order_explicit: bool,
-    preserve_qs_state: bool,
-) -> QuerySet:
-    from stochelo.patch import _clone_native_queryset, _init_native_qs_shell
+    base_qs_dict = target_schema._base_qs_dict
+    if base_qs_dict is not None:
+        d = base_qs_dict.copy()
+        d["_db"] = db_alias
+        d["_prefetch_done"] = True
+        if order_explicit:
+            d["_native_order_explicit"] = True
+        return d, False
 
-    if parent_pk is None:
-        plan = base_plan.with_empty()
-        ops = _push_op(base_ops, "empty", None)
-    else:
-        plan = base_plan.with_filter(
-            NativeFilter.atom(m2m.through_from_col, "exact", prepped_parent_pk, "__m2m__"),
-            False,
-        )
-        ops = _push_op(
-            base_ops,
-            "filter",
-            (False, (), {f"{m2m.reverse_query_name}__{m2m.source_attname}": parent_pk}),
-        )
-    if preserve_qs_state and source_qs is not None:
-        qs = _clone_native_queryset(source_qs, plan, ops)
-        qs._db = db_alias
-        qs._hints = {"instance": parent_obj}
-        qs._prefetch_related_lookups = ()
-    else:
-        qs = _init_native_qs_shell(
-            base_qs_cls,
-            target_schema,
-            plan,
-            ops,
-            db_alias,
-            hints={"instance": parent_obj},
-            order_explicit=order_explicit,
-        )
-    qs._result_cache = vals
-    qs._prefetch_done = True
-    return qs
+    d = {
+        "model": target_schema.model,
+        "_db": db_alias,
+        "_hints": None,
+        "_query": None,
+        "_result_cache": None,
+        "_sticky_filter": False,
+        "_for_write": False,
+        "_prefetch_related_lookups": (),
+        "_prefetch_done": True,
+        "_known_related_objects": None,
+        "_iterable_class": ModelIterable,
+        "_fields": None,
+        "_defer_next_filter": False,
+        "_deferred_filter": None,
+        "_native_plan": None,
+        "_native_ops": _OPS_EMPTY,
+        "_native_schema": target_schema,
+        "_native_select_keys": target_schema.attnames,
+        "_native_select_refs": target_schema.select_refs,
+        "_native_select_items": target_schema.default_select_items,
+    }
+    copy_mutable = False
+    if target_schema.parent_joins:
+        from stochelo.patch import _MASK_JOINS
+
+        d["_native_joins"] = {e.join_key: e for e in target_schema.parent_joins}
+        d["_native_state_mask"] = _MASK_JOINS
+        copy_mutable = True
+    if order_explicit:
+        d["_native_order_explicit"] = True
+    return d, copy_mutable
 
 
 def _ensure_prefetched_cache(obj: Model) -> dict[str, Any]:
@@ -524,44 +564,18 @@ def _prefetch_forward_fk(
     if target_spec is None or not _is_supported_pk_spec(target_spec):
         return False, [], ()
 
-    # Skip DB query for instances that already have this forward FK or to_attr cached
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            fc = obj._state.fields_cache
-            if fk.fk_name in fc:
-                cached_val = fc[fk.fk_name]
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, fk.fk_name, to_attr, is_multi=False
+    )
     if not uncached:
         return True, already_objs, extra_lookups
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    for obj in uncached:
-        fk_val = _get_instance_attr_val(obj, fk.fk_attname)
-        if fk_val is not None and fk_val not in seen_keys:
-            ok_k, prepped_k = _prep_prefetch_key(target_spec, fk_val, "in")
-            if not ok_k:
-                return False, [], ()
-            seen_keys.add(fk_val)
-            unique_keys.append(fk_val)
-            prepped_keys.append(prepped_k)
+    ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
+        uncached, fk.fk_attname, target_spec, need_exact_map=False
+    )
+    if not ok_keys:
+        return False, [], ()
 
-    by_key: dict[Any, Model] = {}
     hydrated_objs: list[Model] = []
     if unique_keys:
         in_filter = NativeFilter.atom(
@@ -585,16 +599,12 @@ def _prefetch_forward_fk(
             )
             if not ok_rich:
                 return False, [], ()
-            for rel_obj in hydrated_objs:
-                by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
         else:
             wire_ok, wire_objs = try_execute_wire_plan_models(
                 conn, target_schema, db_alias, exec_plan
             )
             if wire_ok and wire_objs is not None:
                 hydrated_objs = wire_objs
-                for rel_obj in hydrated_objs:
-                    by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
                 record_native_execution(
                     empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
                 )
@@ -630,21 +640,19 @@ def _prefetch_forward_fk(
                             list(bool_mask),
                             rows,
                         )
-                    for rel_obj in hydrated_objs:
-                        by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
                     record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
-    for obj in uncached:
-        fk_val = _get_instance_attr_val(obj, fk.fk_attname)
-        target_obj = by_key.get(fk_val) if fk_val is not None else None
-        if to_attr is not None:
-            setattr(obj, to_attr, target_obj)
-        else:
-            obj._state.fields_cache[fk.fk_name] = target_obj
-            if target_obj is not None and fk.reverse_cache_name is not None:
-                target_obj._state.fields_cache[fk.reverse_cache_name] = obj
+    attach_prefetch_forward_fk(
+        uncached,
+        hydrated_objs,
+        fk.fk_attname,
+        fk.target_attname,
+        fk.fk_name,
+        to_attr,
+        reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+    )
 
     return True, already_objs + hydrated_objs, extra_lookups
 
@@ -724,43 +732,18 @@ def _prefetch_reverse_o2o(
     ):
         return False, [], ()
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            fc = obj._state.fields_cache
-            if rev.cache_name in fc:
-                cached_val = fc[rev.cache_name]
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, rev.cache_name, to_attr, is_multi=False
+    )
     if not uncached:
         return True, already_objs, extra_lookups
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        if pk_val is not None and pk_val not in seen_keys:
-            ok_k, prepped_k = _prep_prefetch_key(target_fk_spec, pk_val, "in")
-            if not ok_k:
-                return False, [], ()
-            seen_keys.add(pk_val)
-            unique_keys.append(pk_val)
-            prepped_keys.append(prepped_k)
+    ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
+        uncached, rev.source_attname, target_fk_spec, need_exact_map=False
+    )
+    if not ok_keys:
+        return False, [], ()
 
-    by_key: dict[Any, Model] = {}
     hydrated_objs: list[Model] = []
     if unique_keys:
         in_filter = NativeFilter.atom(
@@ -784,16 +767,12 @@ def _prefetch_reverse_o2o(
             )
             if not ok_rich:
                 return False, [], ()
-            for child in hydrated_objs:
-                by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
         else:
             wire_ok, wire_objs = try_execute_wire_plan_models(
                 conn, target_schema, db_alias, exec_plan
             )
             if wire_ok and wire_objs is not None:
                 hydrated_objs = wire_objs
-                for child in hydrated_objs:
-                    by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
                 record_native_execution(
                     empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
                 )
@@ -829,21 +808,19 @@ def _prefetch_reverse_o2o(
                             list(bool_mask),
                             rows,
                         )
-                    for child in hydrated_objs:
-                        by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
                     record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        child_obj = by_key.get(pk_val) if pk_val is not None else None
-        if to_attr is not None:
-            setattr(obj, to_attr, child_obj)
-        else:
-            obj._state.fields_cache[rev.cache_name] = child_obj
-            if child_obj is not None:
-                child_obj._state.fields_cache[rev.target_fk_name] = obj
+    attach_prefetch_reverse_o2o(
+        uncached,
+        hydrated_objs,
+        rev.source_attname,
+        rev.target_fk_attname,
+        rev.cache_name,
+        to_attr,
+        child_back_link_name=rev.target_fk_name if to_attr is None else None,
+    )
 
     return True, already_objs + hydrated_objs, extra_lookups
 
@@ -929,70 +906,28 @@ def _prefetch_reverse_fk(
     ):
         return False, [], ()
 
-    # Skip already-cached instances (for both default cache and to_attr, matching Django)
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if isinstance(cached_val, list):
-                    already_objs.extend(cached_val)
-                elif cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            pc = getattr(obj, "_prefetched_objects_cache", None)
-            if pc is not None and rev.cache_name in pc:
-                cached_qs = pc[rev.cache_name]
-                if cached_qs._result_cache is not None:
-                    already_objs.extend(cached_qs._result_cache)
-                else:
-                    already_objs.extend(list(cached_qs))
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, rev.cache_name, to_attr, is_multi=True
+    )
     if not uncached:
         return True, already_objs, extra_lookups
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    prepped_exact_by_key: dict[Any, Any] = {}
-    parent_by_key: dict[Any, Model] = {}
-    non_null_count = 0
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        if pk_val is not None:
-            non_null_count += 1
-            if pk_val not in seen_keys:
-                ok_in, prepped_in = _prep_prefetch_key(target_fk_spec, pk_val, "in")
-                if not ok_in:
-                    return False, [], ()
-                ok_ex, prepped_ex = _prep_prefetch_key(target_fk_spec, pk_val, "exact")
-                if not ok_ex:
-                    return False, [], ()
-                seen_keys.add(pk_val)
-                unique_keys.append(pk_val)
-                prepped_keys.append(prepped_in)
-                prepped_exact_by_key[pk_val] = prepped_ex
-                parent_by_key[pk_val] = obj
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, rev.source_attname, target_fk_spec, need_exact_map=(to_attr is None)
+    )
+    if not ok_keys:
+        return False, [], ()
 
-    unique_parents = len(parent_by_key) == non_null_count
-    fk_col_idx = target_schema.columns.index(rev.target_fk_col)
     skip_back_link = any(
         (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
         == rev.target_fk_name
         for lkp in extra_lookups
         if isinstance(lkp, (str, Prefetch))
     )
-    use_back_link = unique_parents and not skip_back_link
+    back_link_name = None if skip_back_link else rev.target_fk_name
     needs_rich_exec = _qs_needs_rich_exec(source_qs, base_plan)
 
     all_children: list[Model] = []
-    grouped: dict[Any, list[Model]] = {}
     if unique_keys:
         in_filter = NativeFilter.atom(
             rev.target_fk_col, "in", prepped_keys, target_fk_spec.parent_join_key
@@ -1014,13 +949,6 @@ def _prefetch_reverse_fk(
             )
             if not ok_rich:
                 return False, [], ()
-            for child in all_children:
-                key = child.__dict__.get(rev.target_fk_attname)
-                grouped.setdefault(key, []).append(child)
-                if use_back_link and rev.target_fk_name not in child._state.fields_cache:
-                    parent_obj = parent_by_key.get(key)
-                    if parent_obj is not None:
-                        child._state.fields_cache[rev.target_fk_name] = parent_obj
         else:
             exec_plan, _ = attach_default_ordering_joins(
                 exec_plan,
@@ -1034,14 +962,6 @@ def _prefetch_reverse_fk(
             )
             if wire_ok and wire_children is not None:
                 all_children = wire_children
-                fk_att = rev.target_fk_attname
-                for child in all_children:
-                    key = child.__dict__.get(fk_att)
-                    grouped.setdefault(key, []).append(child)
-                    if use_back_link:
-                        parent_obj = parent_by_key.get(key)
-                        if parent_obj is not None:
-                            child._state.fields_cache[rev.target_fk_name] = parent_obj
                 record_native_execution(
                     empty_short_circuit=(not all_children and exec_plan.is_known_empty())
                 )
@@ -1061,15 +981,12 @@ def _prefetch_reverse_fk(
                     if converters:
                         rows = apply_row_converters(rows, converters, conn)
                     if can_hydrate_model_natively(target_schema):
-                        all_children, grouped = hydrate_and_group_by_key(
+                        all_children = hydrate_models(
                             target_schema.model,
                             ModelState,
                             db_alias,
                             target_schema.attnames,
                             list(bool_mask),
-                            fk_col_idx,
-                            rev.target_fk_name if use_back_link else None,
-                            parent_by_key if use_back_link else None,
                             rows,
                         )
                     else:
@@ -1080,41 +997,46 @@ def _prefetch_reverse_fk(
                             list(bool_mask),
                             rows,
                         )
-                        grouped = {}
-                        for row, child in zip(rows, all_children):
-                            key = row[fk_col_idx]
-                            grouped.setdefault(key, []).append(child)
-                            if use_back_link:
-                                parent_obj = parent_by_key.get(key)
-                                if parent_obj is not None:
-                                    child._state.fields_cache[rev.target_fk_name] = parent_obj
                     record_native_execution(empty_short_circuit=False)
                 else:
                     record_native_execution(empty_short_circuit=True)
 
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        raw_vals = grouped.get(pk_val, []) if pk_val is not None else []
-        vals = raw_vals if unique_parents else list(raw_vals)
-        if to_attr is not None:
-            setattr(obj, to_attr, vals)
-        else:
-            pc = _ensure_prefetched_cache(obj)
-            pc[rev.cache_name] = _make_cached_rev_fk_qs(
-                base_qs_cls,
-                source_qs,
-                base_plan,
-                base_ops,
-                target_schema,
-                rev,
-                obj,
-                pk_val,
-                prepped_exact_by_key.get(pk_val) if pk_val is not None else None,
-                vals,
-                db_alias,
-                order_explicit,
-                needs_rich_exec,
-            )
+    if to_attr is not None:
+        attach_prefetch_reverse_fk(
+            uncached,
+            all_children,
+            rev.source_attname,
+            rev.target_fk_attname,
+            rev.cache_name,
+            to_attr,
+            None,
+            back_link_name=back_link_name,
+        )
+    else:
+        tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+            source_qs, target_schema, db_alias, order_explicit, needs_rich_exec
+        )
+        fk_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+        fk_parent_jk = fk_spec.parent_join_key if fk_spec is not None else None
+        attach_prefetch_reverse_fk(
+            uncached,
+            all_children,
+            rev.source_attname,
+            rev.target_fk_attname,
+            rev.cache_name,
+            None,
+            None,
+            back_link_name=back_link_name,
+            qs_cls=base_qs_cls,
+            template_dict=tmpl_dict,
+            base_plan=base_plan,
+            base_ops=base_ops,
+            filter_col=rev.target_fk_col,
+            filter_join_key=fk_parent_jk,
+            op_filter_key=rev.target_fk_attname,
+            prepped_exact_by_key=prepped_exact_by_key,
+            copy_mutable_dicts=copy_mut,
+        )
 
     return True, already_objs + all_children, extra_lookups
 
@@ -1205,54 +1127,17 @@ def _prefetch_m2m(
     if target_pk_spec is None:
         return False, [], ()
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if isinstance(cached_val, list):
-                    already_objs.extend(cached_val)
-                elif cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            pc = getattr(obj, "_prefetched_objects_cache", None)
-            if pc is not None and m2m.cache_name in pc:
-                cached_qs = pc[m2m.cache_name]
-                if cached_qs._result_cache is not None:
-                    already_objs.extend(cached_qs._result_cache)
-                else:
-                    already_objs.extend(list(cached_qs))
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, m2m.cache_name, to_attr, is_multi=True
+    )
     if not uncached:
         return True, already_objs, extra_lookups
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    prepped_exact_by_key: dict[Any, Any] = {}
-    non_null_count = 0
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, m2m.source_attname)
-        if pk_val is not None:
-            non_null_count += 1
-            if pk_val not in seen_keys:
-                ok_in, prepped_in = _prep_prefetch_key(src_spec, pk_val, "in")
-                if not ok_in:
-                    return False, [], ()
-                ok_ex, prepped_ex = _prep_prefetch_key(src_spec, pk_val, "exact")
-                if not ok_ex:
-                    return False, [], ()
-                seen_keys.add(pk_val)
-                unique_keys.append(pk_val)
-                prepped_keys.append(prepped_in)
-                prepped_exact_by_key[pk_val] = prepped_ex
-    unique_parents = len(unique_keys) == non_null_count
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, m2m.source_attname, src_spec, need_exact_map=(to_attr is None)
+    )
+    if not ok_keys:
+        return False, [], ()
 
     joined_plan = base_plan.with_join(
         "__m2m__",
@@ -1312,7 +1197,8 @@ def _prefetch_m2m(
         return False, [], ()
 
     all_targets: list[Model] = []
-    grouped: dict[Any, list[Model]] = {}
+    m2m_rows: list[Any] = []
+    m2m_key_col_idx: int | None = None
     if unique_keys:
         in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
         if needs_m2m_rich:
@@ -1475,8 +1361,8 @@ def _prefetch_m2m(
                         bool_mask,
                         rows,
                     )
-                for row, child in zip(rows, all_targets):
-                    grouped.setdefault(row[key_col_idx], []).append(child)
+                m2m_rows = rows
+                m2m_key_col_idx = key_col_idx
                 record_native_execution(empty_short_circuit=False)
             else:
                 record_native_execution(empty_short_circuit=True)
@@ -1529,15 +1415,12 @@ def _prefetch_m2m(
                 if converters:
                     rows = apply_row_converters(rows, converters, conn)
                 if can_hydrate_model_natively(target_schema):
-                    all_targets, grouped = hydrate_and_group_by_key(
+                    all_targets = hydrate_models(
                         target_schema.model,
                         ModelState,
                         db_alias,
                         target_attnames,
                         list(bool_mask),
-                        key_col_idx,
-                        None,
-                        None,
                         rows,
                     )
                 else:
@@ -1548,37 +1431,49 @@ def _prefetch_m2m(
                         list(bool_mask),
                         rows,
                     )
-                    grouped = {}
-                    for row, child in zip(rows, all_targets):
-                        grouped.setdefault(row[key_col_idx], []).append(child)
+                m2m_rows = rows
+                m2m_key_col_idx = key_col_idx
                 record_native_execution(empty_short_circuit=False)
             else:
                 record_native_execution(empty_short_circuit=True)
 
     preserve_m2m_state = has_m2m_deferred or needs_m2m_rich
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, m2m.source_attname)
-        raw_vals = grouped.get(pk_val, []) if pk_val is not None else []
-        vals = raw_vals if unique_parents else list(raw_vals)
-        if to_attr is not None:
-            setattr(obj, to_attr, vals)
-        else:
-            pc = _ensure_prefetched_cache(obj)
-            pc[m2m.cache_name] = _make_cached_m2m_qs(
-                base_qs_cls,
-                source_qs,
-                joined_plan,
-                base_ops,
-                target_schema,
-                m2m,
-                obj,
-                pk_val,
-                prepped_exact_by_key.get(pk_val) if pk_val is not None else None,
-                vals,
-                db_alias,
-                order_explicit,
-                preserve_m2m_state,
-            )
+    if to_attr is not None:
+        attach_prefetch_m2m(
+            uncached,
+            all_targets,
+            m2m_rows,
+            m2m.source_attname,
+            None,
+            m2m.cache_name,
+            to_attr,
+            None,
+            None,
+            key_col_idx=m2m_key_col_idx,
+        )
+    else:
+        tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+            source_qs, target_schema, db_alias, order_explicit, preserve_m2m_state
+        )
+        attach_prefetch_m2m(
+            uncached,
+            all_targets,
+            m2m_rows,
+            m2m.source_attname,
+            None,
+            m2m.cache_name,
+            None,
+            base_qs_cls,
+            tmpl_dict,
+            key_col_idx=m2m_key_col_idx,
+            base_plan=joined_plan,
+            base_ops=base_ops,
+            filter_col=m2m.through_from_col,
+            filter_join_key="__m2m__",
+            op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
+            prepped_exact_by_key=prepped_exact_by_key,
+            copy_mutable_dicts=copy_mut,
+        )
 
     return True, already_objs + all_targets, extra_lookups
 
@@ -1688,43 +1583,16 @@ def _prepare_pipelined_forward_fk(
     if target_spec is None or not _is_supported_pk_spec(target_spec):
         return None
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            fc = obj._state.fields_cache
-            if fk.fk_name in fc:
-                cached_val = fc[fk.fk_name]
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, fk.fk_name, to_attr, is_multi=False
+    )
     if not uncached:
         return None
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    for obj in uncached:
-        fk_val = _get_instance_attr_val(obj, fk.fk_attname)
-        if fk_val is not None and fk_val not in seen_keys:
-            ok_k, prepped_k = _prep_prefetch_key(target_spec, fk_val, "in")
-            if not ok_k:
-                return None
-            seen_keys.add(fk_val)
-            unique_keys.append(fk_val)
-            prepped_keys.append(prepped_k)
-
-    if not unique_keys:
+    ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
+        uncached, fk.fk_attname, target_spec, need_exact_map=False
+    )
+    if not ok_keys or not unique_keys:
         return None
 
     in_filter = NativeFilter.atom(
@@ -1855,43 +1723,16 @@ def _prepare_pipelined_reverse_o2o(
     ):
         return None
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            fc = obj._state.fields_cache
-            if rev.cache_name in fc:
-                cached_val = fc[rev.cache_name]
-                if cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, rev.cache_name, to_attr, is_multi=False
+    )
     if not uncached:
         return None
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        if pk_val is not None and pk_val not in seen_keys:
-            ok_k, prepped_k = _prep_prefetch_key(target_fk_spec, pk_val, "in")
-            if not ok_k:
-                return None
-            seen_keys.add(pk_val)
-            unique_keys.append(pk_val)
-            prepped_keys.append(prepped_k)
-
-    if not unique_keys:
+    ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
+        uncached, rev.source_attname, target_fk_spec, need_exact_map=False
+    )
+    if not ok_keys or not unique_keys:
         return None
 
     in_filter = NativeFilter.atom(
@@ -2032,67 +1873,25 @@ def _prepare_pipelined_reverse_fk(
     ):
         return None
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if isinstance(cached_val, list):
-                    already_objs.extend(cached_val)
-                elif cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            pc = getattr(obj, "_prefetched_objects_cache", None)
-            if pc is not None and rev.cache_name in pc:
-                cached_qs = pc[rev.cache_name]
-                if cached_qs._result_cache is not None:
-                    already_objs.extend(cached_qs._result_cache)
-                else:
-                    already_objs.extend(list(cached_qs))
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, rev.cache_name, to_attr, is_multi=True
+    )
     if not uncached:
         return None
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    prepped_exact_by_key: dict[Any, Any] = {}
-    parent_by_key: dict[Any, Model] = {}
-    non_null_count = 0
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, rev.source_attname)
-        if pk_val is not None:
-            non_null_count += 1
-            if pk_val not in seen_keys:
-                ok_in, prepped_in = _prep_prefetch_key(target_fk_spec, pk_val, "in")
-                if not ok_in:
-                    return None
-                ok_ex, prepped_ex = _prep_prefetch_key(target_fk_spec, pk_val, "exact")
-                if not ok_ex:
-                    return None
-                seen_keys.add(pk_val)
-                unique_keys.append(pk_val)
-                prepped_keys.append(prepped_in)
-                prepped_exact_by_key[pk_val] = prepped_ex
-                parent_by_key[pk_val] = obj
-
-    if not unique_keys:
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, rev.source_attname, target_fk_spec, need_exact_map=(to_attr is None)
+    )
+    if not ok_keys or not unique_keys:
         return None
 
-    unique_parents = len(parent_by_key) == non_null_count
     skip_back_link = any(
         (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
         == rev.target_fk_name
         for lkp in extra_lookups
         if isinstance(lkp, (str, Prefetch))
     )
-    use_back_link = unique_parents and not skip_back_link
+    back_link_name = None if skip_back_link else rev.target_fk_name
 
     in_filter = NativeFilter.atom(
         rev.target_fk_col, "in", prepped_keys, target_fk_spec.parent_join_key
@@ -2154,9 +1953,7 @@ def _prepare_pipelined_reverse_fk(
         "base_ops": base_ops,
         "order_explicit": order_explicit,
         "prepped_exact_by_key": prepped_exact_by_key,
-        "parent_by_key": parent_by_key,
-        "unique_parents": unique_parents,
-        "use_back_link": use_back_link,
+        "back_link_name": back_link_name,
     }
 
 
@@ -2292,58 +2089,18 @@ def _prepare_pipelined_m2m(
     ):
         return None
 
-    uncached: list[Model] = []
-    already_objs: list[Model] = []
-    if to_attr is not None:
-        for obj in instances:
-            if _is_to_attr_fetched(cur_model, to_attr, obj):
-                cached_val = getattr(obj, to_attr, None)
-                if isinstance(cached_val, list):
-                    already_objs.extend(cached_val)
-                elif cached_val is not None:
-                    already_objs.append(cached_val)
-            else:
-                uncached.append(obj)
-    else:
-        for obj in instances:
-            pc = getattr(obj, "_prefetched_objects_cache", None)
-            if pc is not None and m2m.cache_name in pc:
-                cached_qs = pc[m2m.cache_name]
-                if cached_qs._result_cache is not None:
-                    already_objs.extend(cached_qs._result_cache)
-                else:
-                    already_objs.extend(list(cached_qs))
-            else:
-                uncached.append(obj)
-
+    uncached, already_objs = _partition_uncached(
+        instances, cur_model, m2m.cache_name, to_attr, is_multi=True
+    )
     if not uncached:
         return None
 
-    seen_keys: set[Any] = set()
-    unique_keys: list[Any] = []
-    prepped_keys: list[Any] = []
-    prepped_exact_by_key: dict[Any, Any] = {}
-    non_null_count = 0
-    for obj in uncached:
-        pk_val = _get_instance_attr_val(obj, m2m.source_attname)
-        if pk_val is not None:
-            non_null_count += 1
-            if pk_val not in seen_keys:
-                ok_in, prepped_in = _prep_prefetch_key(src_spec, pk_val, "in")
-                if not ok_in:
-                    return None
-                ok_ex, prepped_ex = _prep_prefetch_key(src_spec, pk_val, "exact")
-                if not ok_ex:
-                    return None
-                seen_keys.add(pk_val)
-                unique_keys.append(pk_val)
-                prepped_keys.append(prepped_in)
-                prepped_exact_by_key[pk_val] = prepped_ex
-
-    if not unique_keys:
+    ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
+        uncached, m2m.source_attname, src_spec, need_exact_map=(to_attr is None)
+    )
+    if not ok_keys or not unique_keys:
         return None
 
-    unique_parents = len(unique_keys) == non_null_count
     joined_plan = base_plan.with_join(
         "__m2m__",
         m2m.target_pk_col,
@@ -2425,7 +2182,6 @@ def _prepare_pipelined_m2m(
         "base_ops": base_ops,
         "order_explicit": order_explicit,
         "prepped_exact_by_key": prepped_exact_by_key,
-        "unique_parents": unique_parents,
     }
 
 
@@ -2644,18 +2400,15 @@ def _try_run_pipelined_top_level_prefetch(
                     hydrated_objs = _hydrate_wire_rows_from_db(
                         target_schema.model, db_alias, target_schema.attnames, (), [], rows
                     )
-            by_key: dict[Any, Model] = {}
-            for rel_obj in hydrated_objs:
-                by_key.setdefault(rel_obj.__dict__.get(fk.target_attname), rel_obj)
-            for obj in uncached:
-                fk_val = _get_instance_attr_val(obj, fk.fk_attname)
-                target_obj = by_key.get(fk_val) if fk_val is not None else None
-                if to_attr is not None:
-                    setattr(obj, to_attr, target_obj)
-                else:
-                    obj._state.fields_cache[fk.fk_name] = target_obj
-                    if target_obj is not None and fk.reverse_cache_name is not None:
-                        target_obj._state.fields_cache[fk.reverse_cache_name] = obj
+            attach_prefetch_forward_fk(
+                uncached,
+                hydrated_objs,
+                fk.fk_attname,
+                fk.target_attname,
+                fk.fk_name,
+                to_attr,
+                reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+            )
             next_objs = already_objs + hydrated_objs
             record_native_execution(
                 empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
@@ -2682,18 +2435,15 @@ def _try_run_pipelined_top_level_prefetch(
                     hydrated_objs = _hydrate_wire_rows_from_db(
                         target_schema.model, db_alias, target_schema.attnames, (), [], rows
                     )
-            by_key = {}
-            for child in hydrated_objs:
-                by_key.setdefault(child.__dict__.get(rev.target_fk_attname), child)
-            for obj in uncached:
-                pk_val = _get_instance_attr_val(obj, rev.source_attname)
-                child_obj = by_key.get(pk_val) if pk_val is not None else None
-                if to_attr is not None:
-                    setattr(obj, to_attr, child_obj)
-                else:
-                    obj._state.fields_cache[rev.cache_name] = child_obj
-                    if child_obj is not None:
-                        child_obj._state.fields_cache[rev.target_fk_name] = obj
+            attach_prefetch_reverse_o2o(
+                uncached,
+                hydrated_objs,
+                rev.source_attname,
+                rev.target_fk_attname,
+                rev.cache_name,
+                to_attr,
+                child_back_link_name=rev.target_fk_name if to_attr is None else None,
+            )
             next_objs = already_objs + hydrated_objs
             record_native_execution(
                 empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
@@ -2720,42 +2470,46 @@ def _try_run_pipelined_top_level_prefetch(
                     all_children = _hydrate_wire_rows_from_db(
                         target_schema.model, db_alias, target_schema.attnames, (), [], rows
                     )
-            grouped: dict[Any, list[Model]] = {}
-            fk_att = rev.target_fk_attname
-            use_back_link = cand["use_back_link"]
-            parent_by_key = cand["parent_by_key"]
-            for child in all_children:
-                key = child.__dict__.get(fk_att)
-                grouped.setdefault(key, []).append(child)
-                if use_back_link:
-                    parent_obj = parent_by_key.get(key)
-                    if parent_obj is not None:
-                        child._state.fields_cache[rev.target_fk_name] = parent_obj
-            unique_parents = cand["unique_parents"]
-            prepped_exact_by_key = cand["prepped_exact_by_key"]
-            for obj in uncached:
-                pk_val = _get_instance_attr_val(obj, rev.source_attname)
-                raw_vals = grouped.get(pk_val, []) if pk_val is not None else []
-                vals = raw_vals if unique_parents else list(raw_vals)
-                if to_attr is not None:
-                    setattr(obj, to_attr, vals)
-                else:
-                    pc = _ensure_prefetched_cache(obj)
-                    pc[rev.cache_name] = _make_cached_rev_fk_qs(
-                        cand["base_qs_cls"],
-                        cand["source_qs"],
-                        cand["base_plan"],
-                        cand["base_ops"],
-                        target_schema,
-                        rev,
-                        obj,
-                        pk_val,
-                        prepped_exact_by_key.get(pk_val) if pk_val is not None else None,
-                        vals,
-                        db_alias,
-                        cand["order_explicit"],
-                        False,
-                    )
+            if to_attr is not None:
+                attach_prefetch_reverse_fk(
+                    uncached,
+                    all_children,
+                    rev.source_attname,
+                    rev.target_fk_attname,
+                    rev.cache_name,
+                    to_attr,
+                    None,
+                    back_link_name=cand["back_link_name"],
+                )
+            else:
+                tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+                    cand["source_qs"],
+                    target_schema,
+                    db_alias,
+                    cand["order_explicit"],
+                    False,
+                )
+                fk_spec = target_schema.fields_by_column.get(rev.target_fk_col)
+                fk_parent_jk = fk_spec.parent_join_key if fk_spec is not None else None
+                attach_prefetch_reverse_fk(
+                    uncached,
+                    all_children,
+                    rev.source_attname,
+                    rev.target_fk_attname,
+                    rev.cache_name,
+                    None,
+                    None,
+                    back_link_name=cand["back_link_name"],
+                    qs_cls=cand["base_qs_cls"],
+                    template_dict=tmpl_dict,
+                    base_plan=cand["base_plan"],
+                    base_ops=cand["base_ops"],
+                    filter_col=rev.target_fk_col,
+                    filter_join_key=fk_parent_jk,
+                    op_filter_key=rev.target_fk_attname,
+                    prepped_exact_by_key=cand["prepped_exact_by_key"],
+                    copy_mutable_dicts=copy_mut,
+                )
             next_objs = already_objs + all_children
             record_native_execution(
                 empty_short_circuit=(not all_children and exec_plan.is_known_empty())
@@ -2763,59 +2517,68 @@ def _try_run_pipelined_top_level_prefetch(
 
         else:
             m2m: M2MRelSpec = cand["m2m"]
-            grouped = {}
             if cand["wire_mode"] == 2:
-                all_targets, row_keys = raw_out
-                for child, key in zip(all_targets, row_keys):
-                    grouped.setdefault(key, []).append(child)
+                all_targets, m2m_pair_src = raw_out
+                m2m_key_col: int | None = None
             else:
                 rows = raw_out
                 if custom_converters and rows:
                     rows = apply_row_converters(rows, list(custom_converters), conn)
-                key_col_idx = len(target_schema.columns)
+                m2m_key_col = len(target_schema.columns)
                 if can_native:
-                    all_targets, grouped = hydrate_and_group_by_key(
+                    all_targets = hydrate_models(
                         target_schema.model,
                         ModelState,
                         db_alias,
                         target_schema.attnames,
                         [False] * len(target_schema.attnames),
-                        key_col_idx,
-                        None,
-                        None,
                         rows,
                     )
                 else:
                     all_targets = _hydrate_wire_rows_from_db(
                         target_schema.model, db_alias, target_schema.attnames, (), [], rows
                     )
-                    for row, child in zip(rows, all_targets):
-                        grouped.setdefault(row[key_col_idx], []).append(child)
-            unique_parents = cand["unique_parents"]
-            prepped_exact_by_key = cand["prepped_exact_by_key"]
-            for obj in uncached:
-                pk_val = _get_instance_attr_val(obj, m2m.source_attname)
-                raw_vals = grouped.get(pk_val, []) if pk_val is not None else []
-                vals = raw_vals if unique_parents else list(raw_vals)
-                if to_attr is not None:
-                    setattr(obj, to_attr, vals)
-                else:
-                    pc = _ensure_prefetched_cache(obj)
-                    pc[m2m.cache_name] = _make_cached_m2m_qs(
-                        cand["base_qs_cls"],
-                        cand["source_qs"],
-                        cand["joined_plan"],
-                        cand["base_ops"],
-                        target_schema,
-                        m2m,
-                        obj,
-                        pk_val,
-                        prepped_exact_by_key.get(pk_val) if pk_val is not None else None,
-                        vals,
-                        db_alias,
-                        cand["order_explicit"],
-                        False,
-                    )
+                m2m_pair_src = rows
+            if to_attr is not None:
+                attach_prefetch_m2m(
+                    uncached,
+                    all_targets,
+                    m2m_pair_src,
+                    m2m.source_attname,
+                    None,
+                    m2m.cache_name,
+                    to_attr,
+                    None,
+                    None,
+                    key_col_idx=m2m_key_col,
+                )
+            else:
+                tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+                    cand["source_qs"],
+                    target_schema,
+                    db_alias,
+                    cand["order_explicit"],
+                    False,
+                )
+                attach_prefetch_m2m(
+                    uncached,
+                    all_targets,
+                    m2m_pair_src,
+                    m2m.source_attname,
+                    None,
+                    m2m.cache_name,
+                    None,
+                    cand["base_qs_cls"],
+                    tmpl_dict,
+                    key_col_idx=m2m_key_col,
+                    base_plan=cand["joined_plan"],
+                    base_ops=cand["base_ops"],
+                    filter_col=m2m.through_from_col,
+                    filter_join_key="__m2m__",
+                    op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
+                    prepped_exact_by_key=cand["prepped_exact_by_key"],
+                    copy_mutable_dicts=copy_mut,
+                )
             next_objs = already_objs + all_targets
             record_native_execution(
                 empty_short_circuit=(not all_targets and exec_plan.is_known_empty())
@@ -2867,8 +2630,7 @@ def run_native_prefetch_related(
         _ORIG_PREFETCH_RELATED_OBJECTS(instances, *lookups)
         return
 
-    for obj in instances:
-        _ensure_prefetched_cache(obj)
+    ensure_prefetched_caches(instances)
 
     done_queries: dict[str, list[Model]] = {} if _done_queries is None else _done_queries
     fallback_lookups: list[Any] = []
@@ -3093,8 +2855,7 @@ def run_native_prefetch_related(
                     if not all_models:
                         break
                 if all_models:
-                    for nxt in next_objs:
-                        _ensure_prefetched_cache(nxt)
+                    ensure_prefetched_caches(next_objs)
                     level_instances = next_objs
                     continue
 
