@@ -29,6 +29,9 @@ from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustPgSession
+from stochelo.wire import register_fork_handler
+
+register_fork_handler()
 
 _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
 _ZONEINFO_CACHE: dict[str, zoneinfo.ZoneInfo | None] = {"UTC": None, "Etc/UTC": None}

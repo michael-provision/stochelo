@@ -4379,6 +4379,51 @@ pub(crate) mod py_bindings {
         }
     }
 
+    #[pyfunction]
+    fn reset_after_fork() {
+        crate::wire_v2::reset_async_pg_pools_after_fork();
+        crate::wire_v2::reset_async_pg_runtime_after_fork();
+        crate::wire_exec::reset_wire_pool_after_fork();
+        crate::plan_cache::clear_plan_cache_raw();
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (max_size=16, idle_timeout_secs=Some(300.0), max_lifetime_secs=Some(3600.0), acquire_timeout_secs=Some(30.0)))]
+    fn configure_async_pool(
+        max_size: usize,
+        idle_timeout_secs: Option<f64>,
+        max_lifetime_secs: Option<f64>,
+        acquire_timeout_secs: Option<f64>,
+    ) -> PyResult<()> {
+        crate::wire_v2::configure_async_pg_pool(
+            max_size,
+            idle_timeout_secs,
+            max_lifetime_secs,
+            acquire_timeout_secs,
+        )
+        .map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn get_async_pool_stats<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = crate::wire_v2::get_async_pg_pool_stats();
+        let d = PyDict::new(py);
+        d.set_item("max_size", stats.max_size)?;
+        d.set_item("idle_connections", stats.idle_connections)?;
+        d.set_item("in_use_connections", stats.in_use_connections)?;
+        d.set_item("total_connects", stats.total_connects)?;
+        d.set_item("total_checkouts", stats.total_checkouts)?;
+        d.set_item("total_idle_evictions", stats.total_idle_evictions)?;
+        d.set_item("total_lifetime_evictions", stats.total_lifetime_evictions)?;
+        d.set_item("total_acquire_timeouts", stats.total_acquire_timeouts)?;
+        Ok(d)
+    }
+
+    #[pyfunction]
+    fn reset_async_pool_stats() {
+        crate::wire_v2::reset_async_pg_pool_stats();
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<NativeSchema>()?;
@@ -4418,6 +4463,10 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(wire_exec_count, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_exists, m)?)?;
         m.add_function(wrap_pyfunction!(wire_exec_aggregate, m)?)?;
+        m.add_function(wrap_pyfunction!(reset_after_fork, m)?)?;
+        m.add_function(wrap_pyfunction!(configure_async_pool, m)?)?;
+        m.add_function(wrap_pyfunction!(get_async_pool_stats, m)?)?;
+        m.add_function(wrap_pyfunction!(reset_async_pool_stats, m)?)?;
         crate::wire_v2::register_wire_v2(m)?;
         Ok(())
     }

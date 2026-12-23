@@ -120,3 +120,5 @@ import Stochelo.Wave15AsyncAndPipelinedPrefetch
 import Stochelo.Wave15AsyncAndPipelinedPrefetchProofs
 import Stochelo.Wave15FastSavePlanCache
 import Stochelo.Wave15FastSavePlanCacheProofs
+import Stochelo.Wave16ForkPoolAsync
+import Stochelo.Wave16ForkPoolAsyncProofs

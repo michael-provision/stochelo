@@ -1,9 +1,11 @@
 from collections.abc import Mapping
+import math
 from typing import Any
 
 from django.apps import AppConfig
 from django.conf import settings
 
+from stochelo.async_wire import configure_async_pool
 from stochelo.patch import install as install_stochelo
 from stochelo.shadow import (
     disable_shadow_check,
@@ -12,7 +14,11 @@ from stochelo.shadow import (
     validate_sample_rate,
 )
 from stochelo.telemetry import set_telemetry_hook
-from stochelo.wire import disable_direct_driver, enable_direct_driver
+from stochelo.wire import (
+    disable_direct_driver,
+    enable_direct_driver,
+    register_fork_handler,
+)
 
 _KNOWN_KEYS = frozenset(
     {
@@ -22,8 +28,25 @@ _KNOWN_KEYS = frozenset(
         "SHADOW_ON_MISMATCH",
         "SHADOW_RETURN_NATIVE",
         "TELEMETRY_HOOK",
+        "ASYNC_POOL_MAX_SIZE",
+        "ASYNC_POOL_IDLE_TIMEOUT",
+        "ASYNC_POOL_MAX_LIFETIME",
+        "ASYNC_POOL_ACQUIRE_TIMEOUT",
     }
 )
+
+
+def _validate_pool_timeout_setting(key: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"STOCHELO['{key}'] must be a positive number or None, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(
+            f"STOCHELO['{key}'] must be a positive finite number or None, got {value!r}."
+        )
+    return fval
 
 
 def parse_stochelo_settings(raw_config: Any) -> dict[str, Any]:
@@ -63,6 +86,21 @@ def parse_stochelo_settings(raw_config: Any) -> dict[str, Any]:
     if telemetry_hook is not None and not callable(telemetry_hook):
         raise ValueError("STOCHELO['TELEMETRY_HOOK'] must be callable or None.")
 
+    pool_max_size = config.get("ASYNC_POOL_MAX_SIZE", 16)
+    if isinstance(pool_max_size, bool) or not isinstance(pool_max_size, int) or pool_max_size < 1:
+        raise ValueError(
+            f"STOCHELO['ASYNC_POOL_MAX_SIZE'] must be an integer >= 1, got {pool_max_size!r}."
+        )
+    pool_idle_timeout = _validate_pool_timeout_setting(
+        "ASYNC_POOL_IDLE_TIMEOUT", config.get("ASYNC_POOL_IDLE_TIMEOUT", 300.0)
+    )
+    pool_max_lifetime = _validate_pool_timeout_setting(
+        "ASYNC_POOL_MAX_LIFETIME", config.get("ASYNC_POOL_MAX_LIFETIME", 3600.0)
+    )
+    pool_acquire_timeout = _validate_pool_timeout_setting(
+        "ASYNC_POOL_ACQUIRE_TIMEOUT", config.get("ASYNC_POOL_ACQUIRE_TIMEOUT", 30.0)
+    )
+
     return {
         "ENABLED": enabled,
         "DIRECT_DRIVER": direct_driver,
@@ -70,10 +108,15 @@ def parse_stochelo_settings(raw_config: Any) -> dict[str, Any]:
         "SHADOW_ON_MISMATCH": on_mismatch,
         "SHADOW_RETURN_NATIVE": return_native,
         "TELEMETRY_HOOK": telemetry_hook,
+        "ASYNC_POOL_MAX_SIZE": pool_max_size,
+        "ASYNC_POOL_IDLE_TIMEOUT": pool_idle_timeout,
+        "ASYNC_POOL_MAX_LIFETIME": pool_max_lifetime,
+        "ASYNC_POOL_ACQUIRE_TIMEOUT": pool_acquire_timeout,
     }
 
 
 def apply_stochelo_settings(raw_config: Any) -> dict[str, Any]:
+    register_fork_handler()
     parsed = parse_stochelo_settings(raw_config)
     set_telemetry_hook(parsed["TELEMETRY_HOOK"])
 
@@ -83,6 +126,12 @@ def apply_stochelo_settings(raw_config: Any) -> dict[str, Any]:
         return parsed
 
     install_stochelo()
+    configure_async_pool(
+        max_size=parsed["ASYNC_POOL_MAX_SIZE"],
+        idle_timeout_secs=parsed["ASYNC_POOL_IDLE_TIMEOUT"],
+        max_lifetime_secs=parsed["ASYNC_POOL_MAX_LIFETIME"],
+        acquire_timeout_secs=parsed["ASYNC_POOL_ACQUIRE_TIMEOUT"],
+    )
 
     if parsed["DIRECT_DRIVER"]:
         enable_direct_driver()

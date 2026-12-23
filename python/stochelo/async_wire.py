@@ -2,6 +2,8 @@ import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import math
+import os
 import threading
 from typing import Any
 
@@ -40,11 +42,14 @@ from stochelo._native import (
     compile_pg_unnest_insert,
     compile_pg_unnest_upsert,
     compile_upsert,
+    configure_async_pool as _native_configure_async_pool,
     extract_bulk_insert_columnar,
     extract_bulk_insert_params,
     extract_bulk_update_batches,
     finalize_bulk_insert_objs,
+    get_async_pool_stats as _native_get_async_pool_stats,
     hydrate_single_model,
+    reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
     _prep_write_scalar,
@@ -112,6 +117,83 @@ from stochelo.wire import (
 _ASYNC_MAX_WORKERS = 16
 _EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR: ThreadPoolExecutor | None = None
+_ASYNC_EXECUTOR_PID: int = os.getpid()
+
+
+@dataclass
+class AsyncPoolStats:
+    max_size: int
+    idle_connections: int
+    in_use_connections: int
+    total_connects: int
+    total_checkouts: int
+    total_idle_evictions: int
+    total_lifetime_evictions: int
+    total_acquire_timeouts: int
+
+
+def _validate_pool_timeout(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive number or None, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number or None, got {value!r}.")
+    return fval
+
+
+def configure_async_pool(
+    max_size: int = 16,
+    idle_timeout_secs: float | None = 300.0,
+    max_lifetime_secs: float | None = 3600.0,
+    acquire_timeout_secs: float | None = 30.0,
+) -> None:
+    global _ASYNC_MAX_WORKERS, _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_PID
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
+        raise ValueError(f"max_size must be an integer >= 1, got {max_size!r}.")
+    idle_t = _validate_pool_timeout("idle_timeout_secs", idle_timeout_secs)
+    life_t = _validate_pool_timeout("max_lifetime_secs", max_lifetime_secs)
+    acq_t = _validate_pool_timeout("acquire_timeout_secs", acquire_timeout_secs)
+    _native_configure_async_pool(
+        max_size=max_size,
+        idle_timeout_secs=idle_t,
+        max_lifetime_secs=life_t,
+        acquire_timeout_secs=acq_t,
+    )
+    desired_workers = max(16, max_size)
+    if desired_workers > _ASYNC_MAX_WORKERS:
+        with _EXECUTOR_LOCK:
+            _ASYNC_MAX_WORKERS = desired_workers
+            if _ASYNC_EXECUTOR is not None and _ASYNC_EXECUTOR_PID == os.getpid():
+                _ASYNC_EXECUTOR.shutdown(wait=False)
+                _ASYNC_EXECUTOR = None
+
+
+def get_pool_stats() -> AsyncPoolStats:
+    raw = _native_get_async_pool_stats()
+    return AsyncPoolStats(
+        max_size=int(raw["max_size"]),
+        idle_connections=int(raw["idle_connections"]),
+        in_use_connections=int(raw["in_use_connections"]),
+        total_connects=int(raw["total_connects"]),
+        total_checkouts=int(raw["total_checkouts"]),
+        total_idle_evictions=int(raw["total_idle_evictions"]),
+        total_lifetime_evictions=int(raw["total_lifetime_evictions"]),
+        total_acquire_timeouts=int(raw["total_acquire_timeouts"]),
+    )
+
+
+def reset_pool_stats() -> None:
+    _native_reset_async_pool_stats()
+
+
+def _reset_after_fork_python() -> None:
+    global _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_PID, _EXECUTOR_LOCK
+    _EXECUTOR_LOCK = threading.Lock()
+    _ASYNC_EXECUTOR = None
+    _ASYNC_EXECUTOR_PID = os.getpid()
+    _ASYNC_WIRE_TELEMETRY._lock = threading.Lock()
 
 
 @dataclass
@@ -222,14 +304,16 @@ def evaluate_async_orm_write_route(
 
 
 def _get_async_executor() -> ThreadPoolExecutor:
-    global _ASYNC_EXECUTOR
-    if _ASYNC_EXECUTOR is None:
+    global _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_PID
+    pid = os.getpid()
+    if _ASYNC_EXECUTOR is None or _ASYNC_EXECUTOR_PID != pid:
         with _EXECUTOR_LOCK:
-            if _ASYNC_EXECUTOR is None:
+            if _ASYNC_EXECUTOR is None or _ASYNC_EXECUTOR_PID != pid:
                 _ASYNC_EXECUTOR = ThreadPoolExecutor(
                     max_workers=_ASYNC_MAX_WORKERS,
                     thread_name_prefix="stochelo-async-pg",
                 )
+                _ASYNC_EXECUTOR_PID = pid
     return _ASYNC_EXECUTOR
 
 
@@ -623,6 +707,9 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, None
 
+    if iterable_cls is ModelIterable and qs._known_related_objects and result:
+        _apply_known_related_objects(qs, result)
+
     record_native_execution(empty_short_circuit=False)
     _ASYNC_WIRE_TELEMETRY.record_execution()
     record_external_wire_execution()
@@ -906,6 +993,223 @@ async def alist(qs: QuerySet) -> list[Any]:
             qs._result_cache = rows
             return list(rows)
     return [obj async for obj in qs]
+
+
+def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
+    async def generator():
+        if self._result_cache is not None:
+            for item in self._result_cache:
+                yield item
+            return
+        if is_direct_driver_enabled() and _has_standard_qs_methods(self, ("_fetch_all",)):
+            ok, rows = await try_async_wire_select(self)
+            if ok and rows is not None:
+                self._result_cache = rows
+                for item in self._result_cache:
+                    yield item
+                return
+        async for item in orig_aiter(self):
+            yield item
+
+    return generator()
+
+
+async def patched_aiterator_impl(
+    self: QuerySet,
+    orig_aiterator: Any,
+    chunk_size: int = 2000,
+):
+    if chunk_size is None:
+        async for item in orig_aiterator(self, chunk_size=chunk_size):
+            yield item
+        return
+    if chunk_size <= 0:
+        raise ValueError("Chunk size must be strictly positive.")
+    if is_direct_driver_enabled():
+        ok, rows = await try_async_wire_select(self)
+        if ok and rows is not None:
+            for item in rows:
+                yield item
+            return
+    async for item in orig_aiterator(self, chunk_size=chunk_size):
+        yield item
+
+
+async def patched_ain_bulk_impl(
+    self: QuerySet,
+    orig_ain_bulk: Any,
+    id_list: Any = None,
+    *,
+    field_name: str = "pk",
+) -> dict[Any, Any]:
+    if not is_direct_driver_enabled() or not _has_standard_qs_methods(self, ("in_bulk",)):
+        return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
+
+    if connections[self.db].vendor != "postgresql":
+        return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
+
+    _flush_async_deferred_filter(self)
+    plan = getattr(self, "_native_plan", None)
+    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    if plan is None or schema is None:
+        return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
+
+    if plan.is_sliced():
+        raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
+    if not issubclass(self._iterable_class, ModelIterable):
+        raise TypeError("in_bulk() cannot be used with values() or values_list().")
+
+    opts = self.model._meta
+    if field_name != "pk":
+        unique_fields = [
+            constraint.fields[0]
+            for constraint in opts.total_unique_constraints
+            if len(constraint.fields) == 1
+        ]
+        distinct_fields = getattr(self, "_native_distinct_fields", ())
+        if (
+            not opts.get_field(field_name).unique
+            and field_name not in unique_fields
+            and distinct_fields != (field_name,)
+        ):
+            raise ValueError(
+                "in_bulk()'s field_name must be a unique field but %r isn't." % field_name
+            )
+
+    id_tuple: tuple[Any, ...] | None
+    if id_list is not None:
+        if isinstance(id_list, (list, tuple, set, frozenset)):
+            if not id_list:
+                return {}
+            id_tuple = id_list if type(id_list) is tuple else tuple(id_list)
+        else:
+            id_tuple = tuple(id_list)
+            if not id_tuple:
+                return {}
+    else:
+        id_tuple = None
+
+    field_spec = schema.fields_by_lookup_name.get(field_name)
+    if (
+        field_name != "pk"
+        and field_spec is not None
+        and field_spec.is_foreign_key
+        and field_name != field_spec.attname
+        and field_name not in getattr(self, "_native_select_related", ())
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
+        return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+
+    if id_tuple is not None:
+        batch_size = connections[self.db].ops.bulk_batch_size([opts.pk], id_tuple)
+        if batch_size and batch_size < len(id_tuple):
+            objs_acc: list[Any] = []
+            for offset in range(0, len(id_tuple), batch_size):
+                batch = id_tuple[offset : offset + batch_size]
+                batch_qs = self.filter(**{f"{field_name}__in": batch})
+                ok, rows = await try_async_wire_select(batch_qs)
+                if not ok or rows is None:
+                    return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+                objs_acc.extend(rows)
+            return {getattr(obj, field_name): obj for obj in objs_acc}
+        target_qs = self.filter(**{f"{field_name}__in": id_tuple})
+    else:
+        target_qs = self._chain()
+
+    ok, rows = await try_async_wire_select(target_qs)
+    if ok and rows is not None:
+        return {getattr(obj, field_name): obj for obj in rows}
+    return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+
+
+async def _patched_aearliest_or_alatest_impl(
+    self: QuerySet,
+    orig_fn: Any,
+    method_name: str,
+    reverse: bool,
+    *fields: Any,
+) -> Any:
+    _flush_async_deferred_filter(self)
+    if (
+        is_direct_driver_enabled()
+        and _has_standard_qs_methods(self, (method_name, "_earliest", "get"))
+        and getattr(self, "_native_plan", None) is not None
+    ):
+        plan = self._native_plan
+        if plan.is_sliced():
+            raise TypeError("Cannot change a query once a slice has been taken.")
+        if fields:
+            order_by: Any = fields
+        else:
+            order_by = getattr(self.model._meta, "get_latest_by")
+            if order_by and not isinstance(order_by, (tuple, list)):
+                order_by = (order_by,)
+        if order_by is None:
+            raise ValueError(
+                "earliest() and latest() require either fields as positional "
+                "arguments or 'get_latest_by' in the model's Meta."
+            )
+        ordered = self.order_by(*order_by)
+        if getattr(ordered, "_native_plan", None) is not None:
+            if reverse:
+                ordered = ordered.reverse()
+            if getattr(ordered, "_native_plan", None) is not None:
+                ok, rows = await try_async_wire_select(ordered[:1])
+                if ok and rows is not None:
+                    if rows:
+                        return rows[0]
+                    raise self.model.DoesNotExist(
+                        f"{self.model._meta.object_name} matching query does not exist."
+                    )
+    return await orig_fn(self, *fields)
+
+
+async def patched_aearliest_impl(
+    self: QuerySet, orig_aearliest: Any, *fields: Any
+) -> Any:
+    return await _patched_aearliest_or_alatest_impl(
+        self, orig_aearliest, "earliest", False, *fields
+    )
+
+
+async def patched_alatest_impl(
+    self: QuerySet, orig_alatest: Any, *fields: Any
+) -> Any:
+    return await _patched_aearliest_or_alatest_impl(
+        self, orig_alatest, "latest", True, *fields
+    )
+
+
+async def patched_acontains_impl(
+    self: QuerySet, orig_acontains: Any, obj: Any
+) -> bool:
+    if not is_direct_driver_enabled() or not _has_standard_qs_methods(
+        self, ("contains", "exists")
+    ):
+        return await orig_acontains(self, obj)
+    self._not_support_combined_queries("contains")
+    if self._fields is not None:
+        raise TypeError(
+            "Cannot call QuerySet.contains() after .values() or .values_list()."
+        )
+    try:
+        if obj._meta.concrete_model != self.model._meta.concrete_model:
+            return False
+    except AttributeError:
+        raise TypeError("'obj' must be a model instance.")
+    if not obj._is_pk_set():
+        raise ValueError("QuerySet.contains() cannot be used on unsaved objects.")
+    if self._result_cache is not None:
+        return obj in self._result_cache
+    _flush_async_deferred_filter(self)
+    if getattr(self, "_native_plan", None) is not None:
+        if self._native_plan.is_sliced():
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        filtered = self.filter(pk=obj.pk)
+        ok, exists_val = await try_async_wire_exists(filtered)
+        if ok:
+            return exists_val
+    return await orig_acontains(self, obj)
 
 
 def _has_post_save_listeners(cls: type[models.Model]) -> bool:

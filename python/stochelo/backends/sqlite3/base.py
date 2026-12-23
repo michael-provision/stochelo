@@ -17,6 +17,9 @@ from django.utils.dateparse import parse_date, parse_datetime, parse_time
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustSqliteSession
+from stochelo.wire import register_fork_handler
+
+register_fork_handler()
 
 _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
 _OBJ_GETATTR = object.__getattribute__
