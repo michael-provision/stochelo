@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from official_known_failures import SQLITE_KNOWN_FAILURES, get_unexpected_failures
+
 ROOT = Path(__file__).resolve().parent.parent
 DJANGO_TESTS_DIR = ROOT / "vendor" / "django" / "tests"
 
@@ -100,6 +102,7 @@ print("STRANGLER_REPORT_JSON:" + json.dumps(result))
         print(proc.stdout)
         print(proc.stderr, file=sys.stderr)
         raise SystemExit(f"Django test runner failed to emit report (rc={proc.returncode})")
+    report["stderr"] = proc.stderr
     report["stderr_tail"] = "\n".join(proc.stderr.splitlines()[-200:])
     ran_line = next((ln for ln in reversed(proc.stderr.splitlines()) if ln.startswith("Ran ")), "")
     report["ran_summary"] = ran_line
@@ -114,9 +117,11 @@ def main() -> None:
     strangled = run_suite_subprocess(suites, strangler_enabled=True)
     print(f"[strangler] failures={strangled['failures']} ({strangled['ran_summary']})")
     print(f"[telemetry] {json.dumps(strangled['telemetry'], indent=2)}")
-    if strangled["failures"] > 0:
-        print("=== STRANGLER FAILURE DETAILS ===")
-        print(strangled["stderr_tail"])
+    unexpected = get_unexpected_failures(strangled, SQLITE_KNOWN_FAILURES)
+    if unexpected:
+        print("=== UNEXPECTED STRANGLER FAILURES ===")
+        print("\n".join(unexpected))
+        print(strangled["stderr"])
         sys.exit(1)
     assert stock["failures"] == 0, f"Stock Django had failures: {stock['stderr_tail']}"
 

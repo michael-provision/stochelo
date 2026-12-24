@@ -92,6 +92,7 @@ jobs:
 
       - name: Run SQLite, Lean oracle, and production readiness pytest suites
         run: |
+          failed_suites=""
           for suite in \
             tests/test_slice1_equivalence.py \
             tests/test_slice2_writes.py \
@@ -170,15 +171,21 @@ jobs:
             tests/test_production_readiness.py
           do
             echo "=== Running $suite ==="
-            .venv/bin/pytest -q "$suite"
+            .venv/bin/pytest -q "$suite" || failed_suites="$failed_suites $suite"
           done
+          if [ -n "$failed_suites" ]; then
+            echo "Failed suites:$failed_suites"
+            exit 1
+          fi
 
       - name: Clone official Django 6.0.11 test suite
+        if: ${{ !cancelled() }}
         run: |
           git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
           git -C vendor/django sparse-checkout set tests django
 
       - name: Run 46 official Django 6.0.11 ORM suites (SQLite)
+        if: ${{ !cancelled() }}
         run: |
           .venv/bin/python tests/run_django_official_tests.py \
             select_related select_related_onetoone select_related_regress \
@@ -193,6 +200,20 @@ jobs:
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
             proxy_models proxy_model_inheritance filtered_relation composite_pk \
             contenttypes_tests
+
+      - name: Run additional official Django 6.0.11 suites (SQLite)
+        if: ${{ !cancelled() }}
+        run: |
+          .venv/bin/python tests/run_django_official_tests.py \
+            custom_managers custom_lookups custom_columns custom_pk \
+            generic_relations generic_relations_regress model_inheritance \
+            model_inheritance_regress foreign_object multiple_database raw_query \
+            m2m_signals m2m_through_regress dates datetimes timezones \
+            force_insert_update known_related_objects extra_regress from_db_value \
+            fixtures fixtures_regress constraints validation async null_fk \
+            swappable_models model_forms model_formsets model_formsets_regress \
+            generic_inline_admin serializers admin_changelist admin_filters \
+            inline_formsets generic_views
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -249,6 +270,7 @@ jobs:
 
       - name: Run live PostgreSQL 18 pytest suites and direct wire driver tests
         run: |
+          failed_suites=""
           for suite in \
             tests/test_postgres_equivalence.py \
             tests/test_slice7_postgres.py \
@@ -318,17 +340,46 @@ jobs:
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
-            .venv/bin/pytest -q "$suite"
+            .venv/bin/pytest -q "$suite" || failed_suites="$failed_suites $suite"
           done
+          if [ -n "$failed_suites" ]; then
+            echo "Failed suites:$failed_suites"
+            exit 1
+          fi
 
       - name: Clone official Django 6.0.11 test suite
+        if: ${{ !cancelled() }}
         run: |
           git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
           git -C vendor/django sparse-checkout set tests django
 
       - name: Run official Django 6.0.11 ORM suites on live PostgreSQL 18
+        if: ${{ !cancelled() }}
         run: |
           .venv/bin/python tests/run_django_official_tests_postgres.py \
+            basic lookup ordering null_queries or_lookups \
+            select_related select_related_onetoone prefetch_related \
+            bulk_create update delete aggregation expressions \
+            expressions_case expressions_window defer select_for_update \
+            distinct_on_fields many_to_many proxy_models transactions \
+            filtered_relation async composite_pk model_fields queries \
+            contenttypes_tests
+
+      - name: Run additional official Django 6.0.11 suites on live PostgreSQL 18
+        if: ${{ !cancelled() }}
+        run: |
+          .venv/bin/python tests/run_django_official_tests_postgres.py \
+            custom_managers custom_lookups generic_relations \
+            generic_relations_regress model_inheritance model_inheritance_regress \
+            foreign_object multiple_database raw_query m2m_through_regress \
+            timezones extra_regress aggregation_regress annotations db_functions \
+            delete_regress get_or_create postgres_tests
+
+      - name: Run official Django 6.0.11 ORM suites on stochelo.backends.postgresql
+        if: ${{ !cancelled() }}
+        run: |
+          .venv/bin/python tests/run_django_official_tests_postgres.py \
+            --stochelo-backend \
             basic lookup ordering null_queries or_lookups \
             select_related select_related_onetoone prefetch_related \
             bulk_create update delete aggregation expressions \
