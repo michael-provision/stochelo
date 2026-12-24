@@ -2,7 +2,7 @@
 
 A drop-in Rust engine for the Django ORM.
 
-**Requires Python 3.12+ and Django 6.0+ (including Django 6.1).**
+**Requires Python 3.12+ and Django 6.0+.**
 
 `stochelo` compiles Django `QuerySet` operations to SQL and hydrates `Model` instances directly in Rust, without modifying your models or queries. Anything outside the native engine falls back transparently to stock Django, so you can adopt it incrementally on an existing codebase.
 
@@ -125,9 +125,9 @@ Inspect live coverage, circuit-breaker state, and pool metrics with `stochelo.ge
 
 ## What's Supported
 
-- **Reads & relations**: Filtering (`Q`/`~Q`, nested lookups, `Exists`, `Subquery`, `OuterRef`), `select_related`, pipelined & async `prefetch_related` (including `Prefetch`, `to_attr`, and `GenericForeignKey`), `values` / `values_list`, `only` / `defer`, `distinct` / `DISTINCT ON`, slicing, `select_for_update`, `iterator(chunk_size=...)`, `union` / `intersection` / `difference`, bitwise `|`/`&`/`^` combinators, concrete multi-table inheritance, proxy models, `CompositePrimaryKey`, and Django 6.1 `fetch_mode()` (`FETCH_ONE`, `FETCH_PEERS`, `FETCH_RAISE`).
+- **Reads & relations**: Filtering (`Q`/`~Q`, nested lookups, `Exists`, `Subquery`, `OuterRef`), `select_related`, pipelined & async `prefetch_related` (including `Prefetch`, `to_attr`, and `GenericForeignKey`), `values` / `values_list`, `only` / `defer`, `distinct` / `DISTINCT ON`, slicing, `select_for_update`, `iterator(chunk_size=...)`, `union` / `intersection` / `difference`, bitwise `|`/`&`/`^` combinators, concrete multi-table inheritance, proxy models, `CompositePrimaryKey`, and `fetch_mode()` (`FETCH_ONE`, `FETCH_PEERS`, `FETCH_RAISE`).
 - **Expressions & aggregates**: Arithmetic and temporal math, `F`, `Value`, `Case`/`When`, `Coalesce`, `NullIf`, `Greatest`/`Least`, math/string/hash/date `Func` expressions, `JSONObject`, `JSONNull`, `UUID4`/`UUID7`, `Window` functions, `annotate` / `alias` / `aggregate` (`Count`, `Sum`, `Min`, `Max`, `Avg`, `BitAnd`/`BitOr`/`BitXor`, PostgreSQL `StringAgg`/`ArrayAgg`/`JSONBAgg`/`BoolAnd`/`BoolOr`), and PostgreSQL full-text search & trigram lookups.
-- **Writes & cascades**: `create`, `Model.save()`, `refresh_from_db`, `get_or_create`, `update_or_create`, `update`, `bulk_create` (with PostgreSQL binary `COPY` / `UNNEST` and conflict handling), `bulk_update`, multi-level cascade `delete()` (including Django 6.1 `DB_CASCADE` / `DB_SET_NULL` / `DB_SET_DEFAULT`), and Django model signals.
+- **Writes & cascades**: `create`, `Model.save()`, `refresh_from_db`, `get_or_create`, `update_or_create`, `update`, `bulk_create` (with PostgreSQL binary `COPY` / `UNNEST` and conflict handling), `bulk_update`, multi-level cascade `delete()` (including `DB_CASCADE` / `DB_SET_NULL` / `DB_SET_DEFAULT`), and Django model signals.
 - **Field types**: Standard numeric, text, boolean, temporal, `DecimalField`, `UUIDField`, `JSONField`, `BinaryField`, `FileField`/`ImageField`, `GenericIPAddressField`, `GeneratedField`, custom `Field.from_db_value` converters, PostgreSQL `ArrayField`, `RangeField`, `HStoreField`, `SearchVectorField`, plus safe text pass-through for custom domains, enums, composites, and extensions (`pgvector`, `ltree`, `citext`, etc.).
 - **PostgreSQL & SQLite Rust backends**: Fork-safe bounded sync & async pools (with `psycopg_pool`-compatible `open`/`getconn`/`putconn`/`get_stats`), bounded LRU prepared-statement cache with `DEALLOCATE`, pure-Rust `rustls` TLS, PgBouncer transaction pooling (`prepare_threshold=None`), TCP pipelining for transactions/savepoints/prefetches, `psycopg.errors` parity, SQLite shared-memory/backup/authorizer/progress-handler support, and accelerated Django migrations & `post_migrate` sync.
 
