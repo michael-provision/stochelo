@@ -95,6 +95,7 @@ pub enum ScalarFunc {
     Lower,
     Upper,
     Length,
+    SqliteCastReal,
 }
 
 #[derive(Debug, Clone, PartialEq)]

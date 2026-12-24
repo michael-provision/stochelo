@@ -3205,6 +3205,7 @@ pub mod py_wire {
 
     struct SqliteDecHelpers {
         decimal_cls: Py<PyAny>,
+        from_int: Py<PyAny>,
         from_float: Py<PyAny>,
         quant_ctx: Py<PyAny>,
         quant_exps: Vec<Py<PyAny>>,
@@ -3292,6 +3293,11 @@ pub mod py_wire {
                 let dec_cls = dec_mod.getattr("Decimal")?;
                 let ctx15 = ctx_cls.call1((15,))?;
                 let from_float = ctx15.getattr("create_decimal_from_float")?;
+                let from_int = if py.import("django")?.getattr("VERSION")?.ge((6, 1))? {
+                    dec_cls.clone()
+                } else {
+                    from_float.clone()
+                };
                 let ctx38 = ctx_cls.call1((38,))?;
                 let one = dec_cls.call1((1,))?;
                 let mut exps = Vec::with_capacity((COERCE_DECIMAL_Q_MAX_PLACES as usize) + 1);
@@ -3302,6 +3308,7 @@ pub mod py_wire {
                 let quantize_attr = PyString::intern(py, "quantize").unbind();
                 Ok(SqliteDecHelpers {
                     decimal_cls: dec_cls.unbind(),
+                    from_int: from_int.unbind(),
                     from_float: from_float.unbind(),
                     quant_ctx: ctx38.unbind(),
                     quant_exps: exps,
@@ -3488,7 +3495,7 @@ pub mod py_wire {
         ) -> Result<OwnedPyPtr, WireError> {
             let helpers = get_cached_sqlite_dec_helpers(py)?;
             let dec = helpers
-                .from_float
+                .from_int
                 .bind(py)
                 .call1((n,))
                 .map_err(|_| WireError::CoercionFailed)?;

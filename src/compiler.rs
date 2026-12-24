@@ -816,11 +816,14 @@ pub(crate) fn render_scalar_expr_ctx(
             out.push(')');
         }
         ScalarExpr::UnaryFunc { func, arg } => {
-            out.push_str(match func {
-                ScalarFunc::Lower => "LOWER(",
-                ScalarFunc::Upper => "UPPER(",
-                ScalarFunc::Length => "LENGTH(",
-            });
+            let (prefix, suffix) = match func {
+                ScalarFunc::Lower => ("LOWER(", ")"),
+                ScalarFunc::Upper => ("UPPER(", ")"),
+                ScalarFunc::Length => ("LENGTH(", ")"),
+                ScalarFunc::SqliteCastReal if dialect == Dialect::Sqlite => ("CAST(", " AS REAL)"),
+                ScalarFunc::SqliteCastReal => ("", ""),
+            };
+            out.push_str(prefix);
             render_scalar_expr_ctx(
                 out,
                 params,
@@ -832,7 +835,7 @@ pub(crate) fn render_scalar_expr_ctx(
                 subq_counter,
                 arg,
             );
-            out.push(')');
+            out.push_str(suffix);
         }
         ScalarExpr::NullIf { a, b } => {
             out.push_str("NULLIF(");

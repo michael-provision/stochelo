@@ -1103,6 +1103,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
     if coerce_kind == "decimal":
         if isinstance(val, Decimal):
             return val
+        if isinstance(val, int) and (not is_sqlite or _DJANGO_61):
+            return Decimal(val)
         if isinstance(val, (int, float)):
             return _SQLITE_DECIMAL_CTX.create_decimal_from_float(val)
         return Decimal(str(val))
@@ -4309,12 +4311,13 @@ def build_native_scalar_expr(
                 )
             if explicit_kind is not None and explicit_kind != "decimal":
                 return None, "has_annotations_or_expressions"
+            literal = NativeExpr.lit(DeferredDbPrep(explicit_out or _SYNTH_DECIMAL_FIELD, val, "lit"))
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.cast_numeric(
-                        NativeExpr.lit(
-                            DeferredDbPrep(explicit_out or _SYNTH_DECIMAL_FIELD, val, "lit")
-                        )
+                    native_expr=(
+                        NativeExpr.func("sqlite_cast_real", literal)
+                        if _DJANGO_61
+                        else NativeExpr.cast_numeric(literal)
                     ),
                     value_kind="decimal",
                     is_col=False,
