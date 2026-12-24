@@ -1098,3 +1098,29 @@ def test_signals_do_nothing_pre_delete_mutation_protect_order_and_post_init():
         finally:
             post_init.disconnect(on_pi, sender=Pr2Leaf)
             post_delete.disconnect(on_pd, sender=Pr2Leaf)
+
+
+def test_plain_distinct_delete_matches_stock_and_distinct_on_is_rejected():
+    def delete_joined_distinct() -> tuple:
+        _clear_models(Pr2Item, Pr2Tag)
+        item = Pr2Item.objects.create(name="tagged")
+        Pr2Item.objects.create(name="untagged")
+        item.tags.set([Pr2Tag.objects.create(name="t1"), Pr2Tag.objects.create(name="t2")])
+        result = Pr2Item.objects.filter(tags__name__startswith="t").distinct().delete()
+        return result, list(Pr2Item.objects.values_list("name", flat=True)), Pr2Tag.objects.count()
+
+    def delete_simple_distinct() -> tuple:
+        _clear_models(Pr2Leaf)
+        Pr2Leaf.objects.create(group="a", val=1)
+        Pr2Leaf.objects.create(group="b", val=2)
+        return Pr2Leaf.objects.filter(group="a").distinct().delete(), Pr2Leaf.objects.count()
+
+    stock = delete_joined_distinct(), delete_simple_distinct()
+    with stochelo.patch_django():
+        assert (delete_joined_distinct(), delete_simple_distinct()) == stock
+        with pytest.raises(TypeError, match=r"distinct\(\*fields\)"):
+            Pr2Leaf.objects.distinct("group").delete()
+        with pytest.raises(TypeError, match="values"):
+            Pr2Leaf.objects.values("group").distinct().delete()
+    assert stock[0][1] == ["untagged"]
+    assert stock[1] == ((1, {Pr2Leaf._meta.label: 1}), 1)

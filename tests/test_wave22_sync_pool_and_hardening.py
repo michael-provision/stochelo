@@ -32,6 +32,8 @@ from stochelo.backends.postgresql.base import (
     DatabaseWrapper as StocheloPgDatabaseWrapper,
 )
 from stochelo.sync_pool import (
+    SyncPgPool,
+    SyncPoolConfig,
     close_sync_pools,
     get_sync_pool_stats,
     reset_sync_pool_stats,
@@ -1007,6 +1009,50 @@ def test_custom_pg_extension_oids_domains_enums_composites_and_orm_direct_wire()
         admin.close()
 
 
+@pytest.mark.parametrize(
+    "engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"]
+)
+def test_failed_shadow_native_read_keeps_the_transaction_usable(engine, monkeypatch):
+    alias = "w22_shadow_atomic"
+    _register_alias(alias, engine=engine)
+
+    def fail_in_database(*args, **kwargs):
+        with connections[alias].cursor() as cursor:
+            cursor.execute("SELECT no_such_column")
+
+    try:
+        with connections[alias].cursor() as cursor:
+            cursor.execute('DROP TABLE IF EXISTS "stochelo_w22_soak_row" CASCADE')
+        with connections[alias].schema_editor() as editor:
+            editor.create_model(W22SoakRow)
+        rows = W22SoakRow.objects.using(alias)
+        with stochelo.patch_django():
+            for executor in (
+                "_execute_native_fetch",
+                "_execute_native_count",
+                "_execute_native_exists",
+                "_execute_native_aggregate",
+                "execute_combinator_fetch",
+                "execute_combinator_count",
+                "execute_combinator_exists",
+            ):
+                monkeypatch.setattr(stochelo.patch, executor, fail_in_database)
+            stochelo.reset_shadow_telemetry()
+            with stochelo.shadow_check(sample_rate=1.0), transaction.atomic(using=alias):
+                assert list(rows.all()) == []
+                assert rows.count() == 0
+                assert rows.exists() is False
+                assert rows.aggregate(n=models.Count("pk")) == {"n": 0}
+                assert list(rows.all().union(rows.all())) == []
+                assert rows.all().union(rows.all()).count() == 0
+                assert rows.all().union(rows.all()).exists() is False
+            assert stochelo.get_shadow_telemetry().native_errors == 7
+    finally:
+        with connections[alias].cursor() as cursor:
+            cursor.execute('DROP TABLE IF EXISTS "stochelo_w22_soak_row" CASCADE')
+        _unregister_alias(alias)
+
+
 def test_subclassing_database_wrapper_with_pool_and_direct_wire():
     alias = "w22_subclass_pool"
     _RecordingSubclassWrapper.hook_new_conn_calls = 0
@@ -1153,3 +1199,60 @@ def test_sync_pool_fork_safety_parent_and_child_isolated():
         assert val_after == 5678
     finally:
         _unregister_alias(alias)
+
+
+class _InterruptedByTimeLimit(BaseException):
+    pass
+
+
+class _InterruptingSession:
+    def __init__(self, interrupted_method: str) -> None:
+        self.interrupted_method = interrupted_method
+        self.closed = False
+
+    def _interrupt_if_selected(self, method: str) -> None:
+        if method == self.interrupted_method:
+            raise _InterruptedByTimeLimit
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def is_usable(self) -> bool:
+        self._interrupt_if_selected("is_usable")
+        return True
+
+    def reset_for_pool(self) -> bool:
+        self._interrupt_if_selected("reset_for_pool")
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("interrupted_step", ["connect", "is_usable", "reset_for_pool"])
+def test_interrupted_pool_operations_do_not_leak_slots(interrupted_step, monkeypatch):
+    pool = SyncPgPool(
+        alias="w22_interrupt",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=None,
+        config=SyncPoolConfig(min_size=0, max_size=1, timeout=0.2),
+    )
+    session = _InterruptingSession(interrupted_step)
+
+    def create_session():
+        if interrupted_step == "connect":
+            raise _InterruptedByTimeLimit
+        return session
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pool, "_create_session", create_session)
+        with pytest.raises(_InterruptedByTimeLimit):
+            pool.release(pool.acquire())
+            pool.acquire()
+
+    assert pool.get_stats()["total"] == 0
+    assert session.closed is (interrupted_step != "connect")
+    real_session = pool.acquire()
+    pool.release(real_session)
+    pool.close()

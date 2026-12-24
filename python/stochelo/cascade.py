@@ -134,7 +134,7 @@ def _field_is_supported_scalar(spec: FieldSpec) -> bool:
 
 
 def _pk_is_supported_scalar(schema: ModelNativeSchema) -> bool:
-    return _field_is_supported_scalar(schema.pk_spec)
+    return not schema.is_composite_pk and _field_is_supported_scalar(schema.pk_spec)
 
 
 def _convert_field_values(
@@ -433,7 +433,7 @@ def _build_static_cascade_graph(
     root_model = root_schema.model
     if root_schema.is_mti or root_model._meta.proxy:
         return None, "model_inheritance_or_proxy"
-    if root_schema.is_composite_pk or not _pk_is_supported_scalar(root_schema):
+    if not _pk_is_supported_scalar(root_schema):
         return None, "has_cascade_or_private_relations"
 
     schemas_by_model: dict[type[models.Model], ModelNativeSchema] = {root_model: root_schema}
@@ -1534,6 +1534,22 @@ def _execute_cascade_delete_core(
             setattr(inst, pk_attname, None)
 
     return sum(deleted_counter.values()), deleted_counter
+
+
+def compile_joined_delete(
+    plan: NativeQueryPlan, schema: ModelNativeSchema, conn: Any
+) -> tuple[bool, str, tuple[Any, ...]]:
+    pk_plan = plan.with_order_by([]).with_select_columns(
+        [(None, spec.column) for spec in schema.pk_specs]
+    )
+    is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
+    if is_empty:
+        return True, "", ()
+    qn = conn.ops.quote_name
+    columns = ", ".join(qn(spec.column) for spec in schema.pk_specs)
+    if schema.is_composite_pk:
+        columns = f"({columns})"
+    return False, f"DELETE FROM {qn(schema.table)} WHERE {columns} IN ({pk_sql})", params
 
 
 def try_native_cascade_delete(
