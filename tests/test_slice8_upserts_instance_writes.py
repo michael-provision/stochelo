@@ -1,6 +1,7 @@
 import datetime
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import django
@@ -290,6 +291,31 @@ def test_native_bulk_update_basic_batches_nulls_fk_and_errors():
         assert S8Dated.objects.get(pk=d.pk).day == datetime.date(2026, 6, 15)
         assert stochelo.get_telemetry().fallback_executions == 1
         assert stochelo.get_telemetry().native_executions >= 3
+
+
+def test_bulk_update_obeys_sqlite_variable_limit_without_filters():
+    items = S8Item.objects.bulk_create([S8Item(code=f"item{i}") for i in range(3)])
+    for i, item in enumerate(items):
+        item.score = i + 1
+        item.tag = f"tag{i}"
+
+    limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+    previous = connection.connection.setlimit(limit, 12)
+    try:
+        with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+            assert S8Item.objects.bulk_update(items, ["score", "tag"]) == 3
+        assert sum(q["sql"].startswith("UPDATE") for q in queries) == 2
+        assert list(S8Item.objects.values_list("score", "tag")) == [
+            (1, "tag0"), (2, "tag1"), (3, "tag2")
+        ]
+
+        items[0].code = "new"
+        items[2].code = items[1].code
+        with stochelo.patch_django(), pytest.raises(IntegrityError):
+            S8Item.objects.bulk_update(items, ["code", "tag"], batch_size=3)
+        assert list(S8Item.objects.values_list("code", flat=True)) == ["item0", "item1", "item2"]
+    finally:
+        connection.connection.setlimit(limit, previous)
 
 
 def test_native_bulk_create_ignore_and_update_conflicts():
