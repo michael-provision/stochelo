@@ -133,7 +133,6 @@ def build_settings_source(engine: str, run_name: str) -> str:
         f"DATABASES = {databases!r}\n"
         "SECRET_KEY = 'django_tests_secret_key'\n"
         "PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']\n"
-        "DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'\n"
         "USE_TZ = False\n"
     )
 
