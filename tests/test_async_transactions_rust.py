@@ -23,6 +23,7 @@ if not settings.configured:
     django.setup()
 
 from django.db import (
+    DataError,
     IntegrityError,
     NotSupportedError,
     OperationalError,
@@ -359,6 +360,33 @@ def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
         ]
         stats = get_pool_stats()
         assert stats.in_use_connections == 0, stats
+
+    asyncio.run(_run())
+
+
+def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        accounts = AsyncTxAccount.objects.using(alias)
+        seed = await accounts.acreate(code="seed", balance=12, created_at=_base_dt())
+        empty = accounts.filter(pk=-1)
+        with pytest.raises(DataError):
+            async with stochelo.aatomic(using=alias):
+                await accounts.filter(pk=seed.pk).aupdate(balance=99)
+                for _ in range(8):
+                    assert await empty.aupdate(amount=Decimal("1.00")) == 0
+                await empty.aupdate(amount=Decimal("99999999.995"))
+
+        async with stochelo.aatomic(using=alias):
+            assert await accounts.filter(pk=seed.pk).aupdate(
+                code="a'%%" * 16 + " ", amount=Decimal("12345678.124")
+            ) == 1
+            saved = await accounts.aget(pk=seed.pk)
+            assert (saved.balance, saved.code, saved.amount) == (
+                12, "a'%%" * 16, Decimal("12345678.12")
+            )
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
     asyncio.run(_run())
 
