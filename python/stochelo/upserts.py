@@ -55,6 +55,7 @@ from stochelo.bridge import (
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
+    prepare_pg_update_binding,
     prepare_related_fields_for_bulk,
     resolve_db_params,
     validate_pg_integer_bindings,
@@ -3738,10 +3739,16 @@ def native_model_save(
 
         gen_returned_vals: list[tuple[FieldSpec, Any]] = []
         with transaction.mark_for_rollback_on_error(using=db_alias):
+            client_binding = prepare_pg_update_binding(
+                schema, instance.__dict__, conn,
+                save_fields=update_fields_set or origin._meta._non_pk_concrete_field_names,
+            )
             if gen_ret_specs:
-                wire_ok, wire_rows = try_execute_wire_write_returning(
-                    conn, schema, gen_ret_specs, sql_upd, upd_params
-                )
+                wire_ok, wire_rows = False, None
+                if not client_binding:
+                    wire_ok, wire_rows = try_execute_wire_write_returning(
+                        conn, schema, gen_ret_specs, sql_upd, upd_params
+                    )
                 if wire_ok and wire_rows is not None:
                     if wire_rows:
                         updated = True
@@ -3759,9 +3766,9 @@ def native_model_save(
                     else:
                         updated = False
             else:
-                wire_ok, wire_res = try_execute_wire_write(
-                    conn, sql_upd, upd_params, returning_single=False
-                )
+                wire_ok, wire_res = False, None
+                if not client_binding:
+                    wire_ok, wire_res = try_execute_wire_write(conn, sql_upd, upd_params)
                 if wire_ok and wire_res is not None:
                     updated = bool(wire_res[0] and wire_res[0] > 0)
                 else:

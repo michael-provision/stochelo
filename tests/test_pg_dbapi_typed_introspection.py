@@ -638,6 +638,61 @@ def test_server_bound_bulk_update_validates_inactive_values(pg_pair, use_async, 
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "field,valid,invalid",
+    [("unit", "ok", "é" * 65), ("amount", Decimal("1.50"), Decimal("99999999999999.9999995"))],
+    ids=["text", "decimal"],
+)
+def test_warm_save_validates_assignments_when_no_row_matches(pg_pair, use_async, field, valid, invalid):
+    stock, unified, _ = pg_pair
+    missing = PtiRecord(pk=-1, **{field: invalid})
+    with pytest.raises(DataError):
+        missing.save(using=stock, update_fields=[field])
+
+    async def run_async():
+        with pytest.raises(DataError):
+            async with stochelo.aatomic(using=unified):
+                for _ in range(8):
+                    with pytest.raises(PtiRecord.NotUpdated):
+                        await missing.asave(using=unified, update_fields=[field])
+                setattr(missing, field, invalid)
+                await missing.asave(using=unified, update_fields=[field])
+
+    setattr(missing, field, valid)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(run_async())
+        else:
+            for _ in range(8):
+                with pytest.raises(PtiRecord.NotUpdated):
+                    missing.save(using=unified, update_fields=[field])
+            setattr(missing, field, invalid)
+            with pytest.raises(DataError):
+                missing.save(using=unified, update_fields=[field])
+
+
+def test_server_bound_updates_validate_only_written_integers(pg_pair):
+    alias = "pti_server_int_update"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            with connections[alias].cursor() as cursor:
+                cursor.execute("SET plan_cache_mode = force_generic_plan")
+            missing = PtiRecord(pk=-1, small_code=32768, unit="short")
+            with pytest.raises(PtiRecord.NotUpdated):
+                missing.save(using=alias, update_fields=["unit"])
+            with pytest.raises(DataError):
+                missing.save(using=alias, update_fields=["small_code"])
+            with pytest.raises(DataError):
+                PtiRecord.objects.using(alias).filter(pk=-1).update(small_code=32768)
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 

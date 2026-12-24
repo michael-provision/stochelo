@@ -3597,6 +3597,12 @@ def _build_fast_save_meta(schema: ModelNativeSchema) -> NativeFastSaveMeta | Non
         json_custom_enc = bool(spec.is_json and getattr(target_field, "encoder", None) is not None)
         needs_prep_field = kind_tag in (7, 9, 10, 11, 13)
         db_prep_field = target_field if needs_prep_field else None
+        pg_update_limit = spec.int_max
+        if spec.is_fast_str:
+            pg_update_limit = target_field.max_length
+        elif spec.is_decimal:
+            if target_field.max_digits is not None and target_field.decimal_places is not None:
+                pg_update_limit = target_field.max_digits - target_field.decimal_places
 
         field_entries.append(
             (
@@ -3612,6 +3618,7 @@ def _build_fast_save_meta(schema: ModelNativeSchema) -> NativeFastSaveMeta | Non
                 fk_target_att,
                 db_prep_field,
                 json_custom_enc,
+                pg_update_limit,
             )
         )
 

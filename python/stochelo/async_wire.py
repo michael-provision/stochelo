@@ -92,9 +92,9 @@ from stochelo.bridge import (
     prepare_count_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
-    needs_pg_update_validation,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
+    prepare_pg_update_binding,
     prepare_related_fields_for_bulk,
     prepare_update_assignments,
     validate_bit_agg_features,
@@ -7137,7 +7137,8 @@ async def patched_aupdate_impl(
         return await orig_aupdate(self, **kwargs)
 
     wire_res = await _target_exec_write(
-        target, sql_str, resolved_params, client_binding=needs_pg_update_validation(schema, kwargs, conn)
+        target, sql_str, resolved_params,
+        client_binding=prepare_pg_update_binding(schema, kwargs, conn, async_tx=target.tx_state),
     )
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -8742,7 +8743,14 @@ async def patched_model_asave_impl(
         if resolved_upd is None:
             return await _fb("non_primitive_or_converter")
 
-        wire_res = await _target_exec_write(target, sql_upd, resolved_upd, False)
+        client_binding = prepare_pg_update_binding(
+            schema, self.__dict__, conn,
+            save_fields=update_fields_set or origin._meta._non_pk_concrete_field_names,
+            async_tx=target.tx_state,
+        )
+        wire_res = await _target_exec_write(
+            target, sql_upd, resolved_upd, client_binding=client_binding
+        )
         if wire_res is None:
             return await _fb("async_wire_exec_fallback")
 

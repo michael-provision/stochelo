@@ -137,6 +137,30 @@ pub mod py_fast_save {
         fk_target_attname: Option<Py<PyString>>,
         db_prep_field: Option<Py<PyAny>>,
         json_has_custom_encoder: bool,
+        pg_update_limit: Option<i64>,
+    }
+
+    impl FastSaveFieldEntry {
+        fn pg_update_needs_validation(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+            let Some(limit) = self.pg_update_limit else {
+                return Ok(false);
+            };
+            if value.is_none() {
+                return Ok(false);
+            }
+            match self.kind {
+                FastFieldKind::Int => {
+                    let n = value.extract::<i64>()?;
+                    Ok(n < -limit - 1 || n > limit)
+                }
+                FastFieldKind::Str => Ok(value.len()? as i64 > limit),
+                FastFieldKind::Decimal => {
+                    let exponent = value.call_method0(pyo3::intern!(value.py(), "adjusted"))?;
+                    Ok(exponent.extract::<i64>()? >= limit - 1)
+                }
+                _ => Ok(false),
+            }
+        }
     }
 
     struct CachedUpdateSubset {
@@ -270,6 +294,7 @@ pub mod py_fast_save {
                     fk_target_attname,
                     db_prep_field,
                     json_has_custom_encoder,
+                    pg_update_limit: tup.get_item(12)?.extract()?,
                 });
             }
 
@@ -493,6 +518,9 @@ pub mod py_fast_save {
                     else {
                         return Ok(None);
                     };
+                    if !is_sqlite && field.pg_update_needs_validation(db_v.bind(py))? {
+                        return Ok(None);
+                    }
                     out_db_vals.push(db_v);
                 }
             }

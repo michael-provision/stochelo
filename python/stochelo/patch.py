@@ -122,10 +122,10 @@ from stochelo.bridge import (
     mask_unselected_annotations,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
-    needs_pg_update_validation,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
+    prepare_pg_update_binding,
     prepare_related_fields_for_bulk,
     retire_overlapping_mv_joins,
     prepare_update_assignments,
@@ -285,7 +285,6 @@ from stochelo.oplog import (
 from stochelo.wire import (
     LazyCursor,
     is_debug_or_logged,
-    is_direct_driver_enabled,
     is_supported_native_vendor,
     register_fork_handler,
     try_execute_wire_aggregate,
@@ -9623,7 +9622,7 @@ def _execute_queryset_update(
 ) -> int:
     try:
         wire_ok, wire_res = False, None
-        if is_direct_driver_enabled() and not needs_pg_update_validation(schema, values, conn):
+        if not prepare_pg_update_binding(schema, values, conn):
             wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
         if wire_ok and wire_res is not None:
             rows_affected = wire_res[0]
