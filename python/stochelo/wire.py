@@ -1888,18 +1888,19 @@ def _wire_datetime_coercion(
     return COERCE_DATETIME_UTC
 
 
-def pg_client_decimal_params(
+def pg_client_numeric_params(
     params: tuple[Any, ...] | list[Any], sources: tuple[Any, ...] | None = None
 ) -> tuple[Any, ...] | list[Any]:
     adjusted = None
     for index, value in enumerate(params):
-        if type(value) is not Decimal:
-            continue
         if sources is not None:
             source = sources[index]
             if type(source) is not DeferredDbPrep or source.lookup_name != "lit":
                 continue
-        if value.as_tuple().exponent != 0 or not I64_MIN <= value <= I64_MAX:
+        if type(value) is Decimal:
+            if value.as_tuple().exponent != 0 or not I64_MIN <= value <= I64_MAX:
+                continue
+        elif sources is None or not isinstance(value, int) or type(value) is bool:
             continue
         if adjusted is None:
             adjusted = list(params)
@@ -1943,7 +1944,7 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
     elif vendor == "postgresql" and resolved:
         if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:
             try:
-                resolved = pg_client_decimal_params(resolved, params_t)
+                resolved = pg_client_numeric_params(resolved, params_t)
             except ImportError:
                 return None
         wrapped = _OBJ_GETATTR(settings, "_wrapped")

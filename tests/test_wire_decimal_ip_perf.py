@@ -20,7 +20,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import IntegrityError, connections, models, transaction
+from django.db import DataError, IntegrityError, connections, models, transaction
 from django.db.models import F, FilteredRelation, Q
 from django.test.utils import CaptureQueriesContext
 import pytest
@@ -852,10 +852,9 @@ def test_sqlite_stock_and_unified_high_prec_decimal_ip_duration_direct_wire(sqli
         _assert_duration_wire(stock_alias, alias)
 
 
-@pytest.mark.parametrize("server_binding", [False, True])
-@pytest.mark.parametrize("threshold", [None, 0])
-def test_postgres_decimal_literal_binding(pg_pair, server_binding, threshold):
-    stock, unified = "wdi_dec_stock", "wdi_dec_unified"
+@pytest.fixture
+def pg_numeric_pair(pg_pair, server_binding, threshold):
+    stock, unified = "wdi_numeric_stock", "wdi_numeric_unified"
     for alias, engine in (
         (stock, "django.db.backends.postgresql"),
         (unified, "stochelo.backends.postgresql"),
@@ -863,6 +862,61 @@ def test_postgres_decimal_literal_binding(pg_pair, server_binding, threshold):
         config = _pg_cfg(engine)
         config["OPTIONS"] = {"server_side_binding": server_binding, "prepare_threshold": threshold}
         _register_alias(alias, config)
+    try:
+        yield stock, unified
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(unified)
+        _unregister_alias(stock)
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_postgres_integer_literal_binding(pg_numeric_pair, server_binding):
+    stock, unified = pg_numeric_pair
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias).order_by("id")
+        results = []
+        for value in (
+            models.Value(300, output_field=models.SmallIntegerField()),
+            models.Value(50000, output_field=models.BigIntegerField()),
+            models.Value(2**31),
+            models.Value("300", output_field=models.PositiveSmallIntegerField()),
+            models.Value(30, output_field=models.PositiveBigIntegerField()),
+        ):
+            product = value * value
+            projected = qs.annotate(n=product)
+            try:
+                results.append(projected.values_list("n", flat=True).first())
+            except DataError:
+                results.append(DataError)
+            try:
+                results.append(projected.filter(n__gt=1).count())
+            except DataError:
+                results.append(DataError)
+            try:
+                results.append(qs.aggregate(total=models.Sum(product)))
+            except DataError:
+                results.append(DataError)
+        return results
+
+    expected = read(stock)
+    assert expected[0] == (DataError if server_binding else 90000)
+    assert expected[3] == (2500000000 if server_binding else DataError)
+    for alias in (stock, unified):
+        with stochelo.patch_django():
+            assert read(alias) == expected
+            with stochelo.direct_driver():
+                stochelo.reset_wire_telemetry()
+                assert read(alias) == expected
+                assert stochelo.get_wire_telemetry().direct_wire_executions > 0
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_postgres_decimal_literal_binding(pg_numeric_pair, server_binding):
+    stock, unified = pg_numeric_pair
 
     def read(alias):
         qs = WdiLedger.objects.using(alias).order_by("id")
@@ -899,18 +953,13 @@ def test_postgres_decimal_literal_binding(pg_pair, server_binding, threshold):
                 cursor.execute("DROP TABLE decimal_batch")
         return result
 
-    try:
-        expected = read(stock)
-        assert expected[0] == (("numeric", Decimal("1.5")) if server_binding else ("integer", 1))
-        for alias in (stock, unified):
-            with stochelo.patch_django():
+    expected = read(stock)
+    assert expected[0] == (("numeric", Decimal("1.5")) if server_binding else ("integer", 1))
+    for alias in (stock, unified):
+        with stochelo.patch_django():
+            assert read(alias) == expected
+            with stochelo.direct_driver():
                 assert read(alias) == expected
-                with stochelo.direct_driver():
-                    assert read(alias) == expected
-    finally:
-        stochelo.close_direct_connections()
-        _unregister_alias(unified)
-        _unregister_alias(stock)
 
 
 def test_postgres_decimal_expressions_keep_integer_precision(pg_pair):

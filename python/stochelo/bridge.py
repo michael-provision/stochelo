@@ -164,9 +164,12 @@ I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
 
 
-def _pg_int_lit(iv: int) -> NativeExpr:
-    pg_type = "integer" if I32_MIN <= iv <= I32_MAX else "bigint"
-    return NativeExpr.pg_type_cast(NativeExpr.lit(iv), pg_type)
+def _pg_int_lit(iv: int, field: models.Field | None = None) -> NativeExpr:
+    if not I32_MIN <= iv <= I32_MAX or (
+        field is not None and isinstance(field, (models.SmallIntegerField, models.BigIntegerField))
+    ):
+        return NativeExpr.lit(DeferredDbPrep(field or _SYNTH_INTEGER_FIELD, iv, "lit"))
+    return NativeExpr.pg_type_cast(NativeExpr.lit(iv), "integer")
 
 TEXT_LOOKUPS = frozenset(
     {
@@ -475,6 +478,7 @@ def materialize_annotate_args_kwargs(
     )
 
 _SQLITE_DECIMAL_CTX = DecimalContext(prec=15)
+_SYNTH_INTEGER_FIELD = models.IntegerField()
 _SYNTH_DECIMAL_FIELD = models.DecimalField()
 _SYNTH_DATE_FIELD = models.DateField()
 _SYNTH_DATETIME_FIELD = models.DateTimeField()
@@ -4096,7 +4100,7 @@ def build_native_scalar_expr(
             if explicit_kind == "int":
                 return (
                     ScalarExprMeta(
-                        native_expr=_pg_int_lit(int(val)),
+                        native_expr=_pg_int_lit(int(val), explicit_out),
                         value_kind="int",
                         is_col=False,
                         nullable=False,
@@ -4182,7 +4186,7 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=_pg_int_lit(iv),
+                    native_expr=_pg_int_lit(iv, explicit_out),
                     value_kind="int",
                     is_col=False,
                     nullable=False,
@@ -4255,7 +4259,7 @@ def build_native_scalar_expr(
                     return None, "has_annotations_or_expressions"
                 return (
                     ScalarExprMeta(
-                        native_expr=_pg_int_lit(iv_s),
+                        native_expr=_pg_int_lit(iv_s, explicit_out),
                         value_kind="int",
                         is_col=False,
                         nullable=False,

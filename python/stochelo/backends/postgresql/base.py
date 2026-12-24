@@ -62,7 +62,7 @@ from stochelo.sync_pool import (
     parse_sync_pool_config,
 )
 from stochelo.wire import (
-    pg_client_decimal_params,
+    pg_client_numeric_params,
     record_server_side_cursor_fetch,
     register_fork_handler,
 )
@@ -1065,7 +1065,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         if isinstance(exec_params, Mapping):
             sql_str, exec_params = _convert_named_pg_params(sql_str, exec_params)
         if exec_params and client_binding:
-            exec_params = pg_client_decimal_params(exec_params)
+            exec_params = pg_client_numeric_params(exec_params)
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if type(exec_params) is list else exec_params
         self._last_query_cache = None
@@ -1105,7 +1105,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
                 self._reset_result()
             else:
                 if client_binding:
-                    rows = [pg_client_decimal_params(row) for row in rows]
+                    rows = [pg_client_numeric_params(row) for row in rows]
                 rowcount = self._session.dbapi_executemany(sql_str, rows, client_binding=client_binding)
             if owns_transaction:
                 self._session.commit()
