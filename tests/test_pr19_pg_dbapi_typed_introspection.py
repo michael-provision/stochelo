@@ -434,6 +434,38 @@ def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
             assert uc.fetchone() == sc.fetchone() == ("%s", value, 1)
 
 
+def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    winter = datetime.datetime(2026, 1, 1, 0, 15)
+    summer = winter.replace(month=7)
+    arrays = (
+        [str(winter), str(winter) + "+00", None],
+        [[str(winter), None], [str(summer), str(summer) + "+02"]],
+        [[winter], [summer]],
+        ["2026-01-01 00:15:00.1234567"],
+    )
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for values in arrays:
+                    for sql in ("SELECT %s::timestamptz[]::text", "SELECT %s::timestamp[]::text"):
+                        sc.execute(sql, (values,))
+                        uc.execute(sql, (values,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, values)
+                utc = winter.replace(tzinfo=datetime.timezone.utc)
+                for values in ([winter, utc], [utc, winter]):
+                    sc.execute("SELECT ARRAY[%s::timestamptz, %s::timestamptz]::text", values)
+                    uc.execute("SELECT %s::timestamptz[]::text", (values,))
+                    assert uc.fetchone() == sc.fetchone()
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
 def test_pg_executemany_widened_oids(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 

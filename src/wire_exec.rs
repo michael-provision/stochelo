@@ -2116,6 +2116,9 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             let Kind::Array(elem_ty) = ty.kind() else {
                 return Err(WireError::UnsupportedParam);
             };
+            if let Some(text) = p.timestamp_array_text(elem_ty)? {
+                return Ok(PgBoundParam::TextFmt(text));
+            }
             let (dims, flat_items) = flatten_nd_wire_array(items)?;
             let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(flat_items.len());
             for el in flat_items {
@@ -2510,6 +2513,25 @@ pub(crate) fn encode_wire_params_untyped_text(
 }
 
 impl WireParam {
+    pub(crate) fn timestamp_array_text(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
+        fn needs_text(value: &WireParam, elem_ty: &Type) -> bool {
+            match value {
+                WireParam::Str(_) => true,
+                WireParam::DateTime { aware: false, .. } => *elem_ty == Type::TIMESTAMPTZ,
+                WireParam::Array(items) => items.iter().any(|v| needs_text(v, elem_ty)),
+                _ => false,
+            }
+        }
+
+        if let Self::Array(items) = self
+            && matches!(*elem_ty, Type::TIMESTAMP | Type::TIMESTAMPTZ)
+            && needs_text(self, elem_ty)
+        {
+            return format_pg_array_text_literal_wire(items).map(Some);
+        }
+        Ok(None)
+    }
+
     pub(crate) fn naive_tstzrange_text(&self) -> Result<Option<String>, WireError> {
         let Self::Range {
             empty,
@@ -6563,6 +6585,31 @@ mod tests {
             infer_wire_param_oid(&WireParam::Array(vec![WireParam::Int(1)])),
             0
         );
+    }
+
+    #[test]
+    fn pg_timestamp_arrays_preserve_unzoned_values() {
+        let naive = WireParam::DateTime {
+            iso: "2000-01-01 00:15:00".into(),
+            pg_micros: 900_000_000,
+            aware: false,
+        };
+        let params = [WireParam::Array(vec![WireParam::Array(vec![
+            naive.clone(),
+            WireParam::Str("2000-01-01 00:15:00+00".into()),
+            WireParam::Null,
+        ])])];
+        assert_eq!(
+            bind_pg_params(&params, &[Type::TIMESTAMPTZ_ARRAY]).unwrap(),
+            vec![PgBoundParam::TextFmt(
+                r#"{{"2000-01-01 00:15:00","2000-01-01 00:15:00+00",NULL}}"#.into()
+            )]
+        );
+        let typed = [WireParam::Array(vec![naive])];
+        assert!(matches!(
+            &bind_pg_params(&typed, &[Type::TIMESTAMP_ARRAY]).unwrap()[0],
+            PgBoundParam::Array { .. }
+        ));
     }
 
     #[test]
