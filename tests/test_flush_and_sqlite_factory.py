@@ -709,6 +709,38 @@ def test_sqlite_custom_factory_delegates_to_stdlib_and_supports_full_lifecycle(u
             td.cleanup()
 
 
+@pytest.mark.parametrize("mode", ["execute", "execute_params", "executemany"])
+def test_sqlite_rejects_multiple_statements_before_any_write(mode):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x)", None)
+        session.dbapi_execute("INSERT INTO t VALUES (1)", None)
+        session.commit()
+        sql = "INSERT INTO t VALUES (?); /* separate */ DELETE FROM t"
+        with pytest.raises(sqlite3.ProgrammingError):
+            if mode == "execute":
+                session.dbapi_execute(sql.replace("?", "2"), None)
+            elif mode == "execute_params":
+                session.dbapi_execute(sql, (2,))
+            else:
+                session.dbapi_executemany(sql, [(2,), (3,)])
+        assert not session.in_transaction
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(1,)]
+
+
+def test_sqlite_embedded_semicolons_preserve_results_and_trigger_bodies():
+    with closing(RustSqliteSession(":memory:")) as session:
+        query = "SELECT ';' AS [x;y], 'a'';b' AS `a;b`; /* trailing ; */ -- ok"
+        assert session.dbapi_execute(query, None)[0] == [(";", "a';b")]
+        session.dbapi_execute("CREATE TABLE t (x)", None)
+        session.dbapi_execute(
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN "
+            "UPDATE t SET x = x + 1; UPDATE t SET x = x * 2; END;",
+            None,
+        )
+        session.dbapi_execute("INSERT INTO t VALUES (?); -- one statement", (3,))
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(8,)]
+
+
 def test_stock_sqlite_custom_factory_bypasses_direct_wire_v1():
     td = tempfile.TemporaryDirectory(prefix="stochelo_w20_stock_sq_factory_")
     db_name = os.path.join(td.name, "stock_factory.sqlite3")
