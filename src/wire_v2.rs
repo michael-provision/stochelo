@@ -529,7 +529,7 @@ fn skip_pg_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
             i += 1;
         } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < len && !matches!(bytes[i], b'\n' | b'\r') {
                 i += 1;
             }
         } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
@@ -691,36 +691,49 @@ pub(crate) fn is_pg_alter_sequence_restart_only(stmt: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
-fn find_pg_stmt_end(bytes: &[u8], mut i: usize) -> usize {
+fn find_pg_stmt_end(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
     let len = bytes.len();
+    let mut i = start;
+    let mut atomic_body = false;
+    let mut depth = 0usize;
     while i < len {
         let b = bytes[i];
-        if b == b';' {
-            return i;
-        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
+        if b == b';' && depth == 0 {
+            if !atomic_body {
+                return i;
             }
-        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            i += 1;
+            atomic_body = !read_pg_keyword(sql, i).is_some_and(|(kw, _)| kw.eq_ignore_ascii_case("END"));
+        } else if b == b'(' {
+            depth += 1;
+            i += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+        } else if matches!(b, b'-' | b'/') {
+            i = skip_pg_ws_and_comments(bytes, i).max(i + 1);
+        } else if matches!(b, b'B' | b'b')
+            && (i == start || !is_pg_ident_byte(bytes[i - 1]))
+            && let Some((kw, pos)) = read_pg_keyword(sql, i)
+            && kw.eq_ignore_ascii_case("BEGIN")
+            && let Some((word, after)) = read_pg_keyword(sql, pos)
+            && word.eq_ignore_ascii_case("ATOMIC")
+            && read_pg_keyword(sql, start).is_some_and(|(kw, _)| kw.eq_ignore_ascii_case("CREATE"))
+        {
+            atomic_body = !read_pg_keyword(sql, after).is_some_and(|(kw, _)| kw.eq_ignore_ascii_case("END"));
+            i = after;
         } else if b == b'\'' || b == b'"' {
             let q = b;
+            let escaped = q == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'e' | b'E')
+                && (i == 1 || !is_pg_ident_byte(bytes[i - 2]));
             i += 1;
             while i < len {
-                if bytes[i] == q {
+                if escaped && bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == q {
                     if i + 1 < len && bytes[i + 1] == q {
                         i += 2;
                     } else {
@@ -731,7 +744,7 @@ fn find_pg_stmt_end(bytes: &[u8], mut i: usize) -> usize {
                     i += 1;
                 }
             }
-        } else if b == b'$' {
+        } else if b == b'$' && (i == 0 || !is_pg_ident_byte(bytes[i - 1])) {
             if let Some(tag_end) = match_pg_dollar_tag(bytes, i) {
                 let tag = &bytes[i..tag_end];
                 i = tag_end;
@@ -750,6 +763,38 @@ fn find_pg_stmt_end(bytes: &[u8], mut i: usize) -> usize {
         }
     }
     len
+}
+
+#[cfg(any(feature = "python", test))]
+fn is_pg_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+#[cfg(any(feature = "python", test))]
+fn is_pg_batch(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    sql.contains(';')
+        && (bytes.get(skip_pg_ws_and_comments(bytes, 0)) == Some(&b';')
+            || pg_batch_statements(sql).nth(1).is_some())
+}
+
+#[cfg(any(feature = "python", test))]
+fn pg_batch_statements(sql: &str) -> impl Iterator<Item = &str> {
+    let bytes = sql.as_bytes();
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        loop {
+            pos = skip_pg_ws_and_comments(bytes, pos);
+            match bytes.get(pos)? {
+                b';' => pos += 1,
+                _ => break,
+            }
+        }
+        let end = find_pg_stmt_end(sql, pos);
+        let statement = &sql[pos..end];
+        pos = end + 1;
+        Some(statement)
+    })
 }
 
 #[cfg(any(feature = "python", test))]
@@ -869,7 +914,7 @@ pub(crate) fn multi_stmt_invalidates_prepared(sql: &str) -> bool {
             }
             let kw = &sql[start..i];
             if kw.eq_ignore_ascii_case("ALTER") {
-                let stmt_end = find_pg_stmt_end(bytes, start);
+                let stmt_end = find_pg_stmt_end(sql, start);
                 if !is_pg_alter_sequence_restart_only(&sql[start..stmt_end]) {
                     return true;
                 }
@@ -994,7 +1039,7 @@ pub(crate) fn multi_stmt_may_change_ddl(sql: &str) -> bool {
             }
             let kw = &sql[start..i];
             if kw.eq_ignore_ascii_case("ALTER") {
-                let stmt_end = find_pg_stmt_end(bytes, start);
+                let stmt_end = find_pg_stmt_end(sql, start);
                 if !is_pg_alter_sequence_restart_only(&sql[start..stmt_end]) {
                     return true;
                 }
@@ -10007,6 +10052,20 @@ mod py_wire_v2 {
     }
 
     impl RustPgSession {
+        fn record_transaction_end(&self, core: &mut PgSessionCore, rollback: bool, chain: bool) {
+            core.in_tx = chain;
+            core.tx_aborted = false;
+            core.known_savepoints.clear();
+            core.savepoints_tracked = true;
+            core.open_cursors.retain(|_, entry| entry.with_hold);
+            if core.ddl_changed_in_tx {
+                core.ddl_changed_in_tx = false;
+                if rollback {
+                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
         #[inline]
         fn discard_if_forked(&self) -> bool {
             if std::process::id() != self.owner_pid {
@@ -11266,14 +11325,15 @@ mod py_wire_v2 {
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let kw = first_sql_keyword(sql);
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
-            let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
+            let is_batch = super::is_pg_batch(sql);
+            let is_multi_stmt = no_params && is_batch;
 
-            let command = if is_multi_stmt {
+            let command = if is_batch {
                 None
             } else {
                 pg_transaction_command(sql)
             };
-            if !no_params && command.is_some()
+            if !no_params && (command.is_some() || is_batch)
                 && let Some(values) = params
                 && values.is_empty()?
             {
@@ -11323,17 +11383,7 @@ mod py_wire_v2 {
                         other => other,
                     };
                     if let PgTransactionCommand::Finish { rollback, chain } = command {
-                        guard.in_tx = chain && res.is_ok();
-                        guard.tx_aborted = false;
-                        guard.known_savepoints.clear();
-                        guard.savepoints_tracked = true;
-                        guard.open_cursors.retain(|_, entry| entry.with_hold);
-                        if guard.ddl_changed_in_tx {
-                            guard.ddl_changed_in_tx = false;
-                            if rollback {
-                                self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                        self.record_transaction_end(&mut guard, rollback, chain && res.is_ok());
                     } else if res.is_ok() {
                         guard.in_tx = true;
                         guard.tx_aborted = false;
@@ -11459,10 +11509,6 @@ mod py_wire_v2 {
                 let msgs = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                        if multi_touches_sp {
-                            guard.savepoints_tracked = false;
-                            guard.known_savepoints.clear();
-                        }
                         let needs_begin = !guard.autocommit && !guard.in_tx;
                         let ctrl = build_pg_control_batch(
                             needs_begin,
@@ -11470,54 +11516,73 @@ mod py_wire_v2 {
                             &guard.pending_savepoint_ops,
                         );
                         guard.pending_savepoint_ops.clear();
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            stmts,
-                            timezone_name,
-                            tz_changed_in_tx,
-                            ddl_changed_in_tx,
-                            in_tx,
-                            tx_aborted,
-                            io_errored,
-                            ..
-                        } = &mut *guard;
+                        let PgSessionCore { runtime, client, in_tx, tx_aborted, io_errored, .. } =
+                            &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        let msgs = if let Some(ctrl_sql) = ctrl {
+                        let mut completed = 0;
+                        let query = async {
+                            client.simple_query_raw(sql).await?
+                                .inspect_ok(|msg| {
+                                    if matches!(msg, SimpleQueryMessage::CommandComplete(_)) {
+                                        completed += 1;
+                                    }
+                                })
+                                .try_collect::<Vec<_>>().await
+                        };
+                        let result = if let Some(ctrl_sql) = ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
                                 client.batch_execute(&ctrl_sql),
-                                client.simple_query(sql),
+                                query,
                             ));
-                            match b_res {
-                                Ok(()) => {
-                                    if needs_begin {
-                                        *in_tx = true;
-                                    }
-                                }
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
-                                }
+                            b_res.map_err(|e| record_pg_query_err(e, in_tx, tx_aborted, io_errored))?;
+                            if needs_begin {
+                                *in_tx = true;
                             }
-                            match q_res {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
-                                }
-                            }
+                            q_res
                         } else {
-                            match runtime.block_on(client.simple_query(sql)) {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
+                            runtime.block_on(query)
+                        };
+                        let mut commands = super::pg_batch_statements(sql).map(pg_transaction_command);
+                        let mut refresh_tz = false;
+                        for command in commands.by_ref().take(completed).flatten() {
+                            match command {
+                                PgTransactionCommand::Begin => {
+                                    guard.in_tx = true;
+                                    guard.tx_aborted = false;
+                                }
+                                PgTransactionCommand::RollbackTo => {
+                                    guard.tx_aborted = false;
+                                    for cursor in guard.open_cursors.values_mut() {
+                                        cursor.needs_existence_check = true;
+                                    }
+                                    if guard.ddl_changed_in_tx {
+                                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    refresh_tz |= guard.tz_changed_in_tx;
+                                }
+                                PgTransactionCommand::Finish { rollback, chain } => {
+                                    self.record_transaction_end(&mut guard, rollback, chain);
+                                    refresh_tz |= std::mem::take(&mut guard.tz_changed_in_tx);
                                 }
                             }
-                        };
+                        }
+                        if multi_touches_sp && guard.in_tx {
+                            guard.savepoints_tracked = false;
+                            guard.known_savepoints.clear();
+                        }
+                        if let Err(e) = &result
+                            && e.as_db_error().is_some()
+                            && e.code() != Some(&postgres::error::SqlState::SYNTAX_ERROR)
+                            && let Some(PgTransactionCommand::Finish { .. }) = commands.next().flatten()
+                        {
+                            self.record_transaction_end(&mut guard, true, false);
+                        }
+                        let PgSessionCore {
+                            runtime, client, stmts, timezone_name, tz_changed_in_tx,
+                            ddl_changed_in_tx, in_tx, tx_aborted, io_errored, ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let msgs = result.map_err(|e| record_pg_query_err(e, in_tx, tx_aborted, io_errored))?;
                         if clear_stmts {
                             stmts.clear();
                         }
@@ -11527,8 +11592,8 @@ mod py_wire_v2 {
                                 *ddl_changed_in_tx = true;
                             }
                         }
-                        if is_set_tz {
-                            if *in_tx {
+                        if is_set_tz || refresh_tz {
+                            if *in_tx && is_set_tz {
                                 *tz_changed_in_tx = true;
                             }
                             refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
@@ -20803,6 +20868,22 @@ mod tests {
         );
         assert_eq!(pg_transaction_command("COMMIT PREPARED 'tx'"), None);
         assert_eq!(pg_transaction_command("SELECT 'BEGIN'"), None);
+    }
+
+    #[test]
+    fn batch_commands_skip_empty_statements_comments_and_quoted_delimiters() {
+        use PgTransactionCommand::*;
+        let sql = r#"; /* x; /* y */ */ SELECT E'it\'s; COMMIT', "a; END", 1 AS val$tag$;
+            ; DO $body$ BEGIN PERFORM 1; END; $body$; -- ROLLBACK
+            BEGIN; SELECT 'a''; COMMIT'; ROLLBACK TO s; END; ;"#;
+        assert!(is_pg_batch(sql));
+        assert!(!is_pg_batch("SELECT ';' /* ; */;"));
+        assert!(!is_pg_batch("CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2);"));
+        assert_eq!(
+            pg_batch_statements(sql).map(pg_transaction_command).collect::<Vec<_>>(),
+            vec![None, None, Some(Begin), None, Some(RollbackTo),
+                 Some(Finish { rollback: false, chain: false })]
+        );
     }
 
     #[test]

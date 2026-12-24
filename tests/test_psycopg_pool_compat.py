@@ -607,6 +607,16 @@ def test_sync_pool_check_after_pg_terminate_backend_and_broken_putconn_discard()
 @pytest.mark.parametrize(
     "statements",
     [
+        ["BEGIN; INSERT INTO borrower VALUES (2)"],
+        ["; SELECT $$; COMMIT; $$; /* outer /* x */ */ START TRANSACTION"],
+        ["BEGIN; SAVEPOINT s; ROLLBACK TO s"],
+        ["BEGIN; COMMIT AND CHAIN"],
+        ["SELECT 1; SELECT 2; -- trace\r BEGIN"],
+        [r"SELECT E'it\'s'; BEGIN"],
+        [
+            "CREATE FUNCTION pg_temp.batch_fn() RETURNS int LANGUAGE SQL "
+            "BEGIN ATOMIC SELECT 1; SELECT 2; END; BEGIN"
+        ],
         ["START TRANSACTION"],
         ["BEGIN", "SAVEPOINT s", "/* trace */ ROLLBACK TO SAVEPOINT s"],
         ["BEGIN", "SAVEPOINT s", "ROLLBACK WORK TO s"],
@@ -654,6 +664,52 @@ def test_pool_rolls_back_open_sql_transactions_on_return(statements):
                 assert other.info.transaction_status == TransactionStatus.IDLE
                 cur.execute("SELECT n FROM borrower")
                 assert cur.fetchall() == [(2,)]
+    finally:
+        pool.close()
+
+
+def test_pool_recovers_only_transactions_started_before_batch_failure():
+    pool = SyncPgPool(
+        alias="batch_tx",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        conn = pool.getconn()
+        pid = conn.info.backend_pid
+        with conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE batch_tx (n int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("BEGIN; INSERT INTO batch_tx VALUES (1); SELECT 1/0; COMMIT")
+            status = conn.info.transaction_status
+        pool.putconn(conn)
+        with pool.connection() as other, other.cursor() as cur:
+            assert other.info.backend_pid == pid
+            cur.execute("SELECT n FROM batch_tx")
+            assert cur.fetchall() == []
+            assert status == TransactionStatus.INERROR
+            assert other.info.transaction_status == TransactionStatus.IDLE
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("SELECT 1/0; BEGIN")
+            assert other.info.transaction_status == TransactionStatus.IDLE
+            cur.execute("BEGIN")
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("INSERT INTO batch_tx VALUES (2); COMMIT; SELECT 1/0; BEGIN")
+            assert other.info.transaction_status == TransactionStatus.IDLE
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                cur.execute("BEGIN; INSERT INTO batch_tx VALUES (2); COMMIT AND CHAIN")
+            assert other.info.transaction_status == TransactionStatus.IDLE
+            cur.execute("BEGIN; SAVEPOINT s", ())
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("SELECT 1/0")
+            cur.execute("ROLLBACK TO s; SELECT 1")
+            assert other.info.transaction_status == TransactionStatus.INTRANS
+            cur.execute("SELECT 'x; COMMIT'; END")
+            assert other.info.transaction_status == TransactionStatus.IDLE
+            cur.execute("SELECT n FROM batch_tx")
+            assert cur.fetchall() == [(2,)]
     finally:
         pool.close()
 
