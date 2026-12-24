@@ -5,6 +5,7 @@ import uuid
 
 import django
 from django.conf import settings
+from django.core.exceptions import FieldDoesNotExist
 
 if not settings.configured:
     settings.configure(
@@ -1098,6 +1099,47 @@ def test_signals_do_nothing_pre_delete_mutation_protect_order_and_post_init():
         finally:
             post_init.disconnect(on_pi, sender=RfdLeaf)
             post_delete.disconnect(on_pd, sender=RfdLeaf)
+
+
+@pytest.mark.parametrize("option", ["prefetch", "only", "defer"])
+def test_cascade_delete_validates_loading_options_before_writes(option):
+    _clear_models(RfdSigNullableChild, RfdSigNullableParent)
+    parent = RfdSigNullableParent.objects.create(name="keep")
+    child = RfdSigNullableChild.objects.create(parent=parent, name="keep")
+    with stochelo.patch_django():
+        rows = RfdSigNullableParent.objects.filter(pk=parent.pk)
+        if option == "prefetch":
+            with pytest.raises(AttributeError):
+                rows.prefetch_related("children__missing").delete()
+        else:
+            with pytest.raises(FieldDoesNotExist):
+                getattr(rows, option)("missing").delete()
+    assert RfdSigNullableParent.objects.filter(pk=parent.pk).exists()
+    assert RfdSigNullableChild.objects.get(pk=child.pk).parent_id == parent.pk
+
+
+def test_cascade_delete_signals_preserve_deferred_fields_and_prefetch():
+    _clear_models(RfdSigNullableChild, RfdSigNullableParent)
+    parent = RfdSigNullableParent.objects.create(name="before")
+    child = RfdSigNullableChild.objects.create(parent=parent, name="child")
+    events = []
+
+    def before(instance, **kwargs):
+        RfdSigNullableParent.objects.filter(pk=instance.pk).update(name="changed")
+        events.append((instance.get_deferred_fields(), instance.name))
+
+    def after(instance, **kwargs):
+        events.append([obj.pk for obj in instance.children.all()])
+
+    pre_delete.connect(before, sender=RfdSigNullableParent)
+    post_delete.connect(after, sender=RfdSigNullableParent)
+    try:
+        with stochelo.patch_django():
+            RfdSigNullableParent.objects.only("pk").prefetch_related("children").delete()
+    finally:
+        pre_delete.disconnect(before, sender=RfdSigNullableParent)
+        post_delete.disconnect(after, sender=RfdSigNullableParent)
+    assert events == [({"name"}, "changed"), [child.pk]]
 
 
 def test_plain_distinct_delete_matches_stock_and_distinct_on_is_rejected():
