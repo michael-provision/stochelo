@@ -158,6 +158,53 @@ class W14DiamondChild(W14BasePlace, W14AltParent):
         ordering = ["w14baseplace_ptr_id"]
 
 
+class W14Country(models.Model):
+    name = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_country"
+
+
+class W14Citizen(models.Model):
+    name = models.CharField(max_length=32)
+    country = models.ForeignKey(W14Country, on_delete=models.CASCADE, related_name="citizens")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_citizen"
+
+
+class W14Club(models.Model):
+    name = models.CharField(max_length=32)
+    members = models.ManyToManyField(
+        W14Citizen,
+        through="W14ClubMembership",
+        through_fields=("club", "citizen"),
+        related_name="clubs",
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_club"
+
+
+class W14ClubMembership(models.Model):
+    club = models.ForeignKey(W14Club, on_delete=models.CASCADE)
+    country = models.ForeignKey(W14Country, on_delete=models.CASCADE)
+    citizen_number = models.IntegerField()
+    citizen = models.ForeignObject(
+        W14Citizen,
+        on_delete=models.CASCADE,
+        from_fields=["citizen_number", "country"],
+        to_fields=["id", "country_id"],
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_club_membership"
+
+
 class W14Booking(models.Model):
     code = models.CharField(max_length=32)
     venue = models.ForeignKey(W14Venue, on_delete=models.CASCADE, related_name="bookings")
@@ -275,6 +322,10 @@ W14_MODELS = (
     W14Badge,
     W14Festival,
     W14TaggedNote,
+    W14Country,
+    W14Citizen,
+    W14Club,
+    W14ClubMembership,
     W14Item,
 )
 
@@ -543,6 +594,44 @@ def _run_recursive_m2m_suite(stock_alias: str, test_alias: str) -> None:
     ]
     for q in queries:
         _compare_pair(stock_alias, test_alias, q, expect_native=True)
+
+
+def _run_multi_column_relation_suite(stock_alias: str, test_alias: str) -> None:
+    def read_multi_column_relations(alias: str) -> tuple:
+        _clear_tables(alias)
+        home = W14Country.objects.using(alias).create(name="Home")
+        away = W14Country.objects.using(alias).create(name="Away")
+        ann = W14Citizen.objects.using(alias).create(name="Ann", country=home)
+        bob = W14Citizen.objects.using(alias).create(name="Bob", country=away)
+        club = W14Club.objects.using(alias).create(name="Chess")
+        memberships = W14ClubMembership.objects.using(alias)
+        memberships.create(club=club, country=home, citizen_number=ann.pk)
+        memberships.create(club=club, country=home, citizen_number=bob.pk)
+        citizens = W14Citizen.objects.using(alias)
+        return (
+            memberships.get(citizen_number=ann.pk).citizen.name,
+            list(citizens.filter(clubs=club).values_list("name", flat=True)),
+            list(club.members.values_list("name", flat=True)),
+            [c.name for c in citizens.prefetch_related("clubs").get(pk=ann.pk).clubs.all()],
+            list(citizens.filter(country__name="Away").values_list("name", flat=True)),
+        )
+
+    result = _compare_pair(
+        stock_alias, test_alias, read_multi_column_relations, expect_native=False
+    )
+    assert result == ("Ann", ["Ann"], ["Ann"], ["Chess"], ["Bob"])
+
+
+def test_multi_column_relations_sqlite(sqlite_aliases):
+    stock_alias, unified_alias = sqlite_aliases
+    _run_multi_column_relation_suite(stock_alias, stock_alias)
+    _run_multi_column_relation_suite(stock_alias, unified_alias)
+
+
+def test_multi_column_relations_postgres(pg_aliases):
+    stock_alias, unified_alias = pg_aliases
+    _run_multi_column_relation_suite(stock_alias, stock_alias)
+    _run_multi_column_relation_suite(stock_alias, unified_alias)
 
 
 def test_recursive_m2m_sqlite(sqlite_aliases):

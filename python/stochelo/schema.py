@@ -1951,6 +1951,12 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     return schema
 
 
+def _get_single_column_target(field: Any) -> Any:
+    if getattr(field, "column", None) is None:
+        return None
+    return getattr(field, "target_field", None)
+
+
 def _get_relation_maps(
     schema: ModelNativeSchema,
 ) -> tuple[
@@ -2037,8 +2043,8 @@ def _get_relation_maps(
                 continue
             if from_field == to_field:
                 continue
-            from_target = getattr(from_field, "target_field", None)
-            to_target = getattr(to_field, "target_field", None)
+            from_target = _get_single_column_target(from_field)
+            to_target = _get_single_column_target(to_field)
             if (
                 getattr(from_field, "column", None) is None
                 or getattr(to_field, "column", None) is None
@@ -2094,8 +2100,8 @@ def _get_relation_maps(
             continue
         if from_field == to_field:
             continue
-        from_target = getattr(from_field, "target_field", None)
-        to_target = getattr(to_field, "target_field", None)
+        from_target = _get_single_column_target(from_field)
+        to_target = _get_single_column_target(to_field)
         if (
             getattr(from_field, "column", None) is None
             or getattr(to_field, "column", None) is None
