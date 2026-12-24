@@ -608,6 +608,47 @@ def test_pg_noparam_select_cache_ddl_invalidation_and_direct_wire_writes(pg_pair
         assert wsnap.direct_wire_fallbacks == 0, wsnap
 
 
+def test_pg_timestamp_strings_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for value in (
+                    "2025-01-01 00:15:00",
+                    "2025-07-01 00:15:00",
+                    "2025-07-01 00:15:00+00",
+                    "2025-07-01 00:15:00.1234567",
+                ):
+                    for sql in ("SELECT (%s::timestamptz)::timestamp", "SELECT %s::timestamp"):
+                        sc.execute(sql, (value,))
+                        uc.execute(sql, (value,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, value)
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
+def test_pg_invalid_timestamp_strings_raise_data_error(pg_pair):
+    from django.db import DataError
+
+    _, unified, _ = pg_pair
+    with connections[unified].cursor() as cursor:
+        for value, sqlstate in (
+            ("2026-06-1é 12:34:56", "22007"),
+            ("2025-02-29 00:00:00", "22008"),
+            ("2025-07-01 00:15:00+19", "22009"),
+        ):
+            with pytest.raises(DataError) as exc:
+                cursor.execute("SELECT %s::timestamptz", (value,))
+            assert exc.value.__cause__.sqlstate == sqlstate
+        cursor.execute("SELECT 1")
+        assert cursor.fetchone() == (1,)
+
+
 def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
     stock_alias, unified_alias, _ = pg_pair
     from django.test.utils import override_settings

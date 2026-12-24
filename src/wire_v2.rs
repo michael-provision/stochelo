@@ -7228,6 +7228,14 @@ mod py_wire_v2 {
         obj: &Bound<'_, PyAny>,
         ty: &PgType,
     ) -> PyResult<PgDbapiBoundParam> {
+        if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+            && let Ok(py_str) = obj.cast::<PyString>()
+        {
+            let text = py_str.to_str()?;
+            if !text.contains('\0') {
+                return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
+            }
+        }
         if *ty == PgType::TSTZ_RANGE
             && let Ok(range) = extract_wire_param_item(py, obj, false)
             && let Some(text) = range
