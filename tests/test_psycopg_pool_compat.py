@@ -824,6 +824,49 @@ def test_transaction_status_distinguishes_client_errors_from_server_errors():
         pool.close()
 
 
+@pytest.mark.parametrize("finish", [None, "COMMIT", "SELECT 42; COMMIT", "ROLLBACK; SELECT 1/0"])
+def test_failed_transaction_end_restores_timezone_for_next_borrower(finish):
+    pool = SyncPgPool(
+        alias="failed_commit_timezone",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        conn = pool.getconn()
+        pid = conn.info.backend_pid
+        with conn.cursor() as cur:
+            cur.execute("SET TIME ZONE 'UTC'")
+            cur.execute("CREATE TEMP TABLE deferred_rows (n int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            cur.execute("BEGIN")
+            cur.execute("SET LOCAL TIME ZONE 'America/Toronto'")
+            assert conn.info.parameter_status("TimeZone") == "America/Toronto"
+            cur.execute("INSERT INTO deferred_rows VALUES (1), (1)")
+            error = (
+                psycopg.errors.DivisionByZero
+                if finish == "ROLLBACK; SELECT 1/0"
+                else psycopg.errors.UniqueViolation
+            )
+            with pytest.raises(error):
+                if finish is None:
+                    conn.commit()
+                else:
+                    cur.execute(finish)
+            assert conn.info.transaction_status == TransactionStatus.IDLE
+            reported = conn.info.parameter_status("TimeZone")
+        pool.putconn(conn)
+        with pool.connection() as other, other.cursor() as cur:
+            assert other.info.backend_pid == pid
+            cur.execute("SHOW TimeZone")
+            assert cur.fetchone() == ("UTC",)
+            assert other.info.parameter_status("TimeZone") == reported == "UTC"
+            cur.execute("SELECT n FROM deferred_rows")
+            assert cur.fetchall() == []
+    finally:
+        pool.close()
+
+
 def test_dbapi_connection_info_status_broken_and_transaction_status_transitions():
     alias = f"w23_diag_{uuid.uuid4().hex[:8]}"
     _register_alias(alias, options={"pool": {"min_size": 0, "max_size": 2}})

@@ -10093,6 +10093,25 @@ mod py_wire_v2 {
             }
         }
 
+        fn finish_transaction(
+            &self,
+            core: &mut PgSessionCore,
+            rollback: bool,
+            chain: bool,
+            result: Result<(), postgres::Error>,
+        ) -> Result<(), PgExecErr> {
+            let rolled_back = rollback || core.tx_aborted || result.is_err();
+            self.record_transaction_end(core, rolled_back, chain && result.is_ok());
+            if result.as_ref().is_err_and(is_pg_fatal_or_transport_err) {
+                core.io_errored = true;
+            } else if std::mem::take(&mut core.tz_changed_in_tx)
+                && let Some(client) = core.client.as_ref()
+            {
+                refresh_pg_timezone(&self.tz_is_utc, &core.runtime, client, &mut core.timezone_name);
+            }
+            result.map_err(PgExecErr::Pg)
+        }
+
         #[inline]
         fn discard_if_forked(&self) -> bool {
             if std::process::id() != self.owner_pid {
@@ -10818,30 +10837,7 @@ mod py_wire_v2 {
                     } else {
                         Ok(())
                     };
-                    guard.in_tx = false;
-                    guard.tx_aborted = false;
-                    guard.ddl_changed_in_tx = false;
-                    guard.known_savepoints.clear();
-                    guard.savepoints_tracked = true;
-                    guard.open_cursors.retain(|_, entry| entry.with_hold);
-                    if let Err(e) = res {
-                        if is_pg_fatal_or_transport_err(&e) {
-                            guard.io_errored = true;
-                        }
-                        return Err(PgExecErr::Pg(e));
-                    }
-                    if guard.tz_changed_in_tx {
-                        guard.tz_changed_in_tx = false;
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            timezone_name,
-                            ..
-                        } = &mut *guard;
-                        if let Some(client) = client.as_ref() {
-                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                        }
-                    }
+                    self.finish_transaction(&mut guard, false, false, res)?;
                 } else if !guard.pending_savepoint_ops.is_empty() {
                     let has_release = guard
                         .pending_savepoint_ops
@@ -11410,7 +11406,7 @@ mod py_wire_v2 {
                         other => other,
                     };
                     if let PgTransactionCommand::Finish { rollback, chain } = command {
-                        self.record_transaction_end(&mut guard, rollback, chain && res.is_ok());
+                        return self.finish_transaction(&mut guard, rollback, chain, res);
                     } else if res.is_ok() {
                         guard.in_tx = true;
                         guard.tx_aborted = false;
@@ -11424,20 +11420,6 @@ mod py_wire_v2 {
                             guard.tx_aborted = true;
                         }
                         return Err(PgExecErr::Pg(e));
-                    }
-                    if matches!(command, PgTransactionCommand::Finish { .. })
-                        && guard.tz_changed_in_tx
-                    {
-                        guard.tz_changed_in_tx = false;
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            timezone_name,
-                            ..
-                        } = &mut *guard;
-                        if let Some(client) = client.as_ref() {
-                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                        }
                     }
                     Ok(())
                 })
@@ -11603,13 +11585,26 @@ mod py_wire_v2 {
                             && let Some(PgTransactionCommand::Finish { .. }) = commands.next().flatten()
                         {
                             self.record_transaction_end(&mut guard, true, false);
+                            refresh_tz |= std::mem::take(&mut guard.tz_changed_in_tx);
                         }
                         let PgSessionCore {
                             runtime, client, stmts, timezone_name, tz_changed_in_tx,
                             ddl_changed_in_tx, in_tx, tx_aborted, io_errored, ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        let msgs = result.map_err(|e| record_pg_query_err(e, in_tx, tx_aborted, io_errored))?;
+                        if is_set_tz || refresh_tz {
+                            if *in_tx && (is_set_tz || result.is_err()) {
+                                *tz_changed_in_tx = true;
+                            }
+                            if result.is_ok()
+                                || (!*in_tx && !result.as_ref().is_err_and(is_pg_fatal_or_transport_err))
+                            {
+                                refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
+                            }
+                        }
+                        let msgs = result.map_err(|e| {
+                            record_pg_query_err(e, in_tx, tx_aborted, io_errored)
+                        })?;
                         if clear_stmts {
                             stmts.clear();
                         }
@@ -11618,12 +11613,6 @@ mod py_wire_v2 {
                             if *in_tx {
                                 *ddl_changed_in_tx = true;
                             }
-                        }
-                        if is_set_tz || refresh_tz {
-                            if *in_tx && is_set_tz {
-                                *tz_changed_in_tx = true;
-                            }
-                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
                         }
                         Ok(msgs)
                     })
