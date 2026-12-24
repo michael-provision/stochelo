@@ -18,6 +18,7 @@ import uuid
 import weakref
 
 import asgiref.local as _asgiref_local
+from django.apps import apps
 from django.conf import settings
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
@@ -64,6 +65,7 @@ from stochelo.schema import (
     is_supported_native_vendor,
     ModelNativeSchema,
     can_hydrate_model_natively,
+    has_nested_datetime,
     resolve_colref_converters,
     resolve_column_converters,
     resolve_field_converter,
@@ -563,6 +565,8 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     cdict = getattr(conn, "__dict__", _EMPTY_DICT)
+    if "cursor" in cdict or not apps.ready:
+        return None
     session = cdict.get("_stochelo_rust_session")
     if session is None:
         if not getattr(conn, "_stochelo_is_unified_backend", False):
@@ -943,9 +947,13 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
             return None, "debug_cursor_or_queries_logged"
     elif conn.queries_logged:
         return None, "debug_cursor_or_queries_logged"
+    cdict = getattr(conn, "__dict__", _EMPTY_DICT)
+    if "cursor" in cdict:
+        return None, "cursor_method_overridden"
+    if not apps.ready:
+        return None, "apps_not_ready"
     if conn._thread_ident != _THREAD_GET_IDENT():
         conn.validate_thread_sharing()
-    cdict = getattr(conn, "__dict__", _EMPTY_DICT)
     if conn.health_check_enabled and not conn.health_check_done:
         conn.close_if_health_check_failed()
     if cdict.get("connection") is None:
@@ -1001,6 +1009,12 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
 
     if is_debug_or_logged(conn):
         return None, None, "debug_cursor_or_queries_logged"
+
+    if "cursor" in conn.__dict__:
+        return None, None, "cursor_method_overridden"
+
+    if not apps.ready:
+        return None, None, "apps_not_ready"
 
     settings_dict = conn.settings_dict
     if vendor == "sqlite":
@@ -1218,6 +1232,15 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
     return resolved
 
 
+def _needs_session_timezone(
+    spec: FieldSpec, conn: Any, tz_key: tuple[Any, ...] | None = None
+) -> bool:
+    return (
+        has_nested_datetime(spec.field)
+        and _wire_datetime_coercion(conn, tz_key) != COERCE_DATETIME_UTC
+    )
+
+
 def _field_wire_coercion(
     spec: FieldSpec, table: str, conn: Any, tz_key: tuple[Any, ...] | None = None
 ) -> int | None:
@@ -1228,6 +1251,8 @@ def _field_wire_coercion(
             return None
         col_expr = field.get_col(table)
         if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+            return None
+        if _needs_session_timezone(spec, conn, tz_key):
             return None
         return COERCE_ARRAY
     if spec.is_pg_range:
@@ -1362,6 +1387,8 @@ def _field_hybrid_wire_coercion(
     direct_tag = _field_wire_coercion(spec, table, conn, tz_key)
     if direct_tag is not None:
         return direct_tag, None
+    if _needs_session_timezone(spec, conn, tz_key):
+        return None
 
     field = spec.field
     target = field.target_field if spec.is_foreign_key else field
@@ -1556,10 +1583,12 @@ def _map_expr_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key" or (coerce_kind is None and value_kind == "json"):
         return COERCE_JSON_KEY
-    if coerce_kind in ("array", "json_array"):
+    if coerce_kind == "json_array":
         return None if is_sqlite else COERCE_ARRAY
-    if coerce_kind == "range":
-        return None if is_sqlite else COERCE_RANGE
+    if coerce_kind in ("array", "range"):
+        if is_sqlite or _wire_datetime_coercion(conn, tz_key) != COERCE_DATETIME_UTC:
+            return None
+        return COERCE_ARRAY if coerce_kind == "array" else COERCE_RANGE
     if coerce_kind == "hstore":
         return None if is_sqlite else COERCE_HSTORE
     if coerce_kind is None:

@@ -3920,6 +3920,13 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             return _patched_select_related(recovered, *fields)
         return _ORIG_METHODS["select_related"](self, *fields)
 
+    if fields == (None,) and self._native_select_related:
+        clone = self._chain()
+        _materialize_django_query(clone, "direct_query_access")
+        cleared = _ORIG_METHODS["select_related"](clone, *fields)
+        recovered = _try_recover_clean_clone(cleared)
+        return cleared if recovered is None else recovered
+
     if fields == (None,):
         next_ops = _push_op(self._native_ops, "select_related", (None,))
         clone = _clone_native_queryset(self, plan, next_ops)
@@ -7948,7 +7955,10 @@ def _patched_bulk_create(
         types: list[str] = []
         for s in specs:
             target = s.field.target_field if s.is_foreign_key else s.field
-            types.append(target.cast_db_type(conn))
+            raw_ct = target.cast_db_type(conn)
+            if "(" in raw_ct and ")" in raw_ct:
+                raw_ct = raw_ct[: raw_ct.index("(")] + raw_ct[raw_ct.rindex(")") + 1 :]
+            types.append(raw_ct)
         return types
 
     pending_const_defaults_with: list[tuple[Any, str, Any]] = []

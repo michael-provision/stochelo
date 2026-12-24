@@ -158,7 +158,42 @@ _PG_BULK_SCALAR_FIELD_TAGS: dict[type, int] = {
 }
 
 
+def _is_prequoted_ident(ident: str) -> bool:
+    n = len(ident)
+    if n < 3 or ident[0] != '"' or ident[-1] != '"':
+        return False
+    i = 0
+    while i < n:
+        if ident[i] != '"':
+            return False
+        i += 1
+        content_start = i
+        closed = False
+        while i < n:
+            if ident[i] == '"':
+                if i + 1 < n and ident[i + 1] == '"':
+                    i += 2
+                    continue
+                if i == content_start:
+                    return False
+                i += 1
+                closed = True
+                break
+            i += 1
+        if not closed:
+            return False
+        if i < n:
+            if ident[i] != ".":
+                return False
+            i += 1
+            if i == n:
+                return False
+    return True
+
+
 def _quote_pg_ident(ident: str) -> str:
+    if _is_prequoted_ident(ident):
+        return ident
     return '"' + ident.replace('"', '""') + '"'
 
 
@@ -278,7 +313,10 @@ def _get_pg_bulk_plan_meta(schema: ModelNativeSchema, conn: Any) -> _PgBulkPlanM
                 break
             unnest_specs.append(cs)
             target = s.field.target_field if s.is_foreign_key else s.field
-            cast_types.append(target.cast_db_type(conn))
+            raw_ct = target.cast_db_type(conn)
+            if "(" in raw_ct and ")" in raw_ct:
+                raw_ct = raw_ct[: raw_ct.index("(")] + raw_ct[raw_ct.rindex(")") + 1 :]
+            cast_types.append(raw_ct)
         if eligible_unnest:
             table_q = _quote_pg_ident(schema.table)
             cols_sql = ", ".join(_quote_pg_ident(c) for c in schema.insert_columns_without_pk)
@@ -1145,7 +1183,10 @@ def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) ->
     types: list[str] = []
     for s in specs:
         target = s.field.target_field if s.is_foreign_key else s.field
-        types.append(target.cast_db_type(conn))
+        raw_ct = target.cast_db_type(conn)
+        if "(" in raw_ct and ")" in raw_ct:
+            raw_ct = raw_ct[: raw_ct.index("(")] + raw_ct[raw_ct.rindex(")") + 1 :]
+        types.append(raw_ct)
     return types
 
 
@@ -3514,7 +3555,7 @@ def native_model_save(
                                 )
                                 if not is_empty_e:
                                     ret_cols_sql = ", ".join(
-                                        f'"{sp.column}"' for sp in expr_specs
+                                        conn.ops.quote_name(sp.column) for sp in expr_specs
                                     )
                                     sql_with_ret = f"{sql_expr_upd} RETURNING {ret_cols_sql}"
                                     with transaction.mark_for_rollback_on_error(using=db_alias):

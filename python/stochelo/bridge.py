@@ -943,6 +943,38 @@ def _prep_kind_value(kind: str, value: Any, *, allow_str: bool = True) -> tuple[
     return False, None
 
 
+def _coerce_json_array_value(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        return [_coerce_json_array_value(item) for item in val]
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val
+    return val
+
+
+def _array_output_field_is_json(field: Any) -> tuple[bool, bool]:
+    if _PgArrayField is None or not isinstance(field, _PgArrayField):
+        return True, False
+    leaf = field.base_field
+    depth = 0
+    while _PgArrayField is not None and isinstance(leaf, _PgArrayField):
+        depth += 1
+        if depth > 7:
+            return False, False
+        leaf = leaf.base_field
+    if type(leaf) is models.JSONField:
+        if getattr(leaf, "decoder", None) is not None:
+            return False, False
+        return True, True
+    if hasattr(leaf, "from_db_value"):
+        return False, False
+    return True, False
+
+
 def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any = None) -> Any:
     if val is None:
         return 0 if coerce_kind == "count" else None
@@ -1034,8 +1066,6 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
         if isinstance(val, (int, float)):
             return datetime.timedelta(0, 0, val)
         return val
-    if coerce_kind == "json_array":
-        return [coerce_output_value(item, "json", is_sqlite, conn) for item in val]
     if coerce_kind in ("json", "json_key"):
         if not isinstance(val, str):
             return val
@@ -1043,6 +1073,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
             return json.loads(val)
         except json.JSONDecodeError:
             return val
+    if coerce_kind == "json_array":
+        return _coerce_json_array_value(val)
     return val
 
 
@@ -4303,6 +4335,8 @@ def build_native_scalar_expr(
                 else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
             )
         )
+        if any(p.coerce_kind == "json_array" for p in parsed):
+            return None, "has_annotations_or_expressions"
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
             coal_expr = NativeExpr.cast_numeric(coal_expr)
@@ -4436,6 +4470,8 @@ def build_native_scalar_expr(
             if ek != a_meta.value_kind:
                 return None, "has_annotations_or_expressions"
             coerce_kind = ek
+        if a_meta.coerce_kind == "json_array":
+            return None, "has_annotations_or_expressions"
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
@@ -4630,6 +4666,8 @@ def build_native_scalar_expr(
                 else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
             )
         )
+        if any(m.coerce_kind == "json_array" for m in all_metas):
+            return None, "has_annotations_or_expressions"
         case_expr = NativeExpr.case_when(
             [(wf, m.native_expr) for wf, m in parsed_branches],
             default_meta.native_expr,
@@ -5316,21 +5354,40 @@ def build_native_agg(
             return None, reason or "has_annotations_or_expressions"
         if explicit_kind is not None and explicit_kind != "pg_array":
             return None, "has_annotations_or_expressions"
-        source_field = None
+        c_spec = None
+        c_field = None
         if src_meta.is_col and src_meta.col_ref is not None:
-            join_key, column = src_meta.col_ref
-            if join_key is None:
-                spec = schema.fields_by_column.get(column)
-            else:
-                join = required_joins.get(join_key)
-                spec = join.target_schema.fields_by_column.get(column) if join else None
-            if spec is not None:
-                source_field = spec.field.target_field if spec.is_foreign_key else spec.field
-                if getattr(source_field, "generated", False):
-                    source_field = source_field.output_field
-        json_elements = src_meta.value_kind == "json" or isinstance(source_field, models.JSONField)
-        if json_elements and getattr(source_field, "decoder", None) is not None:
-            return None, "has_annotations_or_expressions"
+            c_jk, c_col = src_meta.col_ref
+            c_spec = (
+                schema.fields_by_column.get(c_col)
+                if c_jk is None
+                else (
+                    required_joins[c_jk].target_schema.fields_by_column.get(c_col)
+                    if c_jk in required_joins
+                    else None
+                )
+            )
+            if c_spec is not None:
+                c_field = c_spec.field.target_field if c_spec.is_foreign_key else c_spec.field
+                if getattr(c_field, "generated", False):
+                    c_field = getattr(c_field, "output_field", c_field)
+        src_is_json = src_meta.value_kind == "json"
+        if c_spec is not None and c_field is not None:
+            if c_spec.is_json:
+                if (
+                    getattr(c_field, "decoder", None) is not None
+                    or type(c_field).from_db_value is not models.JSONField.from_db_value
+                ):
+                    return None, "has_annotations_or_expressions"
+                src_is_json = True
+            elif explicit_out is None and hasattr(c_field, "from_db_value"):
+                return None, "has_annotations_or_expressions"
+        if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
+            arr_ok, is_json_array = _array_output_field_is_json(explicit_out)
+            if not arr_ok:
+                return None, "has_annotations_or_expressions"
+        else:
+            is_json_array = src_is_json
         default_pg_cast: str | None = None
         default_elems: list[Any] | None = None
         empty_def = None
@@ -5339,8 +5396,8 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
             if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
                 default_pg_cast = _pg_array_cast_type(explicit_out.base_field)
-            if default_pg_cast is None and source_field is not None:
-                default_pg_cast = _pg_array_cast_type(source_field)
+            if default_pg_cast is None and c_field is not None:
+                default_pg_cast = _pg_array_cast_type(c_field)
             if default_pg_cast is None:
                 _vk_to_arr = {
                     "int": "integer[]",
@@ -5350,7 +5407,7 @@ def build_native_agg(
                     "decimal": "numeric[]",
                     "uuid": "uuid[]",
                     "date": "date[]",
-                    "datetime": "timestamp with time zone[]" if settings.USE_TZ else "timestamp[]",
+                    "datetime": "timestamp with time zone[]",
                     "time": "time[]",
                 }
                 default_pg_cast = _vk_to_arr.get(src_meta.value_kind)
@@ -5384,7 +5441,7 @@ def build_native_agg(
             AggMeta(
                 alias=alias,
                 native_agg=native_agg,
-                coerce_kind="json_array" if json_elements else "array",
+                coerce_kind="json_array" if is_json_array else "array",
                 empty_default=empty_def,
                 nullable=(not has_default) or (empty_def is None),
                 value_kind="pg_array",

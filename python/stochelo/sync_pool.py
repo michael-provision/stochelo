@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import math
 import os
@@ -47,6 +47,14 @@ def _raise_pool_operational_error(msg: str) -> NoReturn:
         raise psycopg.OperationalError(msg)
     except ImportError:
         raise RuntimeError(msg) from None
+
+
+def _raise_pool_timeout(msg: str) -> NoReturn:
+    try:
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        _raise_pool_operational_error(msg)
+    raise PoolTimeout(msg)
 
 
 def _parse_non_negative_int(name: str, val: Any) -> int:
@@ -209,12 +217,14 @@ class SyncPgPool:
         isolation_level: str | None,
         prepare_threshold: int | None,
         config: SyncPoolConfig,
+        check: Callable[[RustPgSession], bool] | None = None,
     ) -> None:
         self.alias = alias
         self.dsn = dsn
         self.isolation_level = isolation_level
         self.prepare_threshold = prepare_threshold
         self.config = config
+        self._check = check
         self._owner_pid = os.getpid()
         self._cond = threading.Condition(threading.Lock())
         self._idle: deque[_PooledEntry] = deque()
@@ -265,6 +275,10 @@ class SyncPgPool:
             prepare_threshold=self.prepare_threshold,
             max_prepared_statements=self.config.max_prepared_statements,
         )
+
+    @staticmethod
+    def is_session_usable(session: RustPgSession) -> bool:
+        return not session.is_closed() and session.is_usable()
 
     @staticmethod
     def _close_sessions_safely(sessions: list[RustPgSession], owner_pid: int) -> None:
@@ -332,7 +346,7 @@ class SyncPgPool:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0.0:
                             self._timeouts += 1
-                            _raise_pool_operational_error(
+                            _raise_pool_timeout(
                                 f"connection pool acquire timed out after {eff_timeout:.3f}s "
                                 f"(max_size={self.config.max_size})"
                             )
@@ -349,8 +363,7 @@ class SyncPgPool:
             if candidate is not None:
                 alive = False
                 try:
-                    if not candidate.session.is_closed() and candidate.session.is_usable():
-                        alive = True
+                    alive = (self._check or self.is_session_usable)(candidate.session)
                 except Exception:
                     alive = False
                 except BaseException:
@@ -559,6 +572,7 @@ def get_or_create_sync_pool(
     isolation_level: str | None,
     prepare_threshold: int | None,
     config: SyncPoolConfig,
+    check: Callable[[RustPgSession], bool] | None = None,
 ) -> SyncPgPool:
     pid = os.getpid()
     pool_key = (
@@ -567,6 +581,7 @@ def get_or_create_sync_pool(
         isolation_level,
         prepare_threshold,
         config.cache_key(),
+        check,
     )
     full_key = (pid, pool_key)
     with _REGISTRY_LOCK:
@@ -579,6 +594,7 @@ def get_or_create_sync_pool(
             isolation_level=isolation_level,
             prepare_threshold=prepare_threshold,
             config=config,
+            check=check,
         )
         _POOLS[full_key] = pool
         return pool

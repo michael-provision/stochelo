@@ -67,6 +67,9 @@ pub fn rewrite_django_sql_in_place_sqlite(sql: String) -> (String, usize) {
                 bytes[write_idx] = c;
                 write_idx += 1;
                 read_idx += 1;
+                if c == b'%' && read_idx < len && bytes[read_idx] == b'%' {
+                    read_idx += 1;
+                }
                 if c == quote {
                     if read_idx < len && bytes[read_idx] == quote {
                         bytes[write_idx] = quote;
