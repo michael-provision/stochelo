@@ -144,12 +144,10 @@ def run_suite_subprocess(
 import json
 import os
 import sys
-import tempfile
 
 sys.path.insert(0, {str(settings_dir)!r})
 sys.path.insert(0, {str(DJANGO_TESTS_DIR)!r})
 os.chdir({str(DJANGO_TESTS_DIR)!r})
-os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 os.environ["DJANGO_SETTINGS_MODULE"] = {settings_module!r}
 
 import stochelo
@@ -199,9 +197,12 @@ result = {{
 }}
 print("STRANGLER_PG_REPORT_JSON:" + json.dumps(result))
 """
+        temp_dir = settings_dir / "tmp"
+        temp_dir.mkdir()
         try:
             proc = subprocess.run(
                 [sys.executable, "-c", runner_code],
+                env={**os.environ, "TMPDIR": str(temp_dir)},
                 capture_output=True,
                 text=True,
             )
