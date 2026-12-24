@@ -433,6 +433,68 @@ def test_aatomic_requires_patched_orm(pg_aliases):
         stochelo.install()
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_sync_atomic_blocks_asyncio_run_fallbacks(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+    seed = categories.create(slug="seed", title="original")
+
+    async def fallback_reads_and_writes():
+        unsupported = AsyncTxCategory.objects.using(alias).extra(where=["1=1"])
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await unsupported.filter(pk=seed.pk).aupdate(title="escaped")
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await unsupported.filter(pk=seed.pk).adelete()
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await unsupported.acount()
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await stochelo.alist(unsupported)
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            _ = [obj async for obj in unsupported.aiterator()]
+        assert await unsupported.using(pg_aliases["aux"]).acount() == 1
+        if backend == "uni":
+            assert await AsyncTxCategory.objects.using(alias).acount() == 2
+
+    async def same_connection():
+        unsupported = AsyncTxCategory.objects.using(alias).extra(where=["1=1"])
+        assert await unsupported.acount() == 2
+        assert await unsupported.filter(pk=seed.pk).aupdate(title="temporary") == 1
+
+    with transaction.atomic(using=alias):
+        categories.create(slug="pending", title="pending")
+        asyncio.run(fallback_reads_and_writes())
+        async_to_sync(same_connection)()
+        assert categories.get(pk=seed.pk).title == "temporary"
+        transaction.set_rollback(True, using=alias)
+    assert list(categories.values_list("title", flat=True)) == ["original"]
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_manual_transaction_blocks_asyncio_run_signal_fallbacks(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    saved = []
+
+    def record_save(sender, instance, **kwargs):
+        saved.append(instance.slug)
+
+    async def write():
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await AsyncTxCategory.objects.using(alias).acreate(slug="query", title="query")
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            await AsyncTxCategory(slug="model", title="model").asave(using=alias)
+
+    pre_save.connect(record_save, sender=AsyncTxCategory)
+    transaction.set_autocommit(False, using=alias)
+    try:
+        asyncio.run(write())
+    finally:
+        transaction.rollback(using=alias)
+        transaction.set_autocommit(True, using=alias)
+        pre_save.disconnect(record_save, sender=AsyncTxCategory)
+    assert saved == []
+    assert not AsyncTxCategory.objects.using(alias).exists()
+
+
 def test_aatomic_prevents_fallback_writes_from_committing_elsewhere(pg_aliases):
     alias = pg_aliases["uni"]
 

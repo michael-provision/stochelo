@@ -29,6 +29,7 @@ if not settings.configured:
 from django.db import (
     DatabaseError,
     IntegrityError,
+    NotSupportedError,
     connections,
     models,
     transaction,
@@ -1135,6 +1136,23 @@ def test_pg_async_execute_wrappers_single_stacked_combined_and_edge_cases(pg_see
             CursorDebugWrapper.execute = orig_dbg_exec
 
         assert get_pool_stats().in_use_connections == 0
+
+
+def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def write():
+        return await AsyncObsGroup.objects.using(alias).acreate(code="guard", name="guard")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=alias):
+            with pytest.raises(NotSupportedError, match="separate connection"):
+                asyncio.run(write())
+            obj = async_to_sync(write)()
+            assert rows.get(pk=obj.pk).name == "guard"
+            transaction.set_rollback(True, using=alias)
+        assert not rows.filter(code="guard").exists()
 
 
 def test_sqlite_aatomic_commit_rollback_savepoints_durable_decorator(sqlite_file_alias):
