@@ -213,6 +213,18 @@ pub enum WireError {
 /// double-quoted identifiers (`"..."` with `""` escapes), and SQL comments (`/* ... */`, `-- ...`)
 /// verbatim, and unescaping `%%` -> `%`.
 pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
+    rewrite_placeholders(sql, dialect, false)
+}
+
+pub(crate) fn rewrite_parameterized_pg_sql(sql: &str) -> (String, usize) {
+    rewrite_placeholders(sql, WireDialect::Postgres, true)
+}
+
+fn rewrite_placeholders(
+    sql: &str,
+    dialect: WireDialect,
+    unescape_quoted_percents: bool,
+) -> (String, usize) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 16);
@@ -223,7 +235,7 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
         let b = bytes[i];
         if b == b'\'' || b == b'"' {
             let quote = b;
-            let start = i;
+            let mut start = i;
             i += 1;
             while i < len {
                 if bytes[i] == quote {
@@ -233,6 +245,13 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
                         i += 1;
                         break;
                     }
+                } else if unescape_quoted_percents
+                    && bytes[i] == b'%'
+                    && bytes.get(i + 1) == Some(&b'%')
+                {
+                    out.push_str(&sql[start..=i]);
+                    i += 2;
+                    start = i;
                 } else {
                     i += 1;
                 }
@@ -2662,7 +2681,7 @@ impl PgConnEntry {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != params.len() {
             return Err(WireError::ParamCountMismatch);
         }
@@ -2709,7 +2728,7 @@ impl PgConnEntry {
             stmts.clear();
             *total_stmts = 0;
         }
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != param_oids.len() {
             return Err(WireError::ParamCountMismatch);
         }
@@ -6029,6 +6048,14 @@ mod tests {
                 "AND \"t\".\"mod\" = 10 % 3"
             )
         );
+    }
+
+    #[test]
+    fn parameterized_pg_sql_unescapes_quoted_percents_once() {
+        let sql = r#"SELECT 'a''b %%s / %%%% / é' AS "cost%%", %s, 10 %% 3"#;
+        let (rewritten, count) = rewrite_parameterized_pg_sql(sql);
+        assert_eq!(rewritten, r#"SELECT 'a''b %s / %% / é' AS "cost%", $1, 10 % 3"#);
+        assert_eq!(count, 1);
     }
 
     #[test]

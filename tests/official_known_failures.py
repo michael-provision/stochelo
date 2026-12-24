@@ -23,7 +23,6 @@ POSTGRES_KNOWN_FAILURES = frozenset()
 POSTGRES_BACKEND_KNOWN_FAILURES = frozenset(
     {
         "aggregation.tests.AggregateTestCase.test_group_by_nested_expression_with_params",
-        "queries.tests.Queries5Tests.test_extra_select_literal_percent_s",
     }
 )
 
