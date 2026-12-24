@@ -125,6 +125,15 @@ class W14Venue(W14BasePlace):
         ordering = ["city", "w14baseplace_ptr_id"]
 
 
+class W14KeyedVenue(W14BasePlace):
+    keyed_venue_id = models.AutoField(primary_key=True)
+    capacity = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_keyed_venue"
+
+
 class W14ConcertHall(W14Venue):
     stage_count = models.IntegerField(default=1)
 
@@ -268,6 +277,7 @@ W14_MODELS = (
     W14Owner,
     W14BasePlace,
     W14Venue,
+    W14KeyedVenue,
     W14ConcertHall,
     W14AltParent,
     W14DiamondChild,
@@ -1031,3 +1041,34 @@ def test_fallback_reason_and_subclass_recovery_postgres(pg_aliases):
     stock_alias, uni_alias = pg_aliases
     _run_fallback_reason_and_subclass_recovery_suite(stock_alias, stock_alias)
     _run_fallback_reason_and_subclass_recovery_suite(stock_alias, uni_alias)
+
+
+def _run_child_with_own_primary_key_suite(stock_alias: str, test_alias: str) -> None:
+    def create_keyed_venue(alias: str) -> tuple:
+        _clear_tables(alias)
+        venue = W14KeyedVenue.objects.using(alias).create(name="Keyed", capacity=7)
+        assert venue.pk == venue.keyed_venue_id
+        assert venue.pk is not None
+        assert venue.w14baseplace_ptr_id is not None
+        stored = W14KeyedVenue.objects.using(alias).get(pk=venue.pk)
+        return (
+            stored.name,
+            stored.capacity,
+            stored.w14baseplace_ptr_id == venue.w14baseplace_ptr_id,
+            W14BasePlace.objects.using(alias).count(),
+        )
+
+    created = _compare_pair(stock_alias, test_alias, create_keyed_venue, expect_native=False)
+    assert created == ("Keyed", 7, True, 1)
+
+
+def test_child_with_own_primary_key_sqlite(sqlite_aliases):
+    stock_alias, unified_alias = sqlite_aliases
+    _run_child_with_own_primary_key_suite(stock_alias, stock_alias)
+    _run_child_with_own_primary_key_suite(stock_alias, unified_alias)
+
+
+def test_child_with_own_primary_key_postgres(pg_aliases):
+    stock_alias, unified_alias = pg_aliases
+    _run_child_with_own_primary_key_suite(stock_alias, stock_alias)
+    _run_child_with_own_primary_key_suite(stock_alias, unified_alias)
