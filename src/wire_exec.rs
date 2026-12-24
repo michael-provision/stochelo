@@ -2490,6 +2490,31 @@ pub(crate) fn encode_wire_params_untyped_text(
     Ok(out)
 }
 
+impl WireParam {
+    pub(crate) fn naive_tstzrange_text(&self) -> Result<Option<String>, WireError> {
+        let Self::Range {
+            empty,
+            lower_inc,
+            upper_inc,
+            lower,
+            upper,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let lower = lower.as_deref();
+        let upper = upper.as_deref();
+        if [lower, upper]
+            .into_iter()
+            .any(|bound| matches!(bound, Some(Self::DateTime { aware: false, .. })))
+        {
+            return format_pg_range_text_wire(*empty, *lower_inc, *upper_inc, lower, upper)
+                .map(Some);
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn bind_pg_params(
     params: &[WireParam],
     expected_types: &[Type],
@@ -2499,7 +2524,13 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        bound.push(bind_pg_param_one(p, ty)?);
+        if *ty == Type::TSTZ_RANGE
+            && let Some(text) = p.naive_tstzrange_text()?
+        {
+            bound.push(PgBoundParam::TextFmt(text));
+        } else {
+            bound.push(bind_pg_param_one(p, ty)?);
+        }
     }
     Ok(bound)
 }
@@ -6638,6 +6669,31 @@ mod tests {
             ),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn tstzrange_preserves_naive_wall_time_for_postgres() {
+        let range = |aware| WireParam::Range {
+            empty: false,
+            lower_inc: false,
+            upper_inc: true,
+            lower: None,
+            upper: Some(Box::new(WireParam::DateTime {
+                pg_micros: 123456,
+                iso: "2000-01-01 00:00:00.123456".into(),
+                aware,
+            })),
+        };
+        let bound = bind_pg_params(
+            &[range(false), range(true)],
+            &[Type::TSTZ_RANGE, Type::TSTZ_RANGE],
+        )
+        .unwrap();
+        assert_eq!(
+            bound[0],
+            PgBoundParam::TextFmt(r#"(,"2000-01-01 00:00:00.123456"]"#.into())
+        );
+        assert!(matches!(bound[1], PgBoundParam::Range { .. }));
     }
 
     #[test]
