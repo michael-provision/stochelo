@@ -655,6 +655,54 @@ def test_sqlite_tagged_executemany_respects_isolation_level(isolation):
         assert session.dbapi_execute("SELECT x FROM t ORDER BY x", None)[0] == expected
 
 
+@pytest.mark.parametrize("method", ["execute", "executemany", "exec_write", "exec_write_returning"])
+@pytest.mark.parametrize("sql", ["INSERT INTO missing VALUES (1)", "UPDATE t SET x = missing"])
+def test_sqlite_prepare_errors_never_take_the_write_lock(tmp_path, method, sql):
+    path = str(tmp_path / "prepare.sqlite3")
+    with (
+        closing(RustSqliteSession(path)) as session,
+        closing(RustSqliteSession(path, timeout_ms=0)) as other,
+    ):
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        session.isolation_level = "IMMEDIATE"
+        with pytest.raises(sqlite3.OperationalError):
+            if method == "execute":
+                session.dbapi_execute(sql, None)
+            elif method == "executemany":
+                session.dbapi_executemany(sql, [()])
+            elif method == "exec_write":
+                session.exec_write(sql, ())
+            else:
+                session.exec_write_returning(sql, (), b"")
+        assert not session.in_transaction
+        other.dbapi_execute("INSERT INTO t VALUES (7)", None)
+        other.commit()
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(7,)]
+
+
+def test_sqlite_prepare_errors_keep_caller_transaction_and_binding_errors_still_begin():
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_execute("INSERT INTO t VALUES (?)", ())
+        assert session.in_transaction
+        session.dbapi_execute("INSERT INTO t VALUES (1)", None)
+        with pytest.raises(sqlite3.OperationalError):
+            session.dbapi_execute("INSERT INTO missing VALUES (1)", None)
+        assert session.in_transaction
+        session.rollback()
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == []
+
+
+def test_sqlite_closed_session_rejects_statements_before_preparing():
+    session = RustSqliteSession(":memory:")
+    session.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        session.dbapi_execute("SELECT 1", None)
+    with pytest.raises(sqlite3.ProgrammingError):
+        session.dbapi_executemany("DELETE FROM t", [()])
+
+
 class _TrackedSqliteConnection(sqlite3.Connection):
     created_instances: int = 0
     cursor_calls: int = 0

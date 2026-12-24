@@ -1354,6 +1354,7 @@ impl SqliteSessionCore {
         })
     }
 
+    #[cfg(test)]
     fn conn_mut(&mut self) -> Result<&mut SqliteConnection, WireError> {
         self.conn
             .as_mut()
@@ -1361,17 +1362,18 @@ impl SqliteSessionCore {
     }
 
     #[cfg(feature = "python")]
-    fn maybe_begin_implicit_tx(&mut self, sql: &str) -> Result<(), rusqlite::Error> {
-        let Some(ref iso) = self.isolation_level else {
+    fn maybe_begin_implicit_tx(
+        conn: &SqliteConnection,
+        isolation_level: Option<&str>,
+        sql: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let Some(iso) = isolation_level else {
             return Ok(());
         };
         let kw = first_sql_keyword(sql);
         if !is_dml_keyword(kw) {
             return Ok(());
         }
-        let Some(conn) = self.conn.as_mut() else {
-            return Ok(());
-        };
         if conn.is_autocommit() {
             if iso.is_empty() {
                 let mut stmt = conn.prepare_cached("BEGIN")?;
@@ -4776,6 +4778,9 @@ mod py_wire_v2 {
     }
 
     fn sqlite_err_to_py(py: Python<'_>, err: rusqlite::Error) -> PyErr {
+        if let rusqlite::Error::SqlInputError { msg, .. } = err {
+            return sqlite_operational_err_to_py(py, msg);
+        }
         let msg = err.to_string();
         let Ok(sqlite3_mod) = py.import("sqlite3") else {
             return PyRuntimeError::new_err(msg);
@@ -5872,18 +5877,22 @@ mod py_wire_v2 {
     }
 
     impl RustSqliteSession {
+        fn dbapi_connection<'a>(
+            py: Python<'_>,
+            guard: &'a SqliteSessionCore,
+        ) -> PyResult<&'a SqliteConnection> {
+            guard.conn.as_ref().ok_or_else(|| {
+                sqlite_programming_err_to_py(py, "Cannot operate on a closed database.".to_owned())
+            })
+        }
+
         fn execute_batch_rows<'py>(
             guard: &mut SqliteSessionCore,
             py: Python<'_>,
             sql: &str,
             rows: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
         ) -> PyResult<i64> {
-            guard
-                .maybe_begin_implicit_tx(sql)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
-            let conn = guard
-                .conn_mut()
-                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let conn = Self::dbapi_connection(py, guard)?;
             let mut stmt = conn
                 .prepare_cached(sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
@@ -5894,6 +5903,8 @@ mod py_wire_v2 {
                 ));
             }
             let mut total: i64 = 0;
+            SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
             for item in rows {
                 let row_params = item?;
                 stmt.clear_bindings();
@@ -6500,16 +6511,11 @@ mod py_wire_v2 {
         )> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
-            let mut guard = self
+            let guard = self
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard
-                .maybe_begin_implicit_tx(sql)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
-            let conn = guard
-                .conn_mut()
-                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let conn = Self::dbapi_connection(py, &guard)?;
 
             let kw = first_sql_keyword(sql);
             let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<(
@@ -6518,6 +6524,8 @@ mod py_wire_v2 {
                 i64,
                 Option<i64>,
             )> {
+                SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
                 stmt.clear_bindings();
                 bind_sqlite_params(py, stmt, params)?;
 
@@ -7048,13 +7056,11 @@ mod py_wire_v2 {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            if guard.isolation_level.is_some() {
-                guard
-                    .maybe_begin_implicit_tx(sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-            }
             let SqliteSessionCore {
-                conn, sql_cache, ..
+                conn,
+                sql_cache,
+                isolation_level,
+                ..
             } = &mut *guard;
             let Some(conn) = conn.as_mut() else {
                 return Ok(None);
@@ -7069,6 +7075,8 @@ mod py_wire_v2 {
             }
             let mut stmt = conn
                 .prepare_cached(sqlite_sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if params.is_empty() {
                 stmt.clear_bindings();
@@ -7117,13 +7125,11 @@ mod py_wire_v2 {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            if guard.isolation_level.is_some() {
-                guard
-                    .maybe_begin_implicit_tx(sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-            }
             let SqliteSessionCore {
-                conn, sql_cache, ..
+                conn,
+                sql_cache,
+                isolation_level,
+                ..
             } = &mut *guard;
             let Some(conn) = conn.as_mut() else {
                 return Ok(None);
@@ -7138,6 +7144,8 @@ mod py_wire_v2 {
             }
             let mut stmt = conn
                 .prepare_cached(sqlite_sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if params.is_empty() {
                 stmt.clear_bindings();
