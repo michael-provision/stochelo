@@ -660,6 +660,103 @@ def test_empty_async_bulk_update_validates_pending_values(pg_unified_alias):
             asyncio.run(rows.abulk_update([item], ["score"]))
 
 
+@pytest.mark.parametrize("operation", ["get", "create", "update"])
+@pytest.mark.parametrize("parent", [False, True])
+def test_async_upsert_resolves_callable_once_on_expression(pg_unified_alias, operation, parent):
+    alias, _ = pg_unified_alias
+    code = f"expression-{operation}-{parent}"
+    rows = W15StandaloneItem.objects.using(alias)
+    if operation == "update":
+        rows.create(code=code, name="existing")
+    calls = []
+
+    def next_score():
+        calls.append(1)
+        return models.Value(len(calls))
+
+    async def write():
+        query = W15StandaloneItem.objects.using(alias)
+        if operation == "get":
+            return await query.aget_or_create(code=code, defaults={"score": next_score})
+        if operation == "create":
+            return await query.aupdate_or_create(code=code, create_defaults={"score": next_score})
+        return await query.aupdate_or_create(code=code, defaults={"score": next_score})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if parent:
+            with transaction.atomic(using=alias):
+                obj, created = async_to_sync(write)()
+        else:
+            obj, created = asyncio.run(write())
+    assert created is (operation != "update")
+    assert len(calls) == 1
+    assert obj.score == rows.get(code=code).score == 1
+
+
+@pytest.mark.parametrize("operation", ["aget_or_create", "aupdate_or_create"])
+@pytest.mark.parametrize("parent", [False, True])
+def test_async_upsert_rolls_back_callable_writes(pg_unified_alias, operation, parent):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias)
+    marker = rows.create(code=f"marker-{operation}-{parent}", score=5)
+    code = f"invalid-{operation}-{parent}"
+
+    def invalid_score():
+        rows.filter(pk=marker.pk).update(score=30)
+        return None
+
+    async def write():
+        query = W15StandaloneItem.objects.using(alias)
+        await getattr(query, operation)(code=code, defaults={"score": invalid_score})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if parent:
+            with transaction.atomic(using=alias):
+                with pytest.raises(IntegrityError):
+                    async_to_sync(write)()
+                assert rows.get(pk=marker.pk).score == 5
+        else:
+            with pytest.raises(IntegrityError):
+                asyncio.run(write())
+    assert rows.get(pk=marker.pk).score == 5
+    assert not rows.filter(code=code).exists()
+
+
+def test_aatomic_resolves_callable_only_after_finding_locked_row(pg_unified_alias):
+    alias, _ = pg_unified_alias
+    item = W15StandaloneItem.objects.using(alias).create(code="lock-default", score=1)
+    statements = []
+    calls = []
+
+    def observe(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    def score():
+        calls.append(statements[-1])
+        return 7
+
+    async def write():
+        query = W15StandaloneItem.objects.using(alias)
+        with connections[alias].execute_wrapper(observe):
+            async with stochelo.aatomic(using=alias):
+                obj, created = await query.aupdate_or_create(pk=item.pk, defaults={"score": score})
+                assert not created and obj.score == 7
+                with pytest.raises(IntegrityError):
+                    await query.aupdate_or_create(
+                        code="invalid-create",
+                        defaults={"score": score},
+                        create_defaults={"score": lambda: None},
+                    )
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+    assert len(calls) == 1
+    assert "FOR UPDATE" in calls[0]
+
+
 def test_full_async_orm_postgres_parity_and_concurrency(pg_unified_alias):
     alias, _ = pg_unified_alias
 
@@ -895,7 +992,8 @@ def test_full_async_orm_postgres_parity_and_concurrency(pg_unified_alias):
     assert native_res["uoc_race_created_count"] == 1
     assert native_res["uoc_race_pks"] == 1
     assert native_res["remaining"] == 0
-    assert asnap.async_wire_fallbacks == 0, asnap
+    assert asnap.async_wire_fallbacks == 2, asnap
+    assert asnap.fallback_reasons == {"callable_defaults": 2}, asnap
     assert asnap.async_wire_executions >= 50, asnap
 
 

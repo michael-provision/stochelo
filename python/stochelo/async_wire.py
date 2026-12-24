@@ -8129,6 +8129,12 @@ def _prepare_async_upsert_lookup(
     )
 
 
+def _can_delegate_callable_defaults(target: _AsyncExecTarget) -> bool:
+    return not target.in_transaction or (
+        target.kind == "rust_session" and _get_active_current_thread_executor() is not None
+    )
+
+
 async def patched_aget_or_create_impl(
     self: QuerySet,
     orig_aget_or_create: Any,
@@ -8251,6 +8257,8 @@ async def patched_aget_or_create_impl(
         _raise_multiple_objects(cls, len(hydrated))
 
     params = self._extract_model_params(defaults, **kwargs)
+    if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+        return await _fb("callable_defaults")
     resolved = dict(resolve_callables(params))
     if schema.file_fields and kwargs_has_uncommitted_file(schema, resolved):
         return await _fb("uncommitted_file")
@@ -8541,6 +8549,9 @@ async def patched_aupdate_or_create_impl(
     )
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    has_update_callables = any(callable(v) for v in update_defaults.values())
+    if has_update_callables and _can_delegate_callable_defaults(target):
+        return await _fb("callable_defaults")
     conn = target.conn
 
     (
@@ -8568,11 +8579,20 @@ async def patched_aupdate_or_create_impl(
         return await _fb(sel_reason or "unsupported_filter_or_value")
 
     pk_col_idx = attnames.index(schema.pk_spec.attname)
-    has_update_callables = any(callable(v) for v in update_defaults.values())
 
-    async def _run_locked_update(
-        resolved_upd: dict[str, Any],
-    ) -> tuple[str, Any]:
+    async def _run_locked_update() -> tuple[str, Any]:
+        resolved_upd = update_defaults
+        if has_update_callables:
+            probe_rows = await _target_exec_models(
+                target, sql_sel_fu, sel_params, cls, db_alias, attnames, coercions_b, use_inline
+            )
+            if probe_rows is None:
+                return "fallback", None
+            if len(probe_rows) > 1:
+                _raise_multiple_objects(cls, len(probe_rows))
+            if not probe_rows:
+                return "missing", None
+            resolved_upd = dict(resolve_callables(update_defaults))
         ok_u, sql_upd, upd_prefix, attr_updates, fk_cache_updates = _prepare_async_uoc_update(
             schema, write_meta, resolved_upd, conn
         )
@@ -8621,39 +8641,17 @@ async def patched_aupdate_or_create_impl(
         _apply_uoc_obj_updates(obj, attr_updates, fk_cache_updates, db_alias)
         return "updated", obj
 
-    if not lookup_is_empty and not has_update_callables:
-        status, updated_obj = await _run_locked_update(update_defaults)
+    if not lookup_is_empty:
+        status, updated_obj = await _run_locked_update()
         if status == "fallback":
             return await _fb("async_wire_exec_fallback")
         if status == "updated":
             _record_target_wire_execution(target)
             return updated_obj, False
-    elif not lookup_is_empty and has_update_callables:
-        probe_sql = sql_sel_fu[:-11] if sql_sel_fu.endswith(" FOR UPDATE") else sql_sel_fu
-        probe_rows = await _target_exec_models(
-            target,
-            probe_sql,
-            sel_params,
-            cls,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-        )
-        if probe_rows is None:
-            return await _fb("async_wire_exec_fallback")
-        if len(probe_rows) > 1:
-            _raise_multiple_objects(cls, len(probe_rows))
-        if len(probe_rows) == 1:
-            resolved_upd = dict(resolve_callables(update_defaults))
-            status, updated_obj = await _run_locked_update(resolved_upd)
-            if status == "fallback":
-                return await _fb("async_wire_exec_fallback")
-            if status == "updated":
-                _record_target_wire_execution(target)
-                return updated_obj, False
 
     params = self._extract_model_params(effective_create_defaults, **kwargs)
+    if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+        return await _fb("callable_defaults")
     resolved_create = dict(resolve_callables(params))
     sp_id: str | None = None
     if target.in_transaction:
@@ -8678,10 +8676,7 @@ async def patched_aupdate_or_create_impl(
             await _target_rollback_and_release_savepoint(target, sp_id)
         if lookup_is_empty:
             raise
-        resolved_upd = (
-            dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
-        )
-        status, updated_obj = await _run_locked_update(resolved_upd)
+        status, updated_obj = await _run_locked_update()
         if status == "updated":
             _record_target_wire_execution(target)
             return updated_obj, False
