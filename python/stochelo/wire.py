@@ -12,6 +12,7 @@ import getpass
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -1894,6 +1895,11 @@ def pg_client_numeric_params(
     adjusted = None
     for index, value in enumerate(params):
         if sources is not None:
+            if type(value) is float and math.isfinite(value):
+                if adjusted is None:
+                    adjusted = list(params)
+                adjusted[index] = Decimal(str(value))
+                continue
             source = sources[index]
             if type(source) is not DeferredDbPrep or source.lookup_name != "lit":
                 continue
