@@ -65,6 +65,18 @@ enum AggDefaultShape {
     None,
     Null,
     Param,
+    DecimalNumeric,
+    DecimalReal,
+}
+
+fn agg_default_shape(value: &Option<SqlParam>) -> AggDefaultShape {
+    match value {
+        None => AggDefaultShape::None,
+        Some(SqlParam::Null) => AggDefaultShape::Null,
+        Some(SqlParam::DecimalDefault { sqlite_as_real: true, .. }) => AggDefaultShape::DecimalReal,
+        Some(SqlParam::DecimalDefault { .. }) => AggDefaultShape::DecimalNumeric,
+        Some(_) => AggDefaultShape::Param,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,11 +601,7 @@ fn hash_agg(h: &mut FastHasher, schema: &TableSchema, joins: &[JoinSpec], agg: &
     if !func_ok {
         return false;
     }
-    match &agg.default_val {
-        None => h.write_u8(0),
-        Some(p) if p.is_null() => h.write_u8(1),
-        Some(_) => h.write_u8(2),
-    }
+    h.write_u8(agg_default_shape(&agg.default_val) as u8);
     match &agg.filter {
         None => {
             h.write_u8(0);
@@ -924,13 +932,7 @@ fn matches_agg(
     if !func_ok {
         return false;
     }
-    let def_ok = match (&shape.default_val, &agg.default_val) {
-        (AggDefaultShape::None, None) => true,
-        (AggDefaultShape::Null, Some(p)) => p.is_null(),
-        (AggDefaultShape::Param, Some(p)) => !p.is_null(),
-        _ => false,
-    };
-    if !def_ok {
+    if shape.default_val != agg_default_shape(&agg.default_val) {
         return false;
     }
     match (&shape.filter, &agg.filter) {
@@ -1174,11 +1176,7 @@ fn build_agg_shape(schema: &TableSchema, joins: &[JoinSpec], agg: &AggSpec) -> A
         | AggFunc::BitOr(_)
         | AggFunc::BitXor(_) => unreachable!("uncacheable aggregate"),
     };
-    let default_val = match &agg.default_val {
-        None => AggDefaultShape::None,
-        Some(p) if p.is_null() => AggDefaultShape::Null,
-        Some(_) => AggDefaultShape::Param,
-    };
+    let default_val = agg_default_shape(&agg.default_val);
     let filter = match &agg.filter {
         None => None,
         Some(f) if matches!(f.as_ref(), FilterNode::AlwaysTrue) => None,
@@ -2419,6 +2417,33 @@ mod tests {
             )
             .expect("eligible");
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn cached_decimal_defaults_preserve_casts_and_parameter_indices() {
+        let schema = test_schema(true);
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            for (index, sqlite_as_real) in [false, true, false, true].into_iter().enumerate() {
+                let param = SqlParam::DecimalDefault { index, sqlite_as_real };
+                let items = [SelectItem::Agg(AggSpec {
+                    alias: "amount".to_string(),
+                    func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+                    default_val: Some(param.clone()),
+                    filter: None,
+                })];
+                let compiled = compile_aggregate_items_cached(
+                    &schema, &[], dialect, &items, &FilterNode::AlwaysTrue, false, true,
+                )
+                .expect("cacheable aggregate");
+                let expected = match (dialect, sqlite_as_real) {
+                    (Dialect::Sqlite, true) => "CAST(%s AS REAL)",
+                    (Dialect::Sqlite, false) => "CAST(%s AS NUMERIC)",
+                    (Dialect::Postgres, _) => ", %s)",
+                };
+                assert!(compiled.sql.contains(expected), "{}", compiled.sql);
+                assert_eq!(compiled.params, vec![param]);
+            }
         }
     }
 

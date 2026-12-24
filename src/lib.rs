@@ -161,7 +161,9 @@ pub(crate) mod py_bindings {
             SqlParam::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
             SqlParam::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
             SqlParam::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
-            SqlParam::OpaqueIndex(idx) => Ok(opaque_values[*idx].clone_ref(py)),
+            SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
+                Ok(opaque_values[*idx].clone_ref(py))
+            }
         }
     }
 
@@ -199,7 +201,7 @@ pub(crate) mod py_bindings {
     }
 
     fn map_opaque_param(param: &mut SqlParam, map_idx: &impl Fn(usize) -> usize) {
-        if let SqlParam::OpaqueIndex(idx) = param {
+        if let SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } = param {
             *idx = map_idx(*idx);
         }
     }
@@ -1835,7 +1837,7 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeAgg {
         #[staticmethod]
-        #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None, delimiter=None, order_by=None, default_pg_cast=None, default_elems=None))]
+        #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None, delimiter=None, order_by=None, default_pg_cast=None, default_elems=None, *, sqlite_decimal_default_as_real=None))]
         #[allow(clippy::too_many_arguments)]
         fn make(
             py: Python<'_>,
@@ -1849,6 +1851,7 @@ pub(crate) mod py_bindings {
             order_by: Option<Vec<(PyRef<'_, NativeExpr>, bool, Option<bool>)>>,
             default_pg_cast: Option<String>,
             default_elems: Option<Vec<Bound<'_, PyAny>>>,
+            sqlite_decimal_default_as_real: Option<bool>,
         ) -> PyResult<Self> {
             let mut opaque_values = Vec::new();
             let parse_order = |ob: Option<Vec<(PyRef<'_, NativeExpr>, bool, Option<bool>)>>,
@@ -2012,7 +2015,13 @@ pub(crate) mod py_bindings {
             };
 
             let def_param = match default_val {
-                Some(v) => Some(py_to_sql_param(v, &mut opaque_values)?),
+                Some(v) => {
+                    let p = py_to_sql_param(v, &mut opaque_values)?;
+                    Some(match sqlite_decimal_default_as_real {
+                        Some(as_real) => p.decimal_default(as_real),
+                        None => p,
+                    })
+                }
                 None => None,
             };
 

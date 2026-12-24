@@ -1196,7 +1196,15 @@ pub(crate) fn render_agg_expr_ctx(
         }
     );
     let has_default = agg.default_val.is_some() || has_array_default;
-    if has_default {
+    let decimal_cast = match &agg.default_val {
+        Some(SqlParam::DecimalDefault { sqlite_as_real, .. }) if dialect == Dialect::Sqlite => {
+            Some(if *sqlite_as_real { "REAL" } else { "NUMERIC" })
+        }
+        _ => None,
+    };
+    if decimal_cast.is_some() {
+        out.push_str("CAST(COALESCE(CAST(");
+    } else if has_default {
         out.push_str("COALESCE(");
     }
     match &agg.func {
@@ -1561,6 +1569,11 @@ pub(crate) fn render_agg_expr_ctx(
             out.push_str(cast_ty);
         }
         out.push(')');
+    } else if let (Some(cast), Some(param)) = (decimal_cast, &agg.default_val) {
+        out.push_str(" AS NUMERIC), CAST(%s AS ");
+        out.push_str(cast);
+        out.push_str(")) AS NUMERIC)");
+        params.push(param.clone());
     } else if let Some(def_val) = &agg.default_val {
         out.push_str(", ");
         if def_val.is_null() {
