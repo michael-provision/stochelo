@@ -125,7 +125,11 @@ from stochelo.bridge import (
     resolve_db_params,
     resolve_join_path,
 )
-from stochelo.cascade import try_native_cascade_delete, try_native_model_delete
+from stochelo.cascade import (
+    compile_joined_delete,
+    try_native_cascade_delete,
+    try_native_model_delete,
+)
 from stochelo.coverage_ext import (
     make_initial_plan,
     native_mti_create,
@@ -8329,6 +8333,11 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    if schema.is_composite_pk and plan.has_joins():
+        if not _is_nested_fallback():
+            record_fallback_execution("has_joins_or_relations")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
     update_annotations = self._native_annotations
     has_blocking_annotations = bool(
         update_annotations
@@ -8481,6 +8490,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
         plan is None
         or schema is None
         or returning_fields
+        or (schema.is_composite_pk and plan.has_joins())
         or schema.is_mti
         or plan.is_distinct()
         or plan.has_distinct_on()
@@ -8612,33 +8622,13 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 record_fallback_execution("has_joins_or_relations")
             with suppress_nested_fallback_telemetry():
                 return _ORIG_METHODS["delete"](self)
-        if schema.is_composite_pk:
-            pk_plan = plan.with_order_by([]).with_select_columns(
-                [(None, s.column) for s in schema.pk_specs]
-            )
-            is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
-            if is_empty:
-                self._result_cache = None
-                record_native_execution(empty_short_circuit=True)
-                return 0, {}
-            qn = conn.ops.quote_name
-            pk_cols_sql = ", ".join(qn(s.column) for s in schema.pk_specs)
-            sql_str = f"DELETE FROM {qn(schema.table)} WHERE ({pk_cols_sql}) IN ({pk_sql})"
-        else:
-            pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
-            is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
-            if is_empty:
-                self._result_cache = None
-                record_native_execution(empty_short_circuit=True)
-                return 0, {}
-            qn = conn.ops.quote_name
-            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+        is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
-        if is_empty:
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            return 0, {}
+    if is_empty:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return 0, {}
 
     if conn.in_atomic_block and conn.commit_on_exit:
         try:
@@ -8699,18 +8689,12 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
     if plan.has_joins():
         if not conn.features.delete_can_self_reference_subquery:
             return _ORIG_METHODS["_raw_delete"](self, using)
-        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
-        is_empty, pk_sql, params = pk_plan.compile_select(conn.vendor)
-        if is_empty:
-            record_native_execution(empty_short_circuit=True)
-            return 0
-        qn = conn.ops.quote_name
-        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+        is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
-        if is_empty:
-            record_native_execution(empty_short_circuit=True)
-            return 0
+    if is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return 0
 
     wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
     if wire_ok and wire_res is not None:

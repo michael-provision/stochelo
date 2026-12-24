@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import nullcontext
 import datetime
 from decimal import Decimal
@@ -50,6 +51,7 @@ from django.db.backends.postgresql.psycopg_any import (
     Range,
 )
 from django.db.models import Count, F, Q, StringAgg as DbStringAgg, Sum, Value
+from django.db.models.signals import pre_delete
 import pytest
 
 import stochelo
@@ -117,6 +119,27 @@ class W16CompositeItem(models.Model):
         app_label = "contenttypes"
         db_table = "stochelo_w16_composite_item"
         ordering = ["pk"]
+
+
+class W16Team(models.Model):
+    name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w16_team"
+
+
+class W16Membership(models.Model):
+    pk = models.CompositePrimaryKey("member_id", "team_id")
+    member_id = models.IntegerField()
+    team = models.ForeignKey(
+        W16Team, on_delete=models.CASCADE, related_name="memberships", db_column="team_key"
+    )
+    score = models.IntegerField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w16_membership"
 
 
 class W16Group(models.Model):
@@ -194,6 +217,8 @@ COMMON_MODELS = [
     W16GenStored,
     W16GenParamsOnly,
     W16CompositeItem,
+    W16Team,
+    W16Membership,
     W16Group,
     W16Entry,
 ]
@@ -203,6 +228,8 @@ PG_BASE_MODELS = [
     W16Array2DRow,
 ]
 PG_DROP_TABLES = [
+    "stochelo_w16_membership",
+    "stochelo_w16_team",
     "stochelo_w16_entry",
     "stochelo_w16_group",
     "stochelo_w16_composite_item",
@@ -1347,3 +1374,132 @@ def test_pg_generated_field_and_composite_pk(pg_env, mode):
     if use_wire:
         assert wire_snap.direct_wire_executions > 0
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
+
+
+def _seed_memberships(alias):
+    teams = W16Team.objects.using(alias)
+    teams.all().delete()
+    first = teams.create(name="first")
+    second = teams.create(name="second")
+    return W16Membership.objects.using(alias).bulk_create(
+        [
+            W16Membership(member_id=7, team=first, score=10),
+            W16Membership(member_id=7, team=second, score=20),
+            W16Membership(member_id=8, team=first, score=30),
+        ]
+    )
+
+
+def _membership_scores(alias):
+    return {row.pk: row.score for row in W16Membership.objects.using(alias)}
+
+
+def _selected_membership(alias):
+    return W16Membership.objects.using(alias).filter(member_id=7, team__name="first")
+
+
+@pytest.mark.parametrize("internal", [False, True], ids=["update", "_update"])
+def test_composite_pk_joined_update(sqlite_aliases, internal):
+    stock, unified = sqlite_aliases
+    target, sibling, other = _seed_memberships(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = _selected_membership(unified)
+        if internal:
+            affected = selected._update([(W16Membership._meta.get_field("score"), None, 11)])
+        else:
+            affected = selected.update(score=F("score") + 1)
+
+    assert _membership_scores(stock) == {target.pk: 11, sibling.pk: 20, other.pk: 30}
+    assert affected == 1
+
+
+@pytest.mark.parametrize("raw", [False, True], ids=["delete", "_raw_delete"])
+def test_composite_pk_joined_delete(sqlite_aliases, raw):
+    stock, unified = sqlite_aliases
+    _, sibling, other = _seed_memberships(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = _selected_membership(unified)
+        affected = selected._raw_delete(unified) if raw else selected.delete()[0]
+
+    assert _membership_scores(stock) == {sibling.pk: 20, other.pk: 30}
+    assert affected == 1
+
+
+def test_cascade_with_composite_pk_children_and_signals(sqlite_aliases):
+    stock, unified = sqlite_aliases
+    target, sibling, other = _seed_memberships(stock)
+    seen = []
+
+    def on_delete(sender, instance, **kwargs):
+        seen.append(instance.pk)
+
+    pre_delete.connect(on_delete, sender=W16Membership)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            total, counts = target.team.delete(using=unified)
+    finally:
+        pre_delete.disconnect(on_delete, sender=W16Membership)
+
+    assert _membership_scores(stock) == {sibling.pk: 20}
+    assert sorted(seen) == [target.pk, other.pk]
+    assert total == 3
+    assert counts == {W16Team._meta.label: 1, W16Membership._meta.label: 2}
+
+
+def test_composite_pk_exclude_correlates_all_columns(sqlite_aliases):
+    stock, unified = sqlite_aliases
+    target, sibling, other = _seed_memberships(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        affected = W16Membership.objects.using(unified).exclude(
+            team__memberships__score=10
+        ).update(score=99)
+    assert _membership_scores(stock) == {target.pk: 10, sibling.pk: 99, other.pk: 30}
+    assert affected == 1
+
+
+@pytest.mark.parametrize("operation", ["aupdate", "asave", "abulk_update", "aupdate_or_create"])
+def test_pg_async_composite_pk_updates(pg_env, operation):
+    alias = pg_env["stock"]
+    target, sibling, other = _seed_memberships(alias)
+    target.score = 99
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = W16Membership.objects.using(alias)
+        if operation == "aupdate":
+            assert asyncio.run(_selected_membership(alias).aupdate(score=99)) == 1
+        elif operation == "asave":
+            asyncio.run(target.asave(update_fields=["score"]))
+        elif operation == "abulk_update":
+            assert asyncio.run(rows.abulk_update([target], ["score"])) == 1
+        else:
+            obj, created = asyncio.run(
+                rows.aupdate_or_create(pk=target.pk, defaults={"score": 99})
+            )
+            assert not created and obj.pk == target.pk
+
+    assert _membership_scores(alias) == {target.pk: 99, sibling.pk: 20, other.pk: 30}
+
+
+@pytest.mark.parametrize("instance", [False, True], ids=["queryset", "instance"])
+def test_pg_async_composite_pk_delete(pg_env, instance):
+    alias = pg_env["stock"]
+    target, sibling, other = _seed_memberships(alias)
+    stochelo.reset_async_wire_telemetry()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = target if instance else _selected_membership(alias)
+        affected, counts = asyncio.run(selected.adelete())
+
+    assert _membership_scores(alias) == {sibling.pk: 20, other.pk: 30}
+    assert (affected, counts) == (1, {W16Membership._meta.label: 1})
+    if instance:
+        assert target.pk == (None, None)
+    else:
+        assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
+
+
+def test_pg_async_composite_pk_partial_refresh(pg_env):
+    alias = pg_env["stock"]
+    target, _, _ = _seed_memberships(alias)
+    target.score = 99
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(target.arefresh_from_db(fields=["score"]))
+    assert target.score == 10

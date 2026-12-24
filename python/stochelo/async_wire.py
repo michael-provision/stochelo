@@ -81,7 +81,7 @@ from stochelo.bridge import (
     prepare_related_fields_for_bulk,
     prepare_update_assignments,
 )
-from stochelo.cascade import _pk_is_supported_scalar, _prep_pk_param
+from stochelo.cascade import _pk_is_supported_scalar, _prep_pk_param, compile_joined_delete
 from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
     _raise_combinator_compile_error,
@@ -3577,6 +3577,7 @@ async def patched_aupdate_impl(
     )
     if (
         schema.is_mti
+        or (schema.is_composite_pk and plan.has_joins())
         or plan.is_distinct()
         or plan.has_distinct_on()
         or plan.has_group_by()
@@ -3702,24 +3703,15 @@ async def patched_adelete_impl(
         return await orig_adelete(self)
 
     if plan.has_joins():
-        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
-        is_empty, pk_sql, params = pk_plan.compile_select("postgresql")
-        if is_empty:
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            _ASYNC_WIRE_TELEMETRY.record_execution()
-            record_external_wire_execution()
-            return 0, {}
-        qn = conn.ops.quote_name
-        sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({pk_sql})"
+        is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         is_empty, sql_str, params = plan.compile_delete("postgresql")
-        if is_empty:
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            _ASYNC_WIRE_TELEMETRY.record_execution()
-            record_external_wire_execution()
-            return 0, {}
+    if is_empty:
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return 0, {}
 
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
@@ -4188,6 +4180,8 @@ async def patched_abulk_update_impl(
         schema = get_native_schema(self.model)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
+    if schema.is_composite_pk:
+        return await _fb("composite_pk")
 
     if (
         plan is None
@@ -4743,6 +4737,7 @@ async def patched_aupdate_or_create_impl(
         plan is None
         or schema is None
         or schema.is_mti
+        or schema.is_composite_pk
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
@@ -4975,6 +4970,8 @@ async def patched_model_asave_impl(
     schema = get_native_schema(origin)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
+    if schema.is_composite_pk:
+        return await _fb("composite_pk")
 
     if not schema.standard_insert_fields:
         return await _fb("custom_field_presave_or_default")
@@ -5321,6 +5318,8 @@ async def patched_model_arefresh_from_db_impl(
     schema = get_native_schema(cls)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
+    if schema.is_composite_pk:
+        return await _fb("composite_pk")
     if not is_standard_base_manager(cls):
         return await _fb("custom_save_or_init")
     if not can_hydrate_model_natively(schema):
