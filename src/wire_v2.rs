@@ -7888,6 +7888,7 @@ mod py_wire_v2 {
         raw: &[u8],
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match elem_oid {
             16 if raw.len() == 1 => {
@@ -7919,8 +7920,11 @@ mod py_wire_v2 {
                 Ok(s.into_pyobject(py)?.into_any())
             }
             114 => {
-                let s = String::from_utf8_lossy(raw).into_owned();
-                Ok(s.into_pyobject(py)?.into_any())
+                let s = String::from_utf8_lossy(raw);
+                match text_loader {
+                    Some(loader) => loader.call1((elem_oid, s.as_ref())),
+                    None => Ok(s.as_ref().into_pyobject(py)?.into_any()),
+                }
             }
             3802 => {
                 let payload = if raw.first() == Some(&1u8) {
@@ -8061,7 +8065,7 @@ mod py_wire_v2 {
             }
             let fbytes = &raw[pos..pos + flen];
             pos += flen;
-            let py_val = decode_pg_dbapi_scalar_raw(py, field_oid, fbytes, use_tz, tz)?;
+            let py_val = decode_pg_dbapi_scalar_raw(py, field_oid, fbytes, use_tz, tz, None)?;
             let s: String = if py_val.is_instance_of::<PyBool>() {
                 if py_val.extract::<bool>()? {
                     "t".to_owned()
@@ -8086,6 +8090,7 @@ mod py_wire_v2 {
         idx: usize,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let col = &row.columns()[idx];
         let ty = unwrap_pg_domain(col.type_());
@@ -8250,10 +8255,9 @@ mod py_wire_v2 {
             PgType::JSON => {
                 match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                     None => Ok(py.None().into_bound(py)),
-                    Some(raw) => {
-                        let s = String::from_utf8_lossy(&raw.0).into_owned();
-                        Ok(s.into_pyobject(py)?.into_any())
-                    }
+                    Some(raw) => decode_pg_dbapi_scalar_raw(
+                        py, ty.oid(), &raw.0, use_tz, tz, text_loader,
+                    ),
                 }
             }
             PgType::JSONB => {
@@ -8301,7 +8305,7 @@ mod py_wire_v2 {
                                     None => flat.push(py.None().into_bound(py)),
                                     Some(bytes) => {
                                         let py_el = decode_pg_dbapi_scalar_raw(
-                                            py, elem_oid, bytes, use_tz, tz,
+                                            py, elem_oid, bytes, use_tz, tz, text_loader,
                                         )?;
                                         flat.push(py_el);
                                     }
@@ -8369,11 +8373,11 @@ mod py_wire_v2 {
                             };
                             let lb_obj = match lb_bytes {
                                 None => py.None().into_bound(py),
-                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz, None)?,
                             };
                             let ub_obj = match ub_bytes {
                                 None => py.None().into_bound(py),
-                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz, None)?,
                             };
                             let bounds = match (lb_inc, ub_inc) {
                                 (true, true) => "[]",
@@ -8808,7 +8812,6 @@ mod py_wire_v2 {
                                 | PgType::BPCHAR
                                 | PgType::NAME
                                 | PgType::UNKNOWN
-                                | PgType::JSON
                                 | PgType::JSONB
                         ) =>
                     {
@@ -8942,6 +8945,7 @@ mod py_wire_v2 {
         col_meta: Arc<Vec<PgColDesc>>,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
         let col_count = col_meta.len();
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
@@ -8956,7 +8960,7 @@ mod py_wire_v2 {
             }
             let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
             for idx in 0..col_count {
-                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz)?;
+                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz, text_loader)?;
                 unsafe {
                     ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
                 }
@@ -11585,7 +11589,7 @@ mod py_wire_v2 {
                 return match outcome {
                     DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -11895,7 +11899,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -12083,7 +12087,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(cm, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, cm, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, cm, use_tz, tz, text_loader)
                     }
                 };
             }
@@ -12291,7 +12295,7 @@ mod py_wire_v2 {
             match outcome {
                 DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                 DbapiOutcome::Rows(col_meta, pg_rows) => {
-                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                 }
                 DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                     decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -14061,7 +14065,7 @@ mod py_wire_v2 {
                 WriteOutcome::Affected(affected) => Ok(Some((affected as i64, py.None()))),
                 WriteOutcome::Returning(rows) => {
                     let ret_val = match rows.first() {
-                        Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
+                        Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None, None)?.unbind(),
                         None => py.None(),
                     };
                     Ok(Some((rows.len() as i64, ret_val)))
@@ -15488,7 +15492,7 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (name, count, use_tz=false, tz=None))]
+        #[pyo3(signature = (name, count, use_tz=false, tz=None, text_loader=None))]
         fn fetch_server_cursor<'py>(
             &self,
             py: Python<'py>,
@@ -15496,6 +15500,7 @@ mod py_wire_v2 {
             count: i64,
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -15576,7 +15581,7 @@ mod py_wire_v2 {
             }
             let col_meta = Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
             let (rows_list, out_meta, _rc) =
-                decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)?;
+                decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)?;
             Ok((rows_list, out_meta))
         }
 
@@ -16624,7 +16629,7 @@ mod py_wire_v2 {
             Ok(super::AsyncWriteOutcome::Affected(n)) => Ok(Some((n as i64, py.None()))),
             Ok(super::AsyncWriteOutcome::Returning(rows)) => {
                 let ret_val = match rows.first() {
-                    Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
+                    Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None, None)?.unbind(),
                     None => py.None(),
                 };
                 Ok(Some((rows.len() as i64, ret_val)))

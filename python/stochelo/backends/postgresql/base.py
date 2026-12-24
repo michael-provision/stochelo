@@ -1125,7 +1125,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         if remaining > 0 and not self._exhausted:
             use_tz, tz = self._resolve_tz()
             rows, col_meta = self._session.fetch_server_cursor(
-                self.name, remaining, use_tz=use_tz, tz=tz
+                self.name, remaining, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
             )
             record_server_side_cursor_fetch()
             if col_meta is not None and self._col_meta is None:
@@ -1158,7 +1158,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             return None
         use_tz, tz = self._resolve_tz()
         rows, col_meta = self._session.fetch_server_cursor(
-            self.name, 1, use_tz=use_tz, tz=tz
+            self.name, 1, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
         )
         record_server_side_cursor_fetch()
         if col_meta is not None and self._col_meta is None:
@@ -1225,7 +1225,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         step = max(int(self.itersize), 1)
         use_tz, tz = self._resolve_tz()
         rows, col_meta = self._session.fetch_server_cursor(
-            self.name, step, use_tz=use_tz, tz=tz
+            self.name, step, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
         )
         record_server_side_cursor_fetch()
         if col_meta is not None and self._col_meta is None:
