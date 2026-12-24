@@ -126,6 +126,7 @@ _PG_COL_INET = 19
 _PG_COL_CIDR = 20
 _PG_COL_ARRAY_1D = 21
 
+_PG_MAX_BIND_PARAMS = 65_535
 _PG_BULK_MIN_COPY_ROWS = 8
 
 _PG_BULK_SCALAR_FIELD_TAGS: dict[type, int] = {
@@ -1227,6 +1228,29 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
                 setattr(obj, field_obj.name, rel_obj)
 
 
+def _get_bulk_update_batch_size(
+    conn: Any,
+    backend_batch_size: int,
+    batch_size: int | None,
+    field_count: int,
+    where_param_count: int,
+    *,
+    async_wire: bool = False,
+) -> int:
+    """Budget one key/value pair per CASE and one key per row in the IN list."""
+    size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
+    limit = conn.features.max_query_params
+    if conn.vendor == "postgresql" and (
+        async_wire
+        or _is_unified_conn(conn)
+        or conn.settings_dict["OPTIONS"].get("server_side_binding") is True
+    ):
+        limit = _PG_MAX_BIND_PARAMS if limit is None else min(limit, _PG_MAX_BIND_PARAMS)
+    if limit is None:
+        return size
+    return min(size, (limit - where_param_count) // (2 * field_count + 1))
+
+
 def _compile_bulk_update_where(
     qs: QuerySet,
     plan: Any,
@@ -1552,14 +1576,11 @@ def native_bulk_update(
         return 0
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
-    effective_batch = max(min(batch_size, max_batch_size) if batch_size else max_batch_size, 1)
-    max_query_params = conn.features.max_query_params
-    if extra_where_params and max_query_params is not None:
-        params_per_row = 2 * len(field_specs) + 1
-        avail = max_query_params - len(extra_where_params)
-        if avail < params_per_row:
-            return _fallback("unsupported_filter_or_value")
-        effective_batch = min(effective_batch, avail // params_per_row)
+    effective_batch = _get_bulk_update_batch_size(
+        conn, max_batch_size, batch_size, len(field_specs), len(extra_where_params)
+    )
+    if effective_batch < 1:
+        return _fallback("unsupported_filter_or_value")
 
     field_attnames = tuple(spec.attname for spec in field_specs)
     field_type_tags = [spec.fast_type_tag for spec in field_specs]

@@ -138,6 +138,7 @@ from stochelo.upserts import (
     _compile_bulk_update_where,
     _extract_bulk_update_batches_rich,
     _extract_instance_params_any,
+    _get_bulk_update_batch_size,
     _get_exact_lookup_sql,
     _get_pk_update_sql,
     _get_write_meta,
@@ -4256,14 +4257,11 @@ async def patched_abulk_update_impl(
         return 0
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
-    effective_batch = max(min(batch_size, max_batch_size) if batch_size else max_batch_size, 1)
-    max_query_params = conn.features.max_query_params
-    if extra_where_params and max_query_params is not None:
-        params_per_row = 2 * len(field_specs) + 1
-        avail = max_query_params - len(extra_where_params)
-        if avail < params_per_row:
-            return await _fb("unsupported_filter_or_value")
-        effective_batch = min(effective_batch, avail // params_per_row)
+    effective_batch = _get_bulk_update_batch_size(
+        conn, max_batch_size, batch_size, len(field_specs), len(extra_where_params), async_wire=True
+    )
+    if effective_batch < 1:
+        return await _fb("unsupported_filter_or_value")
 
     field_attnames = tuple(spec.attname for spec in field_specs)
     field_type_tags = [spec.fast_type_tag for spec in field_specs]
