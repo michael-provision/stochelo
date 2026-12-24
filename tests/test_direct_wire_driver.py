@@ -498,6 +498,45 @@ def test_direct_driver_public_api_lifecycle():
     assert stochelo.is_direct_driver_enabled() is False
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_direct_driver_respects_live_type_registrations(tmp_path, monkeypatch, engine):
+    import sqlite3
+
+    alias = "s11_type_registrations"
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "types.sqlite3")})
+    conn = connections[alias]
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(S11Org)
+        orgs = S11Org.objects.using(alias)
+        org = orgs.create(name="alpha", verified=True)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            def read():
+                return S11Org.objects.using(alias).values_list("name", "verified").get(pk=org.pk)
+
+            stochelo.reset_wire_telemetry()
+            assert read() == ("alpha", True)
+            assert stochelo.get_wire_telemetry().direct_wire_executions > 0
+            with monkeypatch.context() as patches:
+                patches.setitem(sqlite3.converters, "VARCHAR", lambda b: b.decode().upper())
+                patches.setitem(sqlite3.converters, "BOOL", lambda b: b == b"0")
+                assert read() == ("ALPHA", False)
+                with CaptureQueriesContext(conn):
+                    assert read() == ("ALPHA", False)
+            with monkeypatch.context() as patches:
+                patches.setitem(sqlite3.adapters, (bool, sqlite3.PrepareProtocol), lambda v: int(not v))
+                created = S11Org.objects.using(alias).create(name="beta", verified=True)
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT verified FROM stochelo_s11_org WHERE id = %s", [created.pk])
+                    assert cursor.fetchone() == (False,)
+            stochelo.reset_wire_telemetry()
+            assert read() == ("alpha", True)
+            assert stochelo.get_wire_telemetry().direct_wire_executions > 0
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
 def test_sqlite_file_direct_wire_full_parity(sqlite_file_db):
     alias, seeded = sqlite_file_db
     _assert_full_read_parity(alias, seeded)

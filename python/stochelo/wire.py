@@ -529,12 +529,54 @@ def _is_async_unsafe_active() -> bool:
     return not os.environ.get("DJANGO_ALLOW_ASYNC_UNSAFE")
 
 
-def _session_matches_vendor(session: Any, vendor: str) -> bool:
-    if vendor == "sqlite":
-        return type(session) is RustSqliteSession
-    if vendor == "postgresql":
-        return type(session) is RustPgSession
+_SQLITE_DEFAULT_TYPES: tuple[Any, int, dict, dict] | None = None
+
+
+def _sqlite_requires_cursor(conn: Any) -> bool:
+    global _SQLITE_DEFAULT_TYPES
+    if _SQLITE_DEFAULT_TYPES is None:
+        from django.db.backends.sqlite3 import base
+
+        db = base.Database
+        converters = db.converters.copy()
+        boolean = converters.get("BOOL")
+        if (
+            len(converters) != 5
+            or type(boolean) is not types.MethodWrapperType
+            or boolean.__name__ != "__eq__"
+            or boolean.__self__ != b"1"
+        ):
+            return True
+        for name in ("DATE", "TIME", "DATETIME", "TIMESTAMP"):
+            converter = converters.get(name)
+            if type(converter) is not types.FunctionType or converter.__module__ != base.__name__:
+                return True
+        adapters = {
+            (Decimal, db.PrepareProtocol): str,
+            (datetime.date, db.PrepareProtocol): base.adapt_date,
+            (datetime.datetime, db.PrepareProtocol): base.adapt_datetime,
+        }
+        _SQLITE_DEFAULT_TYPES = db, db.PARSE_DECLTYPES | db.PARSE_COLNAMES, adapters, converters
+
+    db, flags, adapters, converters = _SQLITE_DEFAULT_TYPES
+    options = conn.settings_dict.get("OPTIONS") or {}
+    if options.get("detect_types", flags) != flags:
+        return True
+    for live, expected in ((db.adapters, adapters), (db.converters, converters)):
+        if len(live) != len(expected):
+            return True
+        for key, callback in expected.items():
+            if live.get(key) is not callback:
+                return True
     return False
+
+
+def _session_fallback_reason(session: Any, conn: Any) -> str | None:
+    if conn.vendor == "sqlite" and type(session) is RustSqliteSession:
+        return "sqlite_custom_types" if _sqlite_requires_cursor(conn) else None
+    if conn.vendor == "postgresql" and type(session) is RustPgSession:
+        return None
+    return "vendor_session_mismatch"
 
 
 def _is_stock_cursor_wrapper_method(fn: Any, expected_qualname: str) -> bool:
@@ -1054,7 +1096,7 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
         if conn.needs_rollback:
             conn.validate_no_broken_transaction()
         session = cdict.get("_stochelo_rust_session")
-        if session is not None and not _session_matches_vendor(session, conn.vendor):
+        if session is not None and _session_fallback_reason(session, conn):
             return None
         return session
     if conn.force_debug_cursor or conn.execute_wrappers:
@@ -1078,7 +1120,7 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
         session = cdict.get("_stochelo_rust_session")
     if conn.needs_rollback:
         conn.validate_no_broken_transaction()
-    if session is not None and not _session_matches_vendor(session, conn.vendor):
+    if session is not None and _session_fallback_reason(session, conn):
         return None
     return session
 
@@ -1675,8 +1717,9 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
             if options and options.get("factory") is not None:
                 return None, "sqlite_custom_factory"
         return None, "missing_unified_session"
-    if not _session_matches_vendor(session, conn.vendor):
-        return None, "vendor_session_mismatch"
+    reason = _session_fallback_reason(session, conn)
+    if reason is not None:
+        return None, reason
     if (
         queries_logged
         and not conn.needs_rollback
@@ -1727,6 +1770,8 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
         options = settings_dict.get("OPTIONS")
         if options and options.get("factory") is not None:
             return None, None, "sqlite_custom_factory"
+        if _sqlite_requires_cursor(conn):
+            return None, None, "sqlite_custom_types"
         raw_name = settings_dict.get("NAME")
         if not raw_name:
             return None, None, "memory_sqlite"
