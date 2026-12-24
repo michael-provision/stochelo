@@ -852,11 +852,6 @@ def _extract_bulk_update_batches_rich(
                     raw_val = getattr(obj, att)
                 else:
                     raw_val = obj.__dict__[att]
-                if isinstance(raw_val, DatabaseDefault):
-                    if not spec.has_const_db_default:
-                        return None
-                    raw_val = resolve_const_db_default(spec)
-                    obj.__dict__[att] = raw_val
                 ok, val_p = _prep_upsert_write_scalar(spec, raw_val, conn)
                 if not ok:
                     return None

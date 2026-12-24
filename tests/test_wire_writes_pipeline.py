@@ -22,7 +22,7 @@ if not settings.configured:
 
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.contenttypes.models import ContentType
-from django.db import DatabaseError, IntegrityError, connections, models, transaction
+from django.db import DatabaseError, IntegrityError, ProgrammingError, connections, models, transaction
 from django.db.models import F, ProtectedError, RestrictedError, Value
 from django.db.models.functions import Now
 from django.db.models.signals import post_delete, post_init, post_save, pre_delete, pre_init, pre_save
@@ -400,6 +400,28 @@ def unified_alias(request):
 
 def _cursor_cls_for(vendor: str):
     return _RustSqliteDbapiCursor if vendor == "sqlite" else _RustPgDbapiCursor
+
+
+def test_bulk_update_preserves_database_default_expressions(unified_alias):
+    alias, vendor = unified_alias
+    rows = W11RichItem.objects.db_manager(alias)
+    first = rows.create(slug="explicit", const_db=7)
+    second = rows.create(slug="default", const_db=8)
+    first.const_db = 9
+    pending = W11RichItem(pk=second.pk)
+    default = pending.const_db
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if vendor == "postgresql":
+            with pytest.raises(ProgrammingError, match="DEFAULT"):
+                rows.bulk_update([first, pending], ["const_db"], batch_size=1)
+            expected = [7, 8]
+        else:
+            assert rows.bulk_update([first, pending], ["const_db"], batch_size=1) == 2
+            expected = [9, 42]
+
+    assert pending.const_db is default
+    assert list(rows.order_by("pk").values_list("const_db", flat=True)) == expected
 
 
 def test_direct_wire_writes_cascade_and_bulk_zero_dbapi_cursor(unified_alias, monkeypatch):
