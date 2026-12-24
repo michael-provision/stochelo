@@ -9469,7 +9469,7 @@ def _try_native_mti_update(
             qs._result_cache = None
             record_native_execution()
             return True, 0
-        rows_result = 0
+        updates = []
         for idx, (owner_model, owner_schema, _, owner_assigns) in enumerate(prepared_targets):
             pk_vals = list(dict.fromkeys(r[idx] for r in matched_rows if r[idx] is not None))
             if not pk_vals:
@@ -9485,6 +9485,10 @@ def _try_native_mti_update(
             )
             upd_plan = _prepare_uuid_exec_plan(upd_plan, conn)
             _, upd_sql, upd_params = upd_plan.compile_update(conn.vendor, owner_assigns)
+            updates.append((owner_model, upd_sql, upd_params))
+
+        rows_result = 0
+        for owner_model, upd_sql, upd_params in updates:
             wire_ok, wire_res = try_execute_wire_write(conn, upd_sql, upd_params)
             if wire_ok and wire_res is not None:
                 rc = int(wire_res[0])

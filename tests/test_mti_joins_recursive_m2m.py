@@ -9,7 +9,9 @@ Runs across four backend modes:
 - Unified PostgreSQL 18 (`stochelo.backends.postgresql`)
 """
 
+from contextlib import nullcontext
 import copy
+import datetime
 import os
 
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -132,6 +134,24 @@ class W14KeyedVenue(W14BasePlace):
     class Meta:
         app_label = "contenttypes"
         db_table = "stochelo_w14_keyed_venue"
+
+
+class W14Ledger(models.Model):
+    opened = models.DateTimeField(primary_key=True)
+    total = models.IntegerField(default=7)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_ledger"
+
+
+class W14Entry(W14Ledger):
+    entry_id = models.AutoField(primary_key=True)
+    points = models.IntegerField(default=10)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_entry"
 
 
 class W14ConcertHall(W14Venue):
@@ -325,6 +345,8 @@ W14_MODELS = (
     W14BasePlace,
     W14Venue,
     W14KeyedVenue,
+    W14Ledger,
+    W14Entry,
     W14ConcertHall,
     W14AltParent,
     W14DiamondChild,
@@ -859,6 +881,24 @@ def _run_mti_target_joins_suite(stock_alias: str, test_alias: str) -> None:
         expect_fallback=True,
         expected_fallback_reason="model_inheritance_or_proxy",
     )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("filter_on_updated_field", [False, True])
+def test_mti_update_prepares_every_key_before_writing(sqlite_aliases, direct, filter_on_updated_field):
+    stock, unified = sqlite_aliases
+    for alias in (stock, unified):
+        _clear_tables(stock)
+        entry = W14Entry.objects.using(stock).create(
+            opened=datetime.datetime(2024, 4, 1, tzinfo=datetime.timezone.utc)
+        )
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            qs = W14Entry.objects.using(alias).filter(pk=entry.pk)
+            if filter_on_updated_field:
+                qs = qs.filter(points=10)
+            count = qs.update(points=F("points") + 1, total=F("total") + 1)
+        saved = W14Entry.objects.using(stock).values_list("points", "total").get(pk=entry.pk)
+        assert (count, saved) == (1, (11, 8))
 
 
 def test_mti_target_joins_sqlite(sqlite_aliases):
