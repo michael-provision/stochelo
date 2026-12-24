@@ -1,9 +1,9 @@
 from _thread import LockType
 import asyncio
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import contextvars
 from dataclasses import dataclass, field
 import functools
@@ -845,6 +845,7 @@ class _AsyncTxState:
     )
     sync_obs_conn: Any = None
     has_parent_exec: bool = False
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sync_lock: asyncio.Lock | None = None
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
@@ -974,6 +975,7 @@ class AsyncAtomic:
         existing = _get_active_async_tx(db_alias)
 
         if existing is not None:
+            await _wait_for_transaction_write(existing.write_lock, db_alias)
             if self.durable:
                 raise RuntimeError(
                     "A durable atomic block cannot be nested within another atomic block."
@@ -1455,6 +1457,39 @@ class _AsyncExecTarget:
     wire_execs: int = 0
     last_short_circuited: bool = False
     had_wrapper_fallback: bool = False
+    write_lock: asyncio.Lock | None = None
+    writing: bool = False
+
+
+async def _wait_for_transaction_write(lock: asyncio.Lock, alias: str) -> None:
+    if lock.locked():
+        async with lock:
+            _get_active_async_tx(alias)
+
+
+@asynccontextmanager
+async def _write_scope(target: _AsyncExecTarget) -> AsyncIterator[None]:
+    if target.write_lock is None or target.writing:
+        yield
+        return
+    async with target.write_lock:
+        _get_active_async_tx(target.conn.alias)
+        target.writing = True
+        try:
+            yield
+        finally:
+            target.writing = False
+
+
+def _serialize_transaction_write(operation: Any) -> Any:
+    @functools.wraps(operation)
+    async def write(target: _AsyncExecTarget, *args: Any, **kwargs: Any) -> Any:
+        if target.write_lock is None or target.writing:
+            return await operation(target, *args, **kwargs)
+        async with _write_scope(target):
+            return await operation(target, *args, **kwargs)
+
+    return write
 
 
 def _record_target_wire_execution(target: _AsyncExecTarget) -> None:
@@ -2734,6 +2769,7 @@ def _bind_async_pg_update(sql_str: str, params: tuple[Any, ...]) -> tuple[str, t
     return query.query.decode().replace("%", "%%"), ()
 
 
+@_serialize_transaction_write
 async def _target_exec_write(
     target: _AsyncExecTarget,
     sql_str: str,
@@ -2831,6 +2867,7 @@ async def _target_exec_write(
     return res
 
 
+@_serialize_transaction_write
 async def _target_exec_write_returning(
     target: _AsyncExecTarget,
     sql_str: str,
@@ -2964,6 +3001,7 @@ async def _exec_write_batch_sequential(
     return out
 
 
+@_serialize_transaction_write
 async def _target_exec_write_batch(
     target: _AsyncExecTarget,
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
@@ -3671,6 +3709,7 @@ async def _resolve_async_pg_target_for_db(
             return None, "shadow_mode_enabled"
         if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
             return None, "cross_db_subquery"
+        await _wait_for_transaction_write(active_tx.write_lock, db_alias)
         if active_tx.requires_rollback:
             raise TransactionManagementError(
                 "An error occurred in the current transaction. You can't "
@@ -3689,6 +3728,7 @@ async def _resolve_async_pg_target_for_db(
                 prepare_threshold=active_tx.prepare_threshold,
                 obs=obs,
                 tx_state=active_tx,
+                write_lock=active_tx.write_lock,
                 in_transaction=True,
             ),
             None,
@@ -3735,6 +3775,14 @@ async def _resolve_async_pg_target_for_db(
             tx_conn, rust_session = parent_conn, parent_session
 
     if rust_session is not None and tx_conn is not None:
+        write_lock = (
+            active_tx.write_lock
+            if active_tx is not None
+            else _get_sync_aatomic_lock(asyncio.get_running_loop(), db_alias)
+        )
+        await _wait_for_transaction_write(write_lock, db_alias)
+        if active_tx is not None:
+            _get_active_async_tx(db_alias)
         obs, obs_err = _build_async_obs_context(
             tx_conn, (conn,), prefer_sync_outer=True
         )
@@ -3758,6 +3806,7 @@ async def _resolve_async_pg_target_for_db(
                 prepare_threshold=None,
                 obs=obs,
                 rust_session=rust_session,
+                write_lock=write_lock,
                 in_transaction=True,
             ),
             None,
@@ -8129,6 +8178,60 @@ def _prepare_async_upsert_lookup(
     )
 
 
+class _UpsertFallback(Exception):
+    pass
+
+
+async def _execute_upsert(
+    target: _AsyncExecTarget,
+    operation: Callable[[], Any],
+    fallback: Callable[[str], Any],
+) -> tuple[Any, bool]:
+    try:
+        async with _write_scope(target):
+            return await operation()
+    except _UpsertFallback as exc:
+        return await fallback(str(exc))
+
+
+@asynccontextmanager
+async def _upsert_savepoint(target: _AsyncExecTarget) -> AsyncIterator[None]:
+    if not target.in_transaction:
+        yield
+        return
+    sid = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
+    await _target_savepoint(target, sid)
+    try:
+        yield
+        await _target_release_savepoint(target, sid)
+    except BaseException:
+        try:
+            await _await_shielded(_target_rollback_and_release_savepoint(target, sid))
+        except Exception:
+            if target.tx_state is not None:
+                target.tx_state.needs_rollback = True
+            else:
+                target.conn.needs_rollback = True
+        raise
+
+
+async def _insert_for_upsert(
+    target: _AsyncExecTarget,
+    db_alias: str,
+    schema: ModelNativeSchema,
+    resolved: dict[str, Any],
+    qs: QuerySet,
+) -> tuple[Any, bool]:
+    async with _upsert_savepoint(target):
+        ok, instance, reason = await _async_create_on_target(target, db_alias, schema, resolved)
+        if not ok:
+            raise _UpsertFallback(reason or "async_wire_exec_fallback")
+    if HAS_FETCH_MODES and instance is not None:
+        instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+    _record_target_wire_execution(target)
+    return instance, True
+
+
 def _can_delegate_callable_defaults(target: _AsyncExecTarget) -> bool:
     return not target.in_transaction or (
         target.kind == "rust_session" and _get_active_current_thread_executor() is not None
@@ -8228,94 +8331,72 @@ async def patched_aget_or_create_impl(
     if not ok_sel:
         return await _fb(sel_reason or "unsupported_filter_or_value")
 
-    if lookup_is_empty:
-        hydrated: list[Any] = []
-    else:
-        rows = await _target_exec_models(
-            target,
-            sql_sel,
-            sel_params,
-            cls,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-        )
-        if rows is None:
-            return await _fb("async_wire_exec_fallback")
-        if sel_converters and rows:
-            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
-        hydrated = rows
-
-    if len(hydrated) == 1:
-        if HAS_FETCH_MODES:
-            apply_fetch_mode_to_models(hydrated, getattr(self, "_fetch_mode", None))
-        _apply_known_related_objects(self, hydrated)
-        _record_target_wire_execution(target)
-        return hydrated[0], False
-    if len(hydrated) > 1:
-        _raise_multiple_objects(cls, len(hydrated))
-
-    params = self._extract_model_params(defaults, **kwargs)
-    if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
-        return await _fb("callable_defaults")
-    resolved = dict(resolve_callables(params))
-    if schema.file_fields and kwargs_has_uncommitted_file(schema, resolved):
-        return await _fb("uncommitted_file")
-
-    sp_id: str | None = None
-    if target.in_transaction:
-        sp_id = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
-        await _target_savepoint(target, sp_id)
-    try:
-        ok_ins, instance, ins_reason = await _async_create_on_target(
-            target, db_alias, schema, resolved
-        )
-        if not ok_ins:
-            if sp_id is not None:
-                await _target_rollback_and_release_savepoint(target, sp_id)
-            return await _fb(ins_reason or "async_wire_exec_fallback")
-        if sp_id is not None:
-            await _target_release_savepoint(target, sp_id)
-        if HAS_FETCH_MODES and instance is not None:
-            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
-        _record_target_wire_execution(target)
-        return instance, True
-    except IntegrityError:
-        if sp_id is not None:
-            await _target_rollback_and_release_savepoint(target, sp_id)
+    async def _get_or_create() -> tuple[Any, bool]:
         if lookup_is_empty:
-            raise
-        retry_rows = await _target_exec_models(
-            target,
-            sql_sel,
-            sel_params,
-            cls,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-        )
-        if retry_rows is None:
-            raise
-        if sel_converters and retry_rows:
-            _apply_model_attr_converters_fast(retry_rows, attnames, sel_converters, conn)
-        if len(retry_rows) == 1:
+            hydrated: list[Any] = []
+        else:
+            rows = await _target_exec_models(
+                target,
+                sql_sel,
+                sel_params,
+                cls,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+            if rows is None:
+                raise _UpsertFallback("async_wire_exec_fallback")
+            if sel_converters and rows:
+                _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
+            hydrated = rows
+
+        if len(hydrated) == 1:
             if HAS_FETCH_MODES:
-                apply_fetch_mode_to_models(retry_rows, getattr(self, "_fetch_mode", None))
-            _apply_known_related_objects(self, retry_rows)
+                apply_fetch_mode_to_models(hydrated, getattr(self, "_fetch_mode", None))
+            _apply_known_related_objects(self, hydrated)
             _record_target_wire_execution(target)
-            return retry_rows[0], False
-        if len(retry_rows) > 1:
-            _raise_multiple_objects(cls, len(retry_rows))
-        raise
-    except BaseException:
-        if sp_id is not None:
-            try:
-                await _target_rollback_and_release_savepoint(target, sp_id)
-            except BaseException:
-                pass
-        raise
+            return hydrated[0], False
+        if len(hydrated) > 1:
+            _raise_multiple_objects(cls, len(hydrated))
+
+        params = self._extract_model_params(defaults, **kwargs)
+        if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+            raise _UpsertFallback("callable_defaults")
+        resolved = dict(resolve_callables(params))
+        if schema.file_fields and kwargs_has_uncommitted_file(schema, resolved):
+            raise _UpsertFallback("uncommitted_file")
+
+        try:
+            return await _insert_for_upsert(target, db_alias, schema, resolved, self)
+        except IntegrityError:
+            if lookup_is_empty:
+                raise
+            retry_rows = await _target_exec_models(
+                target,
+                sql_sel,
+                sel_params,
+                cls,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+            if retry_rows is None:
+                raise
+            if sel_converters and retry_rows:
+                _apply_model_attr_converters_fast(retry_rows, attnames, sel_converters, conn)
+            if len(retry_rows) == 1:
+                if HAS_FETCH_MODES:
+                    apply_fetch_mode_to_models(retry_rows, getattr(self, "_fetch_mode", None))
+                _apply_known_related_objects(self, retry_rows)
+                _record_target_wire_execution(target)
+                return retry_rows[0], False
+            if len(retry_rows) > 1:
+                _raise_multiple_objects(cls, len(retry_rows))
+            raise
+
+    return await _execute_upsert(target, _get_or_create, _fb)
 
 
 def _updated_generated_specs(
@@ -8587,7 +8668,7 @@ async def patched_aupdate_or_create_impl(
                 target, sql_sel_fu, sel_params, cls, db_alias, attnames, coercions_b, use_inline
             )
             if probe_rows is None:
-                return "fallback", None
+                raise _UpsertFallback("async_wire_exec_fallback")
             if len(probe_rows) > 1:
                 _raise_multiple_objects(cls, len(probe_rows))
             if not probe_rows:
@@ -8597,7 +8678,7 @@ async def patched_aupdate_or_create_impl(
             schema, write_meta, resolved_upd, conn
         )
         if not ok_u:
-            return "fallback", None
+            raise _UpsertFallback("async_wire_exec_fallback")
         generated = ()
         ret_meta = None
         if schema.generated_fields and sql_upd is not None:
@@ -8605,7 +8686,7 @@ async def patched_aupdate_or_create_impl(
             if generated:
                 ret_meta = _get_returning_wire_coercions(schema, generated, conn)
                 if ret_meta is None:
-                    return "fallback", None
+                    raise _UpsertFallback("async_wire_exec_fallback")
                 sql_upd = _with_generated_returning(sql_upd, generated, conn)
         res = await _target_exec_select_for_update_and_write(
             target,
@@ -8622,7 +8703,7 @@ async def patched_aupdate_or_create_impl(
             ret_meta[0] if ret_meta else None,
         )
         if res is None:
-            return "fallback", None
+            raise _UpsertFallback("async_wire_exec_fallback")
         rows, affected, returned = res
         if len(rows) > 1:
             _raise_multiple_objects(cls, len(rows))
@@ -8641,53 +8722,34 @@ async def patched_aupdate_or_create_impl(
         _apply_uoc_obj_updates(obj, attr_updates, fk_cache_updates, db_alias)
         return "updated", obj
 
-    if not lookup_is_empty:
-        status, updated_obj = await _run_locked_update()
-        if status == "fallback":
-            return await _fb("async_wire_exec_fallback")
-        if status == "updated":
-            _record_target_wire_execution(target)
-            return updated_obj, False
+    async def _update_or_create() -> tuple[Any, bool]:
+        if not lookup_is_empty:
+            async with _upsert_savepoint(target):
+                status, updated_obj = await _run_locked_update()
+            if status == "updated":
+                _record_target_wire_execution(target)
+                return updated_obj, False
 
-    params = self._extract_model_params(effective_create_defaults, **kwargs)
-    if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
-        return await _fb("callable_defaults")
-    resolved_create = dict(resolve_callables(params))
-    sp_id: str | None = None
-    if target.in_transaction:
-        sp_id = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
-        await _target_savepoint(target, sp_id)
-    try:
-        ok_ins, instance, ins_reason = await _async_create_on_target(
-            target, db_alias, schema, resolved_create
-        )
-        if not ok_ins:
-            if sp_id is not None:
-                await _target_rollback_and_release_savepoint(target, sp_id)
-            return await _fb(ins_reason or "async_wire_exec_fallback")
-        if sp_id is not None:
-            await _target_release_savepoint(target, sp_id)
-        if HAS_FETCH_MODES and instance is not None:
-            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
-        _record_target_wire_execution(target)
-        return instance, True
-    except IntegrityError:
-        if sp_id is not None:
-            await _target_rollback_and_release_savepoint(target, sp_id)
-        if lookup_is_empty:
-            raise
-        status, updated_obj = await _run_locked_update()
-        if status == "updated":
-            _record_target_wire_execution(target)
-            return updated_obj, False
-        raise
-    except BaseException:
-        if sp_id is not None:
+        params = self._extract_model_params(effective_create_defaults, **kwargs)
+        if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+            raise _UpsertFallback("callable_defaults")
+        resolved_create = dict(resolve_callables(params))
+        try:
+            return await _insert_for_upsert(target, db_alias, schema, resolved_create, self)
+        except IntegrityError:
+            if lookup_is_empty:
+                raise
             try:
-                await _target_rollback_and_release_savepoint(target, sp_id)
-            except BaseException:
-                pass
-        raise
+                async with _upsert_savepoint(target):
+                    status, updated_obj = await _run_locked_update()
+            except _UpsertFallback:
+                status = "fallback"
+            if status == "updated":
+                _record_target_wire_execution(target)
+                return updated_obj, False
+            raise
+
+    return await _execute_upsert(target, _update_or_create, _fb)
 
 
 async def patched_model_asave_impl(
