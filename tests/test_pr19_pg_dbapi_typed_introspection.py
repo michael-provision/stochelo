@@ -1,6 +1,5 @@
 import datetime
 from decimal import Decimal
-import json
 import os
 import uuid
 
@@ -380,12 +379,47 @@ def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
                 assert u_row[0] == s_row[0], (label, u_row[0], s_row[0])
                 if label in ("bytes", "bytearray", "memoryview"):
                     assert bytes(u_row[1]) == bytes(s_row[1]), label
-                elif label in ("jsonb", "json"):
-                    s_parsed = json.loads(s_row[1]) if isinstance(s_row[1], str) else s_row[1]
-                    u_parsed = json.loads(u_row[1]) if isinstance(u_row[1], str) else u_row[1]
-                    assert u_parsed == s_parsed, (label, u_row[1], s_row[1])
                 else:
                     assert u_row[1] == s_row[1], (label, u_row[1], s_row[1])
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_json_uses_registered_loader(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pr19_json_results"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    queries = (
+        ("SELECT %s::json, %s::jsonb", (Json({"x": [True, None]}), Jsonb({"n": 1}))),
+        ("SELECT json_build_object('x', 2), array_to_json(ARRAY[1, 2]), 'null'::json", None),
+        ("""SELECT ARRAY[['"hi"'::json, 'false'::json], ['null'::json, NULL]]""", None),
+        ("SELECT json_build_object('x', 2), ARRAY['1'::json, NULL], point(1, 2)", None),
+    )
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, params in queries:
+                sc.execute(query, params)
+                uc.execute(query, params)
+                assert uc.fetchone() == sc.fetchone(), query
+        with connections[alias].chunked_cursor() as cursor:
+            cursor.execute("SELECT json_build_object('x', 1), ARRAY['true'::json, NULL]")
+            assert cursor.fetchone() == ({"x": 1}, [True, None])
+
+        class CustomLoader(psycopg.adapt.Loader):
+            def load(self, data):
+                return "custom-" + bytes(data).decode()
+
+        conn = connections[alias]
+        conn.close()
+        conn.ensure_connection()
+        conn.connection.adapters.register_loader("json", CustomLoader)
+        for open_cursor in (conn.cursor, conn.chunked_cursor):
+            with open_cursor() as cursor:
+                cursor.execute("SELECT '2'::json, ARRAY['4'::json, NULL], 'false'::jsonb")
+                assert cursor.fetchmany(1) == [("custom-2", ["custom-4", None], "false")]
+    finally:
+        _unregister_alias(alias)
 
 
 def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
