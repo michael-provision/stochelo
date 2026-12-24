@@ -18,11 +18,7 @@ SQLITE_KNOWN_FAILURES = frozenset(
     }
 )
 
-POSTGRES_KNOWN_FAILURES = frozenset(
-    {
-        "postgres_tests.test_ranges.TestRangeContainsLookup.test_datetime_range_contains",
-    }
-)
+POSTGRES_KNOWN_FAILURES = frozenset()
 
 POSTGRES_BACKEND_KNOWN_FAILURES = frozenset(
     {
