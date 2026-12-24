@@ -2679,6 +2679,18 @@ pub(crate) enum PendingControlOp {
 }
 
 #[cfg(any(feature = "python", test))]
+fn pg_savepoint_sql(name: &str, release_before: Option<&str>) -> String {
+    let name = quote_pg_savepoint_ident(name);
+    match release_before {
+        Some(prev) => format!(
+            "RELEASE SAVEPOINT {}; SAVEPOINT {name}",
+            quote_pg_savepoint_ident(prev)
+        ),
+        None => format!("SAVEPOINT {name}"),
+    }
+}
+
+#[cfg(any(feature = "python", test))]
 pub(crate) fn quote_pg_savepoint_ident(sid: &str) -> String {
     let mut out = String::with_capacity(sid.len() + 2);
     out.push('"');
@@ -18402,6 +18414,8 @@ mod py_wire_v2 {
             Ok(op_id)
         }
 
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (py_loop, py_future, ok_cb, err_cb, name, release_before=None))]
         fn savepoint_async(
             &self,
             py: Python<'_>,
@@ -18410,8 +18424,9 @@ mod py_wire_v2 {
             ok_cb: Py<PyAny>,
             err_cb: Py<PyAny>,
             name: &str,
+            release_before: Option<&str>,
         ) -> PyResult<u64> {
-            let sql = format!("SAVEPOINT {}", quote_pg_savepoint_ident(name));
+            let sql = super::pg_savepoint_sql(name, release_before);
             self.exec_control_sql_async(py, py_loop, py_future, ok_cb, err_cb, sql, false)
         }
 
@@ -21225,6 +21240,15 @@ mod tests {
                 assert!(matches!(inline_oids, ParamOids::Heap(_)));
             }
         }
+    }
+
+    #[test]
+    fn pg_savepoint_releases_the_previous_scope_first() {
+        assert_eq!(pg_savepoint_sql("first", None), "SAVEPOINT \"first\"");
+        assert_eq!(
+            pg_savepoint_sql("n\"ext", Some("pr\"ior")),
+            "RELEASE SAVEPOINT \"pr\"\"ior\"; SAVEPOINT \"n\"\"ext\""
+        );
     }
 
     #[test]

@@ -838,6 +838,7 @@ class _AsyncTxState:
     vendor: str = "postgresql"
     depth: int = 1
     savepoint_seq: int = 0
+    pending_upsert_release: str | None = None
     needs_rollback: bool = False
     active_scope: object | None = None
     local_scope: contextvars.ContextVar[object | None] = field(
@@ -1027,7 +1028,7 @@ class AsyncAtomic:
                     start = time.monotonic() if (obs is not None and obs.queries_logged) else 0.0
                     try:
                         with existing.conn.wrap_database_errors:
-                            await _await_tx_op(existing.tx, "savepoint_async", sid)
+                            await _create_async_savepoint(existing, sid)
                     finally:
                         if obs is not None and obs.queries_logged:
                             _record_async_debug_query(
@@ -1347,6 +1348,8 @@ class AsyncAtomic:
         obs: _AsyncObsContext | None = None,
         log_tx: bool = False,
     ) -> bool:
+        if sid is not None:
+            tx_state.pending_upsert_release = None
         if exc_type is None and not tx_state.requires_rollback:
             if sid is not None:
                 start = time.monotonic() if log_tx else 0.0
@@ -3364,6 +3367,11 @@ async def _target_exec_select_for_update_and_write(
     return None
 
 
+async def _create_async_savepoint(state: _AsyncTxState, sid: str) -> None:
+    await _await_tx_op(state.tx, "savepoint_async", sid, state.pending_upsert_release)
+    state.pending_upsert_release = None
+
+
 async def _target_savepoint(target: _AsyncExecTarget, sid: str) -> None:
     obs = target.obs
     start = time.monotonic() if obs.queries_logged else 0.0
@@ -3371,7 +3379,7 @@ async def _target_savepoint(target: _AsyncExecTarget, sid: str) -> None:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
-                await _await_tx_op(target.tx_state.tx, "savepoint_async", sid)
+                await _create_async_savepoint(target.tx_state, sid)
         elif target.kind == "rust_session":
             loop = asyncio.get_running_loop()
             with target.conn.wrap_database_errors:
@@ -3396,7 +3404,10 @@ async def _target_release_savepoint(target: _AsyncExecTarget, sid: str) -> None:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
-                await _await_tx_op(target.tx_state.tx, "release_savepoint_async", sid)
+                if obs.is_plain_fast_path:
+                    target.tx_state.pending_upsert_release = sid
+                else:
+                    await _await_tx_op(target.tx_state.tx, "release_savepoint_async", sid)
         elif target.kind == "rust_session":
             loop = asyncio.get_running_loop()
             with target.conn.wrap_database_errors:

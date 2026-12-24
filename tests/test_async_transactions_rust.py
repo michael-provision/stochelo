@@ -473,6 +473,48 @@ def test_async_upsert_releases_lock_before_callable_fallback(pg_aliases, method)
         assert rows.get(slug="new").title == "1"
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_aatomic_upsert_release_respects_nested_savepoints(pg_aliases, debug, monkeypatch):
+    from stochelo import async_wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    controls = []
+    original = async_wire._await_tx_op
+
+    async def observe(tx, method, *args):
+        if method in ("savepoint_async", "release_savepoint_async"):
+            controls.append((method, args))
+        return await original(tx, method, *args)
+
+    monkeypatch.setattr(async_wire, "_await_tx_op", observe)
+
+    async def write():
+        connections[alias].force_debug_cursor = debug
+        async with stochelo.aatomic(using=alias):
+            await rows.aget_or_create(slug="key", defaults={"title": "initial"})
+            await rows.aupdate_or_create(slug="key", defaults={"title": "outer"})
+            first = controls[0][1][0]
+            if debug:
+                assert controls[1] == ("release_savepoint_async", (first,))
+            else:
+                assert len(controls) == 2
+                assert controls[1][1][1] == first
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    await rows.aupdate_or_create(slug="key", defaults={"title": "inner"})
+                    raise RuntimeError("undo")
+            assert (await rows.aget(slug="key")).title == "outer"
+            with pytest.raises(IntegrityError):
+                await rows.aupdate_or_create(slug="key", defaults={"title": None})
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate_or_create(slug="key", defaults={"title": "committed"})
+            await rows.aget_or_create(slug="other", defaults={"title": "other"})
+
+    asyncio.run(write())
+    assert list(rows.order_by("slug").values_list("title", flat=True)) == ["committed", "other"]
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
