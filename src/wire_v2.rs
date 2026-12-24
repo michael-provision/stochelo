@@ -7542,6 +7542,15 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
+                if matches!(*elem_ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+                    && infer_pg_param_oid_py(obj)? != ty.oid()
+                    && let Ok(array) = extract_wire_param_item(py, obj, true)
+                    && let Some(text) = array
+                        .timestamp_array_text(elem_ty)
+                        .map_err(|_| PyValueError::new_err("invalid timestamp array"))?
+                {
+                    return Ok(PgDbapiBoundParam::TextFmt(text));
+                }
                 fn flatten_py_nd_array<'py>(
                     py: Python<'py>,
                     obj: &Bound<'py, PyAny>,
