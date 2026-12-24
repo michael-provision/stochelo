@@ -604,6 +604,60 @@ def test_sync_pool_check_after_pg_terminate_backend_and_broken_putconn_discard()
         admin.close()
 
 
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ["START TRANSACTION"],
+        ["BEGIN", "SAVEPOINT s", "/* trace */ ROLLBACK TO SAVEPOINT s"],
+        ["BEGIN", "SAVEPOINT s", "ROLLBACK WORK TO s"],
+        ["BEGIN", "COMMIT AND CHAIN"],
+        ["BEGIN", "ROLLBACK TRANSACTION AND CHAIN"],
+        ["BEGIN", "END WORK AND CHAIN"],
+    ],
+)
+def test_pool_rolls_back_open_sql_transactions_on_return(statements):
+    pool = SyncPgPool(
+        alias="sql_tx",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        conn = pool.getconn()
+        pid = conn.info.backend_pid
+        with conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE borrower (n int)")
+            for statement in statements:
+                cur.execute(statement)
+            cur.execute("INSERT INTO borrower VALUES (1)")
+            status = conn.info.transaction_status
+        pool.putconn(conn)
+        with pool.connection() as other:
+            assert other.info.backend_pid == pid
+            with other.cursor() as cur:
+                cur.execute("SELECT n FROM borrower")
+                assert cur.fetchall() == []
+                assert status == TransactionStatus.INTRANS
+                assert other.info.transaction_status == TransactionStatus.IDLE
+                cur.execute("START TRANSACTION", ())
+                assert other.info.transaction_status == TransactionStatus.INTRANS
+                cur.execute("INSERT INTO borrower VALUES (2)")
+                cur.execute("END AND NO CHAIN")
+                assert other.info.transaction_status == TransactionStatus.IDLE
+                cur.execute("BEGIN")
+                cur.execute("INSERT INTO borrower VALUES (3)")
+                with pytest.raises(psycopg.errors.SyntaxError):
+                    cur.execute("COMMIT INVALID")
+                assert other.info.transaction_status == TransactionStatus.INERROR
+                cur.execute("ABORT")
+                assert other.info.transaction_status == TransactionStatus.IDLE
+                cur.execute("SELECT n FROM borrower")
+                assert cur.fetchall() == [(2,)]
+    finally:
+        pool.close()
+
+
 def test_transaction_status_distinguishes_client_errors_from_server_errors():
     pool = SyncPgPool(
         alias="tx_status",

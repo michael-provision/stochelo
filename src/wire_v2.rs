@@ -245,12 +245,47 @@ pub(crate) fn is_dml_keyword(kw: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgTransactionCommand {
+    Begin,
+    Finish { rollback: bool, chain: bool },
+    RollbackTo,
+}
+
+#[cfg(any(feature = "python", test))]
+fn pg_transaction_command(sql: &str) -> Option<PgTransactionCommand> {
+    let (kw, mut pos) = read_pg_keyword(sql, 0)?;
+    let mut next = || {
+        let (word, end) = read_pg_keyword(sql, pos).unwrap_or(("", pos));
+        pos = end;
+        word
+    };
+    if kw.eq_ignore_ascii_case("BEGIN")
+        || (kw.eq_ignore_ascii_case("START") && next().eq_ignore_ascii_case("TRANSACTION"))
+    {
+        return Some(PgTransactionCommand::Begin);
+    }
+    let rollback = kw.eq_ignore_ascii_case("ROLLBACK") || kw.eq_ignore_ascii_case("ABORT");
+    if !rollback && !kw.eq_ignore_ascii_case("COMMIT") && !kw.eq_ignore_ascii_case("END") {
+        return None;
+    }
+    let mut word = next();
+    if word.eq_ignore_ascii_case("PREPARED") {
+        return None;
+    }
+    if word.eq_ignore_ascii_case("WORK") || word.eq_ignore_ascii_case("TRANSACTION") {
+        word = next();
+    }
+    if rollback && word.eq_ignore_ascii_case("TO") {
+        return Some(PgTransactionCommand::RollbackTo);
+    }
+    let chain = word.eq_ignore_ascii_case("AND") && next().eq_ignore_ascii_case("CHAIN");
+    Some(PgTransactionCommand::Finish { rollback, chain })
+}
+
+#[cfg(any(feature = "python", test))]
 pub(crate) fn is_rollback_to_savepoint(sql: &str) -> bool {
-    let mut iter = sql.split_whitespace();
-    matches!(
-        (iter.next(), iter.next()),
-        (Some(a), Some(b)) if a.eq_ignore_ascii_case("ROLLBACK") && b.eq_ignore_ascii_case("TO")
-    )
+    pg_transaction_command(sql) == Some(PgTransactionCommand::RollbackTo)
 }
 
 #[cfg(any(feature = "python", test))]
@@ -4158,13 +4193,14 @@ mod py_wire_v2 {
         parse_max_prepared_statements, parse_pg_text_array, parse_prepare_threshold,
         parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
         pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid,
-        pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered, push_pg_array_text_str,
+        pg_transaction_command, pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered,
+        push_pg_array_text_str,
         quote_pg_savepoint_ident, render_pg_sql_with_literals, rewrite_django_sql,
         run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
         try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
         widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
         PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
-        PgSessionCore, PgSqlMode, PgTextArrayNode, PgUnnamedParam, PgWireQueryErr,
+        PgSessionCore, PgSqlMode, PgTextArrayNode, PgTransactionCommand, PgUnnamedParam, PgWireQueryErr,
         SimpleQueryMessage, SqliteBackup, SqliteBackupStepResult, SqliteConnection,
         SqliteDatabaseName, SqliteOwnedData, SqliteSessionCore, TryStreamExt, MICROS_PER_DAY,
     };
@@ -10924,31 +10960,35 @@ mod py_wire_v2 {
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
             let is_multi_stmt = no_params && has_multiple_sql_statements(sql);
 
-            let is_commit = !is_multi_stmt && kw.eq_ignore_ascii_case("COMMIT") && no_params;
-            let is_rollback = !is_multi_stmt
-                && kw.eq_ignore_ascii_case("ROLLBACK")
-                && !is_rollback_to_savepoint(sql)
-                && no_params;
-            let is_begin = !is_multi_stmt && kw.eq_ignore_ascii_case("BEGIN") && no_params;
-            if is_commit || is_rollback || is_begin {
+            let command = if is_multi_stmt {
+                None
+            } else {
+                pg_transaction_command(sql)
+            };
+            if !no_params && command.is_some()
+                && let Some(values) = params
+                && values.is_empty()?
+            {
+                let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                if count == 0 {
+                    return self.dbapi_execute(py, &rewritten, None, use_tz, tz, text_loader);
+                }
+            }
+            if no_params && let Some(command) = command
+                && command != PgTransactionCommand::RollbackTo
+            {
                 py.detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                    let ctrl = if is_rollback {
+                    let ctrl = if guard.tx_aborted
+                        || matches!(command, PgTransactionCommand::Finish { rollback: true, .. })
+                    {
                         None
-                    } else if is_commit && !guard.tx_aborted {
-                        build_pg_control_batch(
-                            false,
-                            &guard.begin_sql,
-                            &guard.pending_savepoint_ops,
-                        )
-                    } else if is_begin && !guard.tx_aborted {
-                        build_pg_control_batch(
-                            false,
-                            &guard.begin_sql,
-                            &guard.pending_savepoint_ops,
-                        )
                     } else {
-                        None
+                        build_pg_control_batch(
+                            false,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        )
                     };
                     guard.pending_savepoint_ops.clear();
                     let PgSessionCore {
@@ -10967,15 +11007,22 @@ mod py_wire_v2 {
                     } else {
                         Ok(())
                     };
-                    if is_commit || is_rollback {
-                        guard.in_tx = false;
+                    let res = match res {
+                        Err(e) if e.code() == Some(&postgres::error::SqlState::SYNTAX_ERROR) => {
+                            guard.tx_aborted = guard.in_tx;
+                            return Err(PgExecErr::Pg(e));
+                        }
+                        other => other,
+                    };
+                    if let PgTransactionCommand::Finish { rollback, chain } = command {
+                        guard.in_tx = chain && res.is_ok();
                         guard.tx_aborted = false;
                         guard.known_savepoints.clear();
                         guard.savepoints_tracked = true;
                         guard.open_cursors.retain(|_, entry| entry.with_hold);
                         if guard.ddl_changed_in_tx {
                             guard.ddl_changed_in_tx = false;
-                            if is_rollback {
+                            if rollback {
                                 self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -10993,7 +11040,9 @@ mod py_wire_v2 {
                         }
                         return Err(PgExecErr::Pg(e));
                     }
-                    if (is_commit || is_rollback) && guard.tz_changed_in_tx {
+                    if matches!(command, PgTransactionCommand::Finish { .. })
+                        && guard.tz_changed_in_tx
+                    {
                         guard.tz_changed_in_tx = false;
                         let PgSessionCore {
                             runtime,
@@ -11015,7 +11064,7 @@ mod py_wire_v2 {
                 && !is_multi_stmt
                 && (kw.eq_ignore_ascii_case("SAVEPOINT")
                     || kw.eq_ignore_ascii_case("RELEASE")
-                    || is_rollback_to_savepoint(sql))
+                    || command == Some(PgTransactionCommand::RollbackTo))
             {
                 self.execute_control(py, sql)?;
                 return Ok((PyList::empty(py), None, -1));
@@ -18334,6 +18383,23 @@ mod tests {
         assert!(!is_dml_keyword(first_sql_keyword("SELECT * FROM t")));
         assert!(is_rollback_to_savepoint("ROLLBACK TO SAVEPOINT \"s1\""));
         assert!(!is_rollback_to_savepoint("ROLLBACK"));
+    }
+
+    #[test]
+    fn transaction_commands_distinguish_savepoints_and_chained_transactions() {
+        use PgTransactionCommand::*;
+        assert_eq!(pg_transaction_command("START /* x */ TRANSACTION"), Some(Begin));
+        assert_eq!(pg_transaction_command("ROLLBACK TRANSACTION TO s"), Some(RollbackTo));
+        assert_eq!(
+            pg_transaction_command("/* trace */ COMMIT WORK AND /* x */ CHAIN;"),
+            Some(Finish { rollback: false, chain: true })
+        );
+        assert_eq!(
+            pg_transaction_command("abort and no chain"),
+            Some(Finish { rollback: true, chain: false })
+        );
+        assert_eq!(pg_transaction_command("COMMIT PREPARED 'tx'"), None);
+        assert_eq!(pg_transaction_command("SELECT 'BEGIN'"), None);
     }
 
     #[test]
