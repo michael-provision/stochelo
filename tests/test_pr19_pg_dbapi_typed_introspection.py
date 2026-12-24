@@ -419,6 +419,23 @@ def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
         assert uc.fetchone() == (1,)
 
 
+def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
+    stock, unified, _ = pg_pair
+    sql = """SELECT 'a''b %%s / %%%% / é' AS "cost%%" """
+    with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+        for params in (None, (), None, ()):
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchone() == sc.fetchone()
+            assert uc.description[0].name == sc.description[0].name
+
+        sql = "SELECT '%%s', %s::text, 10 %% 3"
+        for value in ("%%s", "100%"):
+            sc.execute(sql, (value,))
+            uc.execute(sql, (value,))
+            assert uc.fetchone() == sc.fetchone() == ("%s", value, 1)
+
+
 def test_pg_executemany_widened_oids(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 
@@ -655,6 +672,11 @@ def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
                 copy.write("2\tplain\n")
             with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
                 assert list(copy.rows()) == [("1", "tab\there"), ("2", "plain")]
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                copy.set_types(["int4", "text"])
+                assert copy.read_row() == (1, "tab\there")
+                assert copy.read_row() == (2, "plain")
+                assert copy.read_row() is None
             with pytest.raises(RuntimeError, match="stop"):
                 with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
                     copy.write("3\tdiscarded\n")
@@ -696,3 +718,42 @@ def test_pg_bulk_create_rejects_over_long_strings_like_stock(pg_pair):
             with pytest.raises(DataError, match="too long"):
                 manager.bulk_create([build_record(), build_record(unit="x" * 65)])
             assert manager.count() == before
+
+
+@pytest.mark.parametrize("month", [1, 7])
+def test_tstzrange_naive_bounds_follow_session_timezone(pg_pair, month):
+    from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    start = datetime.datetime(2025, month, 1, 0, 15, 0, 123456)
+    end = start + datetime.timedelta(hours=2)
+    ranges = [
+        DateTimeTZRange(start, end),
+        DateTimeTZRange(None, end, "(]"),
+        DateTimeTZRange(start, None),
+        DateTimeTZRange(start.replace(tzinfo=datetime.timezone.utc), None),
+    ]
+
+    def bounds(alias):
+        with connections[alias].cursor() as cursor:
+            results = []
+            for value in ranges:
+                cursor.execute(
+                    "SELECT lower(r)::timestamp, upper(r)::timestamp, lower_inc(r), upper_inc(r) "
+                    "FROM (SELECT %s::tstzrange AS r) AS ranges",
+                    (value,),
+                )
+                results.append(cursor.fetchone())
+            return results
+
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            expected = bounds(stock)
+            assert expected[0] == (start, end, True, False)
+            assert bounds(unified) == expected
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()

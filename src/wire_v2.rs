@@ -7247,6 +7247,22 @@ mod py_wire_v2 {
         ))?))
     }
 
+    fn bind_pg_dbapi_statement_param(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        ty: &PgType,
+    ) -> PyResult<PgDbapiBoundParam> {
+        if *ty == PgType::TSTZ_RANGE
+            && let Ok(range) = extract_wire_param_item(py, obj, false)
+            && let Some(text) = range
+                .naive_tstzrange_text()
+                .map_err(|_| PyValueError::new_err("invalid timestamp range bound"))?
+        {
+            return Ok(PgDbapiBoundParam::TextFmt(text));
+        }
+        bind_pg_dbapi_param(py, obj, ty)
+    }
+
     fn bind_pg_dbapi_param(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
@@ -12050,7 +12066,7 @@ mod py_wire_v2 {
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             for (i, ptype) in stmt.params().iter().enumerate() {
                 let item = seq.get_item(i)?;
-                bound_params.push(bind_pg_dbapi_param(py, &item, ptype)?);
+                bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
             }
 
             let outcome = py
@@ -12451,7 +12467,7 @@ mod py_wire_v2 {
                 let mut bound_params = Vec::with_capacity(expected_params);
                 for (i, ptype) in stmt.params().iter().enumerate() {
                     let v = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_param(py, &v, ptype)?);
+                    bound_params.push(bind_pg_dbapi_statement_param(py, &v, ptype)?);
                 }
                 all_rows_bound.push(bound_params);
             }
@@ -15274,7 +15290,7 @@ mod py_wire_v2 {
                     Vec::with_capacity(expected_params);
                 for (i, ptype) in stmt.params().iter().enumerate() {
                     let item = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_param(py, &item, ptype)?);
+                    bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
                 }
 
                 py.detach(|| {

@@ -1,7 +1,7 @@
 import _thread
 import codecs
 from collections import namedtuple
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 import datetime
 from decimal import Decimal
 import getpass
@@ -14,7 +14,7 @@ import zoneinfo
 
 import psycopg
 from psycopg import sql as psycopg_sql
-from psycopg._copy_base import format_row_text, parse_row_text
+from psycopg._copy_base import _parse_row_text, format_row_text
 from psycopg._queries import PostgresClientQuery
 from psycopg.adapt import AdaptersMap, Transformer
 from psycopg.pq import Format
@@ -757,6 +757,7 @@ class _RustPgCopy:
         self._chunks: Iterator[bytes] = iter(())
         self._pending = bytearray()
         self._transformer = Transformer(cursor.connection.adapt_context)
+        self._has_loaders = False
 
     def __enter__(self) -> "_RustPgCopy":
         if not self._is_copy_in:
@@ -775,9 +776,28 @@ class _RustPgCopy:
     def read(self) -> bytes:
         return next(self._chunks, b"")
 
+    def set_types(self, types: Sequence[int | str]) -> None:
+        registry = self._transformer.adapters.types
+        oids = [t if isinstance(t, int) else registry.get_oid(t) for t in types]
+        if self._is_copy_in:
+            self._transformer.set_dumper_types(oids, psycopg.pq.Format.TEXT)
+        else:
+            self._set_loader_oids(oids)
+
+    def _set_loader_oids(self, oids: Sequence[int]) -> None:
+        self._transformer.set_loader_types(oids, psycopg.pq.Format.TEXT)
+        self._has_loaders = True
+
+    def read_row(self) -> tuple[Any, ...] | None:
+        chunk = self.read()
+        if not chunk:
+            return None
+        if not self._has_loaders:
+            self._set_loader_oids([0] * (chunk.count(b"\t") + 1))
+        return _parse_row_text(chunk, self._transformer)
+
     def rows(self) -> Iterator[tuple[Any, ...]]:
-        for chunk in self._chunks:
-            yield parse_row_text(chunk, self._transformer)
+        return iter(self.read_row, None)
 
     def write(self, data: str | bytes | bytearray | memoryview) -> None:
         self._pending += data.encode() if isinstance(data, str) else data

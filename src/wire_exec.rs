@@ -208,14 +208,15 @@ pub enum WireError {
     AcquireTimeout(String),
 }
 
-/// Rewrites Django `%s`-parameterized SQL into SQLite (`?`) or PostgreSQL (`$1, $2, ...`)
-/// placeholders while preserving single-quoted string literals (`'...'` with `''` escapes),
-/// double-quoted identifiers (`"..."` with `""` escapes), and SQL comments (`/* ... */`, `-- ...`)
-/// verbatim, and unescaping `%%` -> `%`.
+#[cfg(any(feature = "python", test))]
 pub(crate) fn widen_pg_float4(value: f32) -> f64 {
     value.to_string().parse().unwrap_or(f64::from(value))
 }
 
+/// Rewrites Django `%s`-parameterized SQL into SQLite (`?`) or PostgreSQL (`$1, $2, ...`)
+/// placeholders while preserving single-quoted string literals (`'...'` with `''` escapes),
+/// double-quoted identifiers (`"..."` with `""` escapes), and SQL comments (`/* ... */`, `-- ...`),
+/// and unescaping `%%` -> `%` everywhere except in comments.
 pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -227,7 +228,7 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
         let b = bytes[i];
         if b == b'\'' || b == b'"' {
             let quote = b;
-            let start = i;
+            let mut start = i;
             i += 1;
             while i < len {
                 if bytes[i] == quote {
@@ -237,11 +238,15 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
                         i += 1;
                         break;
                     }
+                } else if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'%') {
+                    out.push_str(&sql[start..=i]);
+                    i += 2;
+                    start = i;
                 } else {
                     i += 1;
                 }
             }
-            out.push_str(&sql[start..i].replace("%%", "%"));
+            out.push_str(&sql[start..i]);
         } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -2494,6 +2499,31 @@ pub(crate) fn encode_wire_params_untyped_text(
     Ok(out)
 }
 
+impl WireParam {
+    pub(crate) fn naive_tstzrange_text(&self) -> Result<Option<String>, WireError> {
+        let Self::Range {
+            empty,
+            lower_inc,
+            upper_inc,
+            lower,
+            upper,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let lower = lower.as_deref();
+        let upper = upper.as_deref();
+        if [lower, upper]
+            .into_iter()
+            .any(|bound| matches!(bound, Some(Self::DateTime { aware: false, .. })))
+        {
+            return format_pg_range_text_wire(*empty, *lower_inc, *upper_inc, lower, upper)
+                .map(Some);
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn bind_pg_params(
     params: &[WireParam],
     expected_types: &[Type],
@@ -2503,7 +2533,13 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        bound.push(bind_pg_param_one(p, ty)?);
+        if *ty == Type::TSTZ_RANGE
+            && let Some(text) = p.naive_tstzrange_text()?
+        {
+            bound.push(PgBoundParam::TextFmt(text));
+        } else {
+            bound.push(bind_pg_param_one(p, ty)?);
+        }
     }
     Ok(bound)
 }
@@ -6038,6 +6074,14 @@ mod tests {
     }
 
     #[test]
+    fn parameterized_pg_sql_unescapes_quoted_percents_once() {
+        let sql = r#"SELECT 'a''b %%s / %%%% / é' AS "cost%%", %s, 10 %% 3"#;
+        let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+        assert_eq!(rewritten, r#"SELECT 'a''b %s / %% / é' AS "cost%", $1, 10 % 3"#);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn rewrite_django_sql_preserves_sql_comments_with_quotes() {
         let sql = concat!(
             "/* user's traceparent='00-abc', route='/items/%s' */ ",
@@ -6644,6 +6688,31 @@ mod tests {
             ),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn tstzrange_preserves_naive_wall_time_for_postgres() {
+        let range = |aware| WireParam::Range {
+            empty: false,
+            lower_inc: false,
+            upper_inc: true,
+            lower: None,
+            upper: Some(Box::new(WireParam::DateTime {
+                pg_micros: 123456,
+                iso: "2000-01-01 00:00:00.123456".into(),
+                aware,
+            })),
+        };
+        let bound = bind_pg_params(
+            &[range(false), range(true)],
+            &[Type::TSTZ_RANGE, Type::TSTZ_RANGE],
+        )
+        .unwrap();
+        assert_eq!(
+            bound[0],
+            PgBoundParam::TextFmt(r#"(,"2000-01-01 00:00:00.123456"]"#.into())
+        );
+        assert!(matches!(bound[1], PgBoundParam::Range { .. }));
     }
 
     #[test]
