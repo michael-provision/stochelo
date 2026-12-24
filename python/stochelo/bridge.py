@@ -17,6 +17,7 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 
 import django
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.files.base import File
 from django.db import NotSupportedError, models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
@@ -10375,7 +10376,11 @@ def _prep_write_scalar(
     if spec.is_boolean and spec.fast_type_tag == 3:
         if type(value) is bool:
             return True, value, value
-        return False, None, None
+        target = spec.field.target_field if spec.is_foreign_key else spec.field
+        try:
+            return True, target.get_prep_value(value), value
+        except ValidationError:
+            return False, None, None
     if spec.is_fast_float:
         if type(value) is float and math.isfinite(value):
             return True, value, value

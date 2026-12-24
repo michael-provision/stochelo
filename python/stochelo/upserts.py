@@ -776,10 +776,6 @@ def _prep_upsert_write_scalar(
             target = spec.field.target_field if spec.is_foreign_key else spec.field
             return True, target.get_db_prep_save(Decimal(int(value)), connection=conn)
         return False, None
-    if spec.is_boolean and spec.fast_type_tag == 3:
-        if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
-            return True, bool(value)
-        return False, None
     return False, None
 
 

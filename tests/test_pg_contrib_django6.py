@@ -1463,6 +1463,26 @@ def test_pg_async_generated_update_keeps_unrelated_fields_deferred(pg_env, opera
         asyncio.run(update())
 
 
+@pytest.mark.parametrize("value, expected", [(0, False), (1, True), ("False", False), ("t", True)])
+def test_pg_boolean_writes_in_aatomic(pg_env, value, expected):
+    alias = pg_env["uni"]
+    group = W16Group.objects.using(alias).create(name="flags")
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            rows = W16Entry.objects.using(alias)
+            obj = await rows.acreate(group=group, tag="new", num=1, flag=value)
+            assert obj.flag == value and type(obj.flag) is type(value)
+            assert (await rows.aget(pk=obj.pk)).flag is expected
+            assert await rows.filter(pk=obj.pk).aupdate(active=value) == 1
+            return obj.pk
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        pk = asyncio.run(write())
+    saved = W16Entry.objects.using(alias).get(pk=pk)
+    assert saved.flag is expected and saved.active is expected
+
+
 def _seed_memberships(alias):
     teams = W16Team.objects.using(alias)
     teams.all().delete()
