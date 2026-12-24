@@ -771,6 +771,45 @@ def _assert_duration_wire(stock_alias: str, test_alias: str) -> None:
             )
 
 
+@pytest.mark.parametrize("aggregate", [models.Sum, models.Avg, models.Min, models.Max])
+def test_sqlite_decimal_aggregate_defaults(sqlite_pair, aggregate):
+    stock, unified = sqlite_pair
+    ledger = WdiLedger.objects.using(stock)
+    ledger.create(slug="default-null", amount_40=None)
+    ledger.create(slug="default-ten", amount_40=Decimal("10"))
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias).filter(slug__in=["default-null", "default-ten"])
+        missing = qs.filter(slug="missing")
+        large = Decimal("9999999999999999")
+        result = missing.aggregate(value=aggregate("amount_40", default=large))
+        expr = aggregate("amount_40", default=Decimal("2.0"))
+        grouped = qs.values("slug").annotate(total=expr)
+        divisions = [
+            missing.aggregate(value=aggregate("amount_40", default=default) / 3)["value"]
+            for default in (2, Decimal("2.0"), 2)
+        ]
+        empty = qs.none().aggregate(value=aggregate("amount_40", default=2))["value"]
+        return (
+            result,
+            list(grouped.order_by("total").values_list("slug", flat=True)),
+            list(grouped.filter(total__lt=5).values_list("slug", flat=True)),
+            divisions,
+            (type(empty), empty),
+        )
+
+    try:
+        expected = read(stock)
+        assert expected[1:3] == (["default-null", "default-ten"], ["default-null"])
+        for alias in (stock, unified):
+            with stochelo.patch_django():
+                assert read(alias) == expected
+                with stochelo.direct_driver():
+                    assert read(alias) == expected
+    finally:
+        ledger.filter(slug__in=["default-null", "default-ten"]).delete()
+
+
 def test_sqlite_decimal_expressions_match_django(sqlite_pair):
     from django.db.models.functions import Coalesce
 

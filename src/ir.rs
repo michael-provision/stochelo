@@ -72,9 +72,18 @@ pub enum SqlParam {
     Str(String),
     Bytes(Vec<u8>),
     OpaqueIndex(usize),
+    DecimalDefault { index: usize, sqlite_as_real: bool },
 }
 
 impl SqlParam {
+    #[cfg(feature = "python")]
+    pub(crate) fn decimal_default(self, sqlite_as_real: bool) -> Self {
+        match self {
+            Self::OpaqueIndex(index) => Self::DecimalDefault { index, sqlite_as_real },
+            other => other,
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }

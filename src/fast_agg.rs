@@ -340,6 +340,31 @@ pub mod py_fast_agg {
         Ok(ctx.push_opaque(prep.unbind()))
     }
 
+    fn make_decimal_default<'py>(
+        ctx: &mut FilterBuildCtx<'_, 'py>,
+        agg_types: &FastAggTypes,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<SqlParam>> {
+        let py = ctx.py;
+        let ty = value.get_type_ptr() as usize;
+        let decimal = if ty == agg_types.decimal_type_addr {
+            if !value.call_method0(intern!(py, "is_finite"))?.is_truthy()? {
+                return Ok(None);
+            }
+            value.clone()
+        } else if ty == agg_types.int_type_addr {
+            let Ok(n) = value.extract::<i64>() else {
+                return Ok(None);
+            };
+            agg_types.decimal_cls.bind(py).call1((n,))?
+        } else {
+            return Ok(None);
+        };
+        let p = make_decimal_deferred_prep(ctx, agg_types, &decimal, "exact")?;
+        let as_real = ty == agg_types.decimal_type_addr && agg_types.sqlite_decimal_literal_as_real;
+        Ok(Some(p.decimal_default(as_real)))
+    }
+
     fn resolve_f_col<'py>(
         ctx: &mut FilterBuildCtx<'_, 'py>,
         f_name: &str,
@@ -655,36 +680,18 @@ pub mod py_fast_agg {
                 }
                 let target_kind = explicit_kind.unwrap_or(src_kind);
                 if target_kind == VAL_KIND_DECIMAL {
-                    let (def_param, empty_def) = if has_default {
-                        let dv_addr = def_val.get_type_ptr() as usize;
-                        if dv_addr == agg_types.decimal_type_addr {
-                            if !def_val.call_method0(intern!(py, "is_finite"))?.is_truthy()? {
-                                return Ok(None);
-                            }
-                            let p = make_decimal_deferred_prep(ctx, agg_types, &def_val, "exact")?;
-                            (Some(p), def_val.clone())
-                        } else if dv_addr == agg_types.int_type_addr {
-                            let Ok(n) = def_val.extract::<i64>() else {
-                                return Ok(None);
-                            };
-                            let d_v = agg_types.decimal_cls.bind(py).call1((n,))?;
-                            let p = make_decimal_deferred_prep(ctx, agg_types, &d_v, "exact")?;
-                            (Some(p), d_v)
-                        } else {
+                    let def_param = if has_default {
+                        let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
                             return Ok(None);
-                        }
+                        };
+                        Some(p)
                     } else {
-                        (None, py.None().into_bound(py))
+                        None
                     };
                     let func = if is_distinct {
                         AggFunc::SumDistinct(col_expr)
                     } else {
                         AggFunc::Sum(col_expr)
-                    };
-                    let raw_empty = if has_default {
-                        def_val
-                    } else {
-                        py.None().into_bound(py)
                     };
                     return Ok(Some(CompiledAggItem {
                         spec: AggSpec {
@@ -695,8 +702,8 @@ pub mod py_fast_agg {
                         },
                         coerce_kind: "decimal",
                         value_kind: VAL_KIND_DECIMAL,
-                        empty_default: empty_def,
-                        raw_empty_for_coalesce: raw_empty,
+                        empty_default: def_val.clone(),
+                        raw_empty_for_coalesce: def_val,
                     }));
                 }
 
@@ -788,36 +795,18 @@ pub mod py_fast_agg {
                     VAL_KIND_FLOAT
                 });
                 if target_kind == VAL_KIND_DECIMAL {
-                    let (def_param, empty_def) = if has_default {
-                        let dv_addr = def_val.get_type_ptr() as usize;
-                        if dv_addr == agg_types.decimal_type_addr {
-                            if !def_val.call_method0(intern!(py, "is_finite"))?.is_truthy()? {
-                                return Ok(None);
-                            }
-                            let p = make_decimal_deferred_prep(ctx, agg_types, &def_val, "exact")?;
-                            (Some(p), def_val.clone())
-                        } else if dv_addr == agg_types.int_type_addr {
-                            let Ok(n) = def_val.extract::<i64>() else {
-                                return Ok(None);
-                            };
-                            let d_v = agg_types.decimal_cls.bind(py).call1((n,))?;
-                            let p = make_decimal_deferred_prep(ctx, agg_types, &d_v, "exact")?;
-                            (Some(p), d_v)
-                        } else {
+                    let def_param = if has_default {
+                        let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
                             return Ok(None);
-                        }
+                        };
+                        Some(p)
                     } else {
-                        (None, py.None().into_bound(py))
+                        None
                     };
                     let func = if is_distinct {
                         AggFunc::AvgDistinct(col_expr)
                     } else {
                         AggFunc::Avg(col_expr)
-                    };
-                    let raw_empty = if has_default {
-                        def_val
-                    } else {
-                        py.None().into_bound(py)
                     };
                     return Ok(Some(CompiledAggItem {
                         spec: AggSpec {
@@ -828,8 +817,8 @@ pub mod py_fast_agg {
                         },
                         coerce_kind: "decimal",
                         value_kind: VAL_KIND_DECIMAL,
-                        empty_default: empty_def,
-                        raw_empty_for_coalesce: raw_empty,
+                        empty_default: def_val.clone(),
+                        raw_empty_for_coalesce: def_val,
                     }));
                 }
 
@@ -968,23 +957,10 @@ pub mod py_fast_agg {
                             (Some(SqlParam::Bool(def_val.extract::<bool>()?)), def_val.clone())
                         }
                         VAL_KIND_DECIMAL => {
-                            if dv_addr == agg_types.decimal_type_addr {
-                                if !def_val.call_method0(intern!(py, "is_finite"))?.is_truthy()? {
-                                    return Ok(None);
-                                }
-                                let p =
-                                    make_decimal_deferred_prep(ctx, agg_types, &def_val, "exact")?;
-                                (Some(p), def_val.clone())
-                            } else if dv_addr == agg_types.int_type_addr {
-                                let Ok(n) = def_val.extract::<i64>() else {
-                                    return Ok(None);
-                                };
-                                let d_v = agg_types.decimal_cls.bind(py).call1((n,))?;
-                                let p = make_decimal_deferred_prep(ctx, agg_types, &d_v, "exact")?;
-                                (Some(p), d_v)
-                            } else {
+                            let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
                                 return Ok(None);
-                            }
+                            };
+                            (Some(p), def_val.clone())
                         }
                         _ => return Ok(None),
                     }

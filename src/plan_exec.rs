@@ -232,7 +232,7 @@ pub fn sql_param_primitive_to_wire(param: SqlParam) -> Option<WireParam> {
         }
         SqlParam::Str(s) => Some(WireParam::Str(s)),
         SqlParam::Bytes(b) => Some(WireParam::Bytes(b)),
-        SqlParam::OpaqueIndex(_) => None,
+        SqlParam::OpaqueIndex(_) | SqlParam::DecimalDefault { .. } => None,
     }
 }
 
@@ -638,7 +638,7 @@ pub(crate) mod py_plan_exec {
 
         for param in sql_params {
             match param {
-                SqlParam::OpaqueIndex(idx) => {
+                SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
                     let py_obj = opaque_values.get(idx)?.bind(py);
                     if let Ok(wp) = extract_wire_param_item(py, py_obj, allow_array) {
                         if dialect == WireDialect::Postgres && wire_param_has_naive_datetime(&wp) {
@@ -723,7 +723,8 @@ pub(crate) mod py_plan_exec {
                 SqlParam::Bytes(b) => stmt
                     .raw_bind_parameter(bind_idx, b.as_slice())
                     .map_err(|e| WireError::QueryFailed(e.to_string())),
-                SqlParam::OpaqueIndex(opaque_idx) => match opaque_values.get(*opaque_idx) {
+                SqlParam::OpaqueIndex(opaque_idx)
+                | SqlParam::DecimalDefault { index: opaque_idx, .. } => match opaque_values.get(*opaque_idx) {
                     Some(py_obj) => bind_sqlite_plan_param_one(
                         py,
                         stmt,

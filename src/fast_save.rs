@@ -1008,7 +1008,9 @@ pub mod py_fast_save {
             SqlParam::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
             SqlParam::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
             SqlParam::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
-            SqlParam::OpaqueIndex(idx) => Ok(opaque_values[*idx].clone_ref(py)),
+            SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
+                Ok(opaque_values[*idx].clone_ref(py))
+            }
         }
     }
 

@@ -6070,27 +6070,21 @@ def build_native_agg(
             return None, "has_annotations_or_expressions"
         target_kind = explicit_kind if explicit_kind is not None else src_meta.value_kind
         if target_kind == "decimal":
-            def_param: Any = None
-            empty_def: Any = None
+            def_param = None
             if has_default:
-                if isinstance(def_val, Decimal) and def_val.is_finite():
-                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, def_val, "exact")
-                    empty_def = def_val
-                elif type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
-                    d_v = Decimal(def_val)
-                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, d_v, "exact")
-                    empty_def = d_v
-                else:
+                ok, def_param = _prep_kind_value("decimal", def_val, allow_str=False)
+                if not ok:
                     return None, "has_annotations_or_expressions"
             native_agg = NativeAgg.make(
-                alias, "sum", src_meta.native_expr, is_distinct, def_param, native_agg_filter
+                alias, "sum", src_meta.native_expr, is_distinct, def_param, native_agg_filter,
+                sqlite_decimal_default_as_real=_DJANGO_61 and isinstance(def_val, Decimal),
             )
             return (
                 AggMeta(
                     alias=alias,
                     native_agg=native_agg,
                     coerce_kind="decimal",
-                    empty_default=empty_def,
+                    empty_default=def_val,
                     nullable=(not has_default) or (def_val is None),
                     value_kind="decimal",
                 ),
@@ -6147,26 +6141,20 @@ def build_native_agg(
         )
         if target_kind == "decimal":
             def_param = None
-            empty_def = None
             if has_default:
-                if isinstance(def_val, Decimal) and def_val.is_finite():
-                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, def_val, "exact")
-                    empty_def = def_val
-                elif type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
-                    d_v = Decimal(def_val)
-                    def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, d_v, "exact")
-                    empty_def = d_v
-                else:
+                ok, def_param = _prep_kind_value("decimal", def_val, allow_str=False)
+                if not ok:
                     return None, "has_annotations_or_expressions"
             native_agg = NativeAgg.make(
-                alias, "avg", src_meta.native_expr, is_distinct, def_param, native_agg_filter
+                alias, "avg", src_meta.native_expr, is_distinct, def_param, native_agg_filter,
+                sqlite_decimal_default_as_real=_DJANGO_61 and isinstance(def_val, Decimal),
             )
             return (
                 AggMeta(
                     alias=alias,
                     native_agg=native_agg,
                     coerce_kind="decimal",
-                    empty_default=empty_def,
+                    empty_default=def_val,
                     nullable=(not has_default) or (def_val is None),
                     value_kind="decimal",
                 ),
@@ -6233,8 +6221,6 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
             if out_kind == "int" and type(def_val) is not int:
                 return None, "has_annotations_or_expressions"
-            if out_kind == "decimal" and type(def_val) is int:
-                empty_def = Decimal(def_val)
             def_val = prepped_def
         func_name = "min" if agg_type is Min else "max"
         if out_kind == "bool":
@@ -6254,6 +6240,9 @@ def build_native_agg(
             False,
             def_val if has_default else None,
             native_agg_filter,
+            sqlite_decimal_default_as_real=(
+                _DJANGO_61 and isinstance(empty_def, Decimal) if out_kind == "decimal" else None
+            ),
         )
         return (
             AggMeta(
