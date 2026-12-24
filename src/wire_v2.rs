@@ -12328,6 +12328,7 @@ mod py_wire_v2 {
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let mut rows_py: Vec<Bound<'_, PySequence>> = Vec::new();
             let mut slot_hints: Vec<Option<u32>> = Vec::new();
+            let mut needs_per_row_types = false;
             let mut expected_len: Option<usize> = None;
 
             for item in param_list.try_iter()? {
@@ -12352,7 +12353,11 @@ mod py_wire_v2 {
                     let oid = infer_pg_param_oid_py(&v)?;
                     *slot = Some(match *slot {
                         None => oid,
-                        Some(cur) => widen_pg_param_oid(cur, oid),
+                        Some(cur) => {
+                            let shared = widen_pg_param_oid(cur, oid);
+                            needs_per_row_types |= cur != oid && shared == 0;
+                            shared
+                        }
                     });
                 }
                 rows_py.push(seq);
@@ -12363,7 +12368,7 @@ mod py_wire_v2 {
             }
 
             let param_oids: Vec<u32> = slot_hints.into_iter().map(|h| h.unwrap_or(0)).collect();
-            let use_prepared = {
+            let use_prepared = !needs_per_row_types && {
                 let guard = self
                     .inner
                     .lock()
@@ -12451,7 +12456,9 @@ mod py_wire_v2 {
                             };
                             total += affected as i64;
                         }
-                        guard.record_unnamed_hit(sql, PgSqlMode::Django, &param_oids);
+                        if !needs_per_row_types {
+                            guard.record_unnamed_hit(sql, PgSqlMode::Django, &param_oids);
+                        }
                         Ok(total)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e));

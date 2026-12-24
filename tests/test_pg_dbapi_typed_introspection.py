@@ -581,6 +581,30 @@ def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
                 connections[alias].close()
 
 
+def test_pg_executemany_preserves_mixed_parameter_types(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE mixed_batch (x float4, y float8, z integer)")
+            for values in (
+                [(1e50, None, None), ("2", None, None)],
+                [(1e-50, None, None), ("2", None, None)],
+                [(None, Decimal("1e-999"), None), (None, "2", None)],
+                [(None, None, 2**31), (None, None, "2")],
+            ):
+                with pytest.raises(DataError) as exc:
+                    cursor.executemany("INSERT INTO mixed_batch VALUES (%s, %s, %s)", values)
+                assert exc.value.__cause__.sqlstate == "22003"
+            cursor.execute("SELECT * FROM mixed_batch")
+            assert cursor.fetchall() == []
+            cursor.executemany(
+                "INSERT INTO mixed_batch VALUES (%s, %s, %s)",
+                [("1.25", 1, 1), (2.5, "2.5", 1.75), (None, None, None)],
+            )
+            assert cursor.rowcount == 3
+            cursor.execute("SELECT * FROM mixed_batch ORDER BY z")
+            assert cursor.fetchall() == [(1.25, 1.0, 1), (2.5, 2.5, 2), (None, None, None)]
+
+
 def test_pg_executemany_widened_oids(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 
