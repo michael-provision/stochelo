@@ -1,3 +1,4 @@
+from contextlib import closing
 import datetime
 from decimal import Decimal
 import os
@@ -206,7 +207,7 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
@@ -314,6 +315,42 @@ def test_pg_decimal_exponent_limits(pg_pair, threshold):
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_integer_arithmetic_uses_configured_binding(pg_pair, threshold, server_binding):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding,
+                prepare_threshold=threshold,
+            )
+            with conn.cursor() as cur:
+                results = []
+                for n in (-32769, -32768, -300, 0, 2, 300, 32767, 32768, 2**31):
+                    cur.execute("SELECT pg_typeof(%s)::text", [n])
+                    kind = cur.fetchone()[0]
+                    try:
+                        cur.execute("SELECT %(x)s * %(x)s", {"x": n})
+                        product = cur.fetchone()[0]
+                    except DataError:
+                        product = DataError
+                    results.append((kind, product))
+                cur.execute("CREATE TEMP TABLE int_products (id serial, kind text, n bigint)")
+                values = (2, 3, 4) if server_binding else (300, 32767, 32768)
+                cur.executemany(
+                    "INSERT INTO int_products (kind, n) SELECT pg_typeof(%s)::text, %s * %s",
+                    [(n, n, n) for n in values],
+                )
+                cur.execute("SELECT kind, n FROM int_products ORDER BY id")
+                return results, cur.fetchall()
+
+    expected = run(stock)
+    assert expected[0][5] == (("smallint", DataError) if server_binding else ("integer", 90000))
+    assert run(unified) == expected
+
+
 def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
     d = datetime.date(2026, 6, 15)
@@ -373,12 +410,18 @@ def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
         ]
         # Compare server-side extended-protocol pg_typeof AND values directly against psycopg 3
         raw_pg_conn = connections[stock_alias].connection
-        with psycopg.Cursor(raw_pg_conn) as srv_cur:
+        server_conn = connections[unified_alias].copy()
+        server_conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+        with (
+            closing(server_conn),
+            psycopg.Cursor(raw_pg_conn) as srv_cur,
+            server_conn.cursor() as server_cursor,
+        ):
             for label, val in typed_cases:
                 srv_cur.execute(typeof_sql, (val,))
-                uc.execute(typeof_sql, (val,))
+                server_cursor.execute(typeof_sql, (val,))
                 s_row = srv_cur.fetchone()
-                u_row = uc.fetchone()
+                u_row = server_cursor.fetchone()
                 assert u_row[0] == s_row[0], (label, u_row[0], s_row[0])
                 if label in ("bytes", "bytearray", "memoryview"):
                     assert bytes(u_row[1]) == bytes(s_row[1]), label
