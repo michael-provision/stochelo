@@ -335,6 +335,25 @@ def test_bulk_update_obeys_sqlite_variable_limit_without_filters():
         connection.connection.setlimit(limit, previous)
 
 
+@pytest.mark.parametrize("batch_size, expected_count, expected_score", [(None, 2, 10), (2, 3, 30)])
+def test_bulk_update_limit_preserves_duplicate_keys_per_batch(batch_size, expected_count, expected_score):
+    items = S8Item.objects.bulk_create([S8Item(code="a"), S8Item(code="b")])
+    changes = [
+        S8Item(pk=items[0].pk, score=10),
+        S8Item(pk=items[1].pk, score=20),
+        S8Item(pk=str(items[0].pk), score=30),
+    ]
+    limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+    previous = connection.connection.setlimit(limit, 12)
+    try:
+        with stochelo.patch_django():
+            updated = S8Item.objects.bulk_update(changes, ["score", "tag"], batch_size=batch_size)
+        assert updated == expected_count
+        assert list(S8Item.objects.values_list("score", flat=True)) == [expected_score, 20]
+    finally:
+        connection.connection.setlimit(limit, previous)
+
+
 def test_native_bulk_create_ignore_and_update_conflicts():
     with stochelo.patch_django():
         S8Item.objects.bulk_create(

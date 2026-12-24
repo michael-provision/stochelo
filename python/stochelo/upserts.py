@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
+from itertools import batched
 import math
 import operator
 import threading
@@ -1295,15 +1296,13 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
 
 def _get_bulk_update_batch_size(
     conn: Any,
-    backend_batch_size: int,
-    batch_size: int | None,
+    size: int,
     field_count: int,
     where_param_count: int,
     *,
     async_wire: bool = False,
 ) -> int:
     """Budget one key/value pair per CASE and one key per row in the IN list."""
-    size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
     limit = conn.features.max_query_params
     if conn.vendor == "postgresql" and (
         async_wire
@@ -1314,6 +1313,87 @@ def _get_bulk_update_batch_size(
     if limit is None:
         return size
     return min(size, (limit - where_param_count) // (2 * field_count + 1))
+
+
+def _regroup_bulk_updates(
+    batches: list[tuple[Any, ...]],
+    field_count: int,
+    size: int,
+    limit: int,
+) -> list[tuple[Any, ...]] | None:
+    """Keep the first WHEN per prepared key within each Django batch."""
+    width = 2 * field_count + 1
+    seen = set()
+    total = 0
+    for params in batches:
+        count = len(params) // width
+        total += count
+        try:
+            seen.update(params[-count:])
+        except TypeError:
+            return None
+    if len(seen) == total:
+        return batches
+    del seen
+
+    def rows() -> Iterator[tuple[Any, ...]]:
+        for params in batches:
+            count = len(params) // width
+            columns = [
+                params[start + 1 : start + 2 * count : 2]
+                for start in range(0, len(params) - count, 2 * count)
+            ]
+            yield from zip(params[-count:], *columns)
+
+    result = []
+    for batch in batched(rows(), min(size, total)):
+        first = {}
+        for row in batch:
+            first.setdefault(row[0], row)
+        for chunk in batched(first.values(), limit):
+            values = []
+            for col in range(1, field_count + 1):
+                for row in chunk:
+                    values.extend((row[0], row[col]))
+            values.extend(row[0] for row in chunk)
+            result.append(tuple(values))
+    return result
+
+
+def _prepare_bulk_update_batches(
+    conn: Any,
+    objs: list[Any],
+    pk_spec: FieldSpec,
+    field_specs: list[FieldSpec],
+    backend_batch_size: int,
+    batch_size: int | None,
+    where_param_count: int,
+    *,
+    async_wire: bool = False,
+) -> list[tuple[Any, ...]] | None:
+    size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
+    limit = _get_bulk_update_batch_size(
+        conn, size, len(field_specs), where_param_count, async_wire=async_wire
+    )
+    if limit < 1:
+        return None
+
+    field_type_tags = [spec.fast_type_tag for spec in field_specs]
+    batches = None
+    if pk_spec.fast_type_tag and all(field_type_tags):
+        batches = extract_bulk_update_batches(
+            objs,
+            pk_spec.attname,
+            pk_spec.fast_type_tag,
+            tuple(spec.attname for spec in field_specs),
+            field_type_tags,
+            limit,
+        )
+    if batches is None:
+        batches = _extract_bulk_update_batches_rich(objs, pk_spec, field_specs, limit, conn)
+    if batches is not None and limit < min(size, len(objs)):
+        return _regroup_bulk_updates(batches, len(field_specs), size, limit)
+    return batches
 
 
 def _compile_bulk_update_where(
@@ -1647,28 +1727,9 @@ def native_bulk_update(
     )
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
-    effective_batch = _get_bulk_update_batch_size(
-        conn, max_batch_size, batch_size, len(field_specs), len(extra_where_params)
+    batches_params = _prepare_bulk_update_batches(
+        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params)
     )
-    if effective_batch < 1:
-        return _fallback("unsupported_filter_or_value")
-
-    field_attnames = tuple(spec.attname for spec in field_specs)
-    field_type_tags = [spec.fast_type_tag for spec in field_specs]
-    batches_params = None
-    if schema.pk_spec.fast_type_tag != 0 and all(t != 0 for t in field_type_tags):
-        batches_params = extract_bulk_update_batches(
-            objs_list,
-            schema.pk_spec.attname,
-            schema.pk_spec.fast_type_tag,
-            field_attnames,
-            field_type_tags,
-            effective_batch,
-        )
-    if batches_params is None:
-        batches_params = _extract_bulk_update_batches_rich(
-            objs_list, schema.pk_spec, field_specs, effective_batch, conn
-        )
     if batches_params is None:
         return _fallback("unsupported_filter_or_value")
 
@@ -1687,11 +1748,8 @@ def native_bulk_update(
     rows_updated = 0
     with transaction.atomic(using=db_alias, savepoint=False):
         with LazyCursor(conn) as lazy_cur:
-            start = 0
-            total = len(objs_list)
             for batch_params in batches_params:
-                end = min(start + effective_batch, total)
-                chunk_len = end - start
+                chunk_len = len(batch_params) // (2 * len(field_specs) + 1)
                 sql_str = sql_by_chunk_len.get(chunk_len)
                 if sql_str is None:
                     sql_str = compile_bulk_update(
@@ -1716,7 +1774,6 @@ def native_bulk_update(
                     cur.execute(sql_str, exec_params)
                     if cur.rowcount and cur.rowcount > 0:
                         rows_updated += int(cur.rowcount)
-                start = end
 
     record_native_execution(empty_short_circuit=False)
     return rows_updated

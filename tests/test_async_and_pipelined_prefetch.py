@@ -596,6 +596,31 @@ def test_pg_bulk_update_reserves_bind_parameters_for_filters(pg_unified_alias, u
     ]
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_pg_bulk_update_filter_split_preserves_first_value(pg_unified_alias, use_async):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias)
+    first, second = rows.bulk_create(
+        [W15StandaloneItem(code=f"dup_{use_async}_{i}", name="old") for i in range(2)]
+    )
+    changes = [
+        W15StandaloneItem(pk=first.pk, name="first", score=11),
+        W15StandaloneItem(pk=second.pk, name="second", score=22),
+        W15StandaloneItem(pk=first.pk, name="ignored", score=33),
+        W15StandaloneItem(pk=first.pk, name="next batch", score=44),
+    ]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = rows.filter(pk__in=range(first.pk, first.pk + 65_535 - 10))
+        if use_async:
+            updated = asyncio.run(selected.abulk_update(changes, ["name", "score"], batch_size=3))
+        else:
+            updated = selected.bulk_update(changes, ["name", "score"], batch_size=3)
+    assert updated == 3
+    assert list(rows.filter(pk__in=[first.pk, second.pk]).values_list("name", "score")) == [
+        ("next batch", 44), ("second", 22)
+    ]
+
+
 def test_empty_async_bulk_update_validates_pending_values(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem(pk=1, score="invalid")
