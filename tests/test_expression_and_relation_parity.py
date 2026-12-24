@@ -939,6 +939,70 @@ def _run_boolean_filtered_rel_and_transform_suite(stock_alias: str, native_alias
     )
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_raw_sql_output_fields_use_django_converters(env, request):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def read(alias):
+        rows = ErpItem.objects.using(alias).annotate(
+            raw_bool=RawSQL("score", [], output_field=BooleanField()),
+            raw_text=RawSQL("score", [], output_field=CharField()),
+            raw_date=RawSQL("%s", ["2024-04-15"], output_field=models.DateField()),
+            raw_duration=RawSQL("score", [], output_field=models.DurationField()),
+        )
+        keys = ("raw_bool", "raw_text", "raw_date", "raw_duration")
+        first = rows.first()
+        return list(rows.values_list(*keys)), tuple(getattr(first, key) for key in keys)
+
+    _assert_parity(read, stock, unified)
+    with stochelo.direct_driver():
+        _assert_parity(read, stock, unified)
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_raw_sql_invalid_json_preserves_conversion_errors(env, request):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def read(alias):
+        expr = RawSQL("score", [], output_field=models.JSONField())
+        with pytest.raises(TypeError):
+            ErpItem.objects.using(alias).annotate(raw=expr).values_list("raw", flat=True).first()
+
+    read(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        read(unified)
+
+
+def test_sqlite_raw_sql_does_not_prepare_parameters_as_model_fields(sqlite_env):
+    from django.db import ProgrammingError
+
+    stock, unified, _ = sqlite_env
+
+    def read(alias):
+        for value in (datetime.time(12, 34), datetime.timedelta(minutes=30)):
+            expr = RawSQL("%s", [value], output_field=IntegerField())
+            with pytest.raises(ProgrammingError):
+                ErpItem.objects.using(alias).annotate(raw=expr).values_list("raw", flat=True).first()
+
+    read(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        read(unified)
+
+
+def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
+    from django.test import override_settings
+
+    stock, unified, _ = pg_env
+
+    def read(alias):
+        stamp = datetime.datetime(2024, 5, 6, 13, 45)
+        expr = RawSQL("%s", [stamp], output_field=models.DateTimeField())
+        return ErpItem.objects.using(alias).annotate(raw=expr).values_list("raw", flat=True).first()
+
+    with override_settings(USE_TZ=True), stochelo.direct_driver():
+        _assert_parity(read, stock, unified)
+
+
 def test_raw_sql_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     _run_raw_sql_suite(stock_alias, stock_alias)
