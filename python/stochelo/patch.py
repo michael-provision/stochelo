@@ -1293,19 +1293,21 @@ def _try_apply_filter_fast_inplace(
     annotations = qs._native_annotations if (mask & _MASK_ANNOTATIONS) else None
     existing_mv = qs._native_multi_valued_joins
     sticky_used_mv = qs._native_sticky_used_mv
-    fast_res = plan.apply_filter_fast(
-        rust_meta,
-        args,
-        kwargs,
-        negate,
-        _FAST_FILTER_TYPES,
-        annotations,
-        existing_mv if existing_mv else None,
-        sticky_used_mv if sticky_used_mv else None,
-    )
+    for _ in range(2):
+        fast_res = plan.apply_filter_fast(
+            rust_meta,
+            args,
+            kwargs,
+            negate,
+            _FAST_FILTER_TYPES,
+            annotations,
+            existing_mv if existing_mv else None,
+            sticky_used_mv if sticky_used_mv else None,
+        )
+        if fast_res is not None or not rust_meta.is_stale():
+            break
+        rust_meta = get_rust_schema_meta(schema)
     if fast_res is None:
-        if rust_meta.is_stale():
-            schema.__dict__.pop("_rust_schema_meta", None)
         return False
     (
         next_plan,
@@ -2310,16 +2312,20 @@ def _patched_filter_or_exclude(
                         if (mask & _MASK_STICKY_FILTER)
                         else _EMPTY_FROZENSET
                     )
-                    fast_res = plan.apply_filter_fast(
-                        rust_meta,
-                        args,
-                        kwargs,
-                        negate,
-                        _FAST_FILTER_TYPES,
-                        annotations,
-                        existing_mv if existing_mv else None,
-                        cur_sticky_mv if cur_sticky_mv else None,
-                    )
+                    for _ in range(2):
+                        fast_res = plan.apply_filter_fast(
+                            rust_meta,
+                            args,
+                            kwargs,
+                            negate,
+                            _FAST_FILTER_TYPES,
+                            annotations,
+                            existing_mv if existing_mv else None,
+                            cur_sticky_mv if cur_sticky_mv else None,
+                        )
+                        if fast_res is not None or not rust_meta.is_stale():
+                            break
+                        rust_meta = get_rust_schema_meta(schema)
                     if fast_res is not None:
                         (
                             next_plan,
@@ -2365,8 +2371,6 @@ def _patched_filter_or_exclude(
                             clone_mask |= _MASK_HAS_WINDOW
                         clone._native_state_mask = clone_mask
                         return clone
-                    if rust_meta.is_stale():
-                        schema.__dict__.pop("_rust_schema_meta", None)
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         clone = self._chain()
         if self._defer_next_filter:
@@ -3203,9 +3207,13 @@ def _patched_aggregate_impl(
         rust_meta = schema.__dict__.get("_rust_schema_meta")
         if rust_meta is None:
             rust_meta = get_rust_schema_meta(schema)
-        fast_agg = rust_meta.compile_agg_items_fast(
-            plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
-        )
+        for _ in range(2):
+            fast_agg = rust_meta.compile_agg_items_fast(
+                plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
+            )
+            if fast_agg is not None or not rust_meta.is_stale():
+                break
+            rust_meta = get_rust_schema_meta(schema)
         if fast_agg is not None:
             (
                 updated_plan,
@@ -3232,8 +3240,6 @@ def _patched_aggregate_impl(
             if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                 _on_native_read_success()
             return fast_agg_res
-        if rust_meta.is_stale():
-            schema.__dict__.pop("_rust_schema_meta", None)
 
     fast_simple_kwargs = False
     if not args and kwargs:
@@ -3554,9 +3560,13 @@ def prepare_aggregate_for_async(
         rust_meta = schema.__dict__.get("_rust_schema_meta")
         if rust_meta is None:
             rust_meta = get_rust_schema_meta(schema)
-        fast_agg = rust_meta.compile_agg_items_fast(
-            plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
-        )
+        for _ in range(2):
+            fast_agg = rust_meta.compile_agg_items_fast(
+                plan, args, kwargs, _FAST_AGG_TYPES, _FAST_FILTER_TYPES
+            )
+            if fast_agg is not None or not rust_meta.is_stale():
+                break
+            rust_meta = get_rust_schema_meta(schema)
         if fast_agg is not None:
             (
                 updated_plan,
@@ -3579,8 +3589,6 @@ def prepare_aggregate_for_async(
                 empty_defaults,
                 elide_empty,
             )
-        if rust_meta.is_stale():
-            schema.__dict__.pop("_rust_schema_meta", None)
 
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
     for val in (*args, *kwargs.values()):

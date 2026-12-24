@@ -5128,13 +5128,17 @@ def build_native_agg(
             if rust_meta is None:
                 rust_meta = get_rust_schema_meta(schema)
             eff_ann = filter_annotations if filter_annotations is not None else annotations
-            fast_res = rust_meta.compile_q_filter_fast(
-                q_cond,
-                _BRIDGE_FAST_FILTER_TYPES,
-                eff_ann if eff_ann else None,
-                allow_multi_valued,
-                subquery_dbs is not None,
-            )
+            for _ in range(2):
+                fast_res = rust_meta.compile_q_filter_fast(
+                    q_cond,
+                    _BRIDGE_FAST_FILTER_TYPES,
+                    eff_ann if eff_ann else None,
+                    allow_multi_valued,
+                    subquery_dbs is not None,
+                )
+                if fast_res is not None or not rust_meta.is_stale():
+                    break
+                rust_meta = get_rust_schema_meta(schema)
             if fast_res is not None:
                 wf_fast, flt_joins_fast, sub_dbs_fast, has_win_fast = fast_res
                 if sub_dbs_fast is not None and subquery_dbs is not None:
@@ -5148,8 +5152,6 @@ def build_native_agg(
                             if k not in required_joins:
                                 required_joins[k] = edge
                 fast_agg_done = True
-            elif rust_meta.is_stale():
-                schema.__dict__.pop("_rust_schema_meta", None)
         if not fast_agg_done:
             wf, hf, flt_joins, flt_reason, flt_empty = build_native_filter(
                 schema,
