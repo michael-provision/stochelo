@@ -28,7 +28,7 @@ theorem antiJoin_not_exists_eq_django_exclude
       · have hmf : (c childFkCol == parent parentPkCol) = false := Bool.eq_false_iff.mpr hmatch
         simp only [hmf, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.false_or, ih]
 
-/-- Theorem 2: Anti-join `NOT EXISTS` resolves Slice 5's multi-valued `exclude()` counterexample:
+/-- Theorem 2: Anti-join `NOT EXISTS` resolves the flat `LEFT OUTER JOIN` multi-valued `exclude()` counterexample:
 when a parent has BOTH a matching child (`rating = 5`) and a non-matching child (`rating = 3`),
 `NOT EXISTS` drops the parent (`false`), while a parent with no children is preserved (`true`). -/
 theorem antiJoin_resolves_multivalued_counterexample :
@@ -178,16 +178,16 @@ theorem proxy_model_query_equiv
     rcases hh with ⟨r, _, rfl⟩
     rfl
 
-/-- Theorem 11: Bidirectional soundness of the Slice 9 strangler router. -/
-theorem routeSlice9Query_sound (req : Slice9RouteRequest) :
-    routeSlice9Query req = .native ↔
+/-- Theorem 11: Bidirectional soundness of the relations and combinators router. -/
+theorem routeRelationsCombinatorsQuery_sound (req : RelationsCombinatorsRouteRequest) :
+    routeRelationsCombinatorsQuery req = .native ↔
       req.supportedVendor = true ∧
       req.concreteOrSingleTableProxyModel = true ∧
       req.validMultiHopOrM2mPaths = true ∧
       req.antiJoinSingleDepthNoCollision = true ∧
       req.validCombinatorDialectRules = true ∧
       req.standardHydration = true := by
-  unfold routeSlice9Query
+  unfold routeRelationsCombinatorsQuery
   cases req
   simp
 

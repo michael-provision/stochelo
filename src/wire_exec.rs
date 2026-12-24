@@ -8,7 +8,10 @@ use std::time::Duration;
 use postgres::types::{private::BytesMut, to_sql_checked, Format, FromSql, IsNull, Kind, ToSql, Type};
 use postgres::{Client, Row as PgRow, Statement as PgStatement};
 use crate::pg_tls::connect_sync_postgres;
-use rusqlite::types::{ToSqlOutput as SqliteToSqlOutput, ValueRef as SqliteValueRef};
+use rusqlite::functions::{Aggregate as SqliteAggregate, Context as SqliteFuncContext, FunctionFlags};
+use rusqlite::types::{
+    ToSqlOutput as SqliteToSqlOutput, Value as SqliteValue, ValueRef as SqliteValueRef,
+};
 use rusqlite::{
     params_from_iter, Connection as SqliteConnection, OpenFlags, ToSql as SqliteToSql,
 };
@@ -2575,6 +2578,175 @@ impl SqliteToSql for WireParam {
     }
 }
 
+struct SqliteBitAgg {
+    op: u8,
+}
+
+impl SqliteAggregate<Option<i64>, SqliteValue> for SqliteBitAgg {
+    fn init(&self, _ctx: &mut SqliteFuncContext<'_>) -> rusqlite::Result<Option<i64>> {
+        Ok(None)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut SqliteFuncContext<'_>,
+        acc: &mut Option<i64>,
+    ) -> rusqlite::Result<()> {
+        let val = match ctx.get_raw(0) {
+            SqliteValueRef::Null => return Ok(()),
+            SqliteValueRef::Integer(v) => v,
+            SqliteValueRef::Real(f) => f as i64,
+            SqliteValueRef::Text(b) => std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError("invalid integer for bit aggregate".into())
+                })?,
+            SqliteValueRef::Blob(_) => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "invalid blob for bit aggregate".into(),
+                ));
+            }
+        };
+        *acc = Some(match *acc {
+            None => val,
+            Some(cur) => match self.op {
+                0 => cur & val,
+                1 => cur | val,
+                _ => cur ^ val,
+            },
+        });
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut SqliteFuncContext<'_>,
+        acc: Option<Option<i64>>,
+    ) -> rusqlite::Result<SqliteValue> {
+        Ok(match acc.flatten() {
+            Some(v) => SqliteValue::Integer(v),
+            None => SqliteValue::Null,
+        })
+    }
+}
+
+fn fill_random_uuid_bytes(buf: &mut [u8; 16]) {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(buf).is_ok()
+        {
+            return;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(c);
+    h1.write_u128(now_ns);
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a ^ c.rotate_left(17));
+    h2.write_u128(now_ns.rotate_right(13));
+    let b = h2.finish();
+    buf[..8].copy_from_slice(&a.to_le_bytes());
+    buf[8..].copy_from_slice(&b.to_le_bytes());
+}
+
+fn format_uuid_hex_lower(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn generate_sqlite_uuidv4_hex() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random_uuid_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid_hex_lower(&bytes)
+}
+
+static UUIDV7_STATE: LazyLock<Mutex<(u64, u16)>> = LazyLock::new(|| Mutex::new((0, 0)));
+
+fn generate_sqlite_uuidv7_hex() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random_uuid_bytes(&mut bytes);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_millis() as u64)
+        & 0x0000_ffff_ffff_ffff;
+    let rand_seq = (((bytes[6] as u16) << 8) | (bytes[7] as u16)) & 0x0fff;
+    let (ts_ms, seq) = {
+        let mut guard = UUIDV7_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_ms, last_seq) = *guard;
+        if now_ms > last_ms {
+            *guard = (now_ms, rand_seq);
+            (now_ms, rand_seq)
+        } else if last_seq < 0x0fff {
+            let next_seq = last_seq + 1;
+            *guard = (last_ms, next_seq);
+            (last_ms, next_seq)
+        } else {
+            let next_ms = (last_ms + 1) & 0x0000_ffff_ffff_ffff;
+            *guard = (next_ms, 0);
+            (next_ms, 0)
+        }
+    };
+    bytes[0] = ((ts_ms >> 40) & 0xff) as u8;
+    bytes[1] = ((ts_ms >> 32) & 0xff) as u8;
+    bytes[2] = ((ts_ms >> 24) & 0xff) as u8;
+    bytes[3] = ((ts_ms >> 16) & 0xff) as u8;
+    bytes[4] = ((ts_ms >> 8) & 0xff) as u8;
+    bytes[5] = (ts_ms & 0xff) as u8;
+    bytes[6] = 0x70 | ((seq >> 8) as u8 & 0x0f);
+    bytes[7] = (seq & 0xff) as u8;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid_hex_lower(&bytes)
+}
+
+pub(crate) fn register_native_sqlite_dj61_functions(
+    conn: &SqliteConnection,
+) -> rusqlite::Result<()> {
+    conn.create_scalar_function("UUIDV4", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+        Ok(generate_sqlite_uuidv4_hex())
+    })?;
+    conn.create_scalar_function("UUIDV7", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+        Ok(generate_sqlite_uuidv7_hex())
+    })?;
+    conn.create_aggregate_function(
+        "BIT_AND",
+        1,
+        FunctionFlags::SQLITE_UTF8,
+        SqliteBitAgg { op: 0 },
+    )?;
+    conn.create_aggregate_function(
+        "BIT_OR",
+        1,
+        FunctionFlags::SQLITE_UTF8,
+        SqliteBitAgg { op: 1 },
+    )?;
+    conn.create_aggregate_function(
+        "BIT_XOR",
+        1,
+        FunctionFlags::SQLITE_UTF8,
+        SqliteBitAgg { op: 2 },
+    )?;
+    Ok(())
+}
+
 struct SqliteConnEntry {
     conn: SqliteConnection,
     sql_cache: HashMap<String, (String, usize)>,
@@ -2595,6 +2767,8 @@ impl SqliteConnEntry {
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+        register_native_sqlite_dj61_functions(&conn)
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         conn.set_prepared_statement_cache_capacity(MAX_CACHED_STMTS);
         Ok(Self {
@@ -4198,7 +4372,11 @@ pub mod py_wire {
                                             PgType::JSON_ARRAY => {
                                                 let s = std::str::from_utf8(bytes)
                                                     .map_err(|_| WireError::CoercionFailed)?;
-                                                cache.json_loads_str(py, s)?
+                                                if coercion == COERCE_NONE {
+                                                    py_str_from_rust(py, s)?
+                                                } else {
+                                                    cache.json_loads_str(py, s)?
+                                                }
                                             }
                                             PgType::JSONB_ARRAY => {
                                                 let payload = bytes
@@ -4206,7 +4384,11 @@ pub mod py_wire {
                                                     .ok_or(WireError::CoercionFailed)?;
                                                 let s = std::str::from_utf8(payload)
                                                     .map_err(|_| WireError::CoercionFailed)?;
-                                                cache.json_loads_str(py, s)?
+                                                if coercion == COERCE_NONE {
+                                                    py_str_from_rust(py, s)?
+                                                } else {
+                                                    cache.json_loads_str(py, s)?
+                                                }
                                             }
                                             PgType::NUMERIC_ARRAY => {
                                                 let num =
@@ -7017,5 +7199,41 @@ mod tests {
         assert_eq!(pool.owner_pid, std::process::id());
         assert!(pool.sqlite.is_empty());
         assert!(pool.postgres.is_empty());
+    }
+
+    #[test]
+    fn native_sqlite_dj61_uuid_and_bit_agg_functions() {
+        let conn = SqliteConnection::open_in_memory().unwrap();
+        register_native_sqlite_dj61_functions(&conn).unwrap();
+
+        let u4: String = conn.query_row("SELECT UUIDV4()", [], |r| r.get(0)).unwrap();
+        assert_eq!(u4.len(), 32);
+        assert_eq!(&u4[12..13], "4");
+        assert!(matches!(&u4[16..17], "8" | "9" | "a" | "b"));
+
+        let u7a: String = conn.query_row("SELECT UUIDV7()", [], |r| r.get(0)).unwrap();
+        let u7b: String = conn.query_row("SELECT UUIDV7()", [], |r| r.get(0)).unwrap();
+        assert_eq!(u7a.len(), 32);
+        assert_eq!(&u7a[12..13], "7");
+        assert!(matches!(&u7a[16..17], "8" | "9" | "a" | "b"));
+        assert!(u7b > u7a);
+
+        let (ba, bo, bx): (Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT BIT_AND(x), BIT_OR(x), BIT_XOR(x) FROM (SELECT 6 AS x UNION ALL SELECT 3 UNION ALL SELECT NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((ba, bo, bx), (Some(2), Some(7), Some(5)));
+
+        let (ea, eo, ex): (Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT BIT_AND(x), BIT_OR(x), BIT_XOR(x) FROM (SELECT NULL AS x WHERE 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((ea, eo, ex), (None, None, None));
     }
 }

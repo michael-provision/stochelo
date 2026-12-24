@@ -29,6 +29,7 @@ from django.utils import timezone
 from stochelo._native import NativeQueryPlan, hydrate_models
 from stochelo.bridge import apply_row_converters, resolve_db_params
 from stochelo.schema import (
+    DELETION_SKIP_COLLECTION,
     FieldSpec,
     ModelNativeSchema,
     can_hydrate_model_natively,
@@ -458,7 +459,7 @@ def _build_static_cascade_graph(
         for rel in get_candidate_relations_to_delete(opts):
             field = rel.field
             on_delete = field.remote_field.on_delete
-            if on_delete is DO_NOTHING:
+            if on_delete in DELETION_SKIP_COLLECTION:
                 continue
             set_action: str | None = None
             set_static_val: Any = None

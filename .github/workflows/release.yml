@@ -11,9 +11,9 @@ on:
         required: true
         type: string
       build_macos:
-        description: "Also build macOS arm64 wheels on GitHub runners (10x minute multiplier)"
+        description: "Also build macOS arm64 wheels on GitHub runners"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -59,7 +59,7 @@ jobs:
 
   macos:
     name: macOS arm64 (py${{ matrix.python-version }})
-    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
+    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
     runs-on: macos-latest
     strategy:
       fail-fast: false

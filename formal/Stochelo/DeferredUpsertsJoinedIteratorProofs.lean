@@ -5,9 +5,9 @@ namespace Stochelo.DeferredUpsertsJoinedIterator
 open Stochelo
 
 /-!
-# PR 20 Machine-Checked Proofs (`DeferredUpsertsJoinedIteratorProofs.lean`)
+# Deferred Upserts & Joined Iterator Proofs (`DeferredUpsertsJoinedIteratorProofs.lean`)
 
-18 machine-checked theorems covering all PR 20 invariants (complete proofs,
+18 machine-checked theorems covering deferred upserts, deferred `Model.save()`, and joined `iterator()` (complete proofs,
 standard Lean 4 axioms only):
 1.  `resolveDeferredCols_includes_pk`
 2.  `resolveDeferredCols_empty_eq_full`

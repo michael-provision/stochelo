@@ -1,0 +1,731 @@
+from __future__ import annotations
+
+from contextlib import closing
+import gc
+import os
+import sqlite3
+import tempfile
+import time
+import weakref
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-flush-and-sqlite-factory-test",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.core.management.color import no_style
+from django.db import NotSupportedError, connections, models, transaction
+from django.test.utils import CaptureQueriesContext
+import pytest
+
+import stochelo
+from stochelo._native import RustSqliteSession
+from stochelo.backends.postgresql.base import (
+    _is_standalone_setval_sql,
+    _parse_simple_truncate_sql,
+    _parse_truncate_flush_sql,
+)
+
+
+class W20Parent(models.Model):
+    name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w20_parent"
+        ordering = ["id"]
+
+
+class W20Child(models.Model):
+    parent = models.ForeignKey(W20Parent, on_delete=models.CASCADE, related_name="children")
+    code = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w20_child"
+        ordering = ["id"]
+
+
+class W20Item(models.Model):
+    label = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w20_item"
+        ordering = ["id"]
+
+
+ALL_MODELS = [W20Parent, W20Child, W20Item]
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    if alias in connections.databases:
+        try:
+            connections[alias].close()
+        except Exception:
+            pass
+    connections.databases[alias] = full_cfg
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+
+
+def _unregister_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            connections[alias].close()
+    except Exception:
+        pass
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+    connections.databases.pop(alias, None)
+
+
+def _pg_settings_dict(options: dict | None = None) -> dict:
+    return {
+        "ENGINE": "stochelo.backends.postgresql",
+        "NAME": POSTGRES_TEST_DATABASE,
+        "USER": os.environ.get("PGUSER", ""),
+        "PASSWORD": os.environ.get("PGPASSWORD", ""),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+        "OPTIONS": dict(options or {}),
+    }
+
+
+def _pg_available() -> bool:
+    if os.environ.get("STOCHELO_SKIP_POSTGRES") == "1":
+        return False
+    try:
+        import psycopg
+
+        cfg = _pg_settings_dict()
+        kw: dict = {
+            "host": cfg["HOST"],
+            "port": cfg["PORT"],
+            "dbname": cfg["NAME"],
+            "connect_timeout": 2,
+        }
+        if cfg["USER"]:
+            kw["user"] = cfg["USER"]
+        if cfg["PASSWORD"]:
+            kw["password"] = cfg["PASSWORD"]
+        with psycopg.connect(**kw) as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_tables(alias: str) -> None:
+    conn = connections[alias]
+    existing = set(conn.introspection.table_names())
+    with conn.schema_editor() as ed:
+        for mdl in ALL_MODELS:
+            if mdl._meta.db_table not in existing:
+                ed.create_model(mdl)
+                existing.add(mdl._meta.db_table)
+
+
+def _drop_tables_pg(alias: str) -> None:
+    conn = connections[alias]
+    tbls = ", ".join(f'"{m._meta.db_table}"' for m in ALL_MODELS)
+    with conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS {tbls} CASCADE")
+
+
+def test_pg_truncate_and_setval_parsers_unit():
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b";') == (["a", "b"], False, False)
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" CASCADE;') == (["a", "b"], False, True)
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" RESTRICT;') == (["a", "b"], False, False)
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" RESTART IDENTITY;') == (
+        ["a", "b"],
+        True,
+        False,
+    )
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" RESTART IDENTITY CASCADE;') == (
+        ["a", "b"],
+        True,
+        True,
+    )
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" RESTART IDENTITY RESTRICT;') == (
+        ["a", "b"],
+        True,
+        False,
+    )
+    assert _parse_truncate_flush_sql('TRUNCATE "a", "b" CONTINUE IDENTITY CASCADE;') == (
+        ["a", "b"],
+        False,
+        True,
+    )
+    assert _parse_truncate_flush_sql('TRUNCATE "a""b" RESTART IDENTITY;') == (
+        ['a"b'],
+        True,
+        False,
+    )
+    assert _parse_truncate_flush_sql('TRUNCATE "a" IDENTITY;') is None
+    assert _parse_truncate_flush_sql('TRUNCATE "public"."a" RESTART IDENTITY;') is None
+    assert _parse_truncate_flush_sql('TRUNCATE "a" RESTART IDENTITY; SELECT 1;') is None
+
+    assert _parse_simple_truncate_sql('TRUNCATE "a", "b";') == (["a", "b"], False)
+    assert _parse_simple_truncate_sql('TRUNCATE "a", "b" RESTART IDENTITY;') is None
+
+    assert _is_standalone_setval_sql(
+        "SELECT setval(pg_get_serial_sequence('\"tbl\"','id'), 1, false);"
+    )
+    assert _is_standalone_setval_sql(
+        'SELECT setval(pg_get_serial_sequence(\'"tbl"\',\'id\'), coalesce(max("id"), 1), max("id") IS NOT null) FROM "tbl";'
+    )
+    assert _is_standalone_setval_sql("SELECT setval('my_seq', 1, false)")
+    assert not _is_standalone_setval_sql("SELECT setval('my_seq', 1, false); DROP TABLE x;")
+    assert not _is_standalone_setval_sql("SELECT setval('my_seq', 1, false) -- comment")
+    assert not _is_standalone_setval_sql("DELETE FROM \"tbl\";")
+    assert not _is_standalone_setval_sql("SELECT 1;")
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not available")
+@pytest.mark.parametrize("prepare_threshold", [0, None])
+def test_pg_smart_reset_sequences_flush_edge_cases(prepare_threshold):
+    alias = f"w20_pg_reset_{prepare_threshold}"
+    _register_alias(alias, _pg_settings_dict(options={"prepare_threshold": prepare_threshold}))
+    conn = connections[alias]
+    custom_tbl = "stochelo_w20_custom_start"
+    trig_tbl = "stochelo_w20_trig_tbl"
+    trig_log = "stochelo_w20_trig_log"
+    manual_seq = "stochelo_w20_manual_seq"
+
+    try:
+        _drop_tables_pg(alias)
+        _ensure_tables(alias)
+        conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        tables = [m._meta.db_table for m in ALL_MODELS]
+
+        # Warm prepared statements to ensure flush preserves them
+        with conn.cursor() as cur:
+            cur.execute('SELECT "id" FROM "stochelo_w20_item" WHERE "label" = %s', ["warm"])
+            assert cur.fetchall() == []
+        stmts_before = session.cached_stmt_count
+        if prepare_threshold is not None:
+            assert stmts_before >= 1
+
+        # 1. Insert -> flush(reset_sequences=True) -> next insert gets id=1
+        i1 = W20Item.objects.using(alias).create(label="one")
+        i2 = W20Item.objects.using(alias).create(label="two")
+        assert (i1.id, i2.id) == (1, 2)
+
+        epoch_before = session.ddl_epoch
+        sql_list = conn.ops.sql_flush(
+            no_style(), tables, reset_sequences=True, allow_cascade=False
+        )
+        conn.ops.execute_sql_flush(sql_list)
+        assert W20Item.objects.using(alias).count() == 0
+        assert session.ddl_epoch == epoch_before
+        if prepare_threshold is not None:
+            assert session.cached_stmt_count >= stmts_before
+        i3 = W20Item.objects.using(alias).create(label="after-flush")
+        assert i3.id == 1
+
+        # 2. Insert -> delete (table is EMPTY, sequence STILL advanced!) -> flush -> id=1
+        i4 = W20Item.objects.using(alias).create(label="deleted-row")
+        assert i4.id == 2
+        W20Item.objects.using(alias).all().delete()
+        assert W20Item.objects.using(alias).count() == 0
+        conn.ops.execute_sql_flush(sql_list)
+        assert session.ddl_epoch == epoch_before
+        i5 = W20Item.objects.using(alias).create(label="after-delete-flush")
+        assert i5.id == 1
+
+        # Clean up via flush and verify 3. Insert -> rollback (table EMPTY, sequence advanced!) -> flush -> id=1
+        conn.ops.execute_sql_flush(sql_list)
+        assert W20Item.objects.using(alias).count() == 0
+        try:
+            with transaction.atomic(using=alias):
+                W20Item.objects.using(alias).create(label="rolled-back")
+                raise RuntimeError("force rollback")
+        except RuntimeError:
+            pass
+        assert W20Item.objects.using(alias).count() == 0
+        conn.ops.execute_sql_flush(sql_list)
+        i6 = W20Item.objects.using(alias).create(label="after-rollback-flush")
+        assert i6.id == 1
+
+        # 4. Explicit setval(..., 50, false) where is_called=false AND last_value != start_value
+        conn.ops.execute_sql_flush(sql_list)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT setval(pg_get_serial_sequence('\"stochelo_w20_item\"', 'id'), 50, false)"
+            )
+        conn.ops.execute_sql_flush(sql_list)
+        i7 = W20Item.objects.using(alias).create(label="after-uncalled-setval")
+        assert i7.id == 1
+
+        # 5. Clean no-op flush (empty tables + untouched sequences)
+        conn.ops.execute_sql_flush(sql_list)
+        _, _, table_seqs = conn.ops._get_delete_safe_flush_meta(session)
+        item_seqs = list(table_seqs[W20Item._meta.db_table])
+        nonempty_flags, adv_flags = session.check_flush_state(tables, item_seqs)
+        assert nonempty_flags == [False, False, False]
+        assert adv_flags == [False]
+        assert session.check_advanced_sequences(item_seqs) == [False]
+        conn.ops.execute_sql_flush(sql_list)
+        assert W20Item.objects.using(alias).create(label="after-noop").id == 1
+
+        # 6. FK CASCADE reset_sequences=True and non-CASCADE external FK NotSupportedError
+        conn.ops.execute_sql_flush(sql_list)
+        p = W20Parent.objects.using(alias).create(name="p1")
+        c = W20Child.objects.using(alias).create(parent=p, code="c1")
+        assert (p.id, c.id) == (1, 1)
+        with pytest.raises(NotSupportedError):
+            conn.ops.execute_sql_flush([f'TRUNCATE "{W20Parent._meta.db_table}" RESTART IDENTITY;'])
+        assert W20Parent.objects.using(alias).count() == 1
+        conn.ops.execute_sql_flush(
+            [f'TRUNCATE "{W20Parent._meta.db_table}" RESTART IDENTITY CASCADE;']
+        )
+        assert W20Parent.objects.using(alias).count() == 0
+        assert W20Child.objects.using(alias).count() == 0
+        p2 = W20Parent.objects.using(alias).create(name="p2")
+        c2 = W20Child.objects.using(alias).create(parent=p2, code="c2")
+        assert (p2.id, c2.id) == (1, 1)
+
+        # 7. Custom START WITH (positive + negative descending) & GENERATED ALWAYS AS IDENTITY
+        with conn.cursor() as cur:
+            cur.execute(f'DROP TABLE IF EXISTS "{custom_tbl}" CASCADE')
+            cur.execute(
+                f"""
+                CREATE TABLE "{custom_tbl}" (
+                    id integer GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY 5) PRIMARY KEY,
+                    neg integer GENERATED BY DEFAULT AS IDENTITY (START WITH -10 INCREMENT BY -1 MINVALUE -1000 MAXVALUE -1),
+                    val text
+                )
+                """
+            )
+            cur.execute(f'INSERT INTO "{custom_tbl}" (val) VALUES (%s) RETURNING id, neg', ["a"])
+            assert cur.fetchone() == (100, -10)
+            cur.execute(f'INSERT INTO "{custom_tbl}" (val) VALUES (%s) RETURNING id, neg', ["b"])
+            assert cur.fetchone() == (105, -11)
+            cur.execute(f'DELETE FROM "{custom_tbl}"')
+
+        conn.ops.execute_sql_flush([f'TRUNCATE "{custom_tbl}" RESTART IDENTITY;'])
+        with conn.cursor() as cur:
+            cur.execute(f'INSERT INTO "{custom_tbl}" (val) VALUES (%s) RETURNING id, neg', ["c"])
+            assert cur.fetchone() == (100, -10)
+
+        # Verify ALTER SEQUENCE ... START WITH bumps ddl_epoch and updates metadata
+        epoch_custom = session.ddl_epoch
+        with conn.cursor() as cur:
+            cur.execute(f'ALTER SEQUENCE "{custom_tbl}_id_seq" RESTART')
+        assert session.ddl_epoch == epoch_custom
+        with conn.cursor() as cur:
+            cur.execute(f'ALTER SEQUENCE "{custom_tbl}_id_seq" START WITH 250')
+        assert session.ddl_epoch > epoch_custom
+        conn.ops.execute_sql_flush([f'TRUNCATE "{custom_tbl}" RESTART IDENTITY;'])
+        with conn.cursor() as cur:
+            cur.execute(f'INSERT INTO "{custom_tbl}" (val) VALUES (%s) RETURNING id, neg', ["d"])
+            assert cur.fetchone() == (250, -10)
+
+        # 8. Standalone trailing SELECT setval(...) alongside TRUNCATE ... RESTART IDENTITY
+        with conn.cursor() as cur:
+            cur.execute(f'DROP SEQUENCE IF EXISTS "{manual_seq}"')
+            cur.execute(f'CREATE SEQUENCE "{manual_seq}" START WITH 1')
+            cur.execute(f"SELECT nextval('{manual_seq}')")
+            assert cur.fetchone()[0] == 1
+            cur.execute(f"SELECT nextval('{manual_seq}')")
+            assert cur.fetchone()[0] == 2
+        W20Item.objects.using(alias).create(label="with-manual-seq")
+        conn.ops.execute_sql_flush(
+            [
+                f'TRUNCATE "{W20Item._meta.db_table}" RESTART IDENTITY;',
+                f"SELECT setval('{manual_seq}', 1, false);",
+            ]
+        )
+        assert W20Item.objects.using(alias).create(label="reset-both").id == 1
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT nextval('{manual_seq}')")
+            assert cur.fetchone()[0] == 1
+
+        # 9. Non-delete-safe table (triggers) falls back to stock TRUNCATE ... RESTART IDENTITY
+        with conn.cursor() as cur:
+            cur.execute(f'DROP TABLE IF EXISTS "{trig_tbl}", "{trig_log}" CASCADE')
+            cur.execute(f'CREATE TABLE "{trig_log}" (event text NOT NULL)')
+            cur.execute(f'CREATE TABLE "{trig_tbl}" (id serial PRIMARY KEY, val text)')
+            cur.execute(
+                f"""
+                CREATE OR REPLACE FUNCTION stochelo_w20_log_trig()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO "{trig_log}" (event) VALUES (TG_OP);
+                    RETURN NULL;
+                END;
+                $$
+                """
+            )
+            cur.execute(
+                f"""
+                CREATE TRIGGER w20_on_truncate
+                AFTER TRUNCATE ON "{trig_tbl}"
+                FOR EACH STATEMENT
+                EXECUTE FUNCTION stochelo_w20_log_trig()
+                """
+            )
+            cur.execute(f'INSERT INTO "{trig_tbl}" (val) VALUES (%s) RETURNING id', ["r1"])
+            assert cur.fetchone() == (1,)
+
+        conn.ops.execute_sql_flush([f'TRUNCATE "{trig_tbl}" RESTART IDENTITY;'])
+        with conn.cursor() as cur:
+            cur.execute(f'SELECT event FROM "{trig_log}"')
+            assert cur.fetchall() == [("TRUNCATE",)]
+            cur.execute(f'INSERT INTO "{trig_tbl}" (val) VALUES (%s) RETURNING id', ["r2"])
+            assert cur.fetchone() == (1,)
+
+        # 10. Debug/logged mode falls back to TRUNCATE ... RESTART IDENTITY
+        W20Item.objects.using(alias).create(label="dbg")
+        with CaptureQueriesContext(conn) as ctx:
+            conn.ops.execute_sql_flush(
+                [f'TRUNCATE "{W20Item._meta.db_table}" RESTART IDENTITY;']
+            )
+        assert any("TRUNCATE" in q["sql"] and "RESTART IDENTITY" in q["sql"] for q in ctx.captured_queries)
+        assert W20Item.objects.using(alias).create(label="after-dbg").id == 1
+
+        # 11. Direct ALTER SEQUENCE ... RESTART inside tx does not bump ddl_epoch on rollback
+        epoch_tx = session.ddl_epoch
+        with transaction.atomic(using=alias):
+            with conn.cursor() as cur:
+                cur.execute(f'ALTER SEQUENCE "{W20Item._meta.db_table}_id_seq" RESTART')
+                cur.execute("SELECT 1")
+        assert session.ddl_epoch == epoch_tx
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(
+                f'DROP TABLE IF EXISTS "{custom_tbl}", "{trig_tbl}", "{trig_log}" CASCADE'
+            )
+            cur.execute(f'DROP SEQUENCE IF EXISTS "{manual_seq}"')
+            cur.execute("DROP FUNCTION IF EXISTS stochelo_w20_log_trig()")
+        _drop_tables_pg(alias)
+        _unregister_alias(alias)
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not available")
+def test_pg_200_table_reset_sequences_flush_benchmark():
+    alias = "w20_pg_bench_200"
+    _register_alias(alias, _pg_settings_dict())
+    conn = connections[alias]
+    num_tables = 200
+    tables = [f"stochelo_w20_b200_{i:03d}" for i in range(num_tables)]
+
+    try:
+        conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        with conn.cursor() as cur:
+            cur.execute(
+                "DROP TABLE IF EXISTS " + ", ".join(f'"{t}"' for t in tables) + " CASCADE"
+            )
+            for i, tbl in enumerate(tables):
+                if i == 0:
+                    cur.execute(f'CREATE TABLE "{tbl}" (id bigserial PRIMARY KEY, name text)')
+                else:
+                    prev = tables[i - 1] if i % 10 != 0 else tables[0]
+                    cur.execute(
+                        f'CREATE TABLE "{tbl}" ('
+                        f"id bigserial PRIMARY KEY, "
+                        f'parent_id bigint REFERENCES "{prev}"(id) DEFERRABLE INITIALLY DEFERRED, '
+                        f"name text)"
+                    )
+
+        sql_list = conn.ops.sql_flush(
+            no_style(), tables, reset_sequences=True, allow_cascade=True
+        )
+
+        def _seed_five() -> None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{tables[0]}" (name) VALUES (%s) RETURNING id', ["root"]
+                )
+                root_id = cur.fetchone()[0]
+                for j in range(1, 5):
+                    cur.execute(
+                        f'INSERT INTO "{tables[j]}" (parent_id, name) VALUES (%s, %s)',
+                        [root_id, f"child-{j}"],
+                    )
+                # Also advance table 5 sequence via insert + delete (empty table, advanced seq)
+                cur.execute(
+                    f'INSERT INTO "{tables[5]}" (parent_id, name) VALUES (%s, %s)',
+                    [root_id, "ephemeral"],
+                )
+                cur.execute(f'DELETE FROM "{tables[5]}"')
+
+        # Warm up both paths once
+        _seed_five()
+        session.exec_sql_flush_batch(list(sql_list))
+        _seed_five()
+        conn.ops.execute_sql_flush(sql_list)
+
+        # Verify correctness of smart flush on all 6 touched tables
+        with conn.cursor() as cur:
+            for j in range(6):
+                cur.execute(f'SELECT count(*) FROM "{tables[j]}"')
+                assert cur.fetchone()[0] == 0
+            cur.execute(f'INSERT INTO "{tables[0]}" (name) VALUES (%s) RETURNING id', ["v0"])
+            rid = cur.fetchone()[0]
+            assert rid == 1
+            for j in range(1, 6):
+                cur.execute(
+                    f'INSERT INTO "{tables[j]}" (parent_id, name) VALUES (%s, %s) RETURNING id',
+                    [rid, f"v{j}"],
+                )
+                assert cur.fetchone()[0] == 1
+        conn.ops.execute_sql_flush(sql_list)
+
+        # Benchmark baseline (full 200-table TRUNCATE ... RESTART IDENTITY CASCADE)
+        iterations = 5
+        stock_times: list[float] = []
+        for _ in range(iterations):
+            _seed_five()
+            t0 = time.perf_counter()
+            session.exec_sql_flush_batch(list(sql_list))
+            stock_times.append((time.perf_counter() - t0) * 1000.0)
+
+        # Benchmark smart flush (selective DELETE + ALTER SEQUENCE RESTART)
+        epoch_before = session.ddl_epoch
+        stmts_before = session.cached_stmt_count
+        smart_times: list[float] = []
+        for _ in range(iterations):
+            _seed_five()
+            t0 = time.perf_counter()
+            conn.ops.execute_sql_flush(sql_list)
+            smart_times.append((time.perf_counter() - t0) * 1000.0)
+        assert session.ddl_epoch == epoch_before
+        assert session.cached_stmt_count >= stmts_before
+
+        # Benchmark clean no-op flush
+        noop_times: list[float] = []
+        for _ in range(iterations):
+            t0 = time.perf_counter()
+            conn.ops.execute_sql_flush(sql_list)
+            noop_times.append((time.perf_counter() - t0) * 1000.0)
+
+        stock_med = sorted(stock_times)[iterations // 2]
+        smart_med = sorted(smart_times)[iterations // 2]
+        noop_med = sorted(noop_times)[iterations // 2]
+        speedup = stock_med / smart_med if smart_med > 0 else float("inf")
+        noop_speedup = stock_med / noop_med if noop_med > 0 else float("inf")
+        print(
+            f"\n[PG 200-table reset_sequences=True flush] "
+            f"truncate={stock_med:.2f}ms smart={smart_med:.2f}ms ({speedup:.1f}x) "
+            f"noop={noop_med:.2f}ms ({noop_speedup:.1f}x)"
+        )
+        assert smart_med < stock_med
+        assert noop_med < stock_med
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DROP TABLE IF EXISTS " + ", ".join(f'"{t}"' for t in tables) + " CASCADE"
+            )
+        _unregister_alias(alias)
+
+
+class _TrackedSqliteConnection(sqlite3.Connection):
+    created_instances: int = 0
+    cursor_calls: int = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        type(self).created_instances += 1
+        self.custom_marker = "w20_custom_factory"
+
+    def cursor(self, *args, **kwargs):
+        type(self).cursor_calls += 1
+        return super().cursor(*args, **kwargs)
+
+
+@pytest.mark.parametrize("use_file", [False, True])
+def test_sqlite_custom_factory_delegates_to_stdlib_and_supports_full_lifecycle(use_file):
+    _TrackedSqliteConnection.created_instances = 0
+    _TrackedSqliteConnection.cursor_calls = 0
+
+    td = tempfile.TemporaryDirectory(prefix="stochelo_w20_sq_factory_") if use_file else None
+    db_name = os.path.join(td.name, "factory_test.sqlite3") if td is not None else ":memory:"
+    alias = f"w20_sq_factory_{'file' if use_file else 'mem'}"
+    _register_alias(
+        alias,
+        {
+            "ENGINE": "stochelo.backends.sqlite3",
+            "NAME": db_name,
+            "OPTIONS": {"factory": _TrackedSqliteConnection},
+        },
+    )
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            conn = connections[alias]
+            conn.ensure_connection()
+
+            assert isinstance(conn.connection, _TrackedSqliteConnection)
+            assert conn.connection.custom_marker == "w20_custom_factory"
+            assert conn._stochelo_rust_session is None
+            assert conn.is_usable() is True
+            assert conn.get_database_version() == sqlite3.sqlite_version_info
+            assert _TrackedSqliteConnection.created_instances == 1
+
+            conn_ref = weakref.ref(conn.connection)
+            assert conn_ref() is conn.connection
+
+            # Schema creation, ORM writes, reads, transactions, savepoints, and flush
+            _ensure_tables(alias)
+            p = W20Parent.objects.using(alias).create(name="parent-factory")
+            c = W20Child.objects.using(alias).create(parent=p, code="child-factory")
+            assert p.pk is not None and c.pk is not None
+
+            p.name = "parent-updated"
+            p.save(using=alias)
+            assert list(
+                W20Parent.objects.using(alias).filter(pk=p.pk).values_list("name", flat=True)
+            ) == ["parent-updated"]
+            assert W20Child.objects.using(alias).filter(parent=p).count() == 1
+
+            # Verify wire never bypassed the custom factory subclass
+            snap = stochelo.get_wire_telemetry()
+            assert snap.direct_wire_executions == 0
+            assert snap.fallback_reasons.get("sqlite_custom_factory", 0) >= 1
+
+            # Atomic + savepoint rollback on custom connection
+            with transaction.atomic(using=alias):
+                W20Item.objects.using(alias).create(label="outer-keep")
+                try:
+                    with transaction.atomic(using=alias):
+                        W20Item.objects.using(alias).create(label="inner-drop")
+                        raise ValueError("rollback inner")
+                except ValueError:
+                    pass
+            assert list(
+                W20Item.objects.using(alias).values_list("label", flat=True)
+            ) == ["outer-keep"]
+
+            # copy() returns a wrapper whose connection also uses the custom factory
+            copied = conn.copy()
+            try:
+                copied.ensure_connection()
+                assert isinstance(copied.connection, _TrackedSqliteConnection)
+                assert copied._stochelo_rust_session is None
+                assert copied.is_usable() is True
+                with copied.cursor() as cur:
+                    cur.execute("SELECT %s + %s", [2, 3])
+                    assert cur.fetchone() == (5,)
+            finally:
+                if use_file:
+                    copied.close()
+                    assert copied.is_usable() is False
+                else:
+                    # Django intentionally ignores close() on :memory: SQLite databases.
+                    copied.close()
+                    assert copied.is_usable() is True
+                    copied._close()
+                    copied.connection = None
+                    assert copied.is_usable() is False
+
+            # Flush + teardown
+            tables = [m._meta.db_table for m in ALL_MODELS]
+            flush_sql = conn.ops.sql_flush(no_style(), tables, reset_sequences=True)
+            with conn.constraint_checks_disabled():
+                conn.ops.execute_sql_flush(flush_sql)
+            assert W20Parent.objects.using(alias).count() == 0
+            assert W20Child.objects.using(alias).count() == 0
+            assert W20Item.objects.using(alias).count() == 0
+            assert _TrackedSqliteConnection.cursor_calls >= 5
+
+            if use_file:
+                conn.close()
+            else:
+                conn._close()
+                conn.connection = None
+            assert conn.is_usable() is False
+            gc.collect()
+            assert conn_ref() is None
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+        if td is not None:
+            td.cleanup()
+
+
+def test_stock_sqlite_custom_factory_bypasses_direct_wire_v1():
+    td = tempfile.TemporaryDirectory(prefix="stochelo_w20_stock_sq_factory_")
+    db_name = os.path.join(td.name, "stock_factory.sqlite3")
+    alias = "w20_stock_sq_factory"
+    _register_alias(
+        alias,
+        {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": db_name,
+            "OPTIONS": {"factory": _TrackedSqliteConnection},
+        },
+    )
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            conn = connections[alias]
+            _ensure_tables(alias)
+            W20Item.objects.using(alias).create(label="stock-fac")
+            assert list(
+                W20Item.objects.using(alias).values_list("label", flat=True)
+            ) == ["stock-fac"]
+            assert isinstance(conn.connection, _TrackedSqliteConnection)
+            snap = stochelo.get_wire_telemetry()
+            assert snap.direct_wire_executions == 0
+            assert snap.fallback_reasons.get("sqlite_custom_factory", 0) >= 1
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+        td.cleanup()
+
+
+def test_sqlite_without_factory_keeps_rust_session_and_shared_memory_bridge():
+    uri = "file:test_w20_no_factory_shm?mode=memory&cache=shared"
+    alias = "w20_sq_normal_shm"
+
+    with closing(sqlite3.connect(uri, uri=True)) as stdlib_conn:
+        stdlib_conn.execute("CREATE TABLE w20_shm_probe (id INTEGER PRIMARY KEY, val TEXT)")
+        stdlib_conn.execute("INSERT INTO w20_shm_probe (id, val) VALUES (1, 'bridged')")
+        stdlib_conn.commit()
+
+        _register_alias(
+            alias,
+            {
+                "ENGINE": "stochelo.backends.sqlite3",
+                "NAME": uri,
+            },
+        )
+        try:
+            conn = connections[alias]
+            conn.ensure_connection()
+            assert isinstance(conn._stochelo_rust_session, RustSqliteSession)
+            assert conn.is_usable() is True
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, val FROM w20_shm_probe")
+                assert cur.fetchall() == [(1, "bridged")]
+        finally:
+            _unregister_alias(alias)

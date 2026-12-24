@@ -5,7 +5,7 @@ import Stochelo.Expressions
 
 namespace Stochelo
 
-/-- String and NULL-handling scalar functions for Slice 6. -/
+/-- String and NULL-handling scalar functions. -/
 def evalLower : Val → Val
   | .str s => .str s.toLower
   | _ => .null
@@ -32,7 +32,7 @@ def valToConcatStr : Val → String
 def evalConcat (vals : List Val) : Val :=
   .str (String.join (vals.map valToConcatStr))
 
-/-- Extended scalar expressions supporting Slice 6 functions and `CASE WHEN`. -/
+/-- Extended scalar expressions supporting string/NULL functions and `CASE WHEN`. -/
 inductive AdvScalarExpr where
   | col (c : ColRef)
   | lit (v : Val)
@@ -122,8 +122,8 @@ def evalInSubquerySql (lhs : Val) : List Val → TriBool
   | [] => .f
   | v :: rest => TriBool.or (Val.sqlEq lhs v) (evalInSubquerySql lhs rest)
 
-/-- Slice 6 strangler routing request for advanced expressions and subqueries. -/
-structure Slice6RouteRequest where
+/-- Routing request for advanced expressions and subqueries. -/
+structure AdvancedExprRouteRequest where
   supportedVendor : Bool
   concreteNonProxyModels : Bool
   supportedAdvExpressionsOnly : Bool
@@ -133,12 +133,12 @@ structure Slice6RouteRequest where
   standardHydration : Bool
   deriving DecidableEq, Repr
 
-inductive Slice6RouteDecision where
+inductive AdvancedExprRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice6Query (req : Slice6RouteRequest) : Slice6RouteDecision :=
+def routeAdvancedExprQuery (req : AdvancedExprRouteRequest) : AdvancedExprRouteDecision :=
   if req.supportedVendor &&
      req.concreteNonProxyModels &&
      req.supportedAdvExpressionsOnly &&

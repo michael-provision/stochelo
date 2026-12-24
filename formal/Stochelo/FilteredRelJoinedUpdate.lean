@@ -3,7 +3,7 @@ import Stochelo.RelationsCombinators
 namespace Stochelo
 
 /-!
-# PR 14 Formal Semantics: FilteredRelation, Joined UPDATE, and Joined Combinators
+# Formal Semantics: FilteredRelation, Joined UPDATE, and Joined Combinators
 
 Executable semantics for:
 - `FilteredRelation` `LEFT OUTER JOIN ... ON (pk_eq AND extra_on)` vs `INNER JOIN`

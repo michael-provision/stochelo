@@ -40,6 +40,7 @@ from stochelo._native import (
     RustSqliteSession,
     async_wire_close_pools,
     hydrate_models,
+    hydrate_models_with_relations,
     reset_after_fork as _native_reset_after_fork,
     wire_close_connections,
     wire_exec_aggregate,
@@ -59,9 +60,12 @@ from stochelo.bridge import (
 )
 from stochelo.coverage_ext import sql_uses_sqlite_custom_udf
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
     FieldSpec,
+    HAS_FETCH_MODES,
     JoinEdge,
     SUPPORTED_NATIVE_VENDORS,
+    apply_fetch_mode_to_models,
     is_supported_native_vendor,
     ModelNativeSchema,
     can_hydrate_model_natively,
@@ -69,6 +73,7 @@ from stochelo.schema import (
     resolve_colref_converters,
     resolve_column_converters,
     resolve_field_converter,
+    resolve_model_from_db,
 )
 
 COERCE_NONE = 0
@@ -1232,6 +1237,249 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
     return resolved
 
 
+try:
+    from django.contrib.postgres.fields.ranges import RangeField as _PgRangeField
+except Exception:
+    _PgRangeField = None
+
+
+def _safe_db_type(field: Any, conn: Any) -> str:
+    try:
+        raw = field.db_type(conn)
+    except Exception:
+        return ""
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
+def _schema_has_tz_sensitive_hybrid(schema: ModelNativeSchema) -> bool:
+    if schema.has_tz_sensitive_field:
+        return True
+    sdict = schema.__dict__
+    cached = sdict.get("_wire_has_tz_hybrid")
+    if cached is not None:
+        return cached
+    found = False
+    for spec in schema.concrete_fields:
+        fld = spec.field
+        if spec.is_generated:
+            tgt = getattr(fld, "output_field", None)
+        else:
+            tgt = fld.target_field if spec.is_foreign_key else fld
+        if tgt is None:
+            continue
+        if isinstance(tgt, models.DateTimeField) or has_nested_datetime(tgt):
+            found = True
+            break
+    sdict["_wire_has_tz_hybrid"] = found
+    return found
+
+
+def _apply_row_converters_fast(
+    rows: list[tuple[Any, ...]],
+    converters: tuple[tuple[int, Any, list[Any]], ...] | list[tuple[int, Any, list[Any]]],
+    conn: Any,
+) -> list[tuple[Any, ...]]:
+    if not converters or not rows:
+        return rows
+    if len(converters) == 1:
+        col_idx, col_expr, conv_fns = converters[0]
+        if len(conv_fns) == 1:
+            fn = conv_fns[0]
+            nxt = col_idx + 1
+            return [
+                (*row[:col_idx], fn(row[col_idx], col_expr, conn), *row[nxt:])
+                for row in rows
+            ]
+    return apply_row_converters(rows, list(converters), conn)
+
+
+def _apply_flat_converters_fast(
+    values: list[Any],
+    converter: tuple[int, Any, list[Any]],
+    conn: Any,
+) -> list[Any]:
+    if not values:
+        return values
+    _, col_expr, conv_fns = converter
+    if len(conv_fns) == 1:
+        fn = conv_fns[0]
+        return [fn(val, col_expr, conn) for val in values]
+    out: list[Any] = []
+    for val in values:
+        for fn in conv_fns:
+            val = fn(val, col_expr, conn)
+        out.append(val)
+    return out
+
+
+def _apply_values_dict_converters_fast(
+    dicts: list[dict[str, Any]],
+    keys: tuple[str, ...] | list[str],
+    converters: tuple[tuple[int, Any, list[Any]], ...] | list[tuple[int, Any, list[Any]]],
+    conn: Any,
+) -> list[dict[str, Any]]:
+    if not converters or not dicts:
+        return dicts
+    for col_idx, col_expr, conv_fns in converters:
+        key = keys[col_idx]
+        if len(conv_fns) == 1:
+            fn = conv_fns[0]
+            for d in dicts:
+                d[key] = fn(d[key], col_expr, conn)
+        else:
+            for d in dicts:
+                val = d[key]
+                for fn in conv_fns:
+                    val = fn(val, col_expr, conn)
+                d[key] = val
+    return dicts
+
+
+def _apply_model_attr_converters_fast(
+    objs: list[Any],
+    attnames: tuple[str, ...],
+    converters: tuple[tuple[int, Any, list[Any]], ...] | list[tuple[int, Any, list[Any]]],
+    conn: Any,
+) -> list[Any]:
+    if not converters or not objs:
+        return objs
+    for col_idx, col_expr, conv_fns in converters:
+        att = attnames[col_idx]
+        if len(conv_fns) == 1:
+            fn = conv_fns[0]
+            for obj in objs:
+                d = obj.__dict__
+                d[att] = fn(d[att], col_expr, conn)
+        else:
+            for obj in objs:
+                d = obj.__dict__
+                val = d[att]
+                for fn in conv_fns:
+                    val = fn(val, col_expr, conn)
+                d[att] = val
+    return objs
+
+
+def _build_rel_attr_converter_plan(
+    base_attnames: tuple[str, ...],
+    rel_specs: list[tuple[str, tuple[str, ...], int, int, int | None]],
+    converters: tuple[tuple[int, Any, list[Any]], ...] | list[tuple[int, Any, list[Any]]],
+) -> tuple[
+    bool,
+    tuple[tuple[str, Any, list[Any]], ...],
+    tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...],
+]:
+    if not converters:
+        return True, (), ()
+    pk_offsets = {pk_off for _, _, _, pk_off, _ in rel_specs}
+    for col_idx, _, _ in converters:
+        if col_idx in pk_offsets:
+            return False, (), ()
+
+    base_len = len(base_attnames)
+    base_mapped: list[tuple[str, Any, list[Any]]] = []
+    paths: list[tuple[str, ...]] = []
+    for cache_name, _t_attnames, _col_start, _pk_off, parent_rel_idx in rel_specs:
+        if parent_rel_idx is None:
+            paths.append((cache_name,))
+        else:
+            paths.append(paths[parent_rel_idx] + (cache_name,))
+
+    rel_convs_by_idx: dict[int, list[tuple[str, Any, list[Any]]]] = {}
+    for col_idx, col_expr, conv_fns in converters:
+        if col_idx < base_len:
+            base_mapped.append((base_attnames[col_idx], col_expr, conv_fns))
+            continue
+        matched = False
+        for r_idx, (_cn, t_attnames, col_start, _pk_off, _p_idx) in enumerate(rel_specs):
+            if col_start <= col_idx < col_start + len(t_attnames):
+                rel_convs_by_idx.setdefault(r_idx, []).append(
+                    (t_attnames[col_idx - col_start], col_expr, conv_fns)
+                )
+                matched = True
+                break
+        if not matched:
+            return False, (), ()
+
+    rel_mapped = tuple(
+        (paths[r_idx], tuple(convs))
+        for r_idx, convs in sorted(rel_convs_by_idx.items())
+    )
+    return True, tuple(base_mapped), rel_mapped
+
+
+def _apply_model_and_rel_attr_converters_fast(
+    objs: list[Any],
+    base_mapped: tuple[tuple[str, Any, list[Any]], ...],
+    rel_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...],
+    conn: Any,
+) -> list[Any]:
+    if not objs:
+        return objs
+    for att, col_expr, conv_fns in base_mapped:
+        if len(conv_fns) == 1:
+            fn = conv_fns[0]
+            for obj in objs:
+                d = obj.__dict__
+                d[att] = fn(d[att], col_expr, conn)
+        else:
+            for obj in objs:
+                d = obj.__dict__
+                val = d[att]
+                for fn in conv_fns:
+                    val = fn(val, col_expr, conn)
+                d[att] = val
+    for cache_path, attr_convs in rel_mapped:
+        if len(cache_path) == 1:
+            c0 = cache_path[0]
+            if len(attr_convs) == 1 and len(attr_convs[0][2]) == 1:
+                att, col_expr, (fn,) = attr_convs[0]
+                for obj in objs:
+                    rel_obj = obj._state.fields_cache.get(c0)
+                    if rel_obj is not None:
+                        d = rel_obj.__dict__
+                        d[att] = fn(d[att], col_expr, conn)
+            else:
+                rel_dicts = [
+                    rel_obj.__dict__
+                    for obj in objs
+                    if (rel_obj := obj._state.fields_cache.get(c0)) is not None
+                ]
+                for att, col_expr, conv_fns in attr_convs:
+                    if len(conv_fns) == 1:
+                        fn = conv_fns[0]
+                        for d in rel_dicts:
+                            d[att] = fn(d[att], col_expr, conn)
+                    else:
+                        for d in rel_dicts:
+                            val = d[att]
+                            for fn in conv_fns:
+                                val = fn(val, col_expr, conn)
+                            d[att] = val
+        else:
+            rel_dicts = []
+            for obj in objs:
+                cur = obj
+                for step in cache_path:
+                    cur = cur._state.fields_cache.get(step)
+                    if cur is None:
+                        break
+                if cur is not None:
+                    rel_dicts.append(cur.__dict__)
+            for att, col_expr, conv_fns in attr_convs:
+                if len(conv_fns) == 1:
+                    fn = conv_fns[0]
+                    for d in rel_dicts:
+                        d[att] = fn(d[att], col_expr, conn)
+                else:
+                    for d in rel_dicts:
+                        val = d[att]
+                        for fn in conv_fns:
+                            val = fn(val, col_expr, conn)
+                        d[att] = val
+    return objs
+
+
 def _needs_session_timezone(
     spec: FieldSpec, conn: Any, tz_key: tuple[Any, ...] | None = None
 ) -> bool:
@@ -1250,7 +1498,7 @@ def _field_wire_coercion(
         if is_sqlite:
             return None
         col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_expr.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         if _needs_session_timezone(spec, conn, tz_key):
             return None
@@ -1259,7 +1507,7 @@ def _field_wire_coercion(
         if is_sqlite:
             return None
         col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_expr.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         base_field = getattr(field, "base_field", None)
         if isinstance(base_field, models.DateTimeField):
@@ -1274,14 +1522,14 @@ def _field_wire_coercion(
         if is_sqlite:
             return None
         col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_expr.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_HSTORE
     if spec.is_pg_search_vector:
         if is_sqlite:
             return None
         col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_expr.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_NONE
     if spec.is_generated:
@@ -1295,56 +1543,56 @@ def _field_wire_coercion(
         if not _is_standard_field(target):
             return None
 
+    col_expr = field.get_col(table)
+    col_convs = col_expr.get_db_converters(conn)
+
     if spec.is_boolean:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         return COERCE_BOOL if is_sqlite else COERCE_NONE
 
     if spec.fast_type_tag in _FAST_PRIMITIVE_TAGS or spec.is_file or spec.is_ip:
-        col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_convs or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_NONE
 
     if spec.is_duration:
-        col_expr = field.get_col(table)
         if conn.ops.get_db_converters(col_expr):
             return None
-        field_convs = field.get_db_converters(conn)
         if is_sqlite:
             if (
-                len(field_convs) != 1
-                or field_convs[0] != conn.ops.convert_durationfield_value
+                len(col_convs) != 1
+                or col_convs[0] != conn.ops.convert_durationfield_value
                 or type(conn.ops).convert_durationfield_value
                 is not BaseDatabaseOperations.convert_durationfield_value
             ):
                 return None
-        elif field_convs:
+        elif col_convs:
             return None
         return COERCE_DURATION
 
     if spec.is_uuid:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         return COERCE_UUID
 
     if spec.is_datetime:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         return _wire_datetime_coercion(conn, tz_key)
 
     if spec.is_date:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         return COERCE_DATE
 
     if spec.is_time:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         return COERCE_TIME
 
     if spec.is_decimal:
-        if field.get_db_converters(conn):
+        if col_convs:
             return None
         if not is_sqlite:
             return COERCE_DECIMAL
@@ -1362,16 +1610,14 @@ def _field_wire_coercion(
     if spec.is_json:
         if type(target) is not models.JSONField or getattr(target, "decoder", None) is not None:
             return None
-        if spec.is_foreign_key and field.get_db_converters(conn):
+        if len(col_convs) != 1 or col_convs[0] != target.from_db_value:
             return None
-        col_expr = field.get_col(table)
         if conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_JSON
 
     if isinstance(target, models.BinaryField):
-        col_expr = field.get_col(table)
-        if field.get_db_converters(conn) or conn.ops.get_db_converters(col_expr):
+        if col_convs or conn.ops.get_db_converters(col_expr):
             return None
         return COERCE_BYTES
 
@@ -1391,83 +1637,151 @@ def _field_hybrid_wire_coercion(
         return None
 
     field = spec.field
-    target = field.target_field if spec.is_foreign_key else field
+    if spec.is_generated:
+        target = getattr(field, "output_field", None)
+        if target is None:
+            return None
+    else:
+        target = field.target_field if spec.is_foreign_key else field
     is_sqlite = conn.vendor == "sqlite"
+
+    col_expr = field.get_col(table)
+    col_convs = col_expr.get_db_converters(conn)
+    ops_convs = conn.ops.get_db_converters(col_expr)
+
     if _is_standard_field(field) and _is_standard_field(target):
         if is_sqlite and isinstance(target, models.DecimalField):
             dp = getattr(target, "decimal_places", None)
             md = getattr(target, "max_digits", None)
             if isinstance(dp, int) and dp >= 0 and isinstance(md, int) and md > 0:
-                col_expr = field.get_col(table)
-                combined = conn.ops.get_db_converters(col_expr) + field.get_db_converters(conn)
+                combined = ops_convs + col_convs
                 return COERCE_NONE, ((col_expr, combined) if combined else None)
         return None
 
-    col_expr = field.get_col(table)
-    field_convs = field.get_db_converters(conn)
-    ops_convs = conn.ops.get_db_converters(col_expr)
-
     if isinstance(target, models.DateTimeField):
-        dt_tag = _wire_datetime_coercion(conn, tz_key)
-        if dt_tag is None:
-            return None
-        return dt_tag, ((col_expr, field_convs) if field_convs else None)
+        if type(target).db_type is models.DateTimeField.db_type:
+            dt_tag = _wire_datetime_coercion(conn, tz_key)
+            if dt_tag is None:
+                return None
+            return dt_tag, ((col_expr, col_convs) if col_convs else None)
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.DateField):
-        return COERCE_DATE, ((col_expr, field_convs) if field_convs else None)
+        if type(target).db_type is models.DateField.db_type:
+            return COERCE_DATE, ((col_expr, col_convs) if col_convs else None)
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.TimeField):
-        return COERCE_TIME, ((col_expr, field_convs) if field_convs else None)
+        if type(target).db_type is models.TimeField.db_type:
+            return COERCE_TIME, ((col_expr, col_convs) if col_convs else None)
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.UUIDField):
-        return COERCE_UUID, ((col_expr, field_convs) if field_convs else None)
+        if type(target).db_type is models.UUIDField.db_type:
+            return COERCE_UUID, ((col_expr, col_convs) if col_convs else None)
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.DecimalField):
-        if not is_sqlite:
-            return COERCE_DECIMAL, ((col_expr, field_convs) if field_convs else None)
-        dp = getattr(target, "decimal_places", None)
-        md = getattr(target, "max_digits", None)
-        if (
-            isinstance(dp, int)
-            and 0 <= dp <= COERCE_DECIMAL_Q_MAX_PLACES
-            and isinstance(md, int)
-            and 0 < md <= _SQLITE_DECIMAL_MAX_DIGITS
-        ):
-            return COERCE_DECIMAL_Q_BASE + dp, ((col_expr, field_convs) if field_convs else None)
-        if isinstance(dp, int) and dp >= 0 and isinstance(md, int) and md > 0:
-            combined = ops_convs + field_convs
-            return COERCE_NONE, ((col_expr, combined) if combined else None)
-        return None
+        if type(target).db_type is models.DecimalField.db_type:
+            if not is_sqlite:
+                return COERCE_DECIMAL, ((col_expr, col_convs) if col_convs else None)
+            dp = getattr(target, "decimal_places", None)
+            md = getattr(target, "max_digits", None)
+            if (
+                isinstance(dp, int)
+                and 0 <= dp <= COERCE_DECIMAL_Q_MAX_PLACES
+                and isinstance(md, int)
+                and 0 < md <= _SQLITE_DECIMAL_MAX_DIGITS
+            ):
+                return COERCE_DECIMAL_Q_BASE + dp, ((col_expr, col_convs) if col_convs else None)
+            if isinstance(dp, int) and dp >= 0 and isinstance(md, int) and md > 0:
+                combined = ops_convs + col_convs
+                return COERCE_NONE, ((col_expr, combined) if combined else None)
+            return None
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.BooleanField):
-        bool_tag = COERCE_BOOL if is_sqlite else COERCE_NONE
-        return bool_tag, ((col_expr, field_convs) if field_convs else None)
+        if (
+            is_sqlite
+            and not col_convs
+            and type(target).db_type is models.BooleanField.db_type
+            and type(target).get_prep_value is models.BooleanField.get_prep_value
+            and type(target).get_db_prep_value is models.Field.get_db_prep_value
+            and type(target).get_db_prep_save is models.Field.get_db_prep_save
+        ):
+            return COERCE_BOOL, None
+        combined = ops_convs + col_convs
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.BinaryField):
-        combined = ops_convs + field_convs
-        return COERCE_BYTES, ((col_expr, combined) if combined else None)
+        combined = ops_convs + col_convs
+        db_t = _safe_db_type(target, conn)
+        if type(target).db_type is models.BinaryField.db_type or db_t in ("blob", "bytea"):
+            return COERCE_BYTES, ((col_expr, combined) if combined else None)
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.JSONField):
         if getattr(target, "decoder", None) is not None:
             return None
+        combined = ops_convs + col_convs
         if not is_sqlite:
             if (
                 not spec.is_foreign_key
                 and type(target).from_db_value is models.JSONField.from_db_value
                 and not ops_convs
+                and len(col_convs) == 1
+                and col_convs[0] == target.from_db_value
             ):
                 return COERCE_JSON, None
+            db_t = _safe_db_type(target, conn)
+            if db_t == "json":
+                return COERCE_JSON, ((col_expr, combined) if combined else None)
+            if db_t in ("jsonb", "text") or db_t.startswith(("varchar", "character varying", "char")):
+                return COERCE_STR, ((col_expr, combined) if combined else None)
             return None
-        combined = ops_convs + field_convs
         return COERCE_NONE, ((col_expr, combined) if combined else None)
 
     if isinstance(target, models.DurationField):
-        combined = ops_convs + field_convs
+        combined = ops_convs + col_convs
         if is_sqlite:
             return COERCE_NONE, ((col_expr, combined) if combined else None)
-        return COERCE_DURATION, ((col_expr, combined) if combined else None)
+        if type(target).db_type is models.DurationField.db_type:
+            return COERCE_DURATION, ((col_expr, combined) if combined else None)
+        return COERCE_NONE, ((col_expr, combined) if combined else None)
 
-    combined = ops_convs + field_convs
+    if _PgRangeField is not None and isinstance(target, _PgRangeField):
+        if is_sqlite:
+            return None
+        combined = ops_convs + col_convs
+        base_field = getattr(target, "base_field", None)
+        if isinstance(base_field, models.DateTimeField):
+            dt_tag = _wire_datetime_coercion(conn, tz_key)
+            if dt_tag == COERCE_DATETIME_UTC:
+                return COERCE_RANGE, ((col_expr, combined) if combined else None)
+            if dt_tag == COERCE_DATETIME_NAIVE:
+                return COERCE_RANGE_NAIVE, ((col_expr, combined) if combined else None)
+            return None
+        return COERCE_RANGE, ((col_expr, combined) if combined else None)
+
+    combined = ops_convs + col_convs
+    db_t = _safe_db_type(target, conn)
+    if db_t in ("blob", "bytea"):
+        return COERCE_BYTES, ((col_expr, combined) if combined else None)
+    if not is_sqlite:
+        if db_t == "jsonb":
+            return COERCE_STR, ((col_expr, combined) if combined else None)
+        if db_t == "json":
+            return COERCE_JSON, ((col_expr, combined) if combined else None)
+        if db_t == "timestamp with time zone":
+            dt_tag = _wire_datetime_coercion(conn, tz_key)
+            if dt_tag is None:
+                return None
+            return dt_tag, ((col_expr, combined) if combined else None)
     return COERCE_NONE, ((col_expr, combined) if combined else None)
 
 
@@ -1477,7 +1791,7 @@ def _get_model_wire_meta_hybrid(
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
     cache = schema._wire_meta_hybrid_cache
-    if schema.has_tz_sensitive_field:
+    if _schema_has_tz_sensitive_hybrid(schema):
         eff_tz = _wire_tz_cache_key(conn) if tz_key is None else tz_key
         cache_key: Any = (conn.alias, type(conn.ops), eff_tz)
     else:
@@ -1502,12 +1816,8 @@ def _get_model_wire_meta_hybrid(
             col_expr, combined = conv_entry
             converters.append((idx, col_expr, combined))
 
-    use_inline = (
-        eligible
-        and not converters
-        and not any(
-            hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
-        )
+    use_inline = eligible and not any(
+        hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline, tuple(converters))
     cache[cache_key] = entry
@@ -1786,7 +2096,7 @@ def _resolve_wire_items_coercions_hybrid(
                 target_s = schema if join_key is None else (
                     joins_by_key[join_key].target_schema if join_key in joins_by_key else None
                 )
-                if target_s is not None and target_s.has_tz_sensitive_field:
+                if target_s is not None and _schema_has_tz_sensitive_hybrid(target_s):
                     eff_tz = _wire_tz_cache_key(conn)
             res = _resolve_wire_col_coercion_hybrid(
                 schema, join_key, col, joins_by_key, conn, eff_tz
@@ -1806,7 +2116,7 @@ def _resolve_wire_items_coercions_hybrid(
                     target_s = schema if join_key is None else (
                         joins_by_key[join_key].target_schema if join_key in joins_by_key else None
                     )
-                    if target_s is not None and target_s.has_tz_sensitive_field:
+                    if target_s is not None and _schema_has_tz_sensitive_hybrid(target_s):
                         eff_tz = _wire_tz_cache_key(conn)
                 res = _resolve_wire_col_coercion_hybrid(
                     schema, join_key, col, joins_by_key, conn, eff_tz
@@ -1867,27 +2177,41 @@ def _hydrate_wire_rows_from_db(
     ann_aliases: tuple[str, ...],
     rel_meta: list[tuple[str, type, tuple[str, ...], int, int, int, str | None, int | None]],
     rows: list[tuple[Any, ...]],
+    *,
+    fetch_mode: Any = None,
 ) -> list[Any]:
     base_field_count = len(base_field_attnames)
+    eff_mode = fetch_mode if (HAS_FETCH_MODES and fetch_mode is not None) else DEFAULT_FETCH_MODE
+    base_from_db = resolve_model_from_db(model, eff_mode)
+    track_peers = bool(HAS_FETCH_MODES and getattr(eff_mode, "track_peers", False))
+    peers: list[Any] | None = [] if track_peers else None
+    rel_from_dbs = (
+        tuple(resolve_model_from_db(rm[1], eff_mode) for rm in rel_meta) if rel_meta else ()
+    )
+    rel_peers: list[list[Any]] | None = [[] for _ in rel_meta] if (track_peers and rel_meta) else None
+    wref = weakref.ref
     out: list[Any] = []
     for row in rows:
-        obj = model.from_db(db_alias, base_field_attnames, row[:base_field_count])
+        obj = base_from_db(db_alias, base_field_attnames, row[:base_field_count])
+        if track_peers and peers is not None:
+            peers.append(wref(obj))
+            obj._state.peers = peers
         if ann_aliases:
             for idx, alias in enumerate(ann_aliases):
                 setattr(obj, alias, row[base_field_count + idx])
         if rel_meta:
             base_fc = obj._state.fields_cache
             hydrated_rels: list[Any] = []
-            for (
+            for r_idx, (
                 cache_name,
-                rel_model,
+                _rel_model,
                 t_attnames,
                 col_start,
                 t_len,
                 pk_col_offset,
                 reverse_cache_name,
                 parent_rel_idx,
-            ) in rel_meta:
+            ) in enumerate(rel_meta):
                 if parent_rel_idx is None:
                     parent_obj = obj
                     parent_fc = base_fc
@@ -1901,9 +2225,13 @@ def _hydrate_wire_rows_from_db(
                     parent_fc[cache_name] = None
                     hydrated_rels.append(None)
                     continue
-                rel_obj = rel_model.from_db(
+                rel_obj = rel_from_dbs[r_idx](
                     db_alias, t_attnames, row[col_start : col_start + t_len]
                 )
+                if track_peers and rel_peers is not None:
+                    rp = rel_peers[r_idx]
+                    rp.append(wref(rel_obj))
+                    rel_obj._state.peers = rp
                 parent_fc[cache_name] = rel_obj
                 if reverse_cache_name is not None:
                     rel_obj._state.fields_cache[reverse_cache_name] = parent_obj
@@ -1925,7 +2253,7 @@ def _get_select_related_wire_meta(
     tuple[tuple[str, tuple[str, ...], bytes, int, int, str | None, int | None, bool], ...],
     tuple[tuple[int, Any, list[Any]], ...],
 ] | None:
-    any_tz = schema.has_tz_sensitive_field
+    any_tz = _schema_has_tz_sensitive_hybrid(schema)
     rel_key_parts: list[Any] = []
     for entry in rel_offsets:
         edge = entry[1]
@@ -1934,7 +2262,7 @@ def _get_select_related_wire_meta(
             return None
         if len(entry) >= 5 and entry[4] is not None and entry[4] is not target_schema.concrete_fields:
             return None
-        if target_schema.has_tz_sensitive_field:
+        if _schema_has_tz_sensitive_hybrid(target_schema):
             any_tz = True
         rel_key_parts.append(
             (entry[0], id(target_schema), entry[2], entry[3], edge.cache_name, edge.reverse_cache_name)
@@ -2048,7 +2376,7 @@ def _get_items_wire_coercions_hybrid(
             all_col = False
             break
 
-    any_tz = schema.has_tz_sensitive_field
+    any_tz = _schema_has_tz_sensitive_hybrid(schema)
     used_targets: list[tuple[str, ModelNativeSchema]] = []
     seen_jks: set[str] | None = None
 
@@ -2069,7 +2397,7 @@ def _get_items_wire_coercions_hybrid(
                         return False, b"", ()
                     ts = edge.target_schema
                     used_targets.append((jk, ts))
-                    if ts.has_tz_sensitive_field:
+                    if _schema_has_tz_sensitive_hybrid(ts):
                         any_tz = True
         else:
             for _, p in exec_items:
@@ -2093,7 +2421,7 @@ def _get_items_wire_coercions_hybrid(
                         return False, b"", ()
                     ts = edge.target_schema
                     used_targets.append((jk, ts))
-                    if ts.has_tz_sensitive_field:
+                    if _schema_has_tz_sensitive_hybrid(ts):
                         any_tz = True
             elif kind == "expr":
                 _, sm = payload
@@ -2112,7 +2440,7 @@ def _get_items_wire_coercions_hybrid(
                             return False, b"", ()
                         ts = edge.target_schema
                         used_targets.append((jk, ts))
-                        if ts.has_tz_sensitive_field:
+                        if _schema_has_tz_sensitive_hybrid(ts):
                             any_tz = True
                 else:
                     if isinstance(sm.coerce_kind, tuple):
@@ -2233,7 +2561,10 @@ def _hydrate_fallback_select_rows(
     can_hydrate_natively: bool | None,
     is_deferred_active: bool,
     db_alias: str,
+    fetch_mode: Any = None,
 ) -> Any:
+    if HAS_FETCH_MODES and fetch_mode is None:
+        fetch_mode = getattr(qs, "_fetch_mode", None)
     is_sqlite = conn.vendor == "sqlite"
     if (
         iterable_cls is ModelIterable
@@ -2253,7 +2584,7 @@ def _hydrate_fallback_select_rows(
             else can_hydrate_natively
         )
         if can_native:
-            return hydrate_models(
+            res = hydrate_models(
                 qs.model,
                 ModelState,
                 db_alias,
@@ -2261,12 +2592,16 @@ def _hydrate_fallback_select_rows(
                 list(bool_mask_t),
                 rows,
             )
+            apply_fetch_mode_to_models(res, fetch_mode)
+            return res
         if is_sqlite and any(bool_mask_t) and rows:
             rows = [
                 tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask_t))
                 for r in rows
             ]
-        return _hydrate_wire_rows_from_db(qs.model, db_alias, schema.attnames, (), [], rows)
+        return _hydrate_wire_rows_from_db(
+            qs.model, db_alias, schema.attnames, (), [], rows, fetch_mode=fetch_mode
+        )
 
     if exec_items:
         from stochelo.patch import _resolve_items_converters
@@ -2345,7 +2680,7 @@ def _hydrate_fallback_select_rows(
                 )
             )
         return _hydrate_wire_rows_from_db(
-            qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
+            qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows, fetch_mode=fetch_mode
         )
     if iterable_cls is ValuesIterable:
         keys = qs._native_select_keys
@@ -2416,9 +2751,12 @@ def try_execute_wire_select(
     can_hydrate_natively: bool | None = None,
     is_deferred_active: bool | None = None,
     db_alias: str | None = None,
+    fetch_mode: Any = None,
 ) -> tuple[bool, Any]:
     if not _DIRECT_DRIVER_ENABLED:
         return False, None
+    if HAS_FETCH_MODES and fetch_mode is None:
+        fetch_mode = getattr(qs, "_fetch_mode", None)
 
     conn = _unwrap_conn(conn)
     unified_session = None
@@ -2494,77 +2832,7 @@ def try_execute_wire_select(
             if can_hydrate_natively is None
             else can_hydrate_natively
         )
-        if custom_converters:
-            if not has_wrappers:
-                if unified_session is not None:
-                    try:
-                        rows = unified_session.exec_values_list(
-                            sql_str,
-                            resolved_params,
-                            coercions_b,
-                            False,
-                        )
-                    except Exception:
-                        with conn.wrap_database_errors:
-                            raise
-                else:
-                    rows = wire_exec_values_list(
-                        vendor,
-                        target,
-                        sql_str,
-                        resolved_params,
-                        coercions_b,
-                        False,
-                        _resolve_wire_pg_prepare_threshold(conn),
-                    )
-            else:
-                pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
-                status, rows = _run_wrapped_select_call(
-                    conn,
-                    sql_str,
-                    resolved_params,
-                    unified_session,
-                    vendor,
-                    (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
-                    if unified_session is not None
-                    else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
-                )
-                if status == "short_circuit":
-                    return True, []
-                if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
-                    return True, _hydrate_fallback_select_rows(
-                        qs,
-                        conn,
-                        schema,
-                        iterable_cls,
-                        exec_items,
-                        joins_by_key,
-                        ann_aliases,
-                        rel_offsets,
-                        rows,
-                        can_hydrate_natively=can_native,
-                        is_deferred_active=False,
-                        db_alias=db_alias,
-                    )
-            if rows is None:
-                _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
-                return False, None
-            rows = apply_row_converters(rows, list(custom_converters), conn)
-            if can_native:
-                result = hydrate_models(
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    [False] * len(schema.attnames),
-                    rows,
-                )
-            else:
-                result = _hydrate_wire_rows_from_db(
-                    qs.model, db_alias, schema.attnames, (), [], rows
-                )
-        elif can_native:
+        if can_native:
             if not has_wrappers:
                 if unified_session is not None:
                     try:
@@ -2632,7 +2900,12 @@ def try_execute_wire_select(
                         can_hydrate_natively=can_native,
                         is_deferred_active=False,
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
+            if result is not None and custom_converters:
+                _apply_model_attr_converters_fast(result, schema.attnames, custom_converters, conn)
+            if result is not None:
+                apply_fetch_mode_to_models(result, fetch_mode)
         else:
             if not has_wrappers:
                 if unified_session is not None:
@@ -2685,9 +2958,14 @@ def try_execute_wire_select(
                         can_hydrate_natively=can_native,
                         is_deferred_active=False,
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
+            if rows is not None and custom_converters:
+                rows = _apply_row_converters_fast(rows, custom_converters, conn)
             result = (
-                _hydrate_wire_rows_from_db(qs.model, db_alias, schema.attnames, (), [], rows)
+                _hydrate_wire_rows_from_db(
+                    qs.model, db_alias, schema.attnames, (), [], rows, fetch_mode=fetch_mode
+                )
                 if rows is not None
                 else None
             )
@@ -2722,7 +3000,30 @@ def try_execute_wire_select(
                 all_native_hydrate = can_hydrate_model_natively(schema) and all(
                     can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
                 )
-            if not sr_converters and all_native_hydrate:
+            sr_ok_inplace = False
+            sr_base_mapped: tuple[tuple[str, Any, list[Any]], ...] = ()
+            sr_rel_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...] = ()
+            if all_native_hydrate:
+                if not sr_converters:
+                    sr_ok_inplace = True
+                else:
+                    sr_conv_specs = [
+                        (cache_name, t_attnames, col_start, pk_col_offset, parent_rel_idx)
+                        for (
+                            cache_name,
+                            t_attnames,
+                            _t_cb,
+                            col_start,
+                            pk_col_offset,
+                            _rev,
+                            parent_rel_idx,
+                            _t_inl,
+                        ) in rel_templates
+                    ]
+                    sr_ok_inplace, sr_base_mapped, sr_rel_mapped = _build_rel_attr_converter_plan(
+                        schema.attnames, sr_conv_specs, sr_converters
+                    )
+            if sr_ok_inplace:
                 rel_payload = [
                     (
                         cache_name,
@@ -2834,10 +3135,21 @@ def try_execute_wire_select(
                             can_hydrate_natively=all_native_hydrate,
                             is_deferred_active=False,
                             db_alias=db_alias,
+                            fetch_mode=fetch_mode,
                         )
                 if result is None:
                     _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
                     return False, None
+                if sr_converters and result:
+                    _apply_model_and_rel_attr_converters_fast(
+                        result, sr_base_mapped, sr_rel_mapped, conn
+                    )
+                if result:
+                    apply_fetch_mode_to_models(
+                        result,
+                        fetch_mode,
+                        tuple((e[1].cache_name, e[3]) for e in rel_offsets),
+                    )
                 _WIRE_EXEC_INC()
                 return True, result
             if not has_wrappers:
@@ -2891,37 +3203,76 @@ def try_execute_wire_select(
                         can_hydrate_natively=all_native_hydrate,
                         is_deferred_active=False,
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
             if rows is None:
                 _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
                 return False, None
             if sr_converters:
-                rows = apply_row_converters(rows, list(sr_converters), conn)
-            rel_meta = [
-                (
-                    cache_name,
-                    rel_offsets[idx][1].target_schema.model,
-                    t_attnames,
-                    col_start,
-                    len(t_attnames),
-                    pk_col_offset,
-                    reverse_cache_name,
-                    parent_rel_idx,
+                rows = _apply_row_converters_fast(rows, sr_converters, conn)
+            if all_native_hydrate:
+                rel_hydrate = [
+                    (
+                        cache_name,
+                        rel_offsets[idx][1].target_schema.model,
+                        t_attnames,
+                        [False] * len(t_attnames),
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                    for idx, (
+                        cache_name,
+                        t_attnames,
+                        _t_cb,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        _t_inl,
+                    ) in enumerate(rel_templates)
+                ]
+                result = hydrate_models_with_relations(
+                    qs.model,
+                    ModelState,
+                    db_alias,
+                    schema.attnames,
+                    [False] * len(schema.attnames),
+                    rel_hydrate,
+                    rows,
                 )
-                for idx, (
-                    cache_name,
-                    t_attnames,
-                    _t_cb,
-                    col_start,
-                    pk_col_offset,
-                    reverse_cache_name,
-                    parent_rel_idx,
-                    _t_inl,
-                ) in enumerate(rel_templates)
-            ]
-            result = _hydrate_wire_rows_from_db(
-                qs.model, db_alias, schema.attnames, (), rel_meta, rows
-            )
+                apply_fetch_mode_to_models(
+                    result,
+                    fetch_mode,
+                    tuple((e[1].cache_name, e[3]) for e in rel_offsets),
+                )
+            else:
+                rel_meta = [
+                    (
+                        cache_name,
+                        rel_offsets[idx][1].target_schema.model,
+                        t_attnames,
+                        col_start,
+                        len(t_attnames),
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                    for idx, (
+                        cache_name,
+                        t_attnames,
+                        _t_cb,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        _t_inl,
+                    ) in enumerate(rel_templates)
+                ]
+                result = _hydrate_wire_rows_from_db(
+                    qs.model, db_alias, schema.attnames, (), rel_meta, rows, fetch_mode=fetch_mode
+                )
             _WIRE_EXEC_INC()
             return True, result
 
@@ -2934,145 +3285,6 @@ def try_execute_wire_select(
     if not v_eligible:
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
-    custom_converters = list(v_convs) if v_convs else []
-    if custom_converters:
-        if iterable_cls is ModelIterable:
-            base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
-            base_field_count = base_total_len - len(ann_aliases)
-            if base_field_count < 0:
-                _WIRE_TELEMETRY.record_fallback("deferred_fields")
-                return False, None
-            if not is_deferred_active and base_field_count == len(schema.attnames):
-                base_field_attnames = schema.attnames
-            else:
-                projected_atts: list[str] = []
-                for item_kind, item_payload in exec_items[:base_field_count]:
-                    if item_kind != "col":
-                        _WIRE_TELEMETRY.record_fallback("deferred_fields")
-                        return False, None
-                    item_jk, item_col = item_payload
-                    if item_jk is not None or item_col not in schema.fields_by_column:
-                        _WIRE_TELEMETRY.record_fallback("deferred_fields")
-                        return False, None
-                    projected_atts.append(schema.fields_by_column[item_col].attname)
-                base_field_attnames = tuple(projected_atts)
-
-        if not has_wrappers:
-            if unified_session is not None:
-                try:
-                    rows = unified_session.exec_values_list(
-                        sql_str,
-                        resolved_params,
-                        coercions_b,
-                        False,
-                    )
-                except Exception:
-                    with conn.wrap_database_errors:
-                        raise
-            else:
-                rows = wire_exec_values_list(
-                    vendor,
-                    target,
-                    sql_str,
-                    resolved_params,
-                    coercions_b,
-                    False,
-                    _resolve_wire_pg_prepare_threshold(conn),
-                )
-        else:
-            pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
-            status, rows = _run_wrapped_select_call(
-                conn,
-                sql_str,
-                resolved_params,
-                unified_session,
-                vendor,
-                (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
-                if unified_session is not None
-                else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
-            )
-            if status == "short_circuit":
-                return True, []
-            if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
-                return True, _hydrate_fallback_select_rows(
-                    qs,
-                    conn,
-                    schema,
-                    iterable_cls,
-                    exec_items,
-                    joins_by_key,
-                    ann_aliases,
-                    rel_offsets,
-                    rows,
-                    can_hydrate_natively=can_hydrate_natively,
-                    is_deferred_active=bool(is_deferred_active),
-                    db_alias=db_alias,
-                )
-        if rows is None:
-            _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
-            return False, None
-        rows = apply_row_converters(rows, custom_converters, conn)
-
-        if iterable_cls is ModelIterable:
-            can_native_base = (
-                can_hydrate_model_natively(schema)
-                if can_hydrate_natively is None
-                else can_hydrate_natively
-            )
-            if not rel_offsets and not ann_aliases and can_native_base:
-                result = hydrate_models(
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_field_attnames,
-                    [False] * len(base_field_attnames),
-                    rows,
-                )
-            else:
-                rel_meta = []
-                for entry in rel_offsets:
-                    edge = entry[1]
-                    col_start = entry[2]
-                    parent_rel_idx = entry[3]
-                    target_schema = edge.target_schema
-                    t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                    if t_specs is not None:
-                        t_attnames = tuple(s.attname for s in t_specs)
-                        t_len = len(t_specs)
-                        t_pk_idx = next(
-                            i
-                            for i, s in enumerate(t_specs)
-                            if s.attname == target_schema.pk_spec.attname
-                        )
-                    else:
-                        t_attnames = target_schema.attnames
-                        t_len = len(target_schema.columns)
-                        t_pk_idx = target_schema.pk_index
-                    rel_meta.append(
-                        (
-                            edge.cache_name,
-                            target_schema.model,
-                            t_attnames,
-                            col_start,
-                            t_len,
-                            col_start + t_pk_idx,
-                            edge.reverse_cache_name,
-                            parent_rel_idx,
-                        )
-                    )
-                result = _hydrate_wire_rows_from_db(
-                    qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
-                )
-        elif iterable_cls is ValuesIterable:
-            keys = qs._native_select_keys
-            result = [dict(zip(keys, row)) for row in rows]
-        elif iterable_cls is FlatValuesListIterable:
-            result = [row[0] for row in rows]
-        else:
-            result = rows
-        _WIRE_EXEC_INC()
-        return True, result
 
     if iterable_cls is ModelIterable:
         base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
@@ -3106,7 +3318,51 @@ def try_execute_wire_select(
                 can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
             )
 
-        if not all_native_hydrate:
+        rel_ok_inplace = True
+        rel_base_mapped: tuple[tuple[str, Any, list[Any]], ...] = ()
+        rel_attr_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...] = ()
+        rel_spec_meta: list[tuple[str, type, tuple[str, ...], int, int, int, str | None, int | None]] = []
+        if rel_offsets:
+            for entry in rel_offsets:
+                edge = entry[1]
+                col_start = entry[2]
+                parent_rel_idx = entry[3]
+                target_schema = edge.target_schema
+                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
+                if t_specs is not None:
+                    t_attnames = tuple(s.attname for s in t_specs)
+                    t_len = len(t_specs)
+                    t_pk_idx = next(
+                        i
+                        for i, s in enumerate(t_specs)
+                        if s.attname == target_schema.pk_spec.attname
+                    )
+                else:
+                    t_attnames = target_schema.attnames
+                    t_len = len(target_schema.columns)
+                    t_pk_idx = target_schema.pk_index
+                rel_spec_meta.append(
+                    (
+                        edge.cache_name,
+                        target_schema.model,
+                        t_attnames,
+                        col_start,
+                        t_len,
+                        col_start + t_pk_idx,
+                        edge.reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                )
+            if v_convs and all_native_hydrate:
+                rel_conv_specs = [
+                    (cn, t_atts, cs, pk_off, p_idx)
+                    for cn, _m, t_atts, cs, _tl, pk_off, _rev, p_idx in rel_spec_meta
+                ]
+                rel_ok_inplace, rel_base_mapped, rel_attr_mapped = _build_rel_attr_converter_plan(
+                    base_attnames, rel_conv_specs, v_convs
+                )
+
+        if not all_native_hydrate or (rel_offsets and not rel_ok_inplace):
             if not has_wrappers:
                 if unified_session is not None:
                     try:
@@ -3158,44 +3414,42 @@ def try_execute_wire_select(
                         can_hydrate_natively=all_native_hydrate,
                         is_deferred_active=bool(is_deferred_active),
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
             if rows is None:
                 _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
                 return False, None
-            rel_meta = []
-            for entry in rel_offsets:
-                edge = entry[1]
-                col_start = entry[2]
-                parent_rel_idx = entry[3]
-                target_schema = edge.target_schema
-                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                if t_specs is not None:
-                    t_attnames = tuple(s.attname for s in t_specs)
-                    t_len = len(t_specs)
-                    t_pk_idx = next(
-                        i
-                        for i, s in enumerate(t_specs)
-                        if s.attname == target_schema.pk_spec.attname
-                    )
-                else:
-                    t_attnames = target_schema.attnames
-                    t_len = len(target_schema.columns)
-                    t_pk_idx = target_schema.pk_index
-                rel_meta.append(
-                    (
-                        edge.cache_name,
-                        target_schema.model,
-                        t_attnames,
-                        col_start,
-                        t_len,
-                        col_start + t_pk_idx,
-                        edge.reverse_cache_name,
-                        parent_rel_idx,
-                    )
+            if v_convs and rows:
+                rows = _apply_row_converters_fast(rows, v_convs, conn)
+            if all_native_hydrate and rel_spec_meta:
+                rel_hydrate = [
+                    (cn, m, t_atts, [False] * t_len, cs, pk_off, rev, p_idx)
+                    for cn, m, t_atts, cs, t_len, pk_off, rev, p_idx in rel_spec_meta
+                ]
+                result = hydrate_models_with_relations(
+                    qs.model,
+                    ModelState,
+                    db_alias,
+                    base_attnames,
+                    [False] * len(base_attnames),
+                    rel_hydrate,
+                    rows,
                 )
-            result = _hydrate_wire_rows_from_db(
-                qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
-            )
+                apply_fetch_mode_to_models(
+                    result,
+                    fetch_mode,
+                    tuple((cn, p_idx) for cn, _m, _ta, _cs, _tl, _pk, _rv, p_idx in rel_spec_meta),
+                )
+            else:
+                result = _hydrate_wire_rows_from_db(
+                    qs.model,
+                    db_alias,
+                    base_field_attnames,
+                    ann_aliases,
+                    rel_spec_meta,
+                    rows,
+                    fetch_mode=fetch_mode,
+                )
             _WIRE_EXEC_INC()
             return True, result
 
@@ -3205,43 +3459,20 @@ def try_execute_wire_select(
         if rel_offsets:
             base_len = len(base_attnames)
             base_coercions_b = coercions_b[:base_len]
-            rel_payload = []
-            for entry in rel_offsets:
-                edge = entry[1]
-                col_start = entry[2]
-                parent_rel_idx = entry[3]
-                target_schema = edge.target_schema
-                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                if t_specs is not None:
-                    t_attnames = tuple(s.attname for s in t_specs)
-                    t_len = len(t_specs)
-                    t_pk_idx = next(
-                        i
-                        for i, s in enumerate(t_specs)
-                        if s.attname == target_schema.pk_spec.attname
-                    )
-                else:
-                    t_attnames = target_schema.attnames
-                    t_len = len(target_schema.columns)
-                    t_pk_idx = target_schema.pk_index
-                t_coercions_b = coercions_b[col_start : col_start + t_len]
-                t_use_inline = not any(
-                    hasattr(getattr(target_schema.model, att, None), "__set__")
-                    for att in t_attnames
+            rel_payload = [
+                (
+                    cn,
+                    m,
+                    t_atts,
+                    coercions_b[cs : cs + t_len],
+                    cs,
+                    pk_off,
+                    rev,
+                    p_idx,
+                    not any(hasattr(getattr(m, att, None), "__set__") for att in t_atts),
                 )
-                rel_payload.append(
-                    (
-                        edge.cache_name,
-                        target_schema.model,
-                        t_attnames,
-                        t_coercions_b,
-                        col_start,
-                        col_start + t_pk_idx,
-                        edge.reverse_cache_name,
-                        parent_rel_idx,
-                        t_use_inline,
-                    )
-                )
+                for cn, m, t_atts, cs, t_len, pk_off, rev, p_idx in rel_spec_meta
+            ]
             if not has_wrappers:
                 if unified_session is not None:
                     try:
@@ -3330,6 +3561,7 @@ def try_execute_wire_select(
                         can_hydrate_natively=all_native_hydrate,
                         is_deferred_active=bool(is_deferred_active),
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
         else:
             if not has_wrappers:
@@ -3399,6 +3631,7 @@ def try_execute_wire_select(
                         can_hydrate_natively=all_native_hydrate,
                         is_deferred_active=bool(is_deferred_active),
                         db_alias=db_alias,
+                        fetch_mode=fetch_mode,
                     )
     elif iterable_cls is ValuesIterable:
         if not has_wrappers:
@@ -3564,6 +3797,28 @@ def try_execute_wire_select(
     if result is None:
         _WIRE_TELEMETRY.record_fallback("wire_exec_fallback")
         return False, None
+    if v_convs and result:
+        if iterable_cls is ModelIterable:
+            if rel_offsets:
+                _apply_model_and_rel_attr_converters_fast(
+                    result, rel_base_mapped, rel_attr_mapped, conn
+                )
+            else:
+                _apply_model_attr_converters_fast(result, base_attnames, v_convs, conn)
+        elif iterable_cls is ValuesIterable:
+            _apply_values_dict_converters_fast(result, qs._native_select_keys, v_convs, conn)
+        elif iterable_cls is FlatValuesListIterable:
+            result = _apply_flat_converters_fast(result, v_convs[0], conn)
+        else:
+            result = _apply_row_converters_fast(result, v_convs, conn)
+    if iterable_cls is ModelIterable and result:
+        apply_fetch_mode_to_models(
+            result,
+            fetch_mode,
+            tuple((cn, p_idx) for cn, _m, _ta, _cs, _tl, _pk, _rv, p_idx in rel_spec_meta)
+            if rel_offsets
+            else None,
+        )
     _WIRE_EXEC_INC()
     return True, result
 
@@ -3976,7 +4231,7 @@ def _get_returning_wire_coercions(
     ret_attnames = tuple(s.attname for s in ret_specs)
     eff_tz = (
         (_wire_tz_cache_key(conn) if tz_key is None else tz_key)
-        if schema.has_tz_sensitive_field
+        if _schema_has_tz_sensitive_hybrid(schema)
         else None
     )
     cache_key = (conn.alias, conn.vendor, type(conn.ops), eff_tz, ret_attnames)
@@ -4082,6 +4337,8 @@ def try_execute_wire_model_select(
     sql_str: str,
     params: tuple[Any, ...],
     selected_specs: tuple[FieldSpec, ...] | None = None,
+    *,
+    fetch_mode: Any = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
@@ -4122,7 +4379,7 @@ def try_execute_wire_model_select(
         _, coercions_b, custom_converters = cached_vals
         attnames = tuple(s.attname for s in selected_specs)
         cols_for_fb = tuple(s.column for s in selected_specs)
-        use_inline = not custom_converters and not any(
+        use_inline = not any(
             hasattr(getattr(schema.model, att, None), "__set__") for att in attnames
         )
 
@@ -4140,17 +4397,21 @@ def try_execute_wire_model_select(
         if fb_convs and fb_rows:
             fb_rows = apply_row_converters(fb_rows, fb_convs, conn)
         if can_native:
-            return hydrate_models(
+            res = hydrate_models(
                 schema.model, ModelState, db_alias, attnames, list(bool_mask), fb_rows
             )
+            apply_fetch_mode_to_models(res, fetch_mode)
+            return res
         if conn.vendor == "sqlite" and any(bool_mask) and fb_rows:
             fb_rows = [
                 tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
                 for r in fb_rows
             ]
-        return _hydrate_wire_rows_from_db(schema.model, db_alias, attnames, (), [], fb_rows)
+        return _hydrate_wire_rows_from_db(
+            schema.model, db_alias, attnames, (), [], fb_rows, fetch_mode=fetch_mode
+        )
 
-    if not custom_converters and can_native:
+    if can_native:
         if not has_wrappers:
             if unified_session is not None:
                 try:
@@ -4208,6 +4469,9 @@ def try_execute_wire_model_select(
                 return True, _hydrate_fb_models(result)
         if result is None:
             return False, None
+        if custom_converters and result:
+            _apply_model_attr_converters_fast(result, attnames, custom_converters, conn)
+        apply_fetch_mode_to_models(result, fetch_mode)
         _WIRE_EXEC_INC()
         return True, result
 
@@ -4248,18 +4512,10 @@ def try_execute_wire_model_select(
     if rows is None:
         return False, None
     if custom_converters:
-        rows = apply_row_converters(rows, list(custom_converters), conn)
-    if can_native:
-        result = hydrate_models(
-            schema.model,
-            ModelState,
-            db_alias,
-            attnames,
-            [False] * len(attnames),
-            rows,
-        )
-    else:
-        result = _hydrate_wire_rows_from_db(schema.model, db_alias, attnames, (), [], rows)
+        rows = _apply_row_converters_fast(rows, custom_converters, conn)
+    result = _hydrate_wire_rows_from_db(
+        schema.model, db_alias, attnames, (), [], rows, fetch_mode=fetch_mode
+    )
     _WIRE_EXEC_INC()
     return True, result
 
@@ -4380,9 +4636,12 @@ def try_execute_wire_plan_select(
     is_deferred_active: bool | None = None,
     db_alias: str | None = None,
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
+    fetch_mode: Any = None,
 ) -> tuple[bool, Any]:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
+    if HAS_FETCH_MODES and fetch_mode is None:
+        fetch_mode = getattr(qs, "_fetch_mode", None)
 
     if iterable_cls not in (
         ModelIterable,
@@ -4417,7 +4676,7 @@ def try_execute_wire_plan_select(
         db_alias = conn.alias if hasattr(conn, "alias") else qs.db
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
 
     if (
         iterable_cls is ModelIterable
@@ -4437,7 +4696,7 @@ def try_execute_wire_plan_select(
             else can_hydrate_natively
         )
         sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-        if custom_converters or not can_native:
+        if not can_native:
             try:
                 if is_sqlite:
                     rows = unified_session.exec_plan_values_list(
@@ -4453,20 +4712,10 @@ def try_execute_wire_plan_select(
             if rows is None:
                 return False, None
             if custom_converters and rows:
-                rows = apply_row_converters(rows, list(custom_converters), conn)
-            if can_native:
-                result = hydrate_models(
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    schema.attnames,
-                    [False] * len(schema.attnames),
-                    rows,
-                )
-            else:
-                result = _hydrate_wire_rows_from_db(
-                    qs.model, db_alias, schema.attnames, (), [], rows
-                )
+                rows = _apply_row_converters_fast(rows, custom_converters, conn)
+            result = _hydrate_wire_rows_from_db(
+                qs.model, db_alias, schema.attnames, (), [], rows, fetch_mode=fetch_mode
+            )
         elif limit_one_arg is not None:
             try:
                 if is_sqlite:
@@ -4497,6 +4746,10 @@ def try_execute_wire_plan_select(
             except Exception:
                 with conn.wrap_database_errors:
                     raise
+            if result is not None and custom_converters:
+                _apply_model_attr_converters_fast(result, schema.attnames, custom_converters, conn)
+            if result is not None:
+                apply_fetch_mode_to_models(result, fetch_mode)
         else:
             try:
                 if is_sqlite:
@@ -4523,6 +4776,10 @@ def try_execute_wire_plan_select(
             except Exception:
                 with conn.wrap_database_errors:
                     raise
+            if result is not None and custom_converters:
+                _apply_model_attr_converters_fast(result, schema.attnames, custom_converters, conn)
+            if result is not None:
+                apply_fetch_mode_to_models(result, fetch_mode)
         if result is None:
             return False, None
         if result or not exec_plan.is_known_empty():
@@ -4554,7 +4811,30 @@ def try_execute_wire_plan_select(
                     can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
                 )
             sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-            if not sr_converters and all_native_hydrate:
+            sr_ok_inplace = False
+            sr_base_mapped: tuple[tuple[str, Any, list[Any]], ...] = ()
+            sr_rel_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...] = ()
+            if all_native_hydrate:
+                if not sr_converters:
+                    sr_ok_inplace = True
+                else:
+                    sr_conv_specs = [
+                        (cache_name, t_attnames, col_start, pk_col_offset, parent_rel_idx)
+                        for (
+                            cache_name,
+                            t_attnames,
+                            _t_cb,
+                            col_start,
+                            pk_col_offset,
+                            _rev,
+                            parent_rel_idx,
+                            _t_inl,
+                        ) in rel_templates
+                    ]
+                    sr_ok_inplace, sr_base_mapped, sr_rel_mapped = _build_rel_attr_converter_plan(
+                        schema.attnames, sr_conv_specs, sr_converters
+                    )
+            if sr_ok_inplace:
                 rel_payload = [
                     (
                         cache_name,
@@ -4609,6 +4889,16 @@ def try_execute_wire_plan_select(
                         raise
                 if result is None:
                     return False, None
+                if sr_converters and result:
+                    _apply_model_and_rel_attr_converters_fast(
+                        result, sr_base_mapped, sr_rel_mapped, conn
+                    )
+                if result:
+                    apply_fetch_mode_to_models(
+                        result,
+                        fetch_mode,
+                        tuple((e[1].cache_name, e[3]) for e in rel_offsets),
+                    )
                 if result or not exec_plan.is_known_empty():
                     _WIRE_EXEC_INC()
                 return True, result
@@ -4627,32 +4917,70 @@ def try_execute_wire_plan_select(
             if rows is None:
                 return False, None
             if sr_converters and rows:
-                rows = apply_row_converters(rows, list(sr_converters), conn)
-            rel_meta = [
-                (
-                    cache_name,
-                    rel_offsets[idx][1].target_schema.model,
-                    t_attnames,
-                    col_start,
-                    len(t_attnames),
-                    pk_col_offset,
-                    reverse_cache_name,
-                    parent_rel_idx,
+                rows = _apply_row_converters_fast(rows, sr_converters, conn)
+            if all_native_hydrate:
+                rel_hydrate = [
+                    (
+                        cache_name,
+                        rel_offsets[idx][1].target_schema.model,
+                        t_attnames,
+                        [False] * len(t_attnames),
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                    for idx, (
+                        cache_name,
+                        t_attnames,
+                        _t_cb,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        _t_inl,
+                    ) in enumerate(rel_templates)
+                ]
+                result = hydrate_models_with_relations(
+                    qs.model,
+                    ModelState,
+                    db_alias,
+                    schema.attnames,
+                    [False] * len(schema.attnames),
+                    rel_hydrate,
+                    rows,
                 )
-                for idx, (
-                    cache_name,
-                    t_attnames,
-                    _t_cb,
-                    col_start,
-                    pk_col_offset,
-                    reverse_cache_name,
-                    parent_rel_idx,
-                    _t_inl,
-                ) in enumerate(rel_templates)
-            ]
-            result = _hydrate_wire_rows_from_db(
-                qs.model, db_alias, schema.attnames, (), rel_meta, rows
-            )
+                apply_fetch_mode_to_models(
+                    result,
+                    fetch_mode,
+                    tuple((e[1].cache_name, e[3]) for e in rel_offsets),
+                )
+            else:
+                rel_meta = [
+                    (
+                        cache_name,
+                        rel_offsets[idx][1].target_schema.model,
+                        t_attnames,
+                        col_start,
+                        len(t_attnames),
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                    for idx, (
+                        cache_name,
+                        t_attnames,
+                        _t_cb,
+                        col_start,
+                        pk_col_offset,
+                        reverse_cache_name,
+                        parent_rel_idx,
+                        _t_inl,
+                    ) in enumerate(rel_templates)
+                ]
+                result = _hydrate_wire_rows_from_db(
+                    qs.model, db_alias, schema.attnames, (), rel_meta, rows, fetch_mode=fetch_mode
+                )
             if result or not exec_plan.is_known_empty():
                 _WIRE_EXEC_INC()
             return True, result
@@ -4667,103 +4995,6 @@ def try_execute_wire_plan_select(
         return False, None
 
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-
-    if v_convs:
-        if iterable_cls is ModelIterable:
-            base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
-            base_field_count = base_total_len - len(ann_aliases)
-            if base_field_count < 0:
-                return False, None
-            if not is_deferred_active and base_field_count == len(schema.attnames):
-                base_field_attnames = schema.attnames
-            else:
-                projected_atts: list[str] = []
-                for item_kind, item_payload in exec_items[:base_field_count]:
-                    if item_kind != "col":
-                        return False, None
-                    item_jk, item_col = item_payload
-                    if item_jk is not None or item_col not in schema.fields_by_column:
-                        return False, None
-                    projected_atts.append(schema.fields_by_column[item_col].attname)
-                base_field_attnames = tuple(projected_atts)
-
-        try:
-            if is_sqlite:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg, sqlite_tz
-                )
-            else:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, limit_one_arg
-                )
-        except Exception:
-            with conn.wrap_database_errors:
-                raise
-        if rows is None:
-            return False, None
-        if rows:
-            rows = apply_row_converters(rows, list(v_convs), conn)
-
-        if iterable_cls is ModelIterable:
-            can_native_base = (
-                can_hydrate_model_natively(schema)
-                if can_hydrate_natively is None
-                else can_hydrate_natively
-            )
-            if not rel_offsets and not ann_aliases and can_native_base:
-                result = hydrate_models(
-                    qs.model,
-                    ModelState,
-                    db_alias,
-                    base_field_attnames,
-                    [False] * len(base_field_attnames),
-                    rows,
-                )
-            else:
-                rel_meta = []
-                for entry in rel_offsets:
-                    edge = entry[1]
-                    col_start = entry[2]
-                    parent_rel_idx = entry[3]
-                    target_schema = edge.target_schema
-                    t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                    if t_specs is not None:
-                        t_attnames = tuple(s.attname for s in t_specs)
-                        t_len = len(t_specs)
-                        t_pk_idx = next(
-                            i
-                            for i, s in enumerate(t_specs)
-                            if s.attname == target_schema.pk_spec.attname
-                        )
-                    else:
-                        t_attnames = target_schema.attnames
-                        t_len = len(target_schema.columns)
-                        t_pk_idx = target_schema.pk_index
-                    rel_meta.append(
-                        (
-                            edge.cache_name,
-                            target_schema.model,
-                            t_attnames,
-                            col_start,
-                            t_len,
-                            col_start + t_pk_idx,
-                            edge.reverse_cache_name,
-                            parent_rel_idx,
-                        )
-                    )
-                result = _hydrate_wire_rows_from_db(
-                    qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
-                )
-        elif iterable_cls is ValuesIterable:
-            keys = qs._native_select_keys
-            result = [dict(zip(keys, row)) for row in rows]
-        elif iterable_cls is FlatValuesListIterable:
-            result = [row[0] for row in rows]
-        else:
-            result = rows
-        if result or not exec_plan.is_known_empty():
-            _WIRE_EXEC_INC()
-        return True, result
 
     if iterable_cls is ModelIterable:
         base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
@@ -4792,7 +5023,51 @@ def try_execute_wire_plan_select(
             all_native_hydrate = can_hydrate_model_natively(schema) and all(
                 can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
             )
-        if not all_native_hydrate:
+        rel_ok_inplace = True
+        rel_base_mapped: tuple[tuple[str, Any, list[Any]], ...] = ()
+        rel_attr_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...] = ()
+        rel_spec_meta: list[tuple[str, type, tuple[str, ...], int, int, int, str | None, int | None]] = []
+        if rel_offsets:
+            for entry in rel_offsets:
+                edge = entry[1]
+                col_start = entry[2]
+                parent_rel_idx = entry[3]
+                target_schema = edge.target_schema
+                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
+                if t_specs is not None:
+                    t_attnames = tuple(s.attname for s in t_specs)
+                    t_len = len(t_specs)
+                    t_pk_idx = next(
+                        i
+                        for i, s in enumerate(t_specs)
+                        if s.attname == target_schema.pk_spec.attname
+                    )
+                else:
+                    t_attnames = target_schema.attnames
+                    t_len = len(target_schema.columns)
+                    t_pk_idx = target_schema.pk_index
+                rel_spec_meta.append(
+                    (
+                        edge.cache_name,
+                        target_schema.model,
+                        t_attnames,
+                        col_start,
+                        t_len,
+                        col_start + t_pk_idx,
+                        edge.reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                )
+            if v_convs and all_native_hydrate:
+                rel_conv_specs = [
+                    (cn, t_atts, cs, pk_off, p_idx)
+                    for cn, _m, t_atts, cs, _tl, pk_off, _rev, p_idx in rel_spec_meta
+                ]
+                rel_ok_inplace, rel_base_mapped, rel_attr_mapped = _build_rel_attr_converter_plan(
+                    base_attnames, rel_conv_specs, v_convs
+                )
+
+        if not all_native_hydrate or (rel_offsets and not rel_ok_inplace):
             try:
                 if is_sqlite:
                     rows = unified_session.exec_plan_values_list(
@@ -4807,40 +5082,37 @@ def try_execute_wire_plan_select(
                     raise
             if rows is None:
                 return False, None
-            rel_meta = []
-            for entry in rel_offsets:
-                edge = entry[1]
-                col_start = entry[2]
-                parent_rel_idx = entry[3]
-                target_schema = edge.target_schema
-                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                if t_specs is not None:
-                    t_attnames = tuple(s.attname for s in t_specs)
-                    t_len = len(t_specs)
-                    t_pk_idx = next(
-                        i
-                        for i, s in enumerate(t_specs)
-                        if s.attname == target_schema.pk_spec.attname
-                    )
-                else:
-                    t_attnames = target_schema.attnames
-                    t_len = len(target_schema.columns)
-                    t_pk_idx = target_schema.pk_index
-                rel_meta.append(
-                    (
-                        edge.cache_name,
-                        target_schema.model,
-                        t_attnames,
-                        col_start,
-                        t_len,
-                        col_start + t_pk_idx,
-                        edge.reverse_cache_name,
-                        parent_rel_idx,
-                    )
+            if v_convs and rows:
+                rows = _apply_row_converters_fast(rows, v_convs, conn)
+            if all_native_hydrate and rel_spec_meta:
+                rel_hydrate = [
+                    (cn, m, t_atts, [False] * t_len, cs, pk_off, rev, p_idx)
+                    for cn, m, t_atts, cs, t_len, pk_off, rev, p_idx in rel_spec_meta
+                ]
+                result = hydrate_models_with_relations(
+                    qs.model,
+                    ModelState,
+                    db_alias,
+                    base_attnames,
+                    [False] * len(base_attnames),
+                    rel_hydrate,
+                    rows,
                 )
-            result = _hydrate_wire_rows_from_db(
-                qs.model, db_alias, base_field_attnames, ann_aliases, rel_meta, rows
-            )
+                apply_fetch_mode_to_models(
+                    result,
+                    fetch_mode,
+                    tuple((cn, p_idx) for cn, _m, _ta, _cs, _tl, _pk, _rv, p_idx in rel_spec_meta),
+                )
+            else:
+                result = _hydrate_wire_rows_from_db(
+                    qs.model,
+                    db_alias,
+                    base_field_attnames,
+                    ann_aliases,
+                    rel_spec_meta,
+                    rows,
+                    fetch_mode=fetch_mode,
+                )
             if result or not exec_plan.is_known_empty():
                 _WIRE_EXEC_INC()
             return True, result
@@ -4851,43 +5123,20 @@ def try_execute_wire_plan_select(
         if rel_offsets:
             base_len = len(base_attnames)
             base_coercions_b = coercions_b[:base_len]
-            rel_payload = []
-            for entry in rel_offsets:
-                edge = entry[1]
-                col_start = entry[2]
-                parent_rel_idx = entry[3]
-                target_schema = edge.target_schema
-                t_specs = entry[4] if len(entry) >= 5 and entry[4] is not None else None
-                if t_specs is not None:
-                    t_attnames = tuple(s.attname for s in t_specs)
-                    t_len = len(t_specs)
-                    t_pk_idx = next(
-                        i
-                        for i, s in enumerate(t_specs)
-                        if s.attname == target_schema.pk_spec.attname
-                    )
-                else:
-                    t_attnames = target_schema.attnames
-                    t_len = len(target_schema.columns)
-                    t_pk_idx = target_schema.pk_index
-                t_coercions_b = coercions_b[col_start : col_start + t_len]
-                t_use_inline = not any(
-                    hasattr(getattr(target_schema.model, att, None), "__set__")
-                    for att in t_attnames
+            rel_payload = [
+                (
+                    cn,
+                    m,
+                    t_atts,
+                    coercions_b[cs : cs + t_len],
+                    cs,
+                    pk_off,
+                    rev,
+                    p_idx,
+                    not any(hasattr(getattr(m, att, None), "__set__") for att in t_atts),
                 )
-                rel_payload.append(
-                    (
-                        edge.cache_name,
-                        target_schema.model,
-                        t_attnames,
-                        t_coercions_b,
-                        col_start,
-                        col_start + t_pk_idx,
-                        edge.reverse_cache_name,
-                        parent_rel_idx,
-                        t_use_inline,
-                    )
-                )
+                for cn, m, t_atts, cs, t_len, pk_off, rev, p_idx in rel_spec_meta
+            ]
             try:
                 if is_sqlite:
                     result = unified_session.exec_plan_models_with_relations(
@@ -5036,6 +5285,28 @@ def try_execute_wire_plan_select(
 
     if result is None:
         return False, None
+    if v_convs and result:
+        if iterable_cls is ModelIterable:
+            if rel_offsets:
+                _apply_model_and_rel_attr_converters_fast(
+                    result, rel_base_mapped, rel_attr_mapped, conn
+                )
+            else:
+                _apply_model_attr_converters_fast(result, base_attnames, v_convs, conn)
+        elif iterable_cls is ValuesIterable:
+            _apply_values_dict_converters_fast(result, qs._native_select_keys, v_convs, conn)
+        elif iterable_cls is FlatValuesListIterable:
+            result = _apply_flat_converters_fast(result, v_convs[0], conn)
+        else:
+            result = _apply_row_converters_fast(result, v_convs, conn)
+    if iterable_cls is ModelIterable and result:
+        apply_fetch_mode_to_models(
+            result,
+            fetch_mode,
+            tuple((cn, p_idx) for cn, _m, _ta, _cs, _tl, _pk, _rv, p_idx in rel_spec_meta)
+            if rel_offsets
+            else None,
+        )
     if result or not exec_plan.is_known_empty():
         _WIRE_EXEC_INC()
     return True, result
@@ -5170,6 +5441,8 @@ def try_execute_wire_plan_models(
     db_alias: str,
     exec_plan: Any,
     selected_specs: tuple[FieldSpec, ...] | None = None,
+    *,
+    fetch_mode: Any = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
@@ -5185,12 +5458,18 @@ def try_execute_wire_plan_models(
                 if is_empty:
                     return True, []
                 return try_execute_wire_model_select(
-                    uconn, schema, db_alias, sql_str, params, selected_specs=selected_specs
+                    uconn,
+                    schema,
+                    db_alias,
+                    sql_str,
+                    params,
+                    selected_specs=selected_specs,
+                    fetch_mode=fetch_mode,
                 )
         return False, None
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
 
     if selected_specs is None:
         eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
@@ -5207,13 +5486,13 @@ def try_execute_wire_plan_models(
         if not v_eligible:
             return False, None
         attnames = tuple(s.attname for s in selected_specs)
-        use_inline = not custom_converters and not any(
+        use_inline = not any(
             hasattr(getattr(schema.model, att, None), "__set__") for att in attnames
         )
 
     can_native = can_hydrate_model_natively(schema)
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-    if not custom_converters and can_native:
+    if can_native:
         try:
             if is_sqlite:
                 result = unified_session.exec_plan_models(
@@ -5241,6 +5520,9 @@ def try_execute_wire_plan_models(
                 raise
         if result is None:
             return False, None
+        if custom_converters and result:
+            _apply_model_attr_converters_fast(result, attnames, custom_converters, conn)
+        apply_fetch_mode_to_models(result, fetch_mode)
         if result or not exec_plan.is_known_empty():
             _WIRE_EXEC_INC()
         return True, result
@@ -5258,18 +5540,10 @@ def try_execute_wire_plan_models(
     if rows is None:
         return False, None
     if custom_converters and rows:
-        rows = apply_row_converters(rows, list(custom_converters), conn)
-    if can_native:
-        result = hydrate_models(
-            schema.model,
-            ModelState,
-            db_alias,
-            attnames,
-            [False] * len(attnames),
-            rows,
-        )
-    else:
-        result = _hydrate_wire_rows_from_db(schema.model, db_alias, attnames, (), [], rows)
+        rows = _apply_row_converters_fast(rows, custom_converters, conn)
+    result = _hydrate_wire_rows_from_db(
+        schema.model, db_alias, attnames, (), [], rows, fetch_mode=fetch_mode
+    )
     if result or not exec_plan.is_known_empty():
         _WIRE_EXEC_INC()
     return True, result
@@ -5290,7 +5564,7 @@ def try_execute_wire_plan_values_list(
         return False, None
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
     exec_items = (("col", (None, target_spec.column)),)
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
         schema, exec_items, {}, conn, tz_key
@@ -5299,27 +5573,6 @@ def try_execute_wire_plan_values_list(
         return False, None
 
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-    if custom_converters:
-        try:
-            if is_sqlite:
-                rows = unified_session.exec_plan_values_list(
-                    exec_plan, coercions_b, False, None, sqlite_tz
-                )
-            else:
-                rows = unified_session.exec_plan_values_list(exec_plan, coercions_b, False, None)
-        except Exception:
-            with conn.wrap_database_errors:
-                raise
-        if rows is None:
-            return False, None
-        if rows:
-            rows = apply_row_converters(rows, list(custom_converters), conn)
-        if rows or not exec_plan.is_known_empty():
-            _WIRE_EXEC_INC()
-        if flat:
-            return True, [r[0] for r in rows]
-        return True, rows
-
     try:
         if is_sqlite:
             out = unified_session.exec_plan_values_list(
@@ -5332,6 +5585,11 @@ def try_execute_wire_plan_values_list(
             raise
     if out is None:
         return False, None
+    if custom_converters and out:
+        if flat:
+            out = _apply_flat_converters_fast(out, custom_converters[0], conn)
+        else:
+            out = _apply_row_converters_fast(out, custom_converters, conn)
     if out or not exec_plan.is_known_empty():
         _WIRE_EXEC_INC()
     return True, out
@@ -5345,6 +5603,7 @@ def try_execute_wire_get_pk(
     *,
     can_hydrate_natively: bool | None = None,
     selected_specs: tuple[FieldSpec, ...] | None = None,
+    fetch_mode: Any = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
@@ -5353,7 +5612,7 @@ def try_execute_wire_get_pk(
         return False, None
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
     if selected_specs is None:
         eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
             schema, conn, tz_key
@@ -5371,7 +5630,7 @@ def try_execute_wire_get_pk(
             return False, None
         select_cols = tuple(s.column for s in selected_specs)
         attnames = tuple(s.attname for s in selected_specs)
-        use_inline = not custom_converters and not any(
+        use_inline = not any(
             hasattr(getattr(schema.model, att, None), "__set__") for att in attnames
         )
 
@@ -5381,7 +5640,7 @@ def try_execute_wire_get_pk(
         else can_hydrate_natively
     )
     sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
-    if not custom_converters and can_native:
+    if can_native:
         try:
             if is_sqlite:
                 result = unified_session.exec_plan_get_pk(
@@ -5415,6 +5674,9 @@ def try_execute_wire_get_pk(
                 raise
         if result is None:
             return False, None
+        if custom_converters and result:
+            _apply_model_attr_converters_fast(result, attnames, custom_converters, conn)
+        apply_fetch_mode_to_models(result, fetch_mode)
         _WIRE_EXEC_INC()
         return True, result
 
@@ -5442,18 +5704,10 @@ def try_execute_wire_get_pk(
     if rows is None:
         return False, None
     if custom_converters and rows:
-        rows = apply_row_converters(rows, list(custom_converters), conn)
-    if can_native:
-        result = hydrate_models(
-            schema.model,
-            ModelState,
-            db_alias,
-            attnames,
-            [False] * len(attnames),
-            rows,
-        )
-    else:
-        result = _hydrate_wire_rows_from_db(schema.model, db_alias, attnames, (), [], rows)
+        rows = _apply_row_converters_fast(rows, custom_converters, conn)
+    result = _hydrate_wire_rows_from_db(
+        schema.model, db_alias, attnames, (), [], rows, fetch_mode=fetch_mode
+    )
     _WIRE_EXEC_INC()
     return True, result
 
@@ -5473,7 +5727,7 @@ def try_execute_wire_get_pk_rows(
         return False, None
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if schema.has_tz_sensitive_field else None
+    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
     if is_full:
         eligible, coercions_b, _, custom_converters = _get_model_wire_meta_hybrid(
             schema, conn, tz_key
@@ -5599,51 +5853,6 @@ def try_execute_wire_values_list(
             return [r[0] for r in fb_rows]
         return fb_rows
 
-    if custom_converters:
-        if not has_wrappers:
-            if unified_session is not None:
-                try:
-                    rows = unified_session.exec_values_list(
-                        sql_str, resolved_params, coercions_b, False
-                    )
-                except Exception:
-                    with conn.wrap_database_errors:
-                        raise
-            else:
-                rows = wire_exec_values_list(
-                    vendor,
-                    target,
-                    sql_str,
-                    resolved_params,
-                    coercions_b,
-                    False,
-                    _resolve_wire_pg_prepare_threshold(conn),
-                )
-        else:
-            pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
-            status, rows = _run_wrapped_select_call(
-                conn,
-                sql_str,
-                resolved_params,
-                unified_session,
-                vendor,
-                (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
-                if unified_session is not None
-                else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
-            )
-            if status == "short_circuit":
-                return True, []
-            if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
-                return True, _finish_fb(rows)
-        if rows is None:
-            return False, None
-        rows = apply_row_converters(rows, list(custom_converters), conn)
-        _WIRE_EXEC_INC()
-        if flat:
-            return True, [r[0] for r in rows]
-        return True, rows
-
     if not has_wrappers:
         if unified_session is not None:
             try:
@@ -5680,6 +5889,11 @@ def try_execute_wire_values_list(
             return True, _finish_fb(out)
     if out is None:
         return False, None
+    if custom_converters and out:
+        if flat:
+            out = _apply_flat_converters_fast(out, custom_converters[0], conn)
+        else:
+            out = _apply_row_converters_fast(out, custom_converters, conn)
     _WIRE_EXEC_INC()
     return True, out
 

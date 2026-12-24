@@ -33,6 +33,7 @@ from django.db.models.utils import create_namedtuple_class, resolve_callables
 
 from stochelo import shadow as _shadow
 from stochelo._native import (
+    NativeExpr,
     NativeFilter,
     apply_refresh_row,
     async_wire_close_pools,
@@ -80,6 +81,8 @@ from stochelo.bridge import (
     prepare_create_payload,
     prepare_related_fields_for_bulk,
     prepare_update_assignments,
+    validate_bit_agg_features,
+    validate_uuid_features,
 )
 from stochelo.cascade import _pk_is_supported_scalar, _prep_pk_param, compile_joined_delete
 from stochelo.combinators import (
@@ -108,13 +111,16 @@ from stochelo.prefetch import (
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
     FieldSpec,
     ForwardFkSpec,
+    HAS_FETCH_MODES,
     JoinEdge,
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
     apply_bulk_auto_now_fields,
+    apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -154,11 +160,17 @@ from stochelo.upserts import (
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
-    _get_model_wire_meta,
+    _apply_flat_converters_fast,
+    _apply_model_and_rel_attr_converters_fast,
+    _apply_model_attr_converters_fast,
+    _apply_row_converters_fast,
+    _apply_values_dict_converters_fast,
+    _build_rel_attr_converter_plan,
+    _get_items_wire_coercions_hybrid,
+    _get_model_wire_meta_hybrid,
     _get_returning_wire_coercions,
     _map_agg_coercion,
-    _resolve_wire_col_coercion,
-    _resolve_wire_items_coercions,
+    _resolve_wire_col_coercion_hybrid,
     _resolve_wire_params,
     _wire_tz_cache_key,
     is_direct_driver_enabled,
@@ -172,6 +184,7 @@ _ASYNC_MAX_WORKERS = 16
 _EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR: ThreadPoolExecutor | None = None
 _ASYNC_EXECUTOR_PID: int = os.getpid()
+_ASYNC_PG_VERSION_CACHE: dict[str, int] = {}
 
 
 @dataclass
@@ -247,6 +260,7 @@ def _reset_after_fork_python() -> None:
     _EXECUTOR_LOCK = threading.Lock()
     _ASYNC_EXECUTOR = None
     _ASYNC_EXECUTOR_PID = os.getpid()
+    _ASYNC_PG_VERSION_CACHE.clear()
     _ASYNC_WIRE_TELEMETRY._lock = threading.Lock()
 
 
@@ -316,7 +330,55 @@ def reset_async_wire_telemetry() -> None:
 
 
 def close_async_wire_pools() -> None:
+    _ASYNC_PG_VERSION_CACHE.clear()
     async_wire_close_pools()
+
+
+async def _ensure_async_pg_version(
+    dsn: str, conn: Any, prepare_threshold: int | None
+) -> None:
+    if conn.vendor != "postgresql":
+        return
+    if "pg_version" in conn.__dict__:
+        return
+    feats_dict = getattr(conn.features, "__dict__", {})
+    if (
+        "is_postgresql_18" in feats_dict
+        and "supports_uuid7_function" in feats_dict
+        and "supports_uuid7_function_shift" in feats_dict
+    ):
+        return
+    cached = _ASYNC_PG_VERSION_CACHE.get(dsn)
+    if cached is not None:
+        conn.__dict__["pg_version"] = cached
+        return
+    loop = asyncio.get_running_loop()
+    ver = await loop.run_in_executor(
+        _get_async_executor(),
+        async_wire_exec_count,
+        dsn,
+        "SELECT current_setting('server_version_num')::bigint",
+        (),
+        prepare_threshold,
+    )
+    if ver is not None:
+        ver_int = int(ver)
+        _ASYNC_PG_VERSION_CACHE[dsn] = ver_int
+        conn.__dict__["pg_version"] = ver_int
+
+
+async def _validate_async_uuid_features(
+    has_uuid4: bool,
+    has_uuid7: bool,
+    has_uuid7_shift: bool,
+    dsn: str,
+    conn: Any,
+    prepare_threshold: int | None,
+) -> bool:
+    if not (has_uuid4 or has_uuid7 or has_uuid7_shift):
+        return False
+    await _ensure_async_pg_version(dsn, conn, prepare_threshold)
+    return validate_uuid_features(has_uuid4, has_uuid7, has_uuid7_shift, conn)
 
 
 def evaluate_async_pg_route(
@@ -523,7 +585,7 @@ def _flush_async_deferred_filter(qs: QuerySet) -> None:
         has_non_shadow_query(qs)
 
 
-def _prepare_async_model_select_spec(
+async def _prepare_async_model_select_spec(
     *,
     model: type[models.Model],
     db_alias: str,
@@ -539,6 +601,9 @@ def _prepare_async_model_select_spec(
     select_related_restricted: bool,
     filtered_relations: dict[str, Any] | None,
     conn: Any,
+    dsn: str,
+    prepare_threshold: int | None,
+    fetch_mode: Any = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     if schema.is_mti and not schema.parent_joins:
         return False, None, "mti_model"
@@ -577,6 +642,10 @@ def _prepare_async_model_select_spec(
         ]
         ann_names_list: list[str] = []
         for alias, ann in selected_annotations.items():
+            if ann.agg is not None and ann.agg.bit_agg_name is not None:
+                validate_bit_agg_features(
+                    ann.agg.bit_agg_name, ann.agg.bit_agg_has_default, conn
+                )
             ann_names_list.append(alias)
             if ann.is_agg and ann.agg is not None:
                 model_items.append(("agg", ann.agg))
@@ -679,6 +748,11 @@ def _prepare_async_model_select_spec(
         order_explicit,
         order_joins,
     )
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
         return True, {"is_empty": True}, None
@@ -688,7 +762,9 @@ def _prepare_async_model_select_spec(
         return False, None, "non_primitive_or_converter"
 
     if not exec_items and not ann_aliases and not rel_offsets and not is_deferred_active:
-        eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+        eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+            schema, conn
+        )
         if not eligible:
             return False, None, "non_primitive_or_converter"
         return (
@@ -703,14 +779,18 @@ def _prepare_async_model_select_spec(
                 "base_attnames": schema.attnames,
                 "coercions_b": coercions_b,
                 "use_inline": use_inline,
+                "converters": custom_converters,
+                "conn": conn if custom_converters else None,
+                "fetch_mode": fetch_mode,
             },
             None,
         )
 
-    coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-    if coercions is None:
+    v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
+        schema, exec_items, joins_by_key, conn
+    )
+    if not v_eligible:
         return False, None, "non_primitive_or_converter"
-    coercions_b = bytes(coercions)
 
     base_field_attnames = (
         tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
@@ -724,6 +804,8 @@ def _prepare_async_model_select_spec(
         base_len = len(base_attnames)
         base_coercions_b = coercions_b[:base_len]
         rel_payload = []
+        rel_conv_specs: list[tuple[str, tuple[str, ...], int, int, int | None]] = []
+        rel_payload_hydrate: list[Any] = []
         for _join_key, edge, col_start, parent_rel_idx, t_specs in rel_offsets:
             target_schema = edge.target_schema
             if t_specs is target_schema.concrete_fields:
@@ -756,6 +838,50 @@ def _prepare_async_model_select_spec(
                     t_use_inline,
                 )
             )
+            if custom_converters:
+                rel_conv_specs.append(
+                    (edge.cache_name, t_attnames, col_start, col_start + t_pk_idx, parent_rel_idx)
+                )
+                rel_payload_hydrate.append(
+                    (
+                        edge.cache_name,
+                        target_schema.model,
+                        t_attnames,
+                        [False] * t_len,
+                        col_start,
+                        col_start + t_pk_idx,
+                        edge.reverse_cache_name,
+                        parent_rel_idx,
+                    )
+                )
+        rel_chain = tuple((edge.cache_name, parent_rel_idx) for _jk, edge, _cs, parent_rel_idx, _ts in rel_offsets)
+        if custom_converters:
+            ok_inplace, base_mapped, rel_mapped = _build_rel_attr_converter_plan(
+                base_attnames, rel_conv_specs, custom_converters
+            )
+            if not ok_inplace:
+                return (
+                    True,
+                    {
+                        "is_empty": False,
+                        "mode": "rows_with_relations",
+                        "sql": sql_str,
+                        "params": resolved_params,
+                        "model": model,
+                        "db_alias": db_alias,
+                        "base_attnames": base_attnames,
+                        "all_coercions_b": coercions_b,
+                        "rel_payload_hydrate": rel_payload_hydrate,
+                        "converters": custom_converters,
+                        "conn": conn,
+                        "fetch_mode": fetch_mode,
+                        "rel_chain": rel_chain,
+                    },
+                    None,
+                )
+        else:
+            base_mapped = ()
+            rel_mapped = ()
         return (
             True,
             {
@@ -769,6 +895,11 @@ def _prepare_async_model_select_spec(
                 "base_coercions_b": base_coercions_b,
                 "base_use_inline": base_use_inline,
                 "rel_payload": rel_payload,
+                "base_attr_convs": base_mapped,
+                "rel_attr_convs": rel_mapped,
+                "conn": conn if custom_converters else None,
+                "fetch_mode": fetch_mode,
+                "rel_chain": rel_chain,
             },
             None,
         )
@@ -785,6 +916,9 @@ def _prepare_async_model_select_spec(
             "base_attnames": base_attnames,
             "coercions_b": coercions_b,
             "use_inline": base_use_inline,
+            "converters": custom_converters,
+            "conn": conn if custom_converters else None,
+            "fetch_mode": fetch_mode,
         },
         None,
     )
@@ -799,8 +933,9 @@ async def _exec_async_model_select_spec(
         return []
     loop = asyncio.get_running_loop()
     executor = _get_async_executor()
-    if spec["mode"] == "models_with_relations":
-        return await loop.run_in_executor(
+    mode = spec["mode"]
+    if mode == "models_with_relations":
+        result = await loop.run_in_executor(
             executor,
             async_wire_exec_models_with_relations,
             dsn,
@@ -815,7 +950,41 @@ async def _exec_async_model_select_spec(
             spec["rel_payload"],
             prepare_threshold,
         )
-    return await loop.run_in_executor(
+        if result is not None and (spec.get("base_attr_convs") or spec.get("rel_attr_convs")):
+            _apply_model_and_rel_attr_converters_fast(
+                result, spec["base_attr_convs"], spec["rel_attr_convs"], spec["conn"]
+            )
+        if result:
+            apply_fetch_mode_to_models(result, spec.get("fetch_mode"), spec.get("rel_chain"))
+        return result
+    if mode == "rows_with_relations":
+        rows = await loop.run_in_executor(
+            executor,
+            async_wire_exec_values_list,
+            dsn,
+            spec["sql"],
+            spec["params"],
+            spec["all_coercions_b"],
+            False,
+            prepare_threshold,
+        )
+        if rows is None:
+            return None
+        if rows and spec.get("converters"):
+            rows = _apply_row_converters_fast(rows, spec["converters"], spec["conn"])
+        hydrated = hydrate_models_with_relations(
+            spec["model"],
+            ModelState,
+            spec["db_alias"],
+            spec["base_attnames"],
+            [False] * len(spec["base_attnames"]),
+            spec["rel_payload_hydrate"],
+            rows,
+        )
+        if hydrated:
+            apply_fetch_mode_to_models(hydrated, spec.get("fetch_mode"), spec.get("rel_chain"))
+        return hydrated
+    result = await loop.run_in_executor(
         executor,
         async_wire_exec_models,
         dsn,
@@ -829,6 +998,13 @@ async def _exec_async_model_select_spec(
         spec["use_inline"],
         prepare_threshold,
     )
+    if result is not None and spec.get("converters"):
+        _apply_model_attr_converters_fast(
+            result, spec["base_attnames"], spec["converters"], spec["conn"]
+        )
+    if result:
+        apply_fetch_mode_to_models(result, spec.get("fetch_mode"))
+    return result
 
 
 def _preflight_async_prefetch_lookups(
@@ -1077,7 +1253,7 @@ def _resolve_async_prefetch_source_qs(
     )
 
 
-def _prepare_async_prefetch_model_task(
+async def _prepare_async_prefetch_model_task(
     *,
     kind: str,
     instances: list[Model],
@@ -1086,6 +1262,8 @@ def _prepare_async_prefetch_model_task(
     target_schema: ModelNativeSchema,
     db_alias: str,
     conn: Any,
+    dsn: str,
+    prepare_threshold: int | None,
     custom_qs: QuerySet | None,
     to_attr: str | None,
     fk: ForwardFkSpec | None = None,
@@ -1253,7 +1431,7 @@ def _prepare_async_prefetch_model_task(
             sr_restricted = True
             filtered_rels = None
 
-        ok_sel, select_spec, sel_reason = _prepare_async_model_select_spec(
+        ok_sel, select_spec, sel_reason = await _prepare_async_model_select_spec(
             model=target_schema.model,
             db_alias=db_alias,
             plan=exec_plan,
@@ -1268,6 +1446,8 @@ def _prepare_async_prefetch_model_task(
             select_related_restricted=sr_restricted,
             filtered_relations=filtered_rels,
             conn=conn,
+            dsn=dsn,
+            prepare_threshold=prepare_threshold,
         )
         if not ok_sel or select_spec is None:
             return False, None, sel_reason or "prefetch_unsupported_queryset"
@@ -1301,7 +1481,7 @@ def _prepare_async_prefetch_model_task(
     )
 
 
-def _prepare_async_prefetch_m2m_task(
+async def _prepare_async_prefetch_m2m_task(
     *,
     instances: list[Model],
     cur_model: type[Model],
@@ -1310,6 +1490,8 @@ def _prepare_async_prefetch_m2m_task(
     target_schema: ModelNativeSchema,
     db_alias: str,
     conn: Any,
+    dsn: str,
+    prepare_threshold: int | None,
     custom_qs: QuerySet | None,
     to_attr: str | None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
@@ -1461,6 +1643,10 @@ def _prepare_async_prefetch_m2m_task(
         ]
         ann_names_list: list[str] = []
         for alias, ann in selected_annotations.items():
+            if ann.agg is not None and ann.agg.bit_agg_name is not None:
+                validate_bit_agg_features(
+                    ann.agg.bit_agg_name, ann.agg.bit_agg_has_default, conn
+                )
             ann_names_list.append(alias)
             if ann.is_agg and ann.agg is not None:
                 model_items.append(("agg", ann.agg))
@@ -1522,24 +1708,30 @@ def _prepare_async_prefetch_m2m_task(
                 getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
 
+        u4, u7, u7s = exec_plan.uuid_feature_flags()
+        if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+            u4, u7, u7s, dsn, conn, prepare_threshold
+        ):
+            exec_plan = exec_plan.with_pg_legacy_uuid4()
         is_empty, sql_str, params = exec_plan.compile_select("postgresql")
         if not is_empty:
             resolved_params = _resolve_wire_params(params, conn)
             if resolved_params is None:
                 return False, None, "non_primitive_or_converter"
 
-            base_coercions = _resolve_wire_items_coercions(
+            base_eligible, base_coercions_b, base_converters = _get_items_wire_coercions_hybrid(
                 target_schema, exec_items[:-1], joins_by_key, conn
             )
-            if base_coercions is None:
+            if not base_eligible:
                 return False, None, "non_primitive_or_converter"
             cur_parent_joins = {e.join_key: e for e in cur_schema.parent_joins}
-            key_tag = _resolve_wire_col_coercion(
+            key_res = _resolve_wire_col_coercion_hybrid(
                 cur_schema, src_spec.parent_join_key, m2m.source_col, cur_parent_joins, conn
             )
-            if key_tag is None:
+            if key_res is None:
                 return False, None, "non_primitive_or_converter"
-            full_coercions_b = bytes(base_coercions) + bytes((key_tag,))
+            key_tag, key_conv_entry = key_res
+            full_coercions_b = base_coercions_b + bytes((key_tag,))
 
             base_field_attnames = (
                 tuple(s.attname for s in target_specs)
@@ -1564,6 +1756,9 @@ def _prepare_async_prefetch_m2m_task(
                     "base_attnames": base_attnames,
                     "full_coercions_b": full_coercions_b,
                     "base_use_inline": base_use_inline,
+                    "base_converters": base_converters,
+                    "key_conv": key_conv_entry,
+                    "conn": conn if (base_converters or key_conv_entry is not None) else None,
                 }
             else:
                 rel_payload_hydrate: list[Any] = []
@@ -1586,6 +1781,9 @@ def _prepare_async_prefetch_m2m_task(
                             parent_rel_idx,
                         )
                     )
+                row_convs = list(base_converters)
+                if key_conv_entry is not None:
+                    row_convs.append((key_col_idx, key_conv_entry[0], key_conv_entry[1]))
                 m2m_exec_spec = {
                     "mode": "rows_with_relations",
                     "sql": sql_str,
@@ -1596,6 +1794,8 @@ def _prepare_async_prefetch_m2m_task(
                     "full_coercions_b": full_coercions_b,
                     "rel_payload_hydrate": rel_payload_hydrate,
                     "key_col_idx": key_col_idx,
+                    "row_converters": tuple(row_convs),
+                    "conn": conn if row_convs else None,
                 }
 
     preserve_m2m_state = has_m2m_deferred or needs_m2m_rich
@@ -1635,7 +1835,7 @@ async def _exec_async_prefetch_db_task(
         loop = asyncio.get_running_loop()
         executor = _get_async_executor()
         if spec["mode"] == "models_with_key":
-            return await loop.run_in_executor(
+            raw_m2m = await loop.run_in_executor(
                 executor,
                 async_wire_exec_models_with_key,
                 dsn,
@@ -1649,6 +1849,22 @@ async def _exec_async_prefetch_db_task(
                 spec["base_use_inline"],
                 prepare_threshold,
             )
+            if raw_m2m is None:
+                return None
+            base_convs = spec.get("base_converters")
+            key_conv = spec.get("key_conv")
+            if base_convs or key_conv is not None:
+                models_out, keys_out = raw_m2m
+                if base_convs and models_out:
+                    _apply_model_attr_converters_fast(
+                        models_out, spec["base_attnames"], base_convs, spec["conn"]
+                    )
+                if key_conv is not None and keys_out:
+                    keys_out = _apply_flat_converters_fast(
+                        keys_out, (0, key_conv[0], key_conv[1]), spec["conn"]
+                    )
+                return (models_out, keys_out)
+            return raw_m2m
         rows = await loop.run_in_executor(
             executor,
             async_wire_exec_values_list,
@@ -1661,6 +1877,9 @@ async def _exec_async_prefetch_db_task(
         )
         if rows is None:
             return None
+        row_convs = spec.get("row_converters")
+        if row_convs and rows:
+            rows = _apply_row_converters_fast(rows, row_convs, spec["conn"])
         models_out = hydrate_models_with_relations(
             spec["model"],
             ModelState,
@@ -1768,6 +1987,15 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
         m2m_key_col = None
     else:
         all_targets, m2m_pair_src, m2m_key_col = raw_result
+
+    if all_targets and HAS_FETCH_MODES:
+        m2m_spec = task.get("m2m_spec")
+        rel_h = m2m_spec.get("rel_payload_hydrate") if isinstance(m2m_spec, dict) else None
+        apply_fetch_mode_to_models(
+            all_targets,
+            task.get("fetch_mode"),
+            tuple((rp[0], rp[7]) for rp in rel_h) if rel_h else None,
+        )
 
     if to_attr is not None:
         attach_prefetch_m2m(
@@ -1995,7 +2223,7 @@ async def _run_async_prefetch_related(
                         return False, "prefetch_conflicting_lookups"
                     deferred_for_next_wave.append(cursor)
                     continue
-                ok_t, task, task_reason = _prepare_async_prefetch_model_task(
+                ok_t, task, task_reason = await _prepare_async_prefetch_model_task(
                     kind="forward_fk",
                     instances=cursor.instances,
                     cur_model=cur_model,
@@ -2003,6 +2231,8 @@ async def _run_async_prefetch_related(
                     target_schema=target_schema,
                     db_alias=db_alias,
                     conn=conn,
+                    dsn=dsn,
+                    prepare_threshold=prepare_threshold,
                     custom_qs=cur_custom_qs,
                     to_attr=cur_to_attr,
                     fk=fk,
@@ -2027,7 +2257,7 @@ async def _run_async_prefetch_related(
                             return False, "prefetch_conflicting_lookups"
                         deferred_for_next_wave.append(cursor)
                         continue
-                    ok_t, task, task_reason = _prepare_async_prefetch_model_task(
+                    ok_t, task, task_reason = await _prepare_async_prefetch_model_task(
                         kind="reverse_o2o" if rev.is_one_to_one else "reverse_fk",
                         instances=cursor.instances,
                         cur_model=cur_model,
@@ -2035,6 +2265,8 @@ async def _run_async_prefetch_related(
                         target_schema=target_schema,
                         db_alias=db_alias,
                         conn=conn,
+                        dsn=dsn,
+                        prepare_threshold=prepare_threshold,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                         rev=rev,
@@ -2059,7 +2291,7 @@ async def _run_async_prefetch_related(
                             return False, "prefetch_conflicting_lookups"
                         deferred_for_next_wave.append(cursor)
                         continue
-                    ok_t, task, task_reason = _prepare_async_prefetch_m2m_task(
+                    ok_t, task, task_reason = await _prepare_async_prefetch_m2m_task(
                         instances=cursor.instances,
                         cur_model=cur_model,
                         cur_schema=cur_schema,
@@ -2067,6 +2299,8 @@ async def _run_async_prefetch_related(
                         target_schema=target_schema,
                         db_alias=db_alias,
                         conn=conn,
+                        dsn=dsn,
+                        prepare_threshold=prepare_threshold,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                     )
@@ -2079,6 +2313,22 @@ async def _run_async_prefetch_related(
             if cur_to_attr is not None:
                 wave_producing_to_attrs.setdefault(inst_key, set()).add(cur_to_attr)
             task["explicit_qs"] = cur_custom_qs
+            if HAS_FETCH_MODES:
+                if task["kind"] in ("forward_fk", "reverse_o2o"):
+                    eff_fm = (
+                        getattr(cur_custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                        if cur_custom_qs is not None
+                        else getattr(cursor.instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+                    )
+                else:
+                    eff_fm = (
+                        getattr(cur_custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                        if cur_custom_qs is not None
+                        else DEFAULT_FETCH_MODE
+                    )
+                task["fetch_mode"] = eff_fm
+                if task.get("select_spec") is not None:
+                    task["select_spec"]["fetch_mode"] = eff_fm
             scheduled.append((cursor, task, cur_full_to, edge_key))
 
         if not scheduled:
@@ -2170,6 +2420,16 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
+    if getattr(qs, "_native_combinator_default_order_error", False):
+        if qs._fields is not None and not schema.has_unsupported_default_ordering:
+            from django.db import DatabaseError
+
+            raise DatabaseError(
+                "ORDER BY term does not match any column in the result set."
+            )
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
+        return False, None
+
     if qs._prefetch_related_lookups:
         _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
         return False, None
@@ -2217,17 +2477,20 @@ async def _try_async_wire_combinator_select(
         ann_aliases, _ = _selected_model_ann_items(qs)
         if ann_aliases:
             exec_items = qs._native_select_items
-            coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-            if coercions is None:
+            v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
+                schema, exec_items, joins_by_key, conn
+            )
+            if not v_eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return False, None
-            coercions_b = bytes(coercions)
             base_attnames = schema.attnames + ann_aliases
             use_inline = not any(
                 hasattr(getattr(qs.model, att, None), "__set__") for att in base_attnames
             )
         else:
-            eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+            eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+                schema, conn
+            )
             if not eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return False, None
@@ -2246,13 +2509,18 @@ async def _try_async_wire_combinator_select(
             use_inline,
             prepare_threshold,
         )
+        if result is not None and custom_converters:
+            _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
+        if result and HAS_FETCH_MODES:
+            apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
     else:
         exec_items = qs._native_select_items
-        coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-        if coercions is None:
+        v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
+            schema, exec_items, joins_by_key, conn
+        )
+        if not v_eligible:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
-        coercions_b = bytes(coercions)
         if iterable_cls is ValuesIterable:
             result = await loop.run_in_executor(
                 executor,
@@ -2264,6 +2532,10 @@ async def _try_async_wire_combinator_select(
                 coercions_b,
                 prepare_threshold,
             )
+            if result is not None and custom_converters:
+                _apply_values_dict_converters_fast(
+                    result, qs._native_select_keys, custom_converters, conn
+                )
         elif iterable_cls is FlatValuesListIterable:
             result = await loop.run_in_executor(
                 executor,
@@ -2275,6 +2547,8 @@ async def _try_async_wire_combinator_select(
                 True,
                 prepare_threshold,
             )
+            if result is not None and custom_converters:
+                result = _apply_flat_converters_fast(result, custom_converters[0], conn)
         elif iterable_cls is NamedValuesListIterable:
             raw_rows = await loop.run_in_executor(
                 executor,
@@ -2289,6 +2563,8 @@ async def _try_async_wire_combinator_select(
             if raw_rows is None:
                 result = None
             else:
+                if custom_converters and raw_rows:
+                    raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
                 tuple_cls = create_namedtuple_class(*qs._native_select_keys)
                 result = hydrate_named_values_list(
                     tuple_cls, [False] * len(qs._native_select_keys), raw_rows
@@ -2304,6 +2580,8 @@ async def _try_async_wire_combinator_select(
                 False,
                 prepare_threshold,
             )
+            if result is not None and custom_converters:
+                result = _apply_row_converters_fast(result, custom_converters, conn)
 
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -2449,11 +2727,6 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
         return False, None
 
-    if plan.has_distinct_on() and not plan.is_known_empty() and (
-        plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False)
-    ):
-        raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
-
     iterable_cls = qs._iterable_class
     if iterable_cls not in (
         ModelIterable,
@@ -2480,6 +2753,19 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
 
+    if plan.has_distinct_on():
+        if plan.is_known_empty():
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return True, []
+        if not conn.features.can_distinct_on_fields:
+            raise NotSupportedError(
+                "DISTINCT ON fields is not supported by this database backend"
+            )
+        if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
+            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+
     joins_by_key: dict[str, JoinEdge] = getattr(qs, "_native_joins", {})
     select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
     annotations = getattr(qs, "_native_annotations", {})
@@ -2487,7 +2773,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
 
     if iterable_cls is ModelIterable:
-        ok_spec, model_spec, spec_reason = _prepare_async_model_select_spec(
+        qs_fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
+        ok_spec, model_spec, spec_reason = await _prepare_async_model_select_spec(
             model=qs.model,
             db_alias=qs.db,
             plan=plan,
@@ -2504,6 +2791,9 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             ),
             filtered_relations=getattr(qs, "_native_filtered_relations", None),
             conn=conn,
+            dsn=dsn,
+            prepare_threshold=prepare_threshold,
+            fetch_mode=qs_fetch_mode,
         )
         if not ok_spec or model_spec is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback(spec_reason or "async_wire_exec_fallback")
@@ -2541,6 +2831,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         record_external_wire_execution()
         return True, result
 
+    for ann in annotations.values():
+        if ann.agg is not None and ann.agg.bit_agg_name is not None:
+            validate_bit_agg_features(
+                ann.agg.bit_agg_name, ann.agg.bit_agg_has_default, conn
+            )
     exec_items = qs._native_select_items
     exec_plan, joins_by_key = attach_default_ordering_joins(
         plan,
@@ -2549,6 +2844,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         order_explicit,
         getattr(qs, "_native_order_joins", None),
     )
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -2561,11 +2861,12 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
 
-    coercions = _resolve_wire_items_coercions(schema, exec_items, joins_by_key, conn)
-    if coercions is None:
+    v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
+        schema, exec_items, joins_by_key, conn
+    )
+    if not v_eligible:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
-    coercions_b = bytes(coercions)
 
     loop = asyncio.get_running_loop()
     executor = _get_async_executor()
@@ -2580,6 +2881,10 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             coercions_b,
             prepare_threshold,
         )
+        if result is not None and custom_converters:
+            _apply_values_dict_converters_fast(
+                result, qs._native_select_keys, custom_converters, conn
+            )
     elif iterable_cls is FlatValuesListIterable:
         result = await loop.run_in_executor(
             executor,
@@ -2591,6 +2896,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             True,
             prepare_threshold,
         )
+        if result is not None and custom_converters:
+            result = _apply_flat_converters_fast(result, custom_converters[0], conn)
     elif iterable_cls is NamedValuesListIterable:
         raw_rows = await loop.run_in_executor(
             executor,
@@ -2605,6 +2912,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         if raw_rows is None:
             result = None
         else:
+            if custom_converters and raw_rows:
+                raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
             tuple_cls = create_namedtuple_class(*qs._native_select_keys)
             result = hydrate_named_values_list(
                 tuple_cls, [False] * len(qs._native_select_keys), raw_rows
@@ -2620,6 +2929,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             False,
             prepare_threshold,
         )
+        if result is not None and custom_converters:
+            result = _apply_row_converters_fast(result, custom_converters, conn)
 
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -2656,19 +2967,38 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, 0
 
-    if plan.has_distinct_on() and (
-        plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False)
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-        return False, 0
-
     dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
 
+    if plan.has_distinct_on():
+        if plan.is_known_empty():
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return True, 0
+        if not conn.features.can_distinct_on_fields:
+            raise NotSupportedError(
+                "DISTINCT ON fields is not supported by this database backend"
+            )
+        if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
+            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+
     exec_plan = plan
-    if plan.is_distinct() and not plan.has_distinct_on() and qs._fields is None:
+    distinct_aliases = exec_plan.distinct_on_aliases()
+    if distinct_aliases and qs._fields is None:
+        ann_select_items_cnt: list[tuple[str, Any]] = []
+        annotations_cnt = getattr(qs, "_native_annotations", {})
+        for alias in distinct_aliases:
+            ann = annotations_cnt.get(alias)
+            if ann is not None and ann.scalar is not None:
+                ann_select_items_cnt.append(("expr", (alias, ann.scalar)))
+        if ann_select_items_cnt:
+            exec_plan = exec_plan.with_select_items(
+                _to_rust_select_items(tuple(ann_select_items_cnt))
+            )
+    elif plan.is_distinct() and not plan.has_distinct_on() and qs._fields is None:
         selected_anns_cnt = {
             k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
         }
@@ -2691,6 +3021,11 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
             getattr(qs, "_native_order_joins", None),
         )
 
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_count("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -2740,7 +3075,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     if (
-        plan.is_sliced()
+        (plan.is_sliced() or plan.has_distinct_on())
         and schema.has_unsupported_default_ordering
         and not order_explicit
         and not plan.has_group_by()
@@ -2752,19 +3087,38 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
         return False, False
 
-    if plan.has_distinct_on() and (
-        plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False)
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("distinct_on_fields")
-        return False, False
-
     dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
 
+    if plan.has_distinct_on():
+        if plan.is_known_empty():
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return True, False
+        if not conn.features.can_distinct_on_fields:
+            raise NotSupportedError(
+                "DISTINCT ON fields is not supported by this database backend"
+            )
+        if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
+            raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
+
     exec_plan = plan
-    if (
+    distinct_aliases_ex = exec_plan.distinct_on_aliases()
+    if distinct_aliases_ex and qs._fields is None:
+        ann_select_items_ex: list[tuple[str, Any]] = []
+        annotations_ex = getattr(qs, "_native_annotations", {})
+        for alias in distinct_aliases_ex:
+            ann = annotations_ex.get(alias)
+            if ann is not None and ann.scalar is not None:
+                ann_select_items_ex.append(("expr", (alias, ann.scalar)))
+        if ann_select_items_ex:
+            exec_plan = exec_plan.with_select_items(
+                _to_rust_select_items(tuple(ann_select_items_ex))
+            )
+    elif (
         plan.is_distinct()
         and not plan.has_distinct_on()
         and plan.is_sliced()
@@ -2795,6 +3149,11 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
             order_joins_ex,
         )
 
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -2862,7 +3221,8 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
             clone = self.filter(*args, **kwargs)
             if getattr(clone, "_native_plan", None) is not None:
                 if not clone._native_plan.is_sliced():
-                    clone = clone.order_by()
+                    if not clone._native_plan.has_distinct_on():
+                        clone = clone.order_by()
                     clone = clone[:MAX_GET_RESULTS]
                     limit = MAX_GET_RESULTS
                 else:
@@ -3028,6 +3388,8 @@ async def patched_ain_bulk_impl(
     if plan.is_sliced():
         raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
     if not issubclass(self._iterable_class, ModelIterable):
+        if HAS_FETCH_MODES:
+            return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
         raise TypeError("in_bulk() cannot be used with values() or values_list().")
 
     opts = self.model._meta
@@ -3061,6 +3423,11 @@ async def patched_ain_bulk_impl(
         id_tuple = None
 
     field_spec = schema.fields_by_lookup_name.get(field_name)
+    deferred = getattr(self, "_native_deferred", (frozenset(), True))
+    extra_select_related: str | None = None
+    undefer_names: tuple[str, ...] | None = None
+    clear_defer = False
+
     if (
         field_name != "pk"
         and field_spec is not None
@@ -3068,10 +3435,22 @@ async def patched_ain_bulk_impl(
         and field_name != field_spec.attname
         and field_name not in getattr(self, "_native_select_related", ())
     ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
-        return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+        rel_model = field_spec.field.related_model
+        rel_schema = get_native_schema(rel_model)
+        if (
+            rel_schema is not None
+            and not (rel_schema.is_mti and not rel_schema.parent_joins)
+            and is_standard_base_manager(rel_model)
+            and can_hydrate_model_natively(rel_schema)
+            and not (deferred and deferred[0])
+            and not plan.has_group_by()
+            and (not plan.is_distinct() or plan.has_distinct_on())
+        ):
+            extra_select_related = field_name
+        else:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
+            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
-    deferred = getattr(self, "_native_deferred", (frozenset(), True))
     if field_name != "pk" and deferred and deferred[0]:
         ok_def, base_specs, _ = resolve_deferred_projection(
             schema,
@@ -3083,14 +3462,37 @@ async def patched_ain_bulk_impl(
             ),
             filtered_relations=getattr(self, "_native_filtered_relations", None),
         )
-        if (
-            not ok_def
-            or base_specs is None
-            or (
-                field_spec is not None
-                and not any(s.attname == field_spec.attname for s in base_specs)
-            )
-        ):
+        if not ok_def or base_specs is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+        if field_spec is not None and not any(s.attname == field_spec.attname for s in base_specs):
+            if (
+                not getattr(self, "_native_select_related", ())
+                and not (field_spec.is_foreign_key and field_name != field_spec.attname)
+                and not plan.has_group_by()
+            ):
+                if len(base_specs) + 1 == len(schema.concrete_fields):
+                    clear_defer = True
+                else:
+                    undefer_names = tuple(s.name for s in base_specs) + (field_spec.name,)
+            else:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+                return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+
+    base_qs = self
+    if extra_select_related is not None:
+        base_qs = base_qs.select_related(extra_select_related)
+        if getattr(base_qs, "_native_plan", None) is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
+            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+    if clear_defer:
+        base_qs = base_qs.defer(None)
+        if getattr(base_qs, "_native_plan", None) is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+    elif undefer_names is not None:
+        base_qs = base_qs.only(*undefer_names)
+        if getattr(base_qs, "_native_plan", None) is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
@@ -3100,15 +3502,15 @@ async def patched_ain_bulk_impl(
             objs_acc: list[Any] = []
             for offset in range(0, len(id_tuple), batch_size):
                 batch = id_tuple[offset : offset + batch_size]
-                batch_qs = self.filter(**{f"{field_name}__in": batch})
+                batch_qs = base_qs.filter(**{f"{field_name}__in": batch})
                 ok, rows = await try_async_wire_select(batch_qs)
                 if not ok or rows is None:
                     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
                 objs_acc.extend(rows)
             return {getattr(obj, field_name): obj for obj in objs_acc}
-        target_qs = self.filter(**{f"{field_name}__in": id_tuple})
+        target_qs = base_qs.filter(**{f"{field_name}__in": id_tuple})
     else:
-        target_qs = self._chain()
+        target_qs = base_qs._chain()
 
     ok, rows = await try_async_wire_select(target_qs)
     if ok and rows is not None:
@@ -3420,12 +3822,25 @@ async def patched_aaggregate_impl(
         coerce_value_pairs,
         empty_defaults,
         elide_empty,
+        uuid_flags,
     ) = spec
     if kind == "empty":
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return dict(zip(aliases, empty_defaults))
+
+    u4, u7, u7s = uuid_flags
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
+        rust_items = [
+            ("agg", item.with_pg_legacy_uuid4())
+            if item_kind == "agg"
+            else ("expr", (item[0], item[1].with_pg_legacy_uuid4()))
+            for item_kind, item in rust_items
+        ]
 
     if elide_empty and exec_plan.is_known_empty():
         record_native_execution(empty_short_circuit=True)
@@ -3535,6 +3950,8 @@ async def patched_acreate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback(err_reason or "async_wire_exec_fallback")
         return await orig_acreate(self, **kwargs)
 
+    if HAS_FETCH_MODES and instance is not None:
+        instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
     record_native_execution(empty_short_circuit=False)
     _ASYNC_WIRE_TELEMETRY.record_execution()
     record_external_wire_execution()
@@ -3615,6 +4032,22 @@ async def patched_aupdate_impl(
     if reason is not None or dsn is None or conn is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_aupdate(self, **kwargs)
+
+    u4, u7, u7s = plan.uuid_feature_flags()
+    for _col, val in assignments:
+        if type(val) is NativeExpr:
+            vu4, vu7, vu7s = val.uuid_feature_flags()
+            u4 = u4 or vu4
+            u7 = u7 or vu7
+            u7s = u7s or vu7s
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        plan = plan.with_pg_legacy_uuid4()
+        assignments = [
+            (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
+            for col, val in assignments
+        ]
 
     is_empty, sql_str, params = plan.compile_update("postgresql", assignments)
     if is_empty:
@@ -3703,6 +4136,11 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_adelete(self)
 
+    u4, u7, u7s = plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
+        u4, u7, u7s, dsn, conn, prepare_threshold
+    ):
+        plan = plan.with_pg_legacy_uuid4()
     if plan.has_joins():
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
@@ -4354,6 +4792,7 @@ def _prepare_async_upsert_lookup(
     tuple[str, ...],
     bytes,
     bool,
+    tuple[tuple[int, Any, list[Any]], ...],
     str | None,
 ]:
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
@@ -4364,18 +4803,21 @@ def _prepare_async_upsert_lookup(
     )
     if is_deferred_active:
         exec_items = tuple(("col", (None, s.column)) for s in selected_specs)
-        coercions = _resolve_wire_items_coercions(schema, exec_items, {}, conn)
-        if coercions is None:
-            return False, False, "", (), (), b"", False, "non_primitive_or_converter"
-        coercions_b = bytes(coercions)
+        v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
+            schema, exec_items, {}, conn
+        )
+        if not v_eligible:
+            return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
         attnames = tuple(s.attname for s in selected_specs)
         use_inline = not any(
             hasattr(getattr(schema.model, att, None), "__set__") for att in attnames
         )
     else:
-        eligible, coercions_b, use_inline = _get_model_wire_meta(schema, conn)
+        eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
+            schema, conn
+        )
         if not eligible:
-            return False, False, "", (), (), b"", False, "non_primitive_or_converter"
+            return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
         attnames = schema.attnames
 
     has_qs_ops = _has_non_defer_ops(qs, plan)
@@ -4387,8 +4829,18 @@ def _prepare_async_upsert_lookup(
             )
             resolved_params = _resolve_wire_params(filter_params, conn)
             if resolved_params is None:
-                return False, False, "", (), (), b"", False, "non_primitive_or_converter"
-            return True, False, sql_sel, resolved_params, attnames, coercions_b, use_inline, None
+                return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
+            return (
+                True,
+                False,
+                sql_sel,
+                resolved_params,
+                attnames,
+                coercions_b,
+                use_inline,
+                custom_converters,
+                None,
+            )
 
     ok_plan, lookup_is_empty, lookup_plan, lookup_reason = _build_upsert_lookup_plan(
         qs,
@@ -4409,17 +4861,28 @@ def _prepare_async_upsert_lookup(
             (),
             b"",
             False,
+            (),
             lookup_reason or "unsupported_filter_or_value",
         )
     if lookup_is_empty:
-        return True, True, "", (), attnames, coercions_b, use_inline, None
+        return True, True, "", (), attnames, coercions_b, use_inline, custom_converters, None
     is_empty, sql_sel, raw_params = lookup_plan.compile_select("postgresql")
     if is_empty:
-        return True, True, "", (), attnames, coercions_b, use_inline, None
+        return True, True, "", (), attnames, coercions_b, use_inline, custom_converters, None
     resolved_params = _resolve_wire_params(raw_params, conn)
     if resolved_params is None:
-        return False, False, "", (), (), b"", False, "non_primitive_or_converter"
-    return True, False, sql_sel, resolved_params, attnames, coercions_b, use_inline, None
+        return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
+    return (
+        True,
+        False,
+        sql_sel,
+        resolved_params,
+        attnames,
+        coercions_b,
+        use_inline,
+        custom_converters,
+        None,
+    )
 
 
 async def patched_aget_or_create_impl(
@@ -4498,6 +4961,7 @@ async def patched_aget_or_create_impl(
         attnames,
         coercions_b,
         use_inline,
+        sel_converters,
         sel_reason,
     ) = _prepare_async_upsert_lookup(
         self,
@@ -4534,9 +4998,13 @@ async def patched_aget_or_create_impl(
         )
         if rows is None:
             return await _fb("async_wire_exec_fallback")
+        if sel_converters and rows:
+            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
         hydrated = rows
 
     if len(hydrated) == 1:
+        if HAS_FETCH_MODES:
+            apply_fetch_mode_to_models(hydrated, getattr(self, "_fetch_mode", None))
         _apply_known_related_objects(self, hydrated)
         record_native_execution(empty_short_circuit=False)
         _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -4556,6 +5024,8 @@ async def patched_aget_or_create_impl(
         )
         if not ok_ins:
             return await _fb(ins_reason or "async_wire_exec_fallback")
+        if HAS_FETCH_MODES and instance is not None:
+            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         record_native_execution(empty_short_circuit=False)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
@@ -4579,7 +5049,11 @@ async def patched_aget_or_create_impl(
         )
         if retry_rows is None:
             raise
+        if sel_converters and retry_rows:
+            _apply_model_attr_converters_fast(retry_rows, attnames, sel_converters, conn)
         if len(retry_rows) == 1:
+            if HAS_FETCH_MODES:
+                apply_fetch_mode_to_models(retry_rows, getattr(self, "_fetch_mode", None))
             _apply_known_related_objects(self, retry_rows)
             record_native_execution(empty_short_circuit=False)
             _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -4749,6 +5223,7 @@ async def patched_aupdate_or_create_impl(
         or getattr(self, "_native_has_outer_ref", False)
         or getattr(self, "_native_select_related", ())
         or getattr(self, "_prefetch_related_lookups", ())
+        or getattr(self, "_native_for_update", None) is not None
         or self._iterable_class is not ModelIterable
         or self._fields is not None
     ):
@@ -4804,6 +5279,7 @@ async def patched_aupdate_or_create_impl(
         attnames,
         coercions_b,
         use_inline,
+        sel_converters,
         sel_reason,
     ) = _prepare_async_upsert_lookup(
         self,
@@ -4857,6 +5333,10 @@ async def patched_aupdate_or_create_impl(
             _raise_multiple_objects(cls, len(rows))
         if len(rows) == 0:
             return "missing", None
+        if sel_converters:
+            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
+        if HAS_FETCH_MODES:
+            apply_fetch_mode_to_models(rows, getattr(self, "_fetch_mode", None))
         obj = rows[0]
         if sql_upd is not None and affected <= 0:
             raise obj.NotUpdated("Save with update_fields did not affect any rows.")
@@ -4912,6 +5392,8 @@ async def patched_aupdate_or_create_impl(
         )
         if not ok_ins:
             return await _fb(ins_reason or "async_wire_exec_fallback")
+        if HAS_FETCH_MODES and instance is not None:
+            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         record_native_execution(empty_short_circuit=False)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
@@ -5390,17 +5872,18 @@ async def patched_model_arefresh_from_db_impl(
         schema.attnames if is_full_refresh else tuple(s.attname for s in target_specs)
     )
     if is_full_refresh:
-        eligible, coercions_b, _ = _get_model_wire_meta(schema, conn)
+        eligible, coercions_b, _, refresh_converters = _get_model_wire_meta_hybrid(schema, conn)
         if not eligible:
             return await _fb("non_primitive_or_converter")
         write_meta = _get_write_meta(schema)
         sql_str = write_meta.full_refresh_sql
     else:
         exec_items = tuple(("col", (None, s.column)) for s in target_specs)
-        coercions = _resolve_wire_items_coercions(schema, exec_items, {}, conn)
-        if coercions is None:
+        v_eligible, coercions_b, refresh_converters = _get_items_wire_coercions_hybrid(
+            schema, exec_items, {}, conn
+        )
+        if not v_eligible:
             return await _fb("non_primitive_or_converter")
-        coercions_b = bytes(coercions)
         target_cols = tuple(s.column for s in target_specs)
         sql_str = _get_exact_lookup_sql(
             schema.table, target_cols, ((schema.pk_column, False),), 2, False
@@ -5428,6 +5911,8 @@ async def patched_model_arefresh_from_db_impl(
         raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")
     if len(rows) > 1:
         _raise_multiple_objects(cls, len(rows))
+    if refresh_converters:
+        rows = _apply_row_converters_fast(rows, refresh_converters, conn)
 
     apply_refresh_row(self, target_attnames, [False] * len(target_attnames), rows[0], db_alias)
 

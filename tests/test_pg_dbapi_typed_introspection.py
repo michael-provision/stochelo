@@ -1,0 +1,997 @@
+import datetime
+from decimal import Decimal
+import os
+import uuid
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-pti-test",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.db import DataError, InterfaceError, connections, models, transaction
+from django.db.models import Max, Value
+from django.db.models.functions import Substr
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Json, Jsonb
+import pytest
+
+import stochelo
+from stochelo.backends.postgresql.base import (
+    Column,
+    _compose_pg_sql,
+    _convert_named_pg_params,
+    _quote_pg_literal,
+    _RustPgDbapiCursor,
+)
+
+
+class PtiRecord(models.Model):
+    uid = models.UUIDField(unique=True)
+    unit = models.CharField(max_length=64)
+    small_code = models.SmallIntegerField()
+    big_count = models.BigIntegerField()
+    amount = models.DecimalField(max_digits=20, decimal_places=6)
+    ratio = models.FloatField()
+    elapsed = models.DurationField(null=True)
+    payload = models.JSONField(default=dict)
+    created_at = models.DateTimeField()
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_pti_record"
+        ordering = ["id"]
+
+
+PTI_STOCK_ALIAS = "pti_pg_stock"
+PTI_UNIFIED_ALIAS = "pti_pg_unified"
+PTI_DROP_TABLES = [
+    "stochelo_pti_record",
+    "stochelo_pti_intro_types",
+    "stochelo_pti_execmany",
+    "stochelo_pti_ddl_cache",
+]
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    try:
+        delattr(connections._connections, alias)
+    except AttributeError:
+        pass
+
+
+def _unregister_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            connections[alias].close()
+    except Exception:
+        pass
+    try:
+        delattr(connections._connections, alias)
+    except AttributeError:
+        pass
+    connections.databases.pop(alias, None)
+    settings.DATABASES.pop(alias, None)
+
+
+def _pg_cfg(engine: str) -> dict:
+    return {
+        "ENGINE": engine,
+        "NAME": POSTGRES_TEST_DATABASE,
+        "USER": os.environ.get("PGUSER", ""),
+        "PASSWORD": os.environ.get("PGPASSWORD", ""),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+    }
+
+
+def _drop_pg_tables(alias: str) -> None:
+    with connections[alias].cursor() as cur:
+        for tbl in PTI_DROP_TABLES:
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+
+
+@pytest.fixture(scope="module")
+def pg_pair():
+    _register_alias(PTI_STOCK_ALIAS, _pg_cfg("django.db.backends.postgresql"))
+    _register_alias(PTI_UNIFIED_ALIAS, _pg_cfg("stochelo.backends.postgresql"))
+    try:
+        with connections[PTI_STOCK_ALIAS].cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+    except Exception as exc:
+        _unregister_alias(PTI_STOCK_ALIAS)
+        _unregister_alias(PTI_UNIFIED_ALIAS)
+        pytest.skip(f"PostgreSQL not reachable: {exc}")
+
+    _drop_pg_tables(PTI_STOCK_ALIAS)
+    with connections[PTI_STOCK_ALIAS].schema_editor() as editor:
+        editor.create_model(PtiRecord)
+
+    u1 = uuid.UUID("11111111-2222-4333-8444-555555555501")
+    u2 = uuid.UUID("11111111-2222-4333-8444-555555555502")
+    u3 = uuid.UUID("11111111-2222-4333-8444-555555555503")
+    base_dt = datetime.datetime(2026, 4, 15, 10, 30, 0, tzinfo=datetime.timezone.utc)
+    PtiRecord.objects.using(PTI_STOCK_ALIAS).bulk_create(
+        [
+            PtiRecord(
+                uid=u1,
+                unit="kilogram-metric-standard",
+                small_code=7,
+                big_count=100_000,
+                amount=Decimal("12345.678901"),
+                ratio=1.25,
+                elapsed=datetime.timedelta(hours=2, minutes=15),
+                payload={"tier": "gold", "tags": ["a", "b"]},
+                created_at=base_dt,
+                active=True,
+            ),
+            PtiRecord(
+                uid=u2,
+                unit="meter-linear-extended",
+                small_code=42,
+                big_count=9_000_000_000,
+                amount=Decimal("-0.000500"),
+                ratio=2.5,
+                elapsed=datetime.timedelta(seconds=90),
+                payload={"tier": "silver"},
+                created_at=base_dt + datetime.timedelta(days=1),
+                active=True,
+            ),
+            PtiRecord(
+                uid=u3,
+                unit="box",
+                small_code=-5,
+                big_count=12,
+                amount=Decimal("0.000000"),
+                ratio=0.0,
+                elapsed=None,
+                payload={},
+                created_at=base_dt + datetime.timedelta(days=2),
+                active=False,
+            ),
+        ]
+    )
+
+    try:
+        yield PTI_STOCK_ALIAS, PTI_UNIFIED_ALIAS, (u1, u2, u3)
+    finally:
+        stochelo.close_direct_connections()
+        try:
+            _drop_pg_tables(PTI_STOCK_ALIAS)
+        finally:
+            _unregister_alias(PTI_STOCK_ALIAS)
+            _unregister_alias(PTI_UNIFIED_ALIAS)
+
+
+def test_column_namedtuple_and_lazy_cursor_description():
+    col = Column("unit", 1043, 42, None, None, None, None)
+    assert len(col) == 7
+    assert col.name == "unit"
+    assert col.type_code == 1043
+    assert col.display_size == 42
+    assert col.internal_size is None
+    assert col.precision is None
+    assert col.scale is None
+    assert col.null_ok is None
+    assert col[0] == "unit"
+    assert col[1] == 1043
+    assert col[:3] == ("unit", 1043, 42)
+    assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
+
+    class _FakeSession:
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None):
+            if sql.startswith("SELECT"):
+                return [("ok",)], [("label", 1043, 42, None, None, None)], 1
+            return [], None, 1
+
+    class _FakeConn:
+        _session = _FakeSession()
+        load_text = None
+
+    class _FakeWrapper:
+        timezone = datetime.timezone.utc
+
+    cur = _RustPgDbapiCursor(_FakeConn(), _FakeWrapper())
+    assert cur.description is None
+    cur.execute("SELECT 1")
+    assert cur._description_cache is None
+    desc = cur.description
+    assert desc is not None and len(desc) == 1
+    assert isinstance(desc[0], Column)
+    assert desc[0].name == "label"
+    assert desc[0].display_size == 42
+    assert cur._description_cache is desc
+    cur.execute("DELETE FROM t")
+    assert cur.description is None
+
+
+def test_pg_sql_composition_helpers():
+    u = uuid.UUID("12345678-1234-4567-89ab-123456789abc")
+    assert _quote_pg_literal(None) == "NULL"
+    assert _quote_pg_literal(True) == "true"
+    assert _quote_pg_literal(u) == f"'{u}'::uuid"
+    assert _quote_pg_literal(Jsonb({"k": 1})) == '\'{"k": 1}\'::jsonb'
+    sql, ordered = _convert_named_pg_params("SELECT %(a)s, %(b)s", {"a": 1, "b": "x"})
+    assert sql == "SELECT %s, %s"
+    assert ordered == [1, "x"]
+    assert _compose_pg_sql("SELECT %s, %s", (1, u)) == f"SELECT 1, '{u}'::uuid"
+
+
+def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+
+    sql = 'SELECT MAX(SUBSTRING("stochelo_pti_record"."unit", %s, %s)) FROM "stochelo_pti_record"'
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        for params in ((1, 40), (1, 4), (2, 5), (1, 100_000)):
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchall() == sc.fetchall(), params
+
+    stock_agg = PtiRecord.objects.using(stock_alias).aggregate(
+        max_40=Max(Substr("unit", 1, 40)),
+        max_4=Max(Substr("unit", 1, 4)),
+    )
+    stock_vals = list(
+        PtiRecord.objects.using(stock_alias)
+        .annotate(short_unit=Substr("unit", 1, 4))
+        .order_by("id")
+        .values_list("short_unit", flat=True)
+    )
+    assert stock_agg["max_40"] == "meter-linear-extended"
+    assert stock_agg["max_4"] == "mete"
+    assert stock_vals == ["kilo", "mete", "box"]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock_alias, unified_alias):
+            stochelo.reset_telemetry()
+            stochelo.reset_wire_telemetry()
+            got_agg = PtiRecord.objects.using(alias).aggregate(
+                max_40=Max(Substr("unit", 1, 40)),
+                max_4=Max(Substr("unit", 1, 4)),
+            )
+            got_vals = list(
+                PtiRecord.objects.using(alias)
+                .annotate(short_unit=Substr("unit", 1, 4))
+                .order_by("id")
+                .values_list("short_unit", flat=True)
+            )
+            wsnap = stochelo.get_wire_telemetry()
+            assert got_agg == stock_agg, alias
+            assert got_vals == stock_vals, alias
+            assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_decimal_exponent_limits(pg_pair, threshold):
+    from django.db import DataError
+
+    stock, _, _ = pg_pair
+    alias = "pg_dbapi_decimal_exponents"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for value in ("1e-16383", "1e131071", "-1.2345678e-8", "1.00e-2", "-0.000"):
+                sc.execute("SELECT numeric_send(%s::text::numeric)", (value,))
+                uc.execute("SELECT numeric_send(%s::numeric)", (Decimal(value),))
+                assert bytes(uc.fetchone()[0]) == bytes(sc.fetchone()[0])
+            for value in ("1e-16384", "1e131072"):
+                with pytest.raises(DataError) as exc:
+                    uc.execute("SELECT %s::numeric", (Decimal(value),))
+                assert exc.value.__cause__.sqlstate == "22003"
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
+    stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
+    d = datetime.date(2026, 6, 15)
+    t_naive = datetime.time(9, 15, 30, 123456)
+    t_aware = datetime.time(9, 15, 30, 123456, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+    dt_naive = datetime.datetime(2026, 6, 15, 9, 15, 30, 654321)
+    dt_aware = datetime.datetime(2026, 6, 15, 9, 15, 30, 654321, tzinfo=datetime.timezone.utc)
+    td = datetime.timedelta(days=3, seconds=45, microseconds=500)
+    big_int = 2**80 + 7
+
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        cte_sql = (
+            "WITH targets(id) AS (VALUES (%s), (%s)) "
+            'SELECT r.uid, r.unit FROM targets t '
+            'JOIN "stochelo_pti_record" r ON t.id = r.uid ORDER BY r.id'
+        )
+        sc.execute(cte_sql, (u1, u2))
+        uc.execute(cte_sql, (u1, u2))
+        assert uc.fetchall() == sc.fetchall() == [
+            (u1, "kilogram-metric-standard"),
+            (u2, "meter-linear-extended"),
+        ]
+
+        typeof_sql = "WITH v(x) AS (VALUES (%s)) SELECT pg_typeof(x)::text, x FROM v"
+        typed_cases = [
+            ("bool", True),
+            ("int2_min", -32768),
+            ("int2_max", 32767),
+            ("int4", 100_000),
+            ("int8", 9_000_000_000),
+            ("bigint_numeric", big_int),
+            ("float8", 3.25),
+            ("decimal", Decimal("1234.567890")),
+            ("bytes", b"\x00\x01\xff"),
+            ("bytearray", bytearray(b"abc")),
+            ("memoryview", memoryview(b"xyz")),
+            ("uuid", u1),
+            ("date", d),
+            ("time_naive", t_naive),
+            ("time_aware", t_aware),
+            ("dt_naive", dt_naive),
+            ("dt_aware", dt_aware),
+            ("timedelta", td),
+            ("jsonb", Jsonb({"a": 1, "b": [2, 3]})),
+            ("json", Json({"k": "v"})),
+            ("list_uuid", [u1, u2]),
+            ("list_none_uuid", [None, u1]),
+            ("list_bool", [True, False, None]),
+            ("list_int2", [1, 2, -3]),
+            ("list_int_mixed_i32", [1, 100_000]),
+            ("list_int_mixed_i64", [1, 9_000_000_000]),
+            ("list_float", [1.5, 2.5]),
+            ("list_decimal", [Decimal("1.25"), Decimal("2.50")]),
+            ("list_date", [d, datetime.date(2026, 7, 1)]),
+            ("str", "plain-text"),
+            ("none", None),
+        ]
+        # Compare server-side extended-protocol pg_typeof AND values directly against psycopg 3
+        raw_pg_conn = connections[stock_alias].connection
+        with psycopg.Cursor(raw_pg_conn) as srv_cur:
+            for label, val in typed_cases:
+                srv_cur.execute(typeof_sql, (val,))
+                uc.execute(typeof_sql, (val,))
+                s_row = srv_cur.fetchone()
+                u_row = uc.fetchone()
+                assert u_row[0] == s_row[0], (label, u_row[0], s_row[0])
+                if label in ("bytes", "bytearray", "memoryview"):
+                    assert bytes(u_row[1]) == bytes(s_row[1]), label
+                else:
+                    assert u_row[1] == s_row[1], (label, u_row[1], s_row[1])
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_json_uses_registered_loader(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pg_json_results"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    queries = (
+        ("SELECT %s::json, %s::jsonb", (Json({"x": [True, None]}), Jsonb({"n": 1}))),
+        ("SELECT json_build_object('x', 2), array_to_json(ARRAY[1, 2]), 'null'::json", None),
+        ("""SELECT ARRAY[['"hi"'::json, 'false'::json], ['null'::json, NULL]]""", None),
+        ("SELECT json_build_object('x', 2), ARRAY['1'::json, NULL], point(1, 2)", None),
+    )
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, params in queries:
+                sc.execute(query, params)
+                uc.execute(query, params)
+                assert uc.fetchone() == sc.fetchone(), query
+        with connections[alias].chunked_cursor() as cursor:
+            cursor.execute("SELECT json_build_object('x', 1), ARRAY['true'::json, NULL]")
+            assert cursor.fetchone() == ({"x": 1}, [True, None])
+
+        class CustomLoader(psycopg.adapt.Loader):
+            def load(self, data):
+                return "custom-" + bytes(data).decode()
+
+        conn = connections[alias]
+        conn.close()
+        conn.ensure_connection()
+        conn.connection.adapters.register_loader("json", CustomLoader)
+        for open_cursor in (conn.cursor, conn.chunked_cursor):
+            with open_cursor() as cursor:
+                cursor.execute("SELECT '2'::json, ARRAY['4'::json, NULL], 'false'::jsonb")
+                assert cursor.fetchmany(1) == [("custom-2", ["custom-4", None], "false")]
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
+    stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
+
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        queries = [
+            ('SELECT id FROM "stochelo_pti_record" WHERE small_code = %s', (7,)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE big_count = %s', (12,)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE amount = %s', (0,)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE ratio = %s', (0,)),
+            ('SELECT id FROM "stochelo_pti_record" ORDER BY id LIMIT %s OFFSET %s', (2, 1)),
+            ("SELECT ARRAY_LENGTH(ARRAY['a','b','c'], %s)", (1,)),
+            ("SELECT COALESCE(%s, 0)", (5,)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE big_count IN (%s, %s) ORDER BY id', (12, 100_000)),
+            ("SELECT CASE WHEN %s THEN %s ELSE %s END", (False, None, u1)),
+            ("SELECT CASE WHEN %s THEN %s ELSE %s END", (True, u2, None)),
+            ("SELECT CASE WHEN %s THEN %s ELSE %s END", (True, 1, 100_000)),
+            ('SELECT uid FROM "stochelo_pti_record" WHERE uid = ANY(%s) ORDER BY id', ([u1, u2],)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE big_count = ANY(%s) ORDER BY id', ([12, 100_000],)),
+            ('SELECT unit FROM "stochelo_pti_record" WHERE unit = ANY(%s) ORDER BY id', (["box", "missing"],)),
+            ('SELECT id FROM "stochelo_pti_record" WHERE big_count = ANY(%s)', ([],)),
+        ]
+        for sql, params in queries:
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchall() == sc.fetchall(), (sql, params)
+
+        # Consecutive execution of the exact same SQL with changing Python types must never collide
+        same_sql = "SELECT %s"
+        for val in (
+            None,
+            u1,
+            1,
+            100_000,
+            9_000_000_000,
+            2**80,
+            "hello",
+            Decimal("3.14"),
+            [u1, u2],
+            [1, 2],
+            [1, 100_000],
+            None,
+        ):
+            sc.execute(same_sql, (val,))
+            uc.execute(same_sql, (val,))
+            assert uc.fetchall() == sc.fetchall(), val
+
+        # Raw (params=None) vs parameterized (params=()) cache isolation
+        sc.execute("SELECT '100%%'")
+        uc.execute("SELECT '100%%'")
+        assert uc.fetchone() == sc.fetchone() == ("100%%",)
+        uc.execute("SELECT 10 %% 3", ())
+        assert uc.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_float_strings_cannot_store_silent_overflow_or_underflow(pg_pair, threshold):
+    alias = "pg_float_input"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE float_input (x float4, y float8, z float8[])")
+            for values in (
+                ("1e50", None, None),
+                ("1e-50", None, None),
+                (None, "1e999", None),
+                (None, "1e-999", None),
+                (None, None, ["1e-999", None]),
+            ):
+                with pytest.raises(DataError) as exc:
+                    cursor.execute("INSERT INTO float_input VALUES (%s, %s, %s)", values)
+                assert exc.value.__cause__.sqlstate == "22003"
+            cursor.execute(
+                "INSERT INTO float_input VALUES (%s, %s, %s)",
+                ("Infinity", "-Infinity", ["1.25", None]),
+            )
+            cursor.execute("SELECT * FROM float_input")
+            assert cursor.fetchall() == [(float("inf"), float("-inf"), [1.25, None])]
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_invalid_integer_string_reports_server_error(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            with pytest.raises(DataError) as exc:
+                cursor.execute("SELECT %s::integer", ("invalid",))
+            assert exc.value.__cause__.sqlstate == "22P02"
+
+
+def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
+    stock, unified, _ = pg_pair
+    sql = """SELECT 'a''b %%s / %%%% / é' AS "cost%%" """
+    with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+        for params in (None, (), None, ()):
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchone() == sc.fetchone()
+            assert uc.description[0].name == sc.description[0].name
+
+        sql = "SELECT '%%s', %s::text, 10 %% 3"
+        for value in ("%%s", "100%"):
+            sc.execute(sql, (value,))
+            uc.execute(sql, (value,))
+            assert uc.fetchone() == sc.fetchone() == ("%s", value, 1)
+
+
+def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    winter = datetime.datetime(2026, 1, 1, 0, 15)
+    summer = winter.replace(month=7)
+    arrays = (
+        [str(winter), str(winter) + "+00", None],
+        [[str(winter), None], [str(summer), str(summer) + "+02"]],
+        [[winter], [summer]],
+        ["2026-01-01 00:15:00.1234567"],
+    )
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for values in arrays:
+                    for sql in ("SELECT %s::timestamptz[]::text", "SELECT %s::timestamp[]::text"):
+                        sc.execute(sql, (values,))
+                        uc.execute(sql, (values,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, values)
+                utc = winter.replace(tzinfo=datetime.timezone.utc)
+                for values in ([winter, utc], [utc, winter]):
+                    sc.execute("SELECT ARRAY[%s::timestamptz, %s::timestamptz]::text", values)
+                    uc.execute("SELECT %s::timestamptz[]::text", (values,))
+                    assert uc.fetchone() == sc.fetchone()
+                for values, expected in (
+                    ([winter, None], "timestamp without time zone[]"),
+                    ([utc, None], "timestamp with time zone[]"),
+                    ([[utc, None], [winter, None]], "timestamp with time zone[]"),
+                ):
+                    uc.execute("SELECT pg_typeof(%s)::text", (values,))
+                    assert uc.fetchone() == (expected,)
+                uc.execute(
+                    "SELECT %s::timestamptz[]::text",
+                    ([[utc, None], [winter, None]],),
+                )
+                sc.execute(
+                    "SELECT ARRAY[[%s::timestamptz, NULL], [%s::timestamptz, NULL]]::text",
+                    (utc, winter),
+                )
+                assert uc.fetchone() == sc.fetchone()
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
+def test_pg_executemany_widened_oids(pg_pair):
+    stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
+
+    with connections[stock_alias].cursor() as sc:
+        sc.execute(
+            'CREATE TABLE "stochelo_pti_execmany" '
+            "(id serial PRIMARY KEY, val bigint, uid uuid NULL, note text)"
+        )
+
+    rows = [
+        (1, None, "first"),
+        (100_000, u1, "second"),
+        (9_000_000_000, u2, "third"),
+    ]
+    with connections[unified_alias].cursor() as uc:
+        uc.executemany(
+            'INSERT INTO "stochelo_pti_execmany" (val, uid, note) VALUES (%s, %s, %s)',
+            rows,
+        )
+        assert uc.rowcount == 3
+        uc.executemany(
+            'INSERT INTO "stochelo_pti_execmany" (val, uid, note) VALUES (%s, %s, %s)',
+            [],
+        )
+        assert uc.rowcount == 0
+        uc.execute('SELECT val, uid, note FROM "stochelo_pti_execmany" ORDER BY id')
+        assert uc.fetchall() == rows
+
+
+def test_pg_cursor_description_and_django_introspection_parity(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+
+    with connections[stock_alias].cursor() as sc:
+        sc.execute(
+            """
+            CREATE TABLE "stochelo_pti_intro_types" (
+                id serial PRIMARY KEY,
+                c_bool boolean NOT NULL,
+                c_int2 smallint,
+                c_int4 integer,
+                c_int8 bigint,
+                c_float4 float4,
+                c_float8 double precision,
+                c_num numeric,
+                c_num20_6 numeric(20, 6),
+                c_num10_0 numeric(10, 0),
+                c_num10_m2 numeric(10, -2),
+                c_vc varchar,
+                c_vc42 varchar(42),
+                c_char5 char(5),
+                c_text text,
+                c_bytea bytea,
+                c_uuid uuid,
+                c_date date,
+                c_time time,
+                c_time3 time(3),
+                c_timetz timetz,
+                c_timetz4 timetz(4),
+                c_ts timestamp,
+                c_ts6 timestamp(6),
+                c_tstz timestamptz,
+                c_tstz6 timestamptz(6),
+                c_tstz2 timestamptz(2),
+                c_iv interval,
+                c_iv3 interval(3),
+                c_json json,
+                c_jsonb jsonb,
+                c_inet inet,
+                c_cidr cidr,
+                c_bit8 bit(8),
+                c_varbit16 varbit(16),
+                c_oid oid,
+                c_name name
+            )
+            """
+        )
+
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        # Compare on empty table (0 rows must still populate exact Column metadata)
+        sc.execute('SELECT * FROM "stochelo_pti_intro_types" LIMIT 1')
+        uc.execute('SELECT * FROM "stochelo_pti_intro_types" LIMIT 1')
+        assert uc.description is not None
+        assert all(isinstance(col, Column) for col in uc.description)
+        assert [tuple(c) for c in uc.description] == [tuple(c) for c in sc.description]
+        for u_col, s_col in zip(uc.description, sc.description):
+            assert u_col.name == s_col.name
+            assert u_col.type_code == s_col.type_code
+            assert u_col.display_size == s_col.display_size
+            assert u_col.internal_size == s_col.internal_size
+            assert u_col.precision == s_col.precision
+            assert u_col.scale == s_col.scale
+            assert u_col.null_ok == s_col.null_ok
+
+        stock_field_info = connections[stock_alias].introspection.get_table_description(
+            sc, "stochelo_pti_intro_types"
+        )
+        unified_field_info = connections[unified_alias].introspection.get_table_description(
+            uc, "stochelo_pti_intro_types"
+        )
+        assert unified_field_info == stock_field_info
+
+        # Also check Django introspection on the ORM model table
+        stock_model_info = connections[stock_alias].introspection.get_table_description(
+            sc, "stochelo_pti_record"
+        )
+        unified_model_info = connections[unified_alias].introspection.get_table_description(
+            uc, "stochelo_pti_record"
+        )
+        assert unified_model_info == stock_model_info
+
+
+def test_pg_noparam_select_cache_ddl_invalidation_and_direct_wire_writes(pg_pair):
+    stock_alias, unified_alias, (u1, _u2, _u3) = pg_pair
+
+    with connections[unified_alias].cursor() as uc:
+        uc.execute('CREATE TABLE "stochelo_pti_ddl_cache" (id integer PRIMARY KEY, label varchar(16))')
+        uc.execute("INSERT INTO \"stochelo_pti_ddl_cache\" VALUES (1, 'a')")
+        for _ in range(3):
+            uc.execute('SELECT * FROM "stochelo_pti_ddl_cache" ORDER BY id')
+            assert uc.fetchall() == [(1, "a")]
+            assert [c.name for c in uc.description] == ["id", "label"]
+            assert uc.description[1].display_size == 16
+
+        uc.execute('ALTER TABLE "stochelo_pti_ddl_cache" ADD COLUMN extra numeric(12, 3) DEFAULT 1.500')
+        uc.execute('SELECT * FROM "stochelo_pti_ddl_cache" ORDER BY id')
+        assert uc.fetchall() == [(1, "a", Decimal("1.500"))]
+        assert [c.name for c in uc.description] == ["id", "label", "extra"]
+        assert uc.description[2].precision == 12
+        assert uc.description[2].scale == 3
+
+    # Direct wire read + write + atomic + truncate cycle with zero wire fallbacks
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        new_uid = uuid.UUID("22222222-3333-4444-8555-666666666601")
+        with transaction.atomic(using=unified_alias):
+            rec = PtiRecord.objects.using(unified_alias).create(
+                uid=new_uid,
+                unit="ton-metric-verified",
+                small_code=9,
+                big_count=50_000,
+                amount=Decimal("99.123456"),
+                ratio=4.5,
+                elapsed=datetime.timedelta(minutes=5),
+                payload={"created": True},
+                created_at=datetime.datetime(2026, 8, 1, 0, 0, tzinfo=datetime.timezone.utc),
+                active=True,
+            )
+            fetched = PtiRecord.objects.using(unified_alias).get(uid=new_uid)
+            assert fetched.pk == rec.pk
+            assert fetched.uid == new_uid
+            assert fetched.amount == Decimal("99.123456")
+            assert fetched.elapsed == datetime.timedelta(minutes=5)
+            PtiRecord.objects.using(unified_alias).filter(pk=rec.pk).update(
+                unit="ton-updated",
+                small_code=11,
+            )
+            updated = (
+                PtiRecord.objects.using(unified_alias)
+                .filter(uid=new_uid)
+                .annotate(prefix=Substr("unit", 1, 3))
+                .values_list("prefix", "small_code")
+            )
+            assert list(updated) == [("ton", 11)]
+            PtiRecord.objects.using(unified_alias).filter(pk=rec.pk).delete()
+
+        # Verify original row still readable via UUID filter
+        got_u1 = PtiRecord.objects.using(unified_alias).get(uid=u1)
+        assert got_u1.unit == "kilogram-metric-standard"
+        wsnap = stochelo.get_wire_telemetry()
+        assert wsnap.direct_wire_executions >= 4
+        assert wsnap.direct_wire_fallbacks == 0, wsnap
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_date_time_strings_use_server_parsing(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pg_temporal_strings"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, value in (
+                ("SELECT %s::date", "20250201"),
+                ("SELECT %s::date", "2025-04-20 23:45:00"),
+                ("SELECT %s::time", "12:35 PM"),
+                ("SELECT %s::time", "01:23:45.1234567"),
+                ("SELECT %s::date[]", [["20240229", None]]),
+                ("SELECT %s::time[]", ["03:45 PM", "12:22:33.1234567", None]),
+            ):
+                sc.execute(query, (value,))
+                uc.execute(query, (value,))
+                assert uc.fetchone() == sc.fetchone(), (query, value)
+            for query, value in (("SELECT %s::date", "2025-02-29"), ("SELECT %s::time", "25:00")):
+                with pytest.raises(DataError) as exc:
+                    uc.execute(query, (value,))
+                assert exc.value.__cause__.sqlstate == "22008"
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_timestamp_strings_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for value in (
+                    "2025-01-01 00:15:00",
+                    "2025-07-01 00:15:00",
+                    "2025-07-01 00:15:00+00",
+                    "2025-07-01 00:15:00.1234567",
+                ):
+                    for sql in ("SELECT (%s::timestamptz)::timestamp", "SELECT %s::timestamp"):
+                        sc.execute(sql, (value,))
+                        uc.execute(sql, (value,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, value)
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
+def test_pg_invalid_timestamp_strings_raise_data_error(pg_pair):
+    from django.db import DataError
+
+    _, unified, _ = pg_pair
+    with connections[unified].cursor() as cursor:
+        for value, sqlstate in (
+            ("2026-06-1é 12:34:56", "22007"),
+            ("2025-02-29 00:00:00", "22008"),
+            ("2025-07-01 00:15:00+19", "22009"),
+        ):
+            with pytest.raises(DataError) as exc:
+                cursor.execute("SELECT %s::timestamptz", (value,))
+            assert exc.value.__cause__.sqlstate == sqlstate
+        cursor.execute("SELECT 1")
+        assert cursor.fetchone() == (1,)
+
+
+def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+    from django.test.utils import override_settings
+
+    naive_dt = datetime.datetime(2026, 6, 15, 9, 45, 30, 123456)
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock_alias, unified_alias):
+            connections[alias].close()
+        try:
+            with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+                sc.execute("SELECT (%s::timestamp)::timestamptz", (naive_dt,))
+                uc.execute("SELECT (%s::timestamp)::timestamptz", (naive_dt,))
+                s_val = sc.fetchone()[0]
+                u_val = uc.fetchone()[0]
+                assert u_val == s_val == naive_dt
+        finally:
+            for alias in (stock_alias, unified_alias):
+                connections[alias].close()
+
+
+def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+    queries = [
+        ("SELECT %s::boolean, %s::inet", ("of", "192.0.2/24")),
+        ("SELECT %s::uuid", ("{18d266ef-90ec-4442-ac5b-168b8769c74f}",)),
+        ("SELECT ARRAY[1, 2]::bigint[] = %s::bigint[]", ([1, 2],)),
+        ("SELECT %s || ARRAY['b']", (["a"],)),
+        ("SELECT '%%', %s", ("%d",)),
+        ("SELECT 1 + %s, count(*) FROM generate_series(1, 3) n GROUP BY 1 + %s", (1, 1)),
+        ("SELECT DISTINCT n + %s FROM generate_series(1, 3) n ORDER BY n + %s", (1, 1)),
+        ("SELECT ARRAY['10.0.0.1', '::1']::inet[]", None),
+        ("SELECT ARRAY[int4range(1, 5)]", None),
+        ("SELECT 0.44444445::float4, ARRAY[0.1]::float4[]", None),
+        ("SELECT name FROM pg_cursors", None),
+        (sql.SQL("SELECT {}").format(sql.Literal("composed")), None),
+    ]
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        for query, params in queries:
+            sc.execute(query, params)
+            uc.execute(query, params)
+            assert uc.fetchall() == sc.fetchall(), query
+
+
+def test_pg_cursor_rejects_nul_and_use_after_close(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            with pytest.raises(DataError, match="NUL"):
+                cursor.execute("SELECT %s", ("a\x00b",))
+        assert cursor.closed
+        with pytest.raises(InterfaceError, match="the cursor is closed"):
+            cursor.execute("SELECT 1")
+
+
+def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMPORARY TABLE stochelo_copy (id integer, note text)")
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write_row((1, "tab\there"))
+            assert cursor.rowcount == 1
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write("2\tplain\n")
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                assert list(copy.rows()) == [("1", "tab\there"), ("2", "plain")]
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                copy.set_types(["int4", "text"])
+                assert copy.read_row() == (1, "tab\there")
+                assert copy.read_row() == (2, "plain")
+                assert copy.read_row() is None
+            with pytest.raises(RuntimeError, match="stop"):
+                with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                    copy.write("3\tdiscarded\n")
+                    raise RuntimeError("stop")
+            cursor.execute("SELECT count(*) FROM stochelo_copy")
+            assert cursor.fetchone() == (2,)
+            cursor.execute("DROP TABLE stochelo_copy")
+
+
+def test_pg_unrepresentable_temporal_results_raise_data_error(pg_pair):
+    queries = (
+        "SELECT 'infinity'::date",
+        "SELECT '24:00:00'::time",
+        "SELECT '24:00:00+03'::timetz",
+        "SELECT '10000-01-01'::timestamp",
+        "SELECT '-infinity'::timestamptz",
+        "SELECT interval '1000000000 days'",
+        "SELECT ARRAY['infinity'::date, NULL]",
+        "SELECT ARRAY['24:00'::time]",
+        "SELECT tsrange('2001-01-01', 'infinity')",
+        "SELECT 'infinity'::date, point(1, 2)",
+        "SELECT '24:00'::time, point(1, 2)",
+        "SELECT ARRAY['-infinity'::timestamptz], point(1, 2)",
+    )
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            for query in queries:
+                with pytest.raises(DataError):
+                    cursor.execute(query)
+                    cursor.fetchone()
+            cursor.execute("SELECT '9999-12-31'::date, '23:59:59.999999'::time")
+            assert cursor.fetchone() == (datetime.date.max, datetime.time.max)
+
+
+def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):
+    unified = connections[pg_pair[1]]
+    tz = datetime.timezone(datetime.timedelta(hours=-5))
+    with unified.cursor() as cursor:
+        for value in (datetime.datetime.max, datetime.datetime(1, 1, 1, 12)):
+            aware = value.replace(tzinfo=tz)
+            rows, _, _ = unified.connection._session.dbapi_execute(
+                "SELECT %s::timestamptz", (aware.isoformat(),), use_tz=True, tz=tz
+            )
+            assert rows == [(aware,)]
+
+
+def test_pg_bulk_create_rejects_over_long_strings_like_stock(pg_pair):
+    def build_record(**overrides) -> PtiRecord:
+        values = {
+            "uid": uuid.uuid4(),
+            "unit": "ok",
+            "small_code": 1,
+            "big_count": 1,
+            "amount": Decimal("1.5"),
+            "ratio": 0.5,
+            "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        }
+        return PtiRecord(**{**values, **overrides})
+
+    with stochelo.patch_django():
+        for alias in pg_pair[:2]:
+            manager = PtiRecord.objects.using(alias)
+            before = manager.count()
+            with pytest.raises(DataError, match="too long"):
+                manager.bulk_create([build_record(), build_record(unit="x" * 65)])
+            assert manager.count() == before
+
+
+@pytest.mark.parametrize("month", [1, 7])
+def test_tstzrange_naive_bounds_follow_session_timezone(pg_pair, month):
+    from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    start = datetime.datetime(2025, month, 1, 0, 15, 0, 123456)
+    end = start + datetime.timedelta(hours=2)
+    ranges = [
+        DateTimeTZRange(start, end),
+        DateTimeTZRange(None, end, "(]"),
+        DateTimeTZRange(start, None),
+        DateTimeTZRange(start.replace(tzinfo=datetime.timezone.utc), None),
+    ]
+
+    def bounds(alias):
+        with connections[alias].cursor() as cursor:
+            results = []
+            for value in ranges:
+                cursor.execute(
+                    "SELECT lower(r)::timestamp, upper(r)::timestamp, lower_inc(r), upper_inc(r) "
+                    "FROM (SELECT %s::tstzrange AS r) AS ranges",
+                    (value,),
+                )
+                results.append(cursor.fetchone())
+            return results
+
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            expected = bounds(stock)
+            assert expected[0] == (start, end, True, False)
+            assert bounds(unified) == expected
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()

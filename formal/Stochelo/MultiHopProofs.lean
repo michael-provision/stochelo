@@ -105,7 +105,7 @@ theorem resolved_left_propagates_to_child_two_hop
   have hleft_step : resolveEdgeKindAux [e0, e1] filter 1 0 = .leftOuter := hleft
   rw [hleft_step]
 
-/-- Theorem 3: Dual of Theorem 2 — if child hop `e1` resolves to `INNER`,
+/-- Theorem 3: Dual of Theorem 2: if child hop `e1` resolves to `INNER`,
 then parent hop `e0` MUST also resolve to `INNER`. -/
 theorem resolved_inner_implies_parent_inner_two_hop
     (e0 e1 : MultiHopEdge) (filter : JoinFilterNode)
@@ -143,7 +143,7 @@ theorem strict_child_promotes_both_two_hop
     simp [hs1]
 
 /-- Theorem 5: Soundness of `compileJoinFilter` over any resolved multi-hop schema.
-Directly lifts Slice 3's universal soundness theorem to arbitrary-depth resolved multi-hop schemas. -/
+Directly lifts the single-hop universal soundness theorem to arbitrary-depth resolved multi-hop schemas. -/
 theorem compileMultiHopFilter_sound
     (base : TableSchema) (edges : List MultiHopEdge) (filter : JoinFilterNode)
     (env : JoinedEnv)
@@ -270,9 +270,9 @@ theorem reverseFkGroupCount_empty_children
   · simp [hnull]
   · simp [hnull]
 
-/-- Theorem 11: Bidirectional soundness of the Slice 5 strangler router. -/
-theorem routeSlice5Query_sound (req : Slice5RouteRequest) :
-    routeSlice5Query req = .native ↔
+/-- Theorem 11: Bidirectional soundness of the multi-hop join and prefetch router. -/
+theorem routeMultiHopQuery_sound (req : MultiHopRouteRequest) :
+    routeMultiHopQuery req = .native ↔
       req.supportedVendor = true ∧
       req.concreteNonProxyModels = true ∧
       req.allEdgesAcyclic = true ∧
@@ -280,7 +280,7 @@ theorem routeSlice5Query_sound (req : Slice5RouteRequest) :
       req.noReusedMultiValuedFilter = true ∧
       req.standardPrefetchManagers = true ∧
       req.standardHydration = true := by
-  unfold routeSlice5Query
+  unfold routeMultiHopQuery
   cases req
   simp
 

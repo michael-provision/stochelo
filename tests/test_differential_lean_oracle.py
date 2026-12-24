@@ -571,7 +571,7 @@ def test_three_way_differential_join_select_lean_rust_django(filter_ir):
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
 
-    # Upstream Django 6.0.11 has a known non-commutativity bug when OR combines
+    # Upstream Django has a known non-commutativity bug when OR combines
     # ~Q(fk__nullable=None) before ~Q(fk__nonnull=val) (stale INNER join omits
     # IS NOT NULL before OR promotes to LEFT OUTER). Check commutativity on stock:
     if stock_rows != native_rows:
@@ -627,7 +627,7 @@ def setup_expr_metric_table():
 
 
 # Non-nullable RHS expressions + nullable column references so Lean 2VL, Rust Native,
-# and Django 6.0.11 all agree even under arbitrary NOT / exclude nesting.
+# and Django all agree even under arbitrary NOT / exclude nesting.
 expr_filter_atom_strategy = st.one_of(
     st.builds(
         lambda op: {

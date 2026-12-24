@@ -271,6 +271,9 @@ pub enum AggFunc {
     },
     BoolAnd(Box<ScalarExpr>),
     BoolOr(Box<ScalarExpr>),
+    BitAnd(Box<ScalarExpr>),
+    BitOr(Box<ScalarExpr>),
+    BitXor(Box<ScalarExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -548,7 +551,11 @@ impl AggSpec {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => expr.subquery_depth(),
-            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => expr.subquery_depth(),
+            AggFunc::BoolAnd(expr)
+            | AggFunc::BoolOr(expr)
+            | AggFunc::BitAnd(expr)
+            | AggFunc::BitOr(expr)
+            | AggFunc::BitXor(expr) => expr.subquery_depth(),
             AggFunc::StringAgg {
                 expr,
                 delimiter,
@@ -580,7 +587,11 @@ impl AggSpec {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => expr.contains_json_object(),
-            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => expr.contains_json_object(),
+            AggFunc::BoolAnd(expr)
+            | AggFunc::BoolOr(expr)
+            | AggFunc::BitAnd(expr)
+            | AggFunc::BitOr(expr)
+            | AggFunc::BitXor(expr) => expr.contains_json_object(),
             AggFunc::StringAgg {
                 expr,
                 delimiter,
@@ -1115,7 +1126,11 @@ pub fn rename_join_keys_in_agg(
         | AggFunc::AvgDistinct(expr) => {
             rename_join_keys_in_scalar(expr, remap, subq_depth);
         }
-        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => {
+        AggFunc::BoolAnd(expr)
+        | AggFunc::BoolOr(expr)
+        | AggFunc::BitAnd(expr)
+        | AggFunc::BitOr(expr)
+        | AggFunc::BitXor(expr) => {
             rename_join_keys_in_scalar(expr, remap, subq_depth);
         }
         AggFunc::StringAgg {

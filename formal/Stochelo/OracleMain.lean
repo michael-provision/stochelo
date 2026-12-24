@@ -970,7 +970,7 @@ private def evalWireExec (j : Json) : Except String Json := do
   let (rewrittenSql, paramIndices) := rewriteDjangoSqlString dialect sql
 
   let reqJson ← j.getObjVal? "route_request"
-  let routeReq : Slice11WireRouteRequest := {
+  let routeReq : DirectWireRouteRequest := {
     directDriverEnabled := ← reqJson.getObjValAs? Bool "direct_driver_enabled"
     supportedVendor := ← reqJson.getObjValAs? Bool "supported_vendor"
     notInAtomicBlock := ← reqJson.getObjValAs? Bool "not_in_atomic_block"
@@ -982,7 +982,7 @@ private def evalWireExec (j : Json) : Except String Json := do
     noCustomConverters := ← reqJson.getObjValAs? Bool "no_custom_converters"
     supportedParamsOnly := ← reqJson.getObjValAs? Bool "supported_params_only"
   }
-  let routeStr := match routeSlice11DirectWire routeReq with
+  let routeStr := match routeDirectWire routeReq with
     | .directWire => "direct_wire"
     | .dbapiNative => "dbapi_native"
 
@@ -1053,7 +1053,7 @@ private def parseUnifiedTxOp (j : Json) : Except String UnifiedTxOp := do
 
 private def evalWireV2 (j : Json) : Except String Json := do
   let reqJson ← j.getObjVal? "route_request"
-  let routeReq : Slice13WireV2RouteRequest := {
+  let routeReq : UnifiedWireRouteRequest := {
     directDriverEnabled := ← reqJson.getObjValAs? Bool "direct_driver_enabled"
     supportedVendor := ← reqJson.getObjValAs? Bool "supported_vendor"
     isUnifiedRustBackend := ← reqJson.getObjValAs? Bool "is_unified_rust_backend"
@@ -1067,7 +1067,7 @@ private def evalWireV2 (j : Json) : Except String Json := do
     noCustomConverters := ← reqJson.getObjValAs? Bool "no_custom_converters"
     supportedParamsOnly := ← reqJson.getObjValAs? Bool "supported_params_only"
   }
-  let routeStr := match routeSlice13WireV2 routeReq with
+  let routeStr := match routeUnifiedWire routeReq with
     | .directWire => "direct_wire"
     | .dbapiNative => "dbapi_native"
 
@@ -1409,7 +1409,7 @@ private def evalCoverageExt (j : Json) : Except String Json := do
       ("neg_flags", Json.arr negFlags.toArray)
     ]
   | "route" =>
-    let req : Slice12RouteRequest := {
+    let req : CoverageExtRouteRequest := {
       supportedVendor := ← j.getObjValAs? Bool "supported_vendor",
       validSchemaOrLinearMti := ← j.getObjValAs? Bool "valid_schema_or_linear_mti",
       readOnlyIfMti := ← j.getObjValAs? Bool "read_only_if_mti",
@@ -1419,7 +1419,7 @@ private def evalCoverageExt (j : Json) : Except String Json := do
       prefetchHasChunkSizeIfIterator := ← j.getObjValAs? Bool "prefetch_has_chunk_size_if_iterator",
       standardModelHydration := ← j.getObjValAs? Bool "standard_model_hydration"
     }
-    let isNative := routeSlice12 req == .native
+    let isNative := routeCoverageExt req == .native
     return Json.mkObj [("native", Json.bool isNative)]
   | other => throw s!"unknown coverage_ext subop: {other}"
 

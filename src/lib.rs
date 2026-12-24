@@ -21,7 +21,8 @@ pub mod writes_ext;
 
 #[cfg(feature = "python")]
 pub(crate) use py_bindings::{
-    rebase_opaque_combinator, rebase_opaque_subquery, NativeAgg, NativeCombinatorPlan, NativeExpr,
+    clear_combinator_ordering_recursive, rebase_opaque_combinator, rebase_opaque_subquery,
+    NativeAgg, NativeCombinatorPlan, NativeExpr,
     NativeFilter, NativeQueryPlan,
 };
 
@@ -309,7 +310,11 @@ pub(crate) mod py_bindings {
             | AggFunc::Max(expr)
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr) => map_opaque_scalar(expr, map_idx),
-            AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => map_opaque_scalar(expr, map_idx),
+            AggFunc::BoolAnd(expr)
+            | AggFunc::BoolOr(expr)
+            | AggFunc::BitAnd(expr)
+            | AggFunc::BitOr(expr)
+            | AggFunc::BitXor(expr) => map_opaque_scalar(expr, map_idx),
             AggFunc::StringAgg {
                 expr,
                 delimiter,
@@ -417,6 +422,27 @@ pub(crate) mod py_bindings {
     ) {
         if offset > 0 {
             subplan.visit_subqueries_mut(&mut |sq| map_opaque_subquery(sq, &|i| i + offset));
+        }
+    }
+
+    pub(crate) fn clear_combinator_ordering_recursive(plan: &mut CombinatorPlan) {
+        if plan.slice.is_sliced() {
+            return;
+        }
+        plan.order_by.clear();
+        plan.reversed = false;
+        for branch in &mut plan.branches {
+            match branch {
+                CombinatorBranch::Leaf(subq) => {
+                    if !subq.slice.is_sliced() {
+                        subq.order_by.clear();
+                        subq.reversed = false;
+                    }
+                }
+                CombinatorBranch::Compound(sub_comb) => {
+                    clear_combinator_ordering_recursive(sub_comb);
+                }
+            }
         }
     }
 
@@ -1216,6 +1242,44 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        fn uuid4() -> Self {
+            Self {
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Uuid4 { pg_legacy: false })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (shift=None))]
+        fn uuid7(py: Python<'_>, shift: Option<&Self>) -> Self {
+            match shift {
+                Some(s) => {
+                    let s_c = s.clone_with_py(py);
+                    Self {
+                        expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Uuid7(Some(
+                            Box::new(s_c.expr),
+                        )))),
+                        opaque_values: s_c.opaque_values,
+                    }
+                }
+                None => Self {
+                    expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Uuid7(None))),
+                    opaque_values: Vec::new(),
+                },
+            }
+        }
+
+        fn uuid_feature_flags(&self) -> (bool, bool, bool) {
+            crate::coverage_ext::uuid_flags_in_scalar(&self.expr)
+        }
+
+        fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(&mut next.expr);
+            next
+        }
+
+        #[staticmethod]
         fn repeat(py: Python<'_>, expr: &Self, number: &Self) -> Self {
             let mut e_c = expr.clone_with_py(py);
             let mut n_c = number.clone_with_py(py);
@@ -1923,6 +1987,24 @@ pub(crate) mod py_bindings {
                     opaque_values.extend(cloned_e.opaque_values);
                     AggFunc::BoolOr(Box::new(cloned_e.expr))
                 }
+                "bit_and" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("bit_and requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    AggFunc::BitAnd(Box::new(cloned_e.expr))
+                }
+                "bit_or" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("bit_or requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    AggFunc::BitOr(Box::new(cloned_e.expr))
+                }
+                "bit_xor" => {
+                    let e = expr.ok_or_else(|| PyValueError::new_err("bit_xor requires expr"))?;
+                    let cloned_e = e.clone_with_py(py);
+                    opaque_values.extend(cloned_e.opaque_values);
+                    AggFunc::BitXor(Box::new(cloned_e.expr))
+                }
                 other => return Err(PyValueError::new_err(format!("unsupported agg: {other}"))),
             };
 
@@ -1958,6 +2040,16 @@ pub(crate) mod py_bindings {
             if !remap.is_empty() {
                 rename_join_keys_in_agg(&mut next.spec, &remap, 0);
             }
+            next
+        }
+
+        fn uuid_feature_flags(&self) -> (bool, bool, bool) {
+            crate::coverage_ext::uuid_flags_in_agg(&self.spec)
+        }
+
+        fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_agg(&mut next.spec);
             next
         }
     }
@@ -3826,6 +3918,118 @@ pub(crate) mod py_bindings {
             (a0 || b0, a1 || b1, a2 || b2)
         }
 
+        fn uuid_feature_flags(&self) -> (bool, bool, bool) {
+            let mut flags = crate::coverage_ext::uuid_flags_in_filter(&self.filter);
+            flags = crate::coverage_ext::merge_uuid_flags(
+                flags,
+                crate::coverage_ext::uuid_flags_in_filter(&self.having),
+            );
+            flags = crate::coverage_ext::merge_uuid_flags(
+                flags,
+                crate::coverage_ext::uuid_flags_in_filter(&self.qualify),
+            );
+            for (_, e) in &self.qualify_exprs {
+                flags = crate::coverage_ext::merge_uuid_flags(
+                    flags,
+                    crate::coverage_ext::uuid_flags_in_scalar(e),
+                );
+            }
+            for j in &self.joins {
+                if let Some(eo) = &j.extra_on {
+                    flags = crate::coverage_ext::merge_uuid_flags(
+                        flags,
+                        crate::coverage_ext::uuid_flags_in_filter(eo),
+                    );
+                }
+            }
+            for item in &self.select_items {
+                match item {
+                    SelectItem::Col(_) => {}
+                    SelectItem::Expr { expr, .. } => {
+                        flags = crate::coverage_ext::merge_uuid_flags(
+                            flags,
+                            crate::coverage_ext::uuid_flags_in_scalar(expr),
+                        );
+                    }
+                    SelectItem::Agg(agg) => {
+                        flags = crate::coverage_ext::merge_uuid_flags(
+                            flags,
+                            crate::coverage_ext::uuid_flags_in_agg(agg),
+                        );
+                    }
+                }
+            }
+            for t in &self.group_by {
+                if let GroupByTerm::Expr(e) = t {
+                    flags = crate::coverage_ext::merge_uuid_flags(
+                        flags,
+                        crate::coverage_ext::uuid_flags_in_scalar(e),
+                    );
+                }
+            }
+            for t in self.effective_ordering() {
+                match &t.target {
+                    OrderTarget::Expr(e) => {
+                        flags = crate::coverage_ext::merge_uuid_flags(
+                            flags,
+                            crate::coverage_ext::uuid_flags_in_scalar(e),
+                        );
+                    }
+                    OrderTarget::Agg(a) => {
+                        flags = crate::coverage_ext::merge_uuid_flags(
+                            flags,
+                            crate::coverage_ext::uuid_flags_in_agg(a),
+                        );
+                    }
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+            flags
+        }
+
+        fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.filter);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.having);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.qualify);
+            for (_, e) in &mut next.qualify_exprs {
+                crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
+            }
+            for j in &mut next.joins {
+                if let Some(eo) = &mut j.extra_on {
+                    crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(eo);
+                }
+            }
+            for item in &mut next.select_items {
+                match item {
+                    SelectItem::Col(_) => {}
+                    SelectItem::Expr { expr, .. } => {
+                        crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(expr);
+                    }
+                    SelectItem::Agg(agg) => {
+                        crate::coverage_ext::rewrite_uuid4_pg_legacy_in_agg(agg);
+                    }
+                }
+            }
+            for t in &mut next.group_by {
+                if let GroupByTerm::Expr(e) = t {
+                    crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
+                }
+            }
+            for t in &mut next.order_by {
+                match &mut t.target {
+                    OrderTarget::Expr(e) => {
+                        crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
+                    }
+                    OrderTarget::Agg(a) => {
+                        crate::coverage_ext::rewrite_uuid4_pg_legacy_in_agg(a);
+                    }
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+            next
+        }
+
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {
             self.effective_ordering()
                 .iter()
@@ -4830,6 +5034,12 @@ pub(crate) mod py_bindings {
         fn with_empty(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             next.plan.force_empty = true;
+            next
+        }
+
+        fn clear_ordering_recursive(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            clear_combinator_ordering_recursive(&mut next.plan);
             next
         }
 

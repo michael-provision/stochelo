@@ -9,7 +9,7 @@ open Stochelo.NegatedAnnotation3VL
 open Stochelo.SubqueryCastReplace
 
 /-!
-# PR 17 Formal Proofs: Iterable `__in`, Negated `IN` Subqueries, Multi-Valued `FILTER`,
+# Formal Proofs: Iterable `__in`, Negated `IN` Subqueries, Multi-Valued `FILTER`,
 # Negated Compound `HAVING`, and Window `QUALIFY`
 -/
 

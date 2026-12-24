@@ -372,9 +372,9 @@ theorem protect_blocks_delete_when_referenced
     rw [hFk]
     exact List.contains_iff_mem.mpr hMem
 
-/-- Theorem 8: Bidirectional soundness of the Slice 10 strangler router. -/
-theorem routeSlice10_sound (req : Slice10RouteRequest) :
-    routeSlice10 req = .native ↔
+/-- Theorem 8: Bidirectional soundness of the window-functions and cascade-deletion router. -/
+theorem routeWindowsCascade_sound (req : WindowsCascadeRouteRequest) :
+    routeWindowsCascade req = .native ↔
       req.supportedVendor = true ∧
       req.concreteNonProxyGraph = true ∧
       req.supportedWindowOrFuncOnly = true ∧
@@ -384,7 +384,7 @@ theorem routeSlice10_sound (req : Slice10RouteRequest) :
       req.noGenericRelationsInGraph = true ∧
       req.supportedOnDeleteActionsOnly = true ∧
       req.noNonNullableCycle = true := by
-  unfold routeSlice10
+  unfold routeWindowsCascade
   cases req
   simp
 

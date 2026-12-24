@@ -168,9 +168,9 @@ theorem distinct_on_unique_keys (cols : List String) (rows : List Row) :
     ((evalDistinctOn cols rows).map (rowKeyTuple cols)).Nodup :=
   distinctOnAux_keys_nodup cols rows []
 
-/-- Theorem 12: Bidirectional soundness of the Slice 7 strangler router. -/
-theorem routeSlice7Query_sound (req : Slice7RouteRequest) :
-    routeSlice7Query req = .native ↔
+/-- Theorem 12: Bidirectional soundness of the rich-types query router. -/
+theorem routeRichTypesQuery_sound (req : RichTypesRouteRequest) :
+    routeRichTypesQuery req = .native ↔
       req.supportedVendor = true ∧
       req.concreteNonProxyModel = true ∧
       req.supportedRichTypesOnly = true ∧
@@ -179,7 +179,7 @@ theorem routeSlice7Query_sound (req : Slice7RouteRequest) :
       req.validDistinctOnDialect = true ∧
       req.validAliasAndNamedValues = true ∧
       req.standardHydration = true := by
-  unfold routeSlice7Query
+  unfold routeRichTypesQuery
   cases req
   simp
 

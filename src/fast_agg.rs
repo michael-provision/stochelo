@@ -564,7 +564,7 @@ pub mod py_fast_agg {
                 if q_cond.get_type_ptr() as usize != ctx.types.q_type_addr {
                     return Ok(None);
                 }
-                match ctx.compile_q(&q_cond, 0, false)? {
+                match ctx.compile_q(&q_cond, 0, false, false)? {
                     QCompileResult::Fallback => return Ok(None),
                     QCompileResult::Empty => None,
                     QCompileResult::Node(node, _) => Some(Box::new(node)),

@@ -121,9 +121,9 @@ theorem not_in_nonnull_subquery_exact
   rw [evalInSubquerySql_nonnull lhs hlhs subVals hnonnull]
   cases subVals.contains lhs <;> rfl
 
-/-- Theorem 12: Bidirectional soundness of the Slice 6 strangler router. -/
-theorem routeSlice6Query_sound (req : Slice6RouteRequest) :
-    routeSlice6Query req = .native ↔
+/-- Theorem 12: Bidirectional soundness of the advanced-expression and subquery router. -/
+theorem routeAdvancedExprQuery_sound (req : AdvancedExprRouteRequest) :
+    routeAdvancedExprQuery req = .native ↔
       req.supportedVendor = true ∧
       req.concreteNonProxyModels = true ∧
       req.supportedAdvExpressionsOnly = true ∧
@@ -131,7 +131,7 @@ theorem routeSlice6Query_sound (req : Slice6RouteRequest) :
       req.noNullableNotInSubquery = true ∧
       req.standardOutputFieldCoercion = true ∧
       req.standardHydration = true := by
-  unfold routeSlice6Query
+  unfold routeAdvancedExprQuery
   cases req
   simp
 

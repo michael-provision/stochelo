@@ -159,12 +159,12 @@ def execBatchInOrder (snap : List Row) (tasks : List ReadOnlyQuery) (order : Lis
     | some q => (idx, (execReadOnlyOnSnapshot snap q).1)
     | none => (idx, []))
 
-/-- Slice 13 unified-backend direct wire routing request.
+/-- Unified-backend direct wire routing request.
 When `isUnifiedRustBackend = true`, `in_atomic_block`, `autocommit = false`, and
 `:memory:` SQLite are safely permitted because Django and Stochelo share one session.
 Debug cursor, query logging, execute wrappers, primitive column, converter, and
 parameter guards remain mandatory. -/
-structure Slice13WireV2RouteRequest where
+structure UnifiedWireRouteRequest where
   directDriverEnabled : Bool
   supportedVendor : Bool
   isUnifiedRustBackend : Bool
@@ -179,11 +179,11 @@ structure Slice13WireV2RouteRequest where
   supportedParamsOnly : Bool
   deriving DecidableEq, Repr
 
-def sessionGuardsSatisfied (req : Slice13WireV2RouteRequest) : Bool :=
+def sessionGuardsSatisfied (req : UnifiedWireRouteRequest) : Bool :=
   req.isUnifiedRustBackend ||
     (req.notInAtomicBlock && req.autocommitEnabled && req.notMemorySqlite)
 
-def routeSlice13WireV2 (req : Slice13WireV2RouteRequest) : Slice11WireDecision :=
+def routeUnifiedWire (req : UnifiedWireRouteRequest) : DirectWireDecision :=
   if req.directDriverEnabled &&
      req.supportedVendor &&
      sessionGuardsSatisfied req &&
@@ -212,7 +212,7 @@ structure AsyncPgWireRouteRequest where
   supportedParamsOnly : Bool
   deriving DecidableEq, Repr
 
-def routeAsyncPgWire (req : AsyncPgWireRouteRequest) : Slice11WireDecision :=
+def routeAsyncPgWire (req : AsyncPgWireRouteRequest) : DirectWireDecision :=
   if req.directDriverEnabled &&
      req.isPostgres &&
      req.notInAtomicBlock &&

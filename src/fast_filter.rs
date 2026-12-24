@@ -373,6 +373,7 @@ pub mod py_fast_filter {
         pub decimal_cls: Py<PyAny>,
         pub flush_deferred_filter_fn: Option<Py<PyAny>>,
         pub exists_default_template: String,
+        pub in_none_excludes_null: bool,
         pub int_type_addr: usize,
         pub str_type_addr: usize,
         pub float_type_addr: usize,
@@ -399,7 +400,7 @@ pub mod py_fast_filter {
     impl FastFilterTypes {
         #[new]
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None))]
+        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false))]
         fn new(
             py: Python<'_>,
             deferred_db_prep_cls: Bound<'_, PyAny>,
@@ -415,6 +416,7 @@ pub mod py_fast_filter {
             date_cls: Bound<'_, PyAny>,
             decimal_cls: Bound<'_, PyAny>,
             flush_deferred_filter_fn: Option<Bound<'_, PyAny>>,
+            in_none_excludes_null: bool,
         ) -> PyResult<Self> {
             let exists_default_template: String = exists_cls
                 .getattr(intern!(py, "template"))?
@@ -461,6 +463,7 @@ pub mod py_fast_filter {
                 decimal_cls: decimal_cls.unbind(),
                 flush_deferred_filter_fn: flush_deferred_filter_fn.map(Bound::unbind),
                 exists_default_template,
+                in_none_excludes_null,
             })
         }
     }
@@ -964,7 +967,7 @@ pub mod py_fast_filter {
                 allow_outer_ref: false,
                 allow_subquery_dbs,
             };
-            match ctx.compile_q(q_obj, 0, false)? {
+            match ctx.compile_q(q_obj, 0, false, false)? {
                 QCompileResult::Fallback => Ok(None),
                 QCompileResult::Empty => Ok(Some((None, None, None, false))),
                 QCompileResult::Node(node, _) => {
@@ -2789,7 +2792,9 @@ pub mod py_fast_filter {
             if subplan.subquery_depth() > MAX_SUBQUERY_DEPTH {
                 return Ok(AtomCompileResult::Fallback);
             }
-            if !subplan.slice.is_sliced() {
+            if self.types.in_none_excludes_null {
+                crate::clear_combinator_ordering_recursive(&mut subplan);
+            } else if !subplan.slice.is_sliced() {
                 subplan.order_by.clear();
                 subplan.reversed = false;
             }
@@ -2992,6 +2997,7 @@ pub mod py_fast_filter {
             join_key: String,
             hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
+            current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
             let Some(pk_field) = target_meta.pk_field() else {
                 return Ok(AtomCompileResult::Fallback);
@@ -3071,8 +3077,10 @@ pub mod py_fast_filter {
 
                     let mut params = Vec::with_capacity(raw_items.len());
                     let mut has_non_null = false;
+                    let mut has_null = false;
                     for item in &raw_items {
                         if item.is_none() {
+                            has_null = true;
                             params.push(SqlParam::Null);
                             continue;
                         }
@@ -3089,17 +3097,53 @@ pub mod py_fast_filter {
                         None
                     };
 
+                    let or_is_null = self.types.in_none_excludes_null
+                        && current_negated
+                        && has_null
+                        && (pk_field.nullable || hops.iter().any(|h| h.nullable));
+
                     if !has_non_null {
+                        if or_is_null {
+                            self.commit_hops(hops);
+                            return Ok(AtomCompileResult::Node(
+                                FilterNode::Atom {
+                                    col_ref: ColRef {
+                                        join_key: Some(join_key),
+                                        col: pk_field.column.clone(),
+                                    },
+                                    lookup: Lookup::IsNull(true),
+                                },
+                                snap_val,
+                            ));
+                        }
                         return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, snap_val));
                     }
 
                     self.commit_hops(hops);
+                    let col_ref = ColRef {
+                        join_key: Some(join_key),
+                        col: pk_field.column.clone(),
+                    };
+                    if or_is_null {
+                        let non_nulls: Vec<SqlParam> =
+                            params.into_iter().filter(|p| !p.is_null()).collect();
+                        return Ok(AtomCompileResult::Node(
+                            FilterNode::Or(
+                                Box::new(FilterNode::Atom {
+                                    col_ref: col_ref.clone(),
+                                    lookup: Lookup::InList(non_nulls),
+                                }),
+                                Box::new(FilterNode::Atom {
+                                    col_ref,
+                                    lookup: Lookup::IsNull(true),
+                                }),
+                            ),
+                            snap_val,
+                        ));
+                    }
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: Some(join_key),
-                                col: pk_field.column.clone(),
-                            },
+                            col_ref,
                             lookup: Lookup::InList(params),
                         },
                         snap_val,
@@ -3119,6 +3163,7 @@ pub mod py_fast_filter {
             col_join_key: Option<String>,
             hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
+            current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
             if !self.validate_field_lookup(owner_schema, field, lookup)? {
                 return Ok(AtomCompileResult::Fallback);
@@ -3221,8 +3266,10 @@ pub mod py_fast_filter {
 
                     let mut params = Vec::with_capacity(raw_items.len());
                     let mut has_non_null = false;
+                    let mut has_null = false;
                     for item in &raw_items {
                         if item.is_none() {
+                            has_null = true;
                             params.push(SqlParam::Null);
                             continue;
                         }
@@ -3239,17 +3286,53 @@ pub mod py_fast_filter {
                         None
                     };
 
+                    let or_is_null = self.types.in_none_excludes_null
+                        && current_negated
+                        && has_null
+                        && (field.nullable || hops.iter().any(|h| h.nullable));
+
                     if !has_non_null {
+                        if or_is_null {
+                            self.commit_hops(hops);
+                            return Ok(AtomCompileResult::Node(
+                                FilterNode::Atom {
+                                    col_ref: ColRef {
+                                        join_key: col_join_key,
+                                        col: field.column.clone(),
+                                    },
+                                    lookup: Lookup::IsNull(true),
+                                },
+                                snap_val,
+                            ));
+                        }
                         return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, snap_val));
                     }
 
                     self.commit_hops(hops);
+                    let col_ref = ColRef {
+                        join_key: col_join_key,
+                        col: field.column.clone(),
+                    };
+                    if or_is_null {
+                        let non_nulls: Vec<SqlParam> =
+                            params.into_iter().filter(|p| !p.is_null()).collect();
+                        return Ok(AtomCompileResult::Node(
+                            FilterNode::Or(
+                                Box::new(FilterNode::Atom {
+                                    col_ref: col_ref.clone(),
+                                    lookup: Lookup::InList(non_nulls),
+                                }),
+                                Box::new(FilterNode::Atom {
+                                    col_ref,
+                                    lookup: Lookup::IsNull(true),
+                                }),
+                            ),
+                            snap_val,
+                        ));
+                    }
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: col_join_key,
-                                col: field.column.clone(),
-                            },
+                            col_ref,
                             lookup: Lookup::InList(params),
                         },
                         snap_val,
@@ -3335,6 +3418,7 @@ pub mod py_fast_filter {
             key: &str,
             val: &Bound<'py, PyAny>,
             under_negation: bool,
+            current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
             if key.is_empty() || is_prohibited_filter_kwarg(key) {
                 return Ok(AtomCompileResult::Fallback);
@@ -3353,6 +3437,7 @@ pub mod py_fast_filter {
                         field.parent_join_key.clone(),
                         Vec::new(),
                         val,
+                        current_negated,
                     );
                 }
                 if !self.is_queryset(val)?
@@ -3366,6 +3451,7 @@ pub mod py_fast_filter {
                         join_key,
                         hops,
                         val,
+                        current_negated,
                     );
                 }
                 return Ok(AtomCompileResult::Fallback);
@@ -3431,6 +3517,7 @@ pub mod py_fast_filter {
                                     eff_jk,
                                     hops,
                                     val,
+                                    current_negated,
                                 );
                             }
                         }
@@ -3449,6 +3536,7 @@ pub mod py_fast_filter {
                             local_field.parent_join_key.clone(),
                             Vec::new(),
                             val,
+                            current_negated,
                         );
                     }
                 } else if let Some(local_field) = self.base_schema.get_field(part0)
@@ -3465,6 +3553,7 @@ pub mod py_fast_filter {
                         local_field.parent_join_key.clone(),
                         Vec::new(),
                         val,
+                        current_negated,
                     );
                 }
             }
@@ -3488,6 +3577,7 @@ pub mod py_fast_filter {
                         eff_jk,
                         hops,
                         val,
+                        current_negated,
                     );
                 }
                 if last_is_rev_or_m2m
@@ -3497,7 +3587,14 @@ pub mod py_fast_filter {
                     && !target_ref.reverse_fks.contains_key(last)
                     && !target_ref.m2m_rels.contains_key(last)
                 {
-                    return self.build_reverse_rel_atom(target_ref, last, join_key, hops, val);
+                    return self.build_reverse_rel_atom(
+                        target_ref,
+                        last,
+                        join_key,
+                        hops,
+                        val,
+                        current_negated,
+                    );
                 }
             }
 
@@ -3525,6 +3622,7 @@ pub mod py_fast_filter {
                         eff_jk,
                         hops,
                         val,
+                        current_negated,
                     );
                 }
             }
@@ -3541,6 +3639,7 @@ pub mod py_fast_filter {
                     join_key,
                     hops,
                     val,
+                    current_negated,
                 );
             }
 
@@ -3552,6 +3651,7 @@ pub mod py_fast_filter {
             q_obj: &Bound<'py, PyAny>,
             depth: usize,
             under_negation: bool,
+            current_negated: bool,
         ) -> PyResult<QCompileResult<'py>> {
             if depth > MAX_Q_DEPTH || q_obj.get_type_ptr() as usize != self.types.q_type_addr {
                 return Ok(QCompileResult::Fallback);
@@ -3567,6 +3667,7 @@ pub mod py_fast_filter {
             };
             let negated = q_obj.getattr(intern!(self.py, "negated"))?.is_truthy()?;
             let child_negated = under_negation || negated;
+            let child_cur_negated = current_negated ^ negated;
             let children_any = q_obj.getattr(intern!(self.py, "children"))?;
 
             let mut compiled_nodes: Vec<FilterNode> = Vec::new();
@@ -3579,7 +3680,7 @@ pub mod py_fast_filter {
                     let child = children_list.get_item(idx)?;
                     let c_addr = child.get_type_ptr() as usize;
                     if c_addr == self.types.q_type_addr {
-                        match self.compile_q(&child, depth + 1, child_negated)? {
+                        match self.compile_q(&child, depth + 1, child_negated, child_cur_negated)? {
                             QCompileResult::Fallback => return Ok(QCompileResult::Fallback),
                             QCompileResult::Empty => {
                                 if let Some(sc) = &mut snap_children {
@@ -3631,7 +3732,7 @@ pub mod py_fast_filter {
                         }
                         let k_str = k_obj.cast::<PyString>()?.to_str()?;
                         let v_obj = pair.get_item(1)?;
-                        match self.compile_atom(k_str, &v_obj, child_negated)? {
+                        match self.compile_atom(k_str, &v_obj, child_negated, child_cur_negated)? {
                             AtomCompileResult::Fallback => return Ok(QCompileResult::Fallback),
                             AtomCompileResult::Node(atom_node, snap_val) => {
                                 compiled_nodes.push(atom_node);
@@ -3823,7 +3924,7 @@ pub mod py_fast_filter {
             let arg = args_tup.get_item(idx)?;
             let a_addr = arg.get_type_ptr() as usize;
             if a_addr == types.q_type_addr {
-                match ctx.compile_q(&arg, 0, negate)? {
+                match ctx.compile_q(&arg, 0, negate, negate)? {
                     QCompileResult::Fallback => return Ok(None),
                     QCompileResult::Empty => {
                         if let Some(sa) = &mut snap_args_vec {
@@ -3876,7 +3977,7 @@ pub mod py_fast_filter {
                 return Ok(None);
             }
             let k_str = k_obj.cast::<PyString>()?.to_str()?;
-            match ctx.compile_atom(k_str, &v_obj, negate)? {
+            match ctx.compile_atom(k_str, &v_obj, negate, negate)? {
                 AtomCompileResult::Fallback => return Ok(None),
                 AtomCompileResult::Node(atom_node, snap_val) => {
                     top_nodes.push(atom_node);

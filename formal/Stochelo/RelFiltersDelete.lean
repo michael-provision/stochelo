@@ -4,7 +4,7 @@ import Stochelo.WindowsCascade
 namespace Stochelo
 
 /-!
-# PR #2 Formal Semantics: RelatedManager Sticky/Deferred Filters, Joined Delete,
+# Formal Semantics: RelatedManager Sticky/Deferred Filters, Joined Delete,
 and Signal-Bearing Cascade Deletion
 
 Executable specifications for:

@@ -13,9 +13,10 @@ import weakref
 from stochelo.oplog import _OPS_EMPTY, _iter_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 
+import django
 from django.conf import settings
 from django.core.files.base import File
-from django.db import models, router
+from django.db import NotSupportedError, models, router
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.aggregates import (
     AggregateFilter,
@@ -106,16 +107,19 @@ from stochelo.coverage_ext import (
     build_pg_scalar_range_contained_by,
     build_pg_search_lookup,
     build_pg_trigram_lookup,
-    build_slice12_scalar_expr,
+    build_ext_scalar_expr,
     build_transform_chain_filter,
     has_supported_transform,
-    is_slice12_expr,
+    is_ext_scalar_expr,
     make_initial_plan,
     prep_pg_array_value,
     prep_pg_hstore_value,
     prep_pg_range_value,
 )
 from stochelo.schema import (
+    BitAndCls as _BitAnd,
+    BitOrCls as _BitOr,
+    BitXorCls as _BitXor,
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
     JoinEdge,
@@ -128,14 +132,15 @@ from stochelo.schema import (
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
     get_rust_schema_meta,
+    is_json_null,
     resolve_const_db_default,
     resolve_mti_join_key,
 )
 from stochelo.windows import (
     _merge_win_flags,
     _resolve_cast_target,
-    build_slice10_scalar_expr,
-    is_slice10_expr,
+    build_window_or_func_scalar_expr,
+    is_window_or_func_expr,
 )
 
 I64_MIN = -(1 << 63)
@@ -173,10 +178,23 @@ _STRING_AGG_TYPES: tuple[type, ...] = tuple(
 _PG_ONLY_AGG_TYPES: tuple[type, ...] = tuple(
     t for t in (PgArrayAgg, PgJSONBAgg, PgBoolAnd, PgBoolOr) if t is not None
 )
-SUPPORTED_AGG_TYPES = (Count, Sum, Min, Max, Avg, *_STRING_AGG_TYPES, *_PG_ONLY_AGG_TYPES)
+_BIT_AGG_TYPES: tuple[type, ...] = tuple(
+    t for t in (_BitAnd, _BitOr, _BitXor) if t is not None
+)
+SUPPORTED_AGG_TYPES = (
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    *_STRING_AGG_TYPES,
+    *_PG_ONLY_AGG_TYPES,
+    *_BIT_AGG_TYPES,
+)
 _SUPPORTED_AGG_TYPE_SET = frozenset(SUPPORTED_AGG_TYPES)
 _STRING_AGG_TYPE_SET = frozenset(_STRING_AGG_TYPES)
 _PG_ONLY_AGG_TYPE_SET = frozenset(_PG_ONLY_AGG_TYPES)
+_BIT_AGG_TYPE_SET = frozenset(_BIT_AGG_TYPES)
 _NO_ITER_LEAF_EXPR_TYPES = frozenset({F, Value, Col, Star})
 
 _REUSABLE_IN_ITERABLE_TYPES = (list, tuple, set, frozenset, dict, KeysView, ValuesView, range)
@@ -477,6 +495,8 @@ def _bridge_flush_deferred_filter(qs: Any) -> Any:
     return fn(qs)
 
 
+_DJANGO_61 = django.VERSION >= (6, 1)
+
 _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     DeferredDbPrep,
     Q,
@@ -491,6 +511,7 @@ _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     datetime.date,
     Decimal,
     _bridge_flush_deferred_filter,
+    _DJANGO_61,
 )
 
 
@@ -697,6 +718,8 @@ class AggMeta:
     value_kind: str
     pg_only: bool = False
     requires_distinct_multi_arg: bool = False
+    bit_agg_name: str | None = None
+    bit_agg_has_default: bool = False
 
 
 @dataclass(frozen=True)
@@ -712,6 +735,50 @@ class AggregateItemMeta:
     elidable: bool = True
     pg_only: bool = False
     requires_distinct_multi_arg: bool = False
+    bit_agg_name: str | None = None
+    bit_agg_has_default: bool = False
+
+
+def validate_uuid_features(
+    has_uuid4: bool, has_uuid7: bool, has_uuid7_shift: bool, conn: Any
+) -> bool:
+    if not (has_uuid4 or has_uuid7 or has_uuid7_shift):
+        return False
+    feats = conn.features
+    if has_uuid4 and not getattr(feats, "supports_uuid4_function", False):
+        raise NotSupportedError("UUID4 is not supported on this database backend.")
+    if has_uuid7:
+        if not getattr(feats, "supports_uuid7_function", False):
+            if conn.vendor == "postgresql":
+                raise NotSupportedError("UUID7 requires PostgreSQL version 18 or later.")
+            if conn.vendor == "sqlite":
+                raise NotSupportedError(
+                    "UUID7 on SQLite requires Python version 3.14 or later."
+                )
+            raise NotSupportedError("UUID7 is not supported on this database backend.")
+        if has_uuid7_shift and not getattr(feats, "supports_uuid7_function_shift", False):
+            raise NotSupportedError(
+                "The shift argument to UUID7 is not supported on this database backend."
+            )
+    return bool(
+        has_uuid4
+        and conn.vendor == "postgresql"
+        and not getattr(feats, "is_postgresql_18", False)
+    )
+
+
+def validate_bit_agg_features(
+    bit_name: str | None, has_default: bool, conn: Any
+) -> None:
+    if not bit_name:
+        return
+    feats = conn.features
+    if not getattr(feats, "supports_bit_aggregations", False):
+        raise NotSupportedError(f"{bit_name} is not supported on {conn.vendor}.")
+    if has_default and not getattr(feats, "supports_default_in_bit_aggregations", False):
+        raise NotSupportedError(
+            f"{bit_name} does not support the default parameter on {conn.vendor}."
+        )
 
 
 def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
@@ -748,15 +815,20 @@ def expr_empty_result_set_value(expr: Any) -> Any:
     et = type(expr)
     if et is Count:
         return 0
-    if et in (Sum, Min, Max, Avg) or et in _STRING_AGG_TYPE_SET or et in _PG_ONLY_AGG_TYPE_SET:
+    if (
+        et in (Sum, Min, Max, Avg)
+        or et in _STRING_AGG_TYPE_SET
+        or et in _PG_ONLY_AGG_TYPE_SET
+        or et in _BIT_AGG_TYPE_SET
+    ):
         raw_def = getattr(expr, "default", None)
         if raw_def is None:
             return None
-        if type(raw_def) is Value:
+        if isinstance(raw_def, Value):
             v = raw_def.value
             return list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v)
         return list(raw_def) if isinstance(raw_def, list) else (dict(raw_def) if isinstance(raw_def, dict) else raw_def)
-    if et is Value:
+    if isinstance(expr, Value):
         return expr.value
     if et is Coalesce:
         for sub in getattr(expr, "source_expressions", ()):
@@ -3640,6 +3712,19 @@ def build_native_scalar_expr(
                 )
         return None, "has_joins_or_relations"
 
+    if is_json_null(expr):
+        return (
+            ScalarExprMeta(
+                native_expr=NativeExpr.pg_type_cast(NativeExpr.lit("null"), "jsonb"),
+                value_kind="json",
+                is_col=False,
+                nullable=True,
+                coerce_kind="json",
+                is_literal=True,
+            ),
+            None,
+        )
+
     if expr_type is Value:
         explicit_out = _get_explicit_output_field(expr)
         explicit_kind: str | None = None
@@ -4330,13 +4415,20 @@ def build_native_scalar_expr(
             "json_key"
             if res_kind == "json"
             else (
-                res_kind
-                if res_kind in RICH_VALUE_KINDS
-                else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+                "json_array"
+                if (res_kind == "pg_array" and any(p.coerce_kind == "json_array" for p in parsed))
+                else (
+                    res_kind
+                    if res_kind in RICH_VALUE_KINDS
+                    else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+                )
             )
         )
-        if any(p.coerce_kind == "json_array" for p in parsed):
-            return None, "has_annotations_or_expressions"
+        if explicit_out is not None and _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
+            arr_ok, arr_is_json = _array_output_field_is_json(explicit_out)
+            if not arr_ok:
+                return None, "has_annotations_or_expressions"
+            out_coerce = "json_array" if arr_is_json else "array"
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
             coal_expr = NativeExpr.cast_numeric(coal_expr)
@@ -4456,12 +4548,16 @@ def build_native_scalar_expr(
             "json_key"
             if a_meta.value_kind == "json"
             else (
-                a_meta.value_kind
-                if a_meta.value_kind in RICH_VALUE_KINDS
+                "json_array"
+                if a_meta.coerce_kind == "json_array"
                 else (
                     a_meta.value_kind
-                    if (has_agg and a_meta.value_kind in NUMERIC_KINDS)
-                    else None
+                    if a_meta.value_kind in RICH_VALUE_KINDS
+                    else (
+                        a_meta.value_kind
+                        if (has_agg and a_meta.value_kind in NUMERIC_KINDS)
+                        else None
+                    )
                 )
             )
         )
@@ -4469,9 +4565,13 @@ def build_native_scalar_expr(
             ek = _output_field_value_kind(explicit_out)
             if ek != a_meta.value_kind:
                 return None, "has_annotations_or_expressions"
-            coerce_kind = ek
-        if a_meta.coerce_kind == "json_array":
-            return None, "has_annotations_or_expressions"
+            if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
+                arr_ok, arr_is_json = _array_output_field_is_json(explicit_out)
+                if not arr_ok:
+                    return None, "has_annotations_or_expressions"
+                coerce_kind = "json_array" if arr_is_json else "array"
+            else:
+                coerce_kind = ek
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
@@ -4661,13 +4761,20 @@ def build_native_scalar_expr(
             "json_key"
             if res_kind == "json"
             else (
-                res_kind
-                if res_kind in RICH_VALUE_KINDS
-                else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+                "json_array"
+                if (res_kind == "pg_array" and any(m.coerce_kind == "json_array" for m in all_metas))
+                else (
+                    res_kind
+                    if res_kind in RICH_VALUE_KINDS
+                    else (res_kind if (has_agg and res_kind in NUMERIC_KINDS) else None)
+                )
             )
         )
-        if any(m.coerce_kind == "json_array" for m in all_metas):
-            return None, "has_annotations_or_expressions"
+        if explicit_out is not None and _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
+            arr_ok, arr_is_json = _array_output_field_is_json(explicit_out)
+            if not arr_ok:
+                return None, "has_annotations_or_expressions"
+            out_coerce = "json_array" if arr_is_json else "array"
         case_expr = NativeExpr.case_when(
             [(wf, m.native_expr) for wf, m in parsed_branches],
             default_meta.native_expr,
@@ -4925,7 +5032,7 @@ def build_native_scalar_expr(
         )
 
     if expr_type is Cast:
-        cast_meta, cast_reason = build_slice10_scalar_expr(
+        cast_meta, cast_reason = build_window_or_func_scalar_expr(
             sys.modules[__name__],
             schema,
             expr,
@@ -4997,8 +5104,8 @@ def build_native_scalar_expr(
                             )
         return None, cast_reason or "has_annotations_or_expressions"
 
-    if is_slice10_expr(expr):
-        return build_slice10_scalar_expr(
+    if is_window_or_func_expr(expr):
+        return build_window_or_func_scalar_expr(
             sys.modules[__name__],
             schema,
             expr,
@@ -5010,8 +5117,8 @@ def build_native_scalar_expr(
             allow_aggregates=allow_aggregates,
         )
 
-    if is_slice12_expr(expr):
-        return build_slice12_scalar_expr(
+    if is_ext_scalar_expr(expr):
+        return build_ext_scalar_expr(
             sys.modules[__name__],
             schema,
             expr,
@@ -5069,6 +5176,10 @@ def build_native_agg(
     is_jsonb_agg = PgJSONBAgg is not None and agg_type is PgJSONBAgg
     is_bool_and = PgBoolAnd is not None and agg_type is PgBoolAnd
     is_bool_or = PgBoolOr is not None and agg_type is PgBoolOr
+    is_bit_and = _BitAnd is not None and agg_type is _BitAnd
+    is_bit_or = _BitOr is not None and agg_type is _BitOr
+    is_bit_xor = _BitXor is not None and agg_type is _BitXor
+    is_bit_agg = is_bit_and or is_bit_or or is_bit_xor
 
     raw_order_by = getattr(agg_obj, "order_by", None)
     order_by_terms: list[tuple[NativeExpr, bool, bool | None]] | None = None
@@ -5540,6 +5651,54 @@ def build_native_agg(
             None,
         )
 
+    if is_bit_agg:
+        src_meta, reason = build_native_scalar_expr(
+            schema,
+            src0,
+            annotations,
+            required_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if reason is not None or src_meta is None or src_meta.contains_window:
+            return None, reason or "has_annotations_or_expressions"
+        if src_meta.value_kind != "int":
+            return None, "has_annotations_or_expressions"
+        if explicit_kind is not None and explicit_kind != "int":
+            return None, "has_annotations_or_expressions"
+        empty_def = None
+        def_param = None
+        if has_default:
+            if type(def_val) is not int or not (I64_MIN <= def_val <= I64_MAX):
+                return None, "has_annotations_or_expressions"
+            empty_def = def_val
+            def_param = def_val
+        bit_fn = "bit_and" if is_bit_and else ("bit_or" if is_bit_or else "bit_xor")
+        native_agg = NativeAgg.make(
+            alias,
+            bit_fn,
+            src_meta.native_expr,
+            False,
+            def_param,
+            native_agg_filter,
+        )
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=native_agg,
+                coerce_kind="int",
+                empty_default=empty_def,
+                nullable=(not has_default) or (empty_def is None),
+                value_kind="int",
+                pg_only=False,
+                bit_agg_name=getattr(agg_obj, "name", agg_type.__name__),
+                bit_agg_has_default=has_default,
+            ),
+            None,
+        )
+
     src_meta, reason = build_native_scalar_expr(
         schema,
         src0,
@@ -5763,6 +5922,9 @@ def _build_lookup_atom(
     lookup_name: str,
     value: Any,
     join_key: str | None,
+    *,
+    current_negated: bool = False,
+    path_nullable: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     if spec.is_json:
         if lookup_name == "isnull":
@@ -5774,7 +5936,9 @@ def _build_lookup_atom(
         if lookup_name == "exact":
             if spec.field.get_lookup("exact") is not JSONExact:
                 return None, "has_unsupported_lookup"
-            if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            if is_json_null(value):
+                value = None
+            elif isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
                 return None, "has_annotations_or_expressions"
             target = spec.field
             while isinstance(target, models.ForeignKey):
@@ -5859,14 +6023,28 @@ def _build_lookup_atom(
         if not is_supported_in_iterable(value):
             return None, "has_unsupported_lookup"
         prepped_items: list[Any] = []
+        has_null = False
         for item in value:
             if item is None:
+                has_null = True
                 prepped_items.append(None)
                 continue
             ok, prepped = _prep_scalar_value(spec, item, "in")
             if not ok:
                 return None, "has_unsupported_lookup"
             prepped_items.append(prepped)
+        if _DJANGO_61 and current_negated and has_null and (spec.nullable or path_nullable):
+            non_nulls = [x for x in prepped_items if x is not None]
+            is_null_node = NativeFilter.atom(spec.column, "isnull", True, join_key)
+            if not non_nulls:
+                return is_null_node, None
+            return (
+                NativeFilter.combine_or(
+                    NativeFilter.atom(spec.column, "in", non_nulls, join_key),
+                    is_null_node,
+                ),
+                None,
+            )
         return NativeFilter.atom(spec.column, "in", prepped_items, join_key), None
 
     if lookup_name == "range":
@@ -5889,6 +6067,9 @@ def _build_reverse_rel_atom(
     join_key: str,
     lookup_name: str,
     value: Any,
+    *,
+    current_negated: bool = False,
+    path_nullable: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     pk_spec = target_schema.pk_spec
     if lookup_name == "isnull":
@@ -5906,14 +6087,28 @@ def _build_reverse_rel_atom(
         if not is_supported_in_iterable(value):
             return None, "has_unsupported_lookup"
         items: list[Any] = []
+        has_null = False
         for item in value:
             if item is None:
+                has_null = True
                 items.append(None)
                 continue
             ok, prepped = _prep_target_pk_value(target_schema, item)
             if not ok:
                 return None, "has_unsupported_lookup"
             items.append(prepped)
+        if _DJANGO_61 and current_negated and has_null and (pk_spec.nullable or path_nullable):
+            non_nulls = [x for x in items if x is not None]
+            is_null_node = NativeFilter.atom(pk_spec.column, "isnull", True, join_key)
+            if not non_nulls:
+                return is_null_node, None
+            return (
+                NativeFilter.combine_or(
+                    NativeFilter.atom(pk_spec.column, "in", non_nulls, join_key),
+                    is_null_node,
+                ),
+                None,
+            )
         return NativeFilter.atom(pk_spec.column, "in", items, join_key), None
     return None, "has_unsupported_lookup"
 
@@ -6046,6 +6241,8 @@ def _build_combinator_in_subquery_filter(
             return None, "has_annotations_or_expressions"
         subquery_dbs.update(local_sub_dbs)
 
+    if _DJANGO_61:
+        comb_plan = comb_plan.clear_ordering_recursive()
     return NativeFilter.in_combinator_subquery(col, comb_plan, join_key), None
 
 
@@ -6661,9 +6858,11 @@ def _build_atom_filter(
     qualify_refs: dict[str, NativeExpr] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
     allow_split_mv: bool = False,
+    current_negated: bool | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, None, "has_unsupported_lookup"
+    eff_cur_neg = under_negation if current_negated is None else current_negated
 
     is_subq_rhs = isinstance(value, (QuerySet, Subquery))
     parts = key.split("__")
@@ -6766,6 +6965,9 @@ def _build_atom_filter(
         field_lookup_name: str,
         lookup_name: str,
         jk: str | None,
+        *,
+        in_cur_neg: bool | None = None,
+        path_nullable: bool = False,
     ) -> tuple[NativeFilter | None, str | None]:
         if lookup_name == "in" and is_subq_rhs:
             return _build_col_in_subquery_filter(
@@ -6860,6 +7062,29 @@ def _build_atom_filter(
                 subquery_dbs,
             )
         if is_expr_rhs:
+            if target_spec.is_json and is_json_null(value):
+                if lookup_name == "exact":
+                    return _build_lookup_atom(
+            target_spec,
+            lookup_name,
+            value,
+            jk,
+            current_negated=(eff_cur_neg if in_cur_neg is None else in_cur_neg),
+            path_nullable=path_nullable,
+        )
+                return build_json_path_filter(
+                    sys.modules[__name__],
+                    target_spec,
+                    [lookup_name],
+                    value,
+                    jk,
+                    schema=schema,
+                    annotations=annotations,
+                    required_joins=required_joins,
+                    under_negation=under_negation,
+                    outer_ctx=outer_ctx,
+                    subquery_dbs=subquery_dbs,
+                )
             if target_spec.is_json and lookup_name in ("contains", "contained_by"):
                 return build_json_path_filter(
                     sys.modules[__name__],
@@ -6959,7 +7184,14 @@ def _build_atom_filter(
                 outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
-        return _build_lookup_atom(target_spec, lookup_name, value, jk)
+        return _build_lookup_atom(
+            target_spec,
+            lookup_name,
+            value,
+            jk,
+            current_negated=(eff_cur_neg if in_cur_neg is None else in_cur_neg),
+            path_nullable=path_nullable,
+        )
 
     def _finalize_joined_atom(
         edges: list[JoinEdge] | tuple[JoinEdge, ...],
@@ -7078,7 +7310,13 @@ def _build_atom_filter(
             ):
                 target_spec = target_schema.fields_by_lookup_name[part1]
                 eff_fk_jk = resolve_mti_join_key(fk_jk, target_spec.parent_join_key)
-                wf, reason = _build_field_filter(target_spec, part1, "exact", eff_fk_jk)
+                wf, reason = _build_field_filter(
+                    target_spec,
+                    part1,
+                    "exact",
+                    eff_fk_jk,
+                    path_nullable=any(e.nullable for e in edges_fk),
+                )
                 if reason is not None:
                     return None, None, None, reason
                 _record_edges(required_joins, edges_fk)
@@ -7248,12 +7486,21 @@ def _build_atom_filter(
                     ),
                 )
             if not is_expr_rhs and not is_subq_rhs:
+                in_antijoin1 = not for_join_on and has_mv1 and under_negation
+                path_null1 = any(e.nullable for e in edges1)
                 return _finalize_joined_atom(
                     edges1,
                     join_key1,
                     has_mv1,
                     parts[-1],
-                    lambda jk: _build_reverse_rel_atom(target_schema1, jk, parts[-1], value),
+                    lambda jk, ia=in_antijoin1, pn=path_null1: _build_reverse_rel_atom(
+                        target_schema1,
+                        jk,
+                        parts[-1],
+                        value,
+                        current_negated=(False if ia else eff_cur_neg),
+                        path_nullable=pn,
+                    ),
                 )
 
     # Priority 3: parts[:-2] is a join path, parts[-2] is a concrete field, parts[-1] is a lookup
@@ -7274,16 +7521,20 @@ def _build_atom_filter(
                 target_spec.is_foreign_key
                 and _field_name_exists_on_related(target_spec, lookup_name)
             ):
+                in_antijoin2 = not for_join_on and has_mv2 and under_negation
+                path_null2 = any(e.nullable for e in edges2)
                 return _finalize_joined_atom(
                     edges2,
                     join_key2,
                     has_mv2,
                     lookup_name,
-                    lambda jk: _build_field_filter(
+                    lambda jk, ia=in_antijoin2, pn=path_null2: _build_field_filter(
                         target_spec,
                         target_field_name,
                         lookup_name,
                         resolve_mti_join_key(jk, target_spec.parent_join_key),
+                        in_cur_neg=(False if ia else eff_cur_neg),
+                        path_nullable=pn,
                     ),
                 )
 
@@ -7460,6 +7711,7 @@ def _build_q_filter(
     subquery_seen: list[bool] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
     allow_split_mv: bool = False,
+    current_negated: bool | None = None,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, None, "has_annotations_or_expressions", False
@@ -7467,6 +7719,8 @@ def _build_q_filter(
         return None, None, None, "has_unsupported_lookup", False
 
     child_negated = under_negation or bool(q_obj.negated)
+    base_cur_neg = under_negation if current_negated is None else current_negated
+    child_cur_negated = bool(base_cur_neg) ^ bool(q_obj.negated)
     must_couple = (
         force_having_on_mixed
         or q_obj.connector != Q.AND
@@ -7500,6 +7754,7 @@ def _build_q_filter(
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
+                current_negated=child_cur_negated,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -7609,6 +7864,7 @@ def _build_q_filter(
                 qualify_refs=qualify_refs,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
+                current_negated=child_cur_negated,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -7762,6 +8018,7 @@ def build_native_filter(
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
+                current_negated=under_negation,
             )
             if reason is not None:
                 return None, None, {}, reason, False
@@ -8591,6 +8848,13 @@ def _prep_write_scalar(
     for_queryset_update: bool = False,
 ) -> tuple[bool, Any, Any]:
     """Returns (ok, db_param, py_val) for native create/update writes."""
+    if spec.is_json and is_json_null(value):
+        target = spec.field
+        while isinstance(target, models.ForeignKey):
+            target = target.target_field
+        if getattr(target, "decoder", None) is not None:
+            return False, None, None
+        return True, DeferredDbPrep(target, value, "save", for_save=True), None
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None, None
     if value is None:
@@ -9136,9 +9400,11 @@ def prepare_create_payload(
                 val = resolve_const_db_default(spec)
             else:
                 return False, None, None, None, False, (), "custom_field_presave_or_default"
-        if isinstance(val, (BaseExpression, Combinable, QuerySet)):
-            return False, None, None, None, False, (), "has_annotations_or_expressions"
         spec = schema.fields_by_lookup_name.get(key)
+        if isinstance(val, (BaseExpression, Combinable, QuerySet)) and not (
+            spec is not None and spec.is_json and is_json_null(val)
+        ):
+            return False, None, None, None, False, (), "has_annotations_or_expressions"
         if spec is None or spec.is_generated:
             return False, None, None, None, False, (), "unsupported_filter_or_value"
         if spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
@@ -9293,6 +9559,12 @@ def prepare_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if spec.is_json and is_json_null(val):
+                ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
+                if not ok:
+                    return None, "has_annotations_or_expressions"
+                assignments.append((spec.column, prepped))
+                continue
             lhs_kind = _field_value_kind(spec)
             if lhs_kind == "other":
                 return None, "has_annotations_or_expressions"
@@ -9321,7 +9593,7 @@ def prepare_update_assignments(
                 ):
                     return None, "has_annotations_or_expressions"
                 if (
-                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration")
+                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration", "json")
                     and expr_meta.value_kind != lhs_kind
                 ):
                     return None, "has_annotations_or_expressions"
@@ -9394,6 +9666,12 @@ def prepare_internal_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if spec.is_json and is_json_null(val):
+                ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
+                if not ok:
+                    return None, "has_annotations_or_expressions"
+                assignments.append((spec.column, prepped))
+                continue
             lhs_kind = _field_value_kind(spec)
             if lhs_kind == "other":
                 return None, "has_annotations_or_expressions"
@@ -9422,7 +9700,7 @@ def prepare_internal_update_assignments(
                 ):
                     return None, "has_annotations_or_expressions"
                 if (
-                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration")
+                    lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration", "json")
                     and expr_meta.value_kind != lhs_kind
                 ):
                     return None, "has_annotations_or_expressions"

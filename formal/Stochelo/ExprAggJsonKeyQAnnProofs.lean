@@ -5,9 +5,9 @@ namespace Stochelo.ExprAggJsonKeyQAnn
 open Stochelo
 
 /-!
-# PR 21 Machine-Checked Proofs (`ExprAggJsonKeyQAnnProofs.lean`)
+# Expression Aggregates & KeyTransform Proofs (`ExprAggJsonKeyQAnnProofs.lean`)
 
-13 machine-checked theorems covering all PR 21 invariants:
+13 machine-checked theorems covering expression-argument aggregates, `KeyTransform`, and boolean `Q` annotations:
 1. `acceptAggArg_rejects_nested`
 2. `evalExprAggBag_filter_restricts`
 3. `evalExprAggBag_default_coalesce`

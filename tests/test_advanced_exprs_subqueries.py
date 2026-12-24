@@ -1,0 +1,525 @@
+import pickle
+
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=False,
+    )
+    django.setup()
+
+from django.core.exceptions import FieldError
+from django.db import connection, models, transaction
+from django.db.models import (
+    BooleanField,
+    Case,
+    CharField,
+    Exists,
+    ExpressionWrapper,
+    F,
+    FloatField,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Value,
+    When,
+)
+from django.db.models.functions import Coalesce, Concat, Length, Lower, NullIf, Upper
+from django.test.utils import CaptureQueriesContext
+import pytest
+
+import stochelo
+from stochelo import StocheloManager
+
+
+class S6Member(models.Model):
+    name = models.CharField(max_length=64)
+    nick = models.CharField(max_length=64, null=True)
+    tier = models.CharField(max_length=16, null=True)
+    points = models.IntegerField(null=True)
+    active = models.BooleanField(default=True)
+
+    objects = models.Manager()
+    stochelo_objects = StocheloManager()
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+class S6Entry(models.Model):
+    member = models.ForeignKey(S6Member, on_delete=models.CASCADE, null=True, related_name="entries")
+    title = models.CharField(max_length=64)
+    score = models.IntegerField(null=True)
+    published = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        ordering = ["id"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_adv_expr_tables():
+    with connection.schema_editor() as editor:
+        editor.create_model(S6Member)
+        editor.create_model(S6Entry)
+
+    m1 = S6Member.objects.create(name="Ada", nick="ace", tier="gold", points=100, active=True)
+    m2 = S6Member.objects.create(name="Bob", nick=None, tier="silver", points=50, active=True)
+    m3 = S6Member.objects.create(name="Cy", nick="cy", tier=None, points=None, active=False)
+    m4 = S6Member.objects.create(name="Di", nick="di", tier="gold", points=0, active=True)
+
+    S6Entry.objects.bulk_create(
+        [
+            S6Entry(member=m1, title="First", score=80, published=True),
+            S6Entry(member=m1, title="Second", score=95, published=True),
+            S6Entry(member=m2, title="Draft", score=40, published=False),
+            S6Entry(member=m2, title="Live", score=None, published=True),
+            S6Entry(member=m4, title="Zero", score=0, published=True),
+            S6Entry(member=None, title="Orphan", score=99, published=True),
+        ]
+    )
+
+
+def test_case_when_annotate_filter_order_and_empty_branches():
+    def run():
+        tiered = list(
+            S6Member.objects.annotate(
+                label=Case(
+                    When(points__gte=80, then=Value("high")),
+                    When(Q(points__gte=40) & Q(active=True), then=Value("mid")),
+                    default=Value("low"),
+                )
+            )
+            .order_by("id")
+            .values_list("name", "label")
+        )
+        # Missing default yields NULL
+        no_default = list(
+            S6Member.objects.annotate(
+                flag=Case(When(tier="gold", then=Value(1)))
+            )
+            .order_by("id")
+            .values_list("name", "flag")
+        )
+        # Empty Case(default=...) eliminates CASE wrapper
+        empty_case = list(
+            S6Member.objects.annotate(const=Case(default=Value("ok")))
+            .order_by("id")
+            .values_list("const", flat=True)
+        )
+        # Negated nullable condition inside When (3VL guard inside CASE WHEN)
+        neg_when = list(
+            S6Member.objects.annotate(
+                non_gold=Case(When(~Q(tier="gold"), then=Value("yes")), default=Value("no"))
+            )
+            .order_by("id")
+            .values_list("name", "non_gold")
+        )
+        # Case with explicit FloatField output_field coercing ints -> float
+        float_case = list(
+            S6Member.objects.annotate(
+                w=Case(When(active=True, then=Value(1)), default=Value(0), output_field=FloatField())
+            )
+            .order_by("id")
+            .values_list("w", flat=True)
+        )
+        # Filter and order_by on non-nullable Case annotation (including exclude!)
+        filt_case = list(
+            S6Member.objects.annotate(
+                rank=Case(
+                    When(points__gte=80, then=Value(1)),
+                    When(points__gte=40, then=Value(2)),
+                    default=Value(3),
+                )
+            )
+            .exclude(rank=3)
+            .order_by("rank", "id")
+            .values_list("name", "rank")
+        )
+        return tiered, no_default, empty_case, neg_when, float_case, filt_case
+
+    stock = run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == [("Ada", "high"), ("Bob", "mid"), ("Cy", "low"), ("Di", "low")]
+    assert native[1] == [("Ada", 1), ("Bob", None), ("Cy", None), ("Di", 1)]
+    assert native[2] == ["ok", "ok", "ok", "ok"]
+    assert native[3] == [("Ada", "no"), ("Bob", "yes"), ("Cy", "yes"), ("Di", "no")]
+    assert native[4] == [1.0, 1.0, 0.0, 1.0]
+    assert all(type(v) is float for v in native[4])
+    assert native[5] == [("Ada", 1), ("Bob", 2)]
+    assert snap.native_executions == 6
+    assert snap.fallback_executions == 0
+
+
+def test_string_and_null_functions_lower_upper_length_nullif_concat():
+    def run():
+        rows = list(
+            S6Member.objects.annotate(
+                lo=Lower("name"),
+                up=Upper("nick"),
+                nlen=Length("name"),
+                klen=Length("nick"),
+                nz_pts=NullIf("points", Value(0)),
+                same_nick=NullIf("nick", Lower("name")),
+                full=Concat(Upper("name"), Value(":"), F("nick"), Value("/"), F("tier")),
+            )
+            .order_by("id")
+            .values("name", "lo", "up", "nlen", "klen", "nz_pts", "same_nick", "full")
+        )
+        # Concat is proven non-null: exclude(full=...) runs natively without NULL drop
+        excl_concat = list(
+            S6Member.objects.annotate(full=Concat("name", Value("-"), "nick"))
+            .exclude(full="Bob-")
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        # Ordering directly by Lower("name") and Length("name").desc()
+        ord_expr = list(
+            S6Member.objects.order_by(Length("name").desc(), Lower("name")).values_list("name", flat=True)
+        )
+        # Filter on Length and Lower annotations
+        filt_fn = list(
+            S6Member.objects.annotate(nlen=Length("name"), lo=Lower("name"))
+            .filter(nlen=3, lo="ada")
+            .values_list("name", flat=True)
+        )
+        return rows, excl_concat, ord_expr, filt_fn
+
+    stock = run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0][0]["lo"] == "ada"
+    assert native[0][0]["up"] == "ACE"
+    assert native[0][1]["up"] is None
+    assert native[0][1]["klen"] is None
+    assert native[0][1]["full"] == "BOB:/silver"
+    assert native[0][2]["same_nick"] is None  # NullIf("cy", Lower("Cy")) -> NULL
+    assert native[0][3]["nz_pts"] is None  # NullIf(0, 0) -> NULL
+    assert native[1] == ["Ada", "Cy", "Di"]
+    assert native[3] == ["Ada"]
+    assert snap.native_executions == 4
+    assert snap.fallback_executions == 0
+
+
+def test_expression_wrapper_output_field_coercions():
+    def run():
+        vals = list(
+            S6Member.objects.annotate(
+                f_pts=ExpressionWrapper(F("points") + 1, output_field=FloatField()),
+                i_half=ExpressionWrapper(F("points") * 1.5, output_field=IntegerField()),
+                c_mix=Coalesce("points", Value(1.5), output_field=FloatField()),
+            )
+            .order_by("id")
+            .values_list("f_pts", "i_half", "c_mix")
+        )
+        return vals
+
+    stock = run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == (101.0, 150, 100.0)
+    assert type(native[0][0]) is float
+    assert type(native[0][1]) is int
+    assert type(native[0][2]) is float
+    assert native[2] == (None, None, 1.5)
+    assert snap.native_executions == 1
+    assert snap.fallback_executions == 0
+
+
+def test_correlated_subquery_outerref_and_self_correlation():
+    def run():
+        top_title = Subquery(
+            S6Entry.objects.filter(member_id=OuterRef("pk"), published=True)
+            .order_by("-score", "id")
+            .values("title")[:1]
+        )
+        top_score = Subquery(
+            S6Entry.objects.filter(member=OuterRef("pk"), score__isnull=False)
+            .order_by("-score")
+            .values("score")[:1]
+        )
+        annotated = list(
+            S6Member.objects.annotate(top_title=top_title, top_score=top_score)
+            .order_by("id")
+            .values_list("name", "top_title", "top_score")
+        )
+        # Self-correlated subquery on S6Member (tests u0 alias disambiguation!)
+        higher_peer = Subquery(
+            S6Member.objects.filter(tier=OuterRef("tier"), points__gt=OuterRef("points"))
+            .order_by("points")
+            .values("name")[:1]
+        )
+        self_corr = list(
+            S6Member.objects.annotate(better=higher_peer)
+            .order_by("id")
+            .values_list("name", "better")
+        )
+        # Filter comparing column to correlated scalar subquery
+        filter_subq = list(
+            S6Member.objects.filter(
+                points__gte=Subquery(
+                    S6Entry.objects.filter(member_id=OuterRef("pk"))
+                    .order_by("-score")
+                    .values("score")[:1]
+                )
+            )
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        # Subquery over empty queryset -> NULL
+        empty_subq = list(
+            S6Member.objects.annotate(
+                nothing=Subquery(S6Entry.objects.none().values("title")[:1])
+            )
+            .order_by("id")
+            .values_list("nothing", flat=True)
+        )
+        return annotated, self_corr, filter_subq, empty_subq
+
+    stock = run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == [
+        ("Ada", "Second", 95),
+        ("Bob", "Live", 40),
+        ("Cy", None, None),
+        ("Di", "Zero", 0),
+    ]
+    assert native[1] == [("Ada", None), ("Bob", None), ("Cy", None), ("Di", "Ada")]
+    assert native[2] == ["Ada", "Bob", "Di"]
+    assert native[3] == [None, None, None, None]
+    assert snap.native_executions == 4
+    assert snap.fallback_executions == 0
+
+
+def test_exists_and_negated_exists_in_filter_exclude_q_case_and_annotate():
+    def run():
+        pub_entry = S6Entry.objects.filter(member_id=OuterRef("pk"), published=True)
+        hi_entry = S6Entry.objects.filter(member_id=OuterRef("pk"), score__gte=50)
+
+        with_pub = list(S6Member.objects.filter(Exists(pub_entry)).order_by("id").values_list("name", flat=True))
+        without_pub = list(S6Member.objects.filter(~Exists(pub_entry)).order_by("id").values_list("name", flat=True))
+        excl_pub = list(S6Member.objects.exclude(Exists(pub_entry)).order_by("id").values_list("name", flat=True))
+        q_combo = list(
+            S6Member.objects.filter(Q(Exists(hi_entry)) | Q(active=False))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        ann_exists = list(
+            S6Member.objects.annotate(has_pub=Exists(pub_entry), no_hi=~Exists(hi_entry))
+            .order_by("id")
+            .values_list("name", "has_pub", "no_hi")
+        )
+        case_exists = list(
+            S6Member.objects.annotate(
+                status=Case(
+                    When(Exists(hi_entry), then=Value("star")),
+                    When(Exists(pub_entry), then=Value("active")),
+                    default=Value("quiet"),
+                )
+            )
+            .order_by("id")
+            .values_list("name", "status")
+        )
+        return with_pub, without_pub, excl_pub, q_combo, ann_exists, case_exists
+
+    stock = run()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == ["Ada", "Bob", "Di"]
+    assert native[1] == ["Cy"]
+    assert native[2] == ["Cy"]
+    assert native[3] == ["Ada", "Cy"]
+    assert native[4] == [
+        ("Ada", True, False),
+        ("Bob", True, True),
+        ("Cy", False, True),
+        ("Di", True, True),
+    ]
+    assert all(type(r[1]) is bool and type(r[2]) is bool for r in native[4])
+    assert native[5] == [("Ada", "star"), ("Bob", "active"), ("Cy", "quiet"), ("Di", "active")]
+    assert snap.native_executions == 6
+    assert snap.fallback_executions == 0
+
+
+def test_empty_subquery_short_circuit_zero_sql():
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        with CaptureQueriesContext(connection) as ctx:
+            r1 = list(S6Member.objects.filter(Exists(S6Entry.objects.none())))
+            r2 = S6Member.objects.filter(id__in=S6Entry.objects.none().values("member_id")).count()
+            r3 = S6Member.objects.filter(Exists(S6Entry.objects.filter(id__in=[]))).exists()
+        assert len(ctx) == 0
+        assert r1 == []
+        assert r2 == 0
+        assert r3 is False
+        snap = stochelo.get_telemetry()
+        assert snap.native_empty_short_circuits == 3
+        assert snap.fallback_executions == 0
+
+        # Negated empty Exists / empty IN subquery matches every row
+        all_names = list(S6Member.objects.filter(~Exists(S6Entry.objects.none())).order_by("id").values_list("name", flat=True))
+        assert all_names == ["Ada", "Bob", "Cy", "Di"]
+        all_names2 = list(S6Member.objects.exclude(id__in=S6Member.objects.none()).order_by("id").values_list("name", flat=True))
+        assert all_names2 == ["Ada", "Bob", "Cy", "Di"]
+
+
+def test_in_subquery_positive_and_not_in_nullability_safety():
+    def run_native_cases():
+        # Positive IN (SELECT non-nullable) & IN (SELECT nullable) & IN (Model QuerySet)
+        r1 = list(
+            S6Member.objects.filter(id__in=S6Entry.objects.filter(published=True).values("member_id"))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        r2 = list(
+            S6Member.objects.filter(id__in=Subquery(S6Entry.objects.filter(score__gte=80).values("member_id")))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        r3 = list(
+            S6Entry.objects.filter(member__in=S6Member.objects.filter(tier="gold"))
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+        # Negated NOT IN over NON-NULLABLE column (PK) runs natively (Lean Theorem 11!)
+        r4 = list(
+            S6Entry.objects.exclude(member__in=S6Member.objects.filter(tier="gold"))
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+        return r1, r2, r3, r4
+
+    stock = run_native_cases()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native = run_native_cases()
+        snap = stochelo.get_telemetry()
+
+    assert native == stock
+    assert native[0] == ["Ada", "Bob", "Di"]
+    assert native[1] == ["Ada"]
+    assert native[2] == ["First", "Second", "Zero"]
+    # Orphan has member_id=NULL -> included in Django exclude(member__in=...) via IS NOT NULL guard!
+    assert native[3] == ["Draft", "Live", "Orphan"]
+    assert snap.native_executions == 4
+    assert snap.fallback_executions == 0
+
+    # Negated NOT IN over NULLABLE subquery column (`member_id` has an Orphan NULL row!):
+    # Runs natively with exact Django 3VL SQL semantics (returns empty list when NULL present).
+    stock_excl_nullable = list(
+        S6Member.objects.exclude(id__in=S6Entry.objects.values("member_id"))
+        .order_by("id")
+        .values_list("name", flat=True)
+    )
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        nat_excl_nullable = list(
+            S6Member.objects.exclude(id__in=S6Entry.objects.values("member_id"))
+            .order_by("id")
+            .values_list("name", flat=True)
+        )
+        snap_nat = stochelo.get_telemetry()
+    assert nat_excl_nullable == stock_excl_nullable
+    assert snap_nat.native_executions == 1
+    assert snap_nat.fallback_executions == 0
+
+
+def test_update_with_case_when_and_functions():
+    with stochelo.patch_django():
+        try:
+            with transaction.atomic():
+                stochelo.reset_telemetry()
+                updated = S6Member.objects.update(
+                    points=Case(
+                        When(points__gte=80, then=F("points") + 10),
+                        When(points__isnull=True, then=Value(1)),
+                        default=F("points"),
+                    ),
+                    name=Upper("name"),
+                )
+                assert updated == 4
+                vals = list(S6Member.objects.order_by("id").values_list("name", "points"))
+                assert vals == [("ADA", 110), ("BOB", 50), ("CY", 1), ("DI", 0)]
+                snap = stochelo.get_telemetry()
+                assert snap.native_executions == 2
+                assert snap.fallback_executions == 0
+                raise RuntimeError("rollback_s6_update")
+        except RuntimeError:
+            pass
+
+
+def test_lazy_subquery_lifecycle_errors_and_opt_in_manager():
+    with stochelo.patch_django():
+        # Lazy Subquery does NOT materialize sql.Query on construction
+        inner = S6Entry.objects.filter(member_id=OuterRef("pk")).values("title")[:1]
+        sq = Subquery(inner)
+        assert "query" not in sq.__dict__
+        assert inner._query is None
+
+        # Copy stays lazy
+        sq_copy = sq.copy()
+        assert "query" not in sq_copy.__dict__
+
+        # Direct evaluation of OuterRef queryset falls back so Django raises ValueError
+        with pytest.raises(ValueError, match="outer query"):
+            list(S6Entry.objects.filter(member_id=OuterRef("pk")))
+
+        # Mixed-type Case without output_field falls back so Django raises FieldError
+        with pytest.raises(FieldError):
+            list(S6Member.objects.annotate(bad=Case(When(active=True, then=Value(1)), default=Value("x"))))
+
+        # Pickling a lazy Subquery materializes cleanly
+        sq_pickled = pickle.loads(pickle.dumps(Subquery(S6Entry.objects.filter(published=True).values("title")[:1])))
+        assert sq_pickled.query.subquery is True
+
+        # Live lazy Subquery survives uninstall() cleanly
+        surviving = Exists(S6Entry.objects.filter(member_id=OuterRef("pk")))
+        assert "query" not in surviving.__dict__
+
+    # After uninstall, surviving Subquery has materialized .query and works in stock Django
+    assert "query" in surviving.__dict__
+    assert list(S6Member.objects.filter(surviving).order_by("id").values_list("name", flat=True)) == [
+        "Ada",
+        "Bob",
+        "Di",
+    ]
+
+    # Opt-in StocheloManager works without global patch_django()
+    stochelo.reset_telemetry()
+    res = list(
+        S6Member.stochelo_objects.annotate(
+            tag=Concat(Upper("name"), Value("-"), Case(When(active=True, then=Value("on")), default=Value("off")))
+        )
+        .order_by("id")
+        .values_list("tag", flat=True)
+    )
+    assert res == ["ADA-on", "BOB-on", "CY-off", "DI-on"]
+    assert stochelo.get_telemetry().native_executions == 1
+    assert stochelo.get_telemetry().fallback_executions == 0

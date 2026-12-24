@@ -69,7 +69,7 @@ _EXT_FUNC_TYPES = (
 )
 
 
-def is_slice10_expr(expr: Any) -> bool:
+def is_window_or_func_expr(expr: Any) -> bool:
     return type(expr) in _EXT_FUNC_TYPES
 
 
@@ -432,7 +432,7 @@ def _build_window_expr(
     )
 
 
-def build_slice10_scalar_expr(
+def build_window_or_func_scalar_expr(
     bridge: Any,
     schema: Any,
     expr: Any,

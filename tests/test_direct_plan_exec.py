@@ -1,0 +1,722 @@
+import copy
+import datetime
+from decimal import Decimal
+import os
+import tempfile
+import uuid
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-direct-plan-exec-test",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.db import connections, models
+from django.db.models import Count, F, Q
+from django.db.models.base import ModelState
+from django.test.utils import CaptureQueriesContext, override_settings
+import psycopg
+import pytest
+
+import stochelo
+from stochelo.bridge import DeferredDbPrep
+from stochelo.oplog import (
+    _OPS_EMPTY,
+    _deepcopy_ops,
+    _has_op_kind,
+    _has_op_not_in,
+    _has_ops,
+    _iter_ops,
+    _push_op,
+)
+from stochelo.schema import get_native_schema
+from stochelo.upserts import _has_non_defer_ops
+
+
+class W11Publisher(models.Model):
+    name = models.CharField(max_length=64)
+    country = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_publisher"
+        ordering = ["id"]
+
+
+class W11Author(models.Model):
+    publisher = models.ForeignKey(
+        W11Publisher, null=True, on_delete=models.SET_NULL, related_name="authors"
+    )
+    name = models.CharField(max_length=64)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_author"
+        ordering = ["id"]
+
+
+class W11PublishedBookManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(published=True)
+
+
+class W11Book(models.Model):
+    author = models.ForeignKey(W11Author, on_delete=models.CASCADE, related_name="books")
+    title = models.CharField(max_length=64)
+    pages = models.IntegerField()
+    published = models.BooleanField(default=True)
+    rating = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("4.50"))
+    created_at = models.DateTimeField(null=True)
+
+    objects = models.Manager()
+    published_only = W11PublishedBookManager()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_book"
+        ordering = ["id"]
+
+
+class W11UnorderedItem(models.Model):
+    label = models.CharField(max_length=64)
+    weight = models.IntegerField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_unordered_item"
+
+
+class W11UuidItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=64)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_uuid_item"
+        ordering = ["name"]
+
+
+_ALL_MODELS = [
+    W11Publisher,
+    W11Author,
+    W11Book,
+    W11UnorderedItem,
+    W11UuidItem,
+]
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        "TEST": {},
+        **cfg,
+    }
+    connections.settings[alias] = full_cfg
+    settings.DATABASES[alias] = full_cfg
+
+
+def _pg_available() -> bool:
+    try:
+        conn = psycopg.connect(
+            host=os.environ.get("PGHOST", "localhost"),
+            port=os.environ.get("PGPORT", "5432"),
+            user=os.environ.get("PGUSER", ""),
+            password=os.environ.get("PGPASSWORD", ""),
+            dbname=POSTGRES_TEST_DATABASE,
+            connect_timeout=2,
+        )
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def _drop_tables_pg(alias: str) -> None:
+    with connections[alias].cursor() as cur:
+        for model in reversed(_ALL_MODELS):
+            cur.execute(f'DROP TABLE IF EXISTS "{model._meta.db_table}" CASCADE')
+
+
+def _seed_dataset(alias: str) -> dict:
+    p1 = W11Publisher.objects.using(alias).create(name="Pub Alpha", country="US")
+    p2 = W11Publisher.objects.using(alias).create(name="Pub Beta", country="FR")
+    a1 = W11Author.objects.using(alias).create(publisher=p1, name="Alice", active=True)
+    a2 = W11Author.objects.using(alias).create(publisher=p2, name="Bob", active=True)
+    a3 = W11Author.objects.using(alias).create(publisher=None, name="Cara", active=False)
+
+    t0 = datetime.datetime(2025, 3, 15, 10, 30, 0, tzinfo=datetime.timezone.utc)
+    books = [
+        W11Book.objects.using(alias).create(
+            author=a1,
+            title="Alpha One",
+            pages=120,
+            published=True,
+            rating=Decimal("4.75"),
+            created_at=t0,
+        ),
+        W11Book.objects.using(alias).create(
+            author=a1,
+            title="Alpha Draft",
+            pages=210,
+            published=False,
+            rating=Decimal("3.25"),
+            created_at=t0 + datetime.timedelta(days=1),
+        ),
+        W11Book.objects.using(alias).create(
+            author=a2,
+            title="Beta Guide",
+            pages=340,
+            published=True,
+            rating=Decimal("4.90"),
+            created_at=t0 + datetime.timedelta(days=2),
+        ),
+        W11Book.objects.using(alias).create(
+            author=a3,
+            title="Cara Notes",
+            pages=90,
+            published=True,
+            rating=Decimal("4.10"),
+            created_at=None,
+        ),
+    ]
+    items = [
+        W11UnorderedItem.objects.using(alias).create(label="first_item", weight=10),
+        W11UnorderedItem.objects.using(alias).create(label="second_item", weight=20),
+        W11UnorderedItem.objects.using(alias).create(label="third_item", weight=30),
+    ]
+    u1 = W11UuidItem.objects.using(alias).create(name="uuid_alpha", active=True)
+    u2 = W11UuidItem.objects.using(alias).create(name="uuid_beta", active=False)
+    return {
+        "publishers": [p1, p2],
+        "authors": [a1, a2, a3],
+        "books": books,
+        "items": items,
+        "uuids": [u1, u2],
+    }
+
+
+@pytest.fixture(scope="module", params=["sqlite", "postgres"])
+def dual_backend(request):
+    backend = request.param
+    stock_alias = f"w11_stock_{backend}"
+    uni_alias = f"w11_uni_{backend}"
+    tmpdir = None
+
+    if backend == "sqlite":
+        tmpdir = tempfile.TemporaryDirectory(prefix="stochelo_w11_test_")
+        db_path = os.path.join(tmpdir.name, "test.sqlite3")
+        _register_alias(
+            stock_alias, {"ENGINE": "django.db.backends.sqlite3", "NAME": db_path}
+        )
+        _register_alias(
+            uni_alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": db_path}
+        )
+    else:
+        if not _pg_available():
+            pytest.skip("PostgreSQL test database is not available")
+        pg_base = {
+            "NAME": POSTGRES_TEST_DATABASE,
+            "HOST": os.environ.get("PGHOST", "localhost"),
+            "PORT": os.environ.get("PGPORT", "5432"),
+            "USER": os.environ.get("PGUSER", ""),
+            "PASSWORD": os.environ.get("PGPASSWORD", ""),
+        }
+        _register_alias(
+            stock_alias, {"ENGINE": "django.db.backends.postgresql", **pg_base}
+        )
+        _register_alias(
+            uni_alias, {"ENGINE": "stochelo.backends.postgresql", **pg_base}
+        )
+        _drop_tables_pg(stock_alias)
+
+    with connections[stock_alias].schema_editor() as ed:
+        for model in _ALL_MODELS:
+            ed.create_model(model)
+
+    data = _seed_dataset(stock_alias)
+    try:
+        yield backend, stock_alias, uni_alias, data
+    finally:
+        stochelo.close_direct_connections()
+        if backend == "postgres":
+            try:
+                _drop_tables_pg(stock_alias)
+            except Exception:
+                pass
+        for alias in (stock_alias, uni_alias):
+            try:
+                connections[alias].close()
+            except Exception:
+                pass
+            try:
+                del connections[alias]
+            except Exception:
+                pass
+            connections.settings.pop(alias, None)
+            settings.DATABASES.pop(alias, None)
+        if tmpdir is not None:
+            tmpdir.cleanup()
+
+
+def test_direct_plan_select_count_exists_first_last_parity(dual_backend):
+    _backend, stock_alias, uni_alias, data = dual_backend
+    books = data["books"]
+
+    def _run_queries(alias: str) -> dict:
+        qs_models = list(
+            W11Book.objects.using(alias).filter(published=True).order_by("id")
+        )
+        qs_sr1 = list(
+            W11Book.objects.using(alias)
+            .select_related("author")
+            .order_by("id")
+        )
+        qs_sr2 = list(
+            W11Book.objects.using(alias)
+            .select_related("author__publisher")
+            .order_by("id")
+        )
+        qs_vals = list(
+            W11Book.objects.using(alias)
+            .filter(pages__gte=100)
+            .order_by("id")
+            .values("id", "title", "pages", "rating")
+        )
+        qs_vals_join = list(
+            W11Book.objects.using(alias)
+            .filter(published=True)
+            .order_by("id")
+            .values("title", "author__name")
+        )
+        qs_vlist = list(
+            W11Book.objects.using(alias)
+            .filter(published=True)
+            .order_by("-pages")
+            .values_list("title", "pages")
+        )
+        qs_vlist_flat = list(
+            W11Book.objects.using(alias)
+            .filter(published=True)
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+        cnt_match = W11Book.objects.using(alias).filter(published=True).count()
+        cnt_zero = W11Book.objects.using(alias).filter(pages__gt=9999).count()
+        ex_true = W11Book.objects.using(alias).filter(published=True).exists()
+        ex_false = W11Book.objects.using(alias).filter(pages__gt=9999).exists()
+
+        ord_first = W11Book.objects.using(alias).filter(published=True).order_by("pages").first()
+        ord_last = W11Book.objects.using(alias).filter(published=True).order_by("pages").last()
+        ord_none = W11Book.objects.using(alias).filter(pages__gt=9999).first()
+
+        unord_first = W11UnorderedItem.objects.using(alias).first()
+        unord_last = W11UnorderedItem.objects.using(alias).last()
+        sr_first = (
+            W11Book.objects.using(alias)
+            .select_related("author")
+            .filter(published=True)
+            .order_by("pages")
+            .first()
+        )
+        val_first = (
+            W11Book.objects.using(alias)
+            .filter(published=True)
+            .order_by("pages")
+            .values("title", "pages")
+            .first()
+        )
+        vflat_last = (
+            W11Book.objects.using(alias)
+            .filter(published=True)
+            .order_by("pages")
+            .values_list("title", flat=True)
+            .last()
+        )
+
+        return {
+            "models": [(b.pk, b.title, b.pages, b.published, b.rating) for b in qs_models],
+            "sr1": [(b.pk, b.author.name, b.author.active) for b in qs_sr1],
+            "sr2": [
+                (
+                    b.pk,
+                    b.author.name,
+                    b.author.publisher.name if b.author.publisher is not None else None,
+                )
+                for b in qs_sr2
+            ],
+            "vals": qs_vals,
+            "vals_join": qs_vals_join,
+            "vlist": qs_vlist,
+            "vlist_flat": qs_vlist_flat,
+            "cnt_match": cnt_match,
+            "cnt_zero": cnt_zero,
+            "ex_true": ex_true,
+            "ex_false": ex_false,
+            "ord_first": ord_first.pk if ord_first else None,
+            "ord_last": ord_last.pk if ord_last else None,
+            "ord_none": ord_none,
+            "unord_first": unord_first.pk if unord_first else None,
+            "unord_last": unord_last.pk if unord_last else None,
+            "sr_first": (sr_first.pk, sr_first.author.name) if sr_first else None,
+            "val_first": val_first,
+            "vflat_last": vflat_last,
+        }
+
+    expected = _run_queries(stock_alias)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        actual = _run_queries(uni_alias)
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+
+    assert actual == expected
+    assert snap.fallback_executions == 0
+    assert snap.native_executions == 19
+    assert wsnap.direct_wire_executions == 19
+    assert wsnap.direct_wire_fallbacks == 0
+    assert len(books) == 4
+
+
+def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
+    _backend, _stock_alias, uni_alias, _data = dual_backend
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+
+        assert list(W11Book.objects.using(uni_alias).none()) == []
+        assert list(W11Book.objects.using(uni_alias).filter(id__in=[])) == []
+        assert W11Book.objects.using(uni_alias).none().count() == 0
+        assert W11Book.objects.using(uni_alias).filter(id__in=[]).exists() is False
+        assert W11Book.objects.using(uni_alias).none().first() is None
+        assert list(W11Book.objects.using(uni_alias).none().values("id", "title")) == []
+        assert list(W11Book.objects.using(uni_alias).none().values_list("title", flat=True)) == []
+
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+
+    assert snap.fallback_executions == 0
+    assert snap.native_executions == 7
+    assert snap.native_empty_short_circuits == 7
+    assert wsnap.direct_wire_executions == 0
+    assert wsnap.direct_wire_fallbacks == 0
+
+
+def test_direct_get_pk_and_guards_parity(dual_backend):
+    _backend, stock_alias, uni_alias, data = dual_backend
+    pub_book = data["books"][0]
+    draft_book = data["books"][1]
+    author_alice = data["authors"][0]
+    u1, u2 = data["uuids"]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. int PK hit (via pk= and id=)
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        got_pk = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
+        got_id = W11Book.objects.using(uni_alias).get(id=pub_book.pk)
+        assert got_pk.pk == pub_book.pk and got_pk.title == pub_book.title
+        assert got_id.pk == pub_book.pk and got_id.rating == pub_book.rating
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+        assert snap.fallback_executions == 0
+        assert snap.native_executions == 2
+        assert wsnap.direct_wire_executions == 2
+        assert wsnap.direct_wire_fallbacks == 0
+
+        # 2. DoesNotExist on int PK and pk=None
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        with pytest.raises(W11Book.DoesNotExist):
+            W11Book.objects.using(uni_alias).get(pk=999999)
+        with pytest.raises(W11Book.DoesNotExist):
+            W11Book.objects.using(uni_alias).get(pk=None)
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+        assert snap.fallback_executions == 0
+        assert wsnap.direct_wire_executions == 2
+
+        # 3. MultipleObjectsReturned on non-PK column
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        with pytest.raises(W11Book.MultipleObjectsReturned) as exc_info:
+            W11Book.objects.using(uni_alias).get(published=True)
+        assert "it returned 3!" in str(exc_info.value)
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+        # 4. UUID PK hit, miss, filtered, and CaptureQueriesContext
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        got_u1 = W11UuidItem.objects.using(uni_alias).get(pk=u1.pk)
+        assert got_u1.pk == u1.pk and got_u1.name == u1.name
+        with pytest.raises(W11UuidItem.DoesNotExist):
+            W11UuidItem.objects.using(uni_alias).get(pk=uuid.uuid4())
+        snap = stochelo.get_telemetry()
+        wsnap = stochelo.get_wire_telemetry()
+        assert snap.fallback_executions == 0
+        assert wsnap.direct_wire_executions == 2
+
+        with pytest.raises(W11UuidItem.DoesNotExist):
+            W11UuidItem.objects.using(uni_alias).filter(active=True).get(pk=u2.pk)
+        got_u2_filtered = W11UuidItem.objects.using(uni_alias).filter(active=False).get(pk=u2.pk)
+        assert got_u2_filtered.pk == u2.pk
+
+        # 5. Filtered queryset and custom manager must NOT bypass filters via get_pk
+        with pytest.raises(W11Book.DoesNotExist):
+            W11Book.objects.using(uni_alias).filter(published=False).get(pk=pub_book.pk)
+        with pytest.raises(W11Book.DoesNotExist):
+            W11Book.published_only.using(uni_alias).get(pk=draft_book.pk)
+        got_pub_mgr = W11Book.published_only.using(uni_alias).get(pk=pub_book.pk)
+        assert got_pub_mgr.pk == pub_book.pk
+
+        # 6. select_related, prefetch_related, and _known_related_objects parity
+        got_sr = W11Book.objects.using(uni_alias).select_related("author").get(pk=pub_book.pk)
+        assert "author" in got_sr._state.fields_cache
+        assert got_sr.author.name == "Alice"
+
+        got_pf = (
+            W11Author.objects.using(uni_alias)
+            .prefetch_related("books")
+            .get(pk=author_alice.pk)
+        )
+        assert "books" in getattr(got_pf, "_prefetched_objects_cache", {})
+        assert len(list(got_pf.books.all())) == 2
+
+        alice_uni = W11Author.objects.using(uni_alias).get(pk=author_alice.pk)
+        got_rel = alice_uni.books.using(uni_alias).get(pk=pub_book.pk)
+        assert got_rel._state.fields_cache.get("author") is alice_uni
+
+        # 7. CaptureQueriesContext bypass (logs query, skips direct wire)
+        stochelo.reset_wire_telemetry()
+        with CaptureQueriesContext(connections[uni_alias]) as ctx:
+            got_cap = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
+            got_u_cap = W11UuidItem.objects.using(uni_alias).get(pk=u1.pk)
+        assert got_cap.pk == pub_book.pk
+        assert got_u_cap.pk == u1.pk
+        assert len(ctx.captured_queries) == 2
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+
+        # 8. execute_wrappers bypasses fused SQL-less plan and stays on direct wire
+        wrapped_calls = []
+
+        def _wrapper(execute, sql, params, many, context):
+            wrapped_calls.append(sql)
+            return execute(sql, params, many, context)
+
+        stochelo.reset_wire_telemetry()
+        with connections[uni_alias].execute_wrapper(_wrapper):
+            got_w = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
+        assert got_w.pk == pub_book.pk
+        assert len(wrapped_calls) == 1
+        wsnap_wrap = stochelo.get_wire_telemetry()
+        assert wsnap_wrap.direct_wire_executions == 1
+        assert wsnap_wrap.direct_wire_fallbacks == 0
+
+        # 9. DEBUG=True bypass
+        stochelo.reset_wire_telemetry()
+        with override_settings(DEBUG=True):
+            connections[uni_alias].queries_log.clear()
+            got_dbg = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
+            assert got_dbg.pk == pub_book.pk
+            assert len(connections[uni_alias].queries) == 1
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+
+        # 10. Shadow mode parity
+        with stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
+            got_shadow = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
+            assert got_shadow.pk == pub_book.pk
+
+    # Cross-check against stock alias
+    assert W11Book.objects.using(stock_alias).get(pk=pub_book.pk).title == pub_book.title
+
+
+def test_direct_rust_session_exec_plan_methods_and_fallbacks(dual_backend):
+    backend, _stock_alias, uni_alias, data = dual_backend
+    pub_book = data["books"][0]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        conn = connections[uni_alias]
+        conn.ensure_connection()
+        session = conn._stochelo_rust_session
+        assert session is not None
+
+        schema = get_native_schema(W11Book)
+        from stochelo.wire import _get_model_wire_meta_hybrid
+
+        eligible, coercions_b, use_inline, _ = _get_model_wire_meta_hybrid(schema, conn)
+        assert eligible
+
+        # Direct exec_plan_get_pk
+        pk_rows = session.exec_plan_get_pk(
+            schema.table,
+            schema.pk_spec.column,
+            schema.columns,
+            pub_book.pk,
+            W11Book,
+            ModelState,
+            uni_alias,
+            schema.attnames,
+            coercions_b,
+            use_inline,
+        )
+        assert pk_rows is not None and len(pk_rows) == 1
+        assert pk_rows[0].pk == pub_book.pk and pk_rows[0].title == pub_book.title
+
+        # Direct exec_plan_count / exec_plan_exists / exec_plan_first
+        plan = W11Book.objects.using(uni_alias).filter(published=True)._native_plan
+        assert session.exec_plan_count(plan) == 3
+        assert session.exec_plan_exists(plan) is True
+        first_rows = session.exec_plan_first(
+            plan,
+            None,
+            False,
+            W11Book,
+            ModelState,
+            uni_alias,
+            schema.attnames,
+            coercions_b,
+            use_inline,
+        )
+        assert first_rows is not None and len(first_rows) == 1
+        assert first_rows[0].pk == pub_book.pk
+
+        # DeferredDbPrep param in plan -> Rust returns None cleanly so Python falls back
+        deferred_val = DeferredDbPrep(schema.fields_by_lookup_name["title"].field, "Alpha One", "exact")
+        deferred_plan = W11Book.objects.using(uni_alias).all()._native_plan.with_simple_eq_filter(
+            None, "title", deferred_val, False
+        )
+        assert (
+            session.exec_plan_models(
+                deferred_plan,
+                W11Book,
+                ModelState,
+                uni_alias,
+                schema.attnames,
+                coercions_b,
+                use_inline,
+            )
+            is None
+        )
+        assert session.exec_plan_count(deferred_plan) is None
+        assert session.exec_plan_exists(deferred_plan) is None
+
+        # On PG with USE_TZ=True, naive datetime param must decline cleanly (return None)
+        if backend == "postgres":
+            naive_dt = datetime.datetime(2025, 3, 15, 10, 30, 0)
+            naive_plan = W11Book.objects.using(uni_alias).all()._native_plan.with_simple_eq_filter(
+                None, "created_at", naive_dt, False
+            )
+            with override_settings(USE_TZ=True):
+                assert session.exec_plan_count(naive_plan) is None
+                assert session.exec_plan_exists(naive_plan) is None
+
+
+def test_persistent_oplog_materialization_sharing_deepcopy_and_upserts(dual_backend):
+    _backend, stock_alias, uni_alias, _data = dual_backend
+
+    # Unit-level algebraic invariants of oplog helpers
+    assert _iter_ops(_OPS_EMPTY) == ()
+    assert not _has_ops(_OPS_EMPTY)
+    o1 = _push_op(_OPS_EMPTY, "filter", {"a": 1})
+    o2 = _push_op(o1, "order_by", ("id",))
+    o3 = _push_op(o2, "only", ("title",))
+    assert _has_ops(o3)
+    assert _iter_ops(o3) == (
+        ("filter", {"a": 1}),
+        ("order_by", ("id",)),
+        ("only", ("title",)),
+    )
+    assert _has_op_kind(o3, ("order_by",)) is True
+    assert _has_op_kind(o3, ("annotate", "alias")) is False
+    assert _has_op_not_in(_push_op(_OPS_EMPTY, "only", ("id",)), ("only", "defer")) is False
+    assert _has_op_not_in(o3, ("only", "defer")) is True
+
+    # Deep copy of a 1500-op chain runs iteratively with zero RecursionError and isolates payloads
+    deep_ops = _OPS_EMPTY
+    for i in range(1500):
+        deep_ops = _push_op(deep_ops, "filter", [i])
+    copied_ops = _deepcopy_ops(deep_ops, {})
+    orig_seq = _iter_ops(deep_ops)
+    copy_seq = _iter_ops(copied_ops)
+    assert len(copy_seq) == 1500
+    assert copy_seq == orig_seq
+    copy_seq[0][1].append(999)
+    assert orig_seq[0][1] == [0]
+
+    # End-to-end QuerySet chaining (16+ ops), structural sharing, deepcopy, and materialization parity
+    def _build_long_chain(alias: str):
+        return (
+            W11Book.objects.using(alias)
+            .filter(pages__gte=50)
+            .exclude(title="Nonexistent")
+            .filter(Q(published=True) | Q(pages__gt=200))
+            .filter(author__name__isnull=False)
+            .exclude(pages__lt=10)
+            .filter(rating__gte=Decimal("3.00"))
+            .annotate(extra_pages=F("pages") + 1)
+            .annotate(author_cnt=Count("author"))
+            .select_related("author")
+            .order_by("pages", "id")
+            .reverse()
+            .order_by("-pages", "id")
+            .defer("created_at")
+            .only("id", "title", "pages", "author_id", "published", "rating")
+            .distinct()
+            .filter(pages__lte=500)[:3]
+        )
+
+    stock_qs = _build_long_chain(stock_alias)
+    expected_rows = [(b.pk, b.title, b.pages, b.extra_pages) for b in stock_qs]
+    expected_sql = str(stock_qs.query)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        native_qs = _build_long_chain(uni_alias)
+        assert len(_iter_ops(native_qs._native_ops)) >= 16
+
+        # Structural sharing across branches
+        base = W11Book.objects.using(uni_alias).filter(published=True)
+        b1 = base.filter(pages__gt=100)
+        b2 = base.filter(pages__lte=100)
+        assert b1._native_ops[0] is base._native_ops
+        assert b2._native_ops[0] is base._native_ops
+        assert [b.title for b in b1] == ["Alpha One", "Beta Guide"]
+        assert [b.title for b in b2] == ["Cara Notes"]
+
+        # Deepcopy of native QuerySet keeps cons-cell ops independent
+        dc_qs = copy.deepcopy(native_qs)
+        assert dc_qs._native_ops is not native_qs._native_ops
+        assert _iter_ops(dc_qs._native_ops) == _iter_ops(native_qs._native_ops)
+
+        # Force _materialize_django_query via .query and verify identical SQL and rows
+        materialized_sql = str(dc_qs.query)
+        assert materialized_sql == expected_sql
+        assert [(b.pk, b.title, b.pages, b.extra_pages) for b in dc_qs] == expected_rows
+
+        # Verify upserts._has_non_defer_ops with cons-cell _native_ops
+        defer_only_qs = W11Book.objects.using(uni_alias).only("id", "title").defer("rating")
+        assert _has_non_defer_ops(defer_only_qs, defer_only_qs._native_plan) is False
+        filtered_qs = defer_only_qs.filter(published=True)
+        assert _has_non_defer_ops(filtered_qs, filtered_qs._native_plan) is True

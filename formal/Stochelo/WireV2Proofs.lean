@@ -5,7 +5,7 @@ namespace Stochelo
 
 /-- Theorem 1: Inside an active `transaction.atomic()` block on a unified Rust backend,
 direct wire reads observe the exact uncommitted writes made by Django on the shared
-session, eliminating Slice 11's dual-connection visibility gap. -/
+session, avoiding dual-connection transaction visibility divergence. -/
 theorem sameSession_visibility_exact_in_atomic
     (st : UnifiedSessionState) (newRows : List Row)
     (hInTx : st.inTransaction = true) :
@@ -181,12 +181,12 @@ theorem nested_savepoints_lifo_restore
   simp [applyUnifiedWrite, createUnifiedSavepoint, rollbackToUnifiedSavepoint,
     rollbackSavepointStack, observeUnifiedWire, hInTx, hNeqBool]
 
-/-- Theorem 10: Bidirectional soundness proof for Slice 13 unified-backend direct wire
+/-- Theorem 10: Bidirectional soundness proof for unified-backend direct wire
 routing. Permits `in_atomic_block = true`, `autocommit = false`, and `:memory:` SQLite
 whenever `isUnifiedRustBackend = true`, while keeping debug cursor, query logging,
 execute wrapper, primitive column, converter, and parameter guards mandatory. -/
-theorem routeSlice13WireV2_sound (req : Slice13WireV2RouteRequest) :
-    routeSlice13WireV2 req = .directWire ↔
+theorem routeUnifiedWire_sound (req : UnifiedWireRouteRequest) :
+    routeUnifiedWire req = .directWire ↔
       req.directDriverEnabled = true ∧
       req.supportedVendor = true ∧
       (req.isUnifiedRustBackend = true ∨
@@ -199,33 +199,33 @@ theorem routeSlice13WireV2_sound (req : Slice13WireV2RouteRequest) :
       req.primitiveColumnsOnly = true ∧
       req.noCustomConverters = true ∧
       req.supportedParamsOnly = true := by
-  unfold routeSlice13WireV2 sessionGuardsSatisfied
+  unfold routeUnifiedWire sessionGuardsSatisfied
   cases req
   simp [Bool.or_eq_true, Bool.and_eq_true, and_assoc]
 
-/-- Theorem 11: Slice 13 routing strictly extends Slice 11 routing: every Slice 11
-direct-wire-eligible request (with no active execute wrappers) remains direct-wire-eligible
-under Slice 13 regardless of whether a unified Rust backend is used. -/
-theorem routeSlice13_extends_slice11
-    (s11 : Slice11WireRouteRequest) (isUnified : Bool)
-    (h11 : routeSlice11DirectWire s11 = .directWire) :
-    routeSlice13WireV2 {
-      directDriverEnabled := s11.directDriverEnabled
-      supportedVendor := s11.supportedVendor
+/-- Theorem 11: Unified-backend wire routing strictly extends standalone direct wire routing:
+every standalone direct-wire-eligible request (with no active execute wrappers) remains
+direct-wire-eligible regardless of whether a unified Rust backend is used. -/
+theorem routeUnifiedWire_extends_directWire
+    (req : DirectWireRouteRequest) (isUnified : Bool)
+    (hDirect : routeDirectWire req = .directWire) :
+    routeUnifiedWire {
+      directDriverEnabled := req.directDriverEnabled
+      supportedVendor := req.supportedVendor
       isUnifiedRustBackend := isUnified
-      notInAtomicBlock := s11.notInAtomicBlock
-      autocommitEnabled := s11.autocommitEnabled
-      notMemorySqlite := s11.notMemorySqlite
-      notDebugCursor := s11.notDebugCursor
-      notQueriesLogged := s11.notQueriesLogged
+      notInAtomicBlock := req.notInAtomicBlock
+      autocommitEnabled := req.autocommitEnabled
+      notMemorySqlite := req.notMemorySqlite
+      notDebugCursor := req.notDebugCursor
+      notQueriesLogged := req.notQueriesLogged
       noExecuteWrappers := true
-      primitiveColumnsOnly := s11.primitiveColumnsOnly
-      noCustomConverters := s11.noCustomConverters
-      supportedParamsOnly := s11.supportedParamsOnly
+      primitiveColumnsOnly := req.primitiveColumnsOnly
+      noCustomConverters := req.noCustomConverters
+      supportedParamsOnly := req.supportedParamsOnly
     } = .directWire := by
-  rw [routeSlice11DirectWire_sound] at h11
-  rw [routeSlice13WireV2_sound]
-  rcases h11 with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩
+  rw [routeDirectWire_sound] at hDirect
+  rw [routeUnifiedWire_sound]
+  rcases hDirect with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩
   exact ⟨h1, h2, Or.inr ⟨h3, h4, h7⟩, h5, h6, rfl, h8, h9, h10⟩
 
 /-- Theorem 12: Bidirectional soundness proof for async PostgreSQL wire pool routing. -/

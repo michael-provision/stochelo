@@ -3,9 +3,9 @@ import Stochelo.FilteredRelJoinedUpdate
 namespace Stochelo
 
 /-!
-# PR 14 Machine-Checked Proofs (`FilteredRelJoinedUpdateProofs.lean`)
+# FilteredRelation & Joined Write/Combinator Proofs (`FilteredRelJoinedUpdateProofs.lean`)
 
-16 machine-checked theorems covering all PR 14 invariants:
+16 machine-checked theorems covering `FilteredRelation`, joined `UPDATE`, and joined combinators:
 1.  `filteredLeftJoinRow_nonempty`
 2.  `filteredLeftJoin_preserves_every_left_row`
 3.  `filteredLeftJoin_unmatched_emits_null_right`
