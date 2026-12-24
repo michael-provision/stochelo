@@ -475,15 +475,17 @@ class _PsycopgAdaptContext:
         self.adapters = adapters
 
 
-def _has_client_only_params(params: Any) -> bool:
-    values = params.values() if isinstance(params, Mapping) else params
-    return any(type(value) not in _SERVER_BINDABLE_TYPES for value in values)
-
-
-def _needs_client_side_params(sql_str: str, params: Any) -> bool:
+def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) -> bool:
+    has_untyped = False
+    for row in params if many else (params,):
+        values = row.values() if isinstance(row, Mapping) else row
+        for value in values:
+            if type(value) not in _SERVER_BINDABLE_TYPES:
+                return True
+            if value is None or type(value) is str:
+                has_untyped = True
     return (
-        _has_client_only_params(params)
-        or _needs_pg_client_side_binding(sql_str)
+        _needs_pg_client_side_binding(sql_str, has_untyped)
         or _MATCHES_PARAMS_BY_EXPRESSION_RE.search(sql_str) is not None
     )
 
@@ -1098,7 +1100,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         client_binding = not _uses_server_side_binding(self._wrapper)
         owns_transaction = (streamed or len(rows) > 1) and self._session.suspend_autocommit_for_batch(sql_str)
         try:
-            if streamed or (client_binding and any(_has_client_only_params(row) for row in rows)):
+            if streamed or (client_binding and _needs_client_side_params(sql_str, rows, many=True)):
                 rowcount = 0
                 for row in rows:
                     rowcount += self.execute(sql_str, row).rowcount

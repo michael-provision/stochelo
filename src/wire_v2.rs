@@ -389,6 +389,28 @@ fn is_pg_client_bind_keyword(kw: &str) -> bool {
 }
 
 pub fn pg_needs_client_side_binding(sql: &str) -> bool {
+    pg_needs_client_binding_for_params(sql, false)
+}
+
+fn pg_untyped_argument_start(sql: &str, name: &str, end: usize) -> Option<usize> {
+    let next = skip_pg_ws_and_comments(sql.as_bytes(), end);
+    if sql.as_bytes().get(next) != Some(&b'(') {
+        return None;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "select" | "returning" | "row" | "concat" | "concat_ws" | "count" | "format"
+            | "num_nulls" | "num_nonnulls"
+            | "pg_typeof" | "pg_column_size" | "pg_column_compression" | "pg_collation_for"
+            | "pg_column_toast_chunk_id" | "json_build_array" | "jsonb_build_array"
+            | "json_build_object" | "jsonb_build_object" | "json_object_agg" | "jsonb_object_agg"
+            | "json_object_agg_strict" | "jsonb_object_agg_strict" | "json_object_agg_unique"
+            | "jsonb_object_agg_unique" | "json_object_agg_unique_strict" | "jsonb_object_agg_unique_strict"
+    )
+    .then_some(next + 1)
+}
+
+pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -429,9 +451,10 @@ pub fn pg_needs_client_side_binding(sql: &str) -> bool {
     if i > kw_start && is_pg_client_bind_keyword(&sql[kw_start..i]) {
         return true;
     }
-    if !bytes.contains(&b'$') && !bytes.contains(&b';') {
+    if !has_untyped && !bytes.contains(&b'$') && !bytes.contains(&b';') {
         return false;
     }
+    let mut call_depth = 0usize;
     let mut j = 0usize;
     let mut saw_semi = false;
     while j < len {
@@ -468,6 +491,7 @@ pub fn pg_needs_client_side_binding(sql: &str) -> bool {
         if b == b'\'' || b == b'"' {
             let q = b;
             j += 1;
+            let start = j;
             while j < len {
                 if bytes[j] == q {
                     if j + 1 < len && bytes[j + 1] == q {
@@ -479,6 +503,13 @@ pub fn pg_needs_client_side_binding(sql: &str) -> bool {
                 } else {
                     j += 1;
                 }
+            }
+            if has_untyped && call_depth == 0 && q == b'"' && j > start
+                && bytes[j - 1] == q
+                && let Some(pos) = pg_untyped_argument_start(sql, &sql[start..j - 1], j)
+            {
+                call_depth = 1;
+                j = pos;
             }
         } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
             j += 2;
@@ -510,6 +541,52 @@ pub fn pg_needs_client_side_binding(sql: &str) -> bool {
         } else if b == b';' {
             saw_semi = true;
             j += 1;
+        } else if has_untyped && b == b'%' {
+            if bytes.get(j + 1) == Some(&b'%') {
+                j += 2;
+                continue;
+            }
+            if call_depth > 0 {
+                return true;
+            }
+            let mut next = j + 1;
+            if bytes.get(next) == Some(&b'(')
+                && let Some(end) = bytes[next..].iter().position(|&ch| ch == b')')
+            {
+                next += end + 1;
+            }
+            if matches!(bytes.get(next), Some(b's' | b'b' | b't')) {
+                let mut pos = skip_pg_ws_and_comments(bytes, next + 1);
+                while bytes.get(pos) == Some(&b')') {
+                    pos = skip_pg_ws_and_comments(bytes, pos + 1);
+                }
+                if read_pg_keyword(sql, pos).is_some_and(|(kw, _)| {
+                    kw.eq_ignore_ascii_case("IS")
+                        || kw.eq_ignore_ascii_case("ISNULL")
+                        || kw.eq_ignore_ascii_case("NOTNULL")
+                }) {
+                    return true;
+                }
+                j = next + 1;
+            } else {
+                j += 1;
+            }
+        } else if call_depth > 0 {
+            match b {
+                b'(' => call_depth += 1,
+                b')' => call_depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        } else if has_untyped && (b.is_ascii_alphabetic() || b == b'_')
+            && let Some((name, end)) = read_pg_keyword(sql, j)
+        {
+            if let Some(pos) = pg_untyped_argument_start(sql, name, end) {
+                call_depth = 1;
+                j = pos;
+            } else {
+                j = end;
+            }
         } else {
             j += 1;
         }
@@ -542,7 +619,6 @@ pub(crate) fn is_pg_no_row_ddl_or_control_keyword(kw: &str) -> bool {
         || kw.eq_ignore_ascii_case("REVOKE")
 }
 
-#[cfg(any(feature = "python", test))]
 fn skip_pg_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     while i < len {
@@ -575,7 +651,6 @@ fn skip_pg_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-#[cfg(any(feature = "python", test))]
 fn read_pg_keyword(sql: &str, i: usize) -> Option<(&str, usize)> {
     let bytes = sql.as_bytes();
     let pos = skip_pg_ws_and_comments(bytes, i);
@@ -21484,6 +21559,31 @@ mod tests {
             "SELECT 1; /* trailing /* nested */ */ "
         ));
         assert!(!pg_needs_client_side_binding("SELECT $1"));
+    }
+
+    #[test]
+    fn pg_client_binding_keeps_untyped_operands_in_context() {
+        for sql in [
+            "SELECT %s IS NULL",
+            "SELECT name FROM t WHERE (%(key)s) /* x */ IS NOT NULL",
+            "SELECT jsonb_build_object('answer', %s)",
+            "SELECT count(%s)",
+            "SELECT (1, %s)::text",
+            "SELECT pg_catalog.\"pg_typeof\" /* nested */ ((%s))",
+            "SELECT CONCAT(coalesce(name, ''), %s) FROM t",
+        ] {
+            assert!(pg_needs_client_binding_for_params(sql, true), "{sql}");
+            assert!(!pg_needs_client_binding_for_params(sql, false), "{sql}");
+        }
+        for sql in [
+            "SELECT count(*) FROM t WHERE name = %s",
+            "SELECT 'concat(%s)' FROM t WHERE name = %s",
+            "SELECT name FROM t WHERE name = %s AND age IS NULL",
+            "INSERT INTO t VALUES (%s, %s)",
+            "SELECT 1 /* %s IS NULL */ WHERE title = %s",
+        ] {
+            assert!(!pg_needs_client_binding_for_params(sql, true), "{sql}");
+        }
     }
 
     #[test]
