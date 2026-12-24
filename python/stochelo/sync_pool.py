@@ -235,7 +235,7 @@ class SyncPgPool:
         prepare_threshold: int | None,
         config: SyncPoolConfig,
         connection_factory: Callable[[RustPgSession, "SyncPgPool"], Any] | None = None,
-        check: Callable[[Any], None] | None = None,
+        check: Callable[[Any], Any] | None = None,
         name: str | None = None,
     ) -> None:
         self.alias = alias
@@ -303,19 +303,16 @@ class SyncPgPool:
 
     @staticmethod
     def check_connection(conn: Any) -> None:
+        session: Any = None
         if isinstance(conn, RustPgSession):
-            ok = False
-            try:
-                ok = (not conn.is_closed()) and bool(conn.is_usable())
-            except Exception:
-                ok = False
-            if not ok:
+            session = conn
+        else:
+            if getattr(conn, "broken", False) or getattr(conn, "closed", False):
                 _raise_pool_operational_error("connection health check failed")
-            return
-        if getattr(conn, "broken", False) or getattr(conn, "closed", False):
-            _raise_pool_operational_error("connection health check failed")
-        session = getattr(conn, "_session", None)
-        if isinstance(session, RustPgSession):
+            session = getattr(conn, "_session", None)
+            if session is None and hasattr(conn, "is_closed") and hasattr(conn, "is_usable"):
+                session = conn
+        if session is not None:
             ok = False
             try:
                 ok = (not session.is_closed()) and bool(session.is_usable())
@@ -323,6 +320,12 @@ class SyncPgPool:
                 ok = False
             if not ok:
                 _raise_pool_operational_error("connection health check failed")
+
+    def _check_session_alive(self, session: RustPgSession) -> bool:
+        if self._check is not None:
+            res = self._check(session)
+            return True if res is None else bool(res)
+        return self.is_session_usable(session)
 
     def _warm_to_min_size(
         self,
@@ -360,6 +363,12 @@ class SyncPgPool:
                 if raise_on_error:
                     raise
                 return
+            except BaseException:
+                with self._cond:
+                    self._active -= 1
+                    self._connections_errors += 1
+                    self._cond.notify()
+                raise
 
             now = time.monotonic()
             entry = _PooledEntry(
@@ -431,6 +440,10 @@ class SyncPgPool:
         return _RustPgDbapiConnection(session, None, pool=self)
 
     @staticmethod
+    def is_session_usable(session: RustPgSession) -> bool:
+        return not session.is_closed() and session.is_usable()
+
+    @staticmethod
     def _close_sessions_safely(sessions: list[RustPgSession], owner_pid: int) -> None:
         cur_pid = os.getpid()
         for sess in sessions:
@@ -441,6 +454,15 @@ class SyncPgPool:
                     sess.close()
             except Exception:
                 pass
+
+    def _discard_active(self, session: RustPgSession) -> None:
+        try:
+            self._close_sessions_safely([session], self._owner_pid)
+        finally:
+            with self._cond:
+                self._active -= 1
+                self._discards += 1
+                self._cond.notify()
 
     def acquire(self, timeout: float | None = None) -> RustPgSession:
         if os.getpid() != self._owner_pid:
@@ -517,10 +539,12 @@ class SyncPgPool:
             if candidate is not None:
                 alive = False
                 try:
-                    if not candidate.session.is_closed() and candidate.session.is_usable():
-                        alive = True
+                    alive = self._check_session_alive(candidate.session)
                 except Exception:
                     alive = False
+                except BaseException:
+                    self._discard_active(candidate.session)
+                    raise
 
                 if alive:
                     close_after = False
@@ -540,17 +564,13 @@ class SyncPgPool:
                         _raise_pool_operational_error("connection pool is closed")
                     return candidate.session
 
-                self._close_sessions_safely([candidate.session], self._owner_pid)
-                with self._cond:
-                    self._active -= 1
-                    self._discards += 1
-                    self._cond.notify()
+                self._discard_active(candidate.session)
                 continue
 
             if should_create:
                 try:
                     session = self._create_session()
-                except Exception:
+                except BaseException:
                     with self._cond:
                         self._active -= 1
                         self._connections_errors += 1
@@ -586,7 +606,7 @@ class SyncPgPool:
         session = self.acquire(timeout=timeout)
         try:
             return self._wrap_session(session)
-        except Exception:
+        except BaseException:
             self.release(session, discard=True)
             raise
 
@@ -641,20 +661,32 @@ class SyncPgPool:
         now = time.monotonic()
         survivors: list[_PooledEntry] = []
         dead_sessions: list[RustPgSession] = []
-        for entry in to_check:
-            if self._is_entry_expired(entry, now):
-                dead_sessions.append(entry.session)
-                continue
-            alive = False
-            try:
-                if not entry.session.is_closed() and entry.session.is_usable():
-                    alive = True
-            except Exception:
+        idx = 0
+        try:
+            for idx, entry in enumerate(to_check):
+                if self._is_entry_expired(entry, now):
+                    dead_sessions.append(entry.session)
+                    continue
                 alive = False
-            if alive:
-                survivors.append(entry)
-            else:
-                dead_sessions.append(entry.session)
+                try:
+                    alive = self._check_session_alive(entry.session)
+                except Exception:
+                    alive = False
+                if alive:
+                    survivors.append(entry)
+                else:
+                    dead_sessions.append(entry.session)
+        except BaseException:
+            rem_sessions = [e.session for e in to_check[idx:]]
+            self._close_sessions_safely(
+                dead_sessions + [e.session for e in survivors] + rem_sessions,
+                self._owner_pid,
+            )
+            with self._cond:
+                self._active -= len(to_check)
+                self._discards += len(to_check)
+                self._cond.notify_all()
+            raise
 
         if dead_sessions:
             self._close_sessions_safely(dead_sessions, self._owner_pid)
@@ -701,6 +733,9 @@ class SyncPgPool:
                 keep = bool(session.reset_for_pool())
             except Exception:
                 keep = False
+            except BaseException:
+                self._discard_active(session)
+                raise
 
         if not keep:
             self._close_sessions_safely([session], self._owner_pid)
@@ -861,7 +896,7 @@ def get_or_create_sync_pool(
     prepare_threshold: int | None,
     config: SyncPoolConfig,
     connection_factory: Callable[[RustPgSession, SyncPgPool], Any] | None = None,
-    check: Callable[[Any], None] | None = None,
+    check: Callable[[Any], Any] | None = None,
     name: str | None = None,
 ) -> SyncPgPool:
     pid = os.getpid()
@@ -871,7 +906,7 @@ def get_or_create_sync_pool(
         isolation_level,
         prepare_threshold,
         config.cache_key(),
-        check is not None,
+        check,
     )
     full_key = (pid, pool_key)
     with _REGISTRY_LOCK:

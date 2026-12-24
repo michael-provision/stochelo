@@ -1,7 +1,7 @@
 import _thread
 import codecs
 from collections import namedtuple
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import datetime
 from decimal import Decimal
 import getpass
@@ -13,11 +13,23 @@ import uuid
 import zoneinfo
 
 import django
+import psycopg
+from psycopg import sql as psycopg_sql
+from psycopg._copy_base import _parse_row_text, format_row_text
+from psycopg._queries import PostgresClientQuery
+from psycopg.adapt import AdaptersMap, PyFormat, Transformer
+from psycopg.pq import Format
+from psycopg.types.array import ListDumper
+from psycopg.types.datetime import TimestamptzLoader
+from psycopg.types.json import Json, Jsonb
+from psycopg.types.numeric import Int2, Int4, Int8, IntNumeric
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import NO_DB_ALIAS, BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.postgresql.base import (
+    CursorDebugWrapper as DjangoPgCursorDebugWrapper,
+    CursorMixin as DjangoPgCursorMixin,
     DatabaseWrapper as DjangoPgDatabaseWrapper,
 )
 from django.db.backends.postgresql.introspection import (
@@ -53,6 +65,33 @@ from stochelo.wire import record_server_side_cursor_fetch, register_fork_handler
 
 register_fork_handler()
 
+_SERVER_BINDABLE_TYPES = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        bytearray,
+        memoryview,
+        Decimal,
+        datetime.date,
+        datetime.datetime,
+        datetime.time,
+        datetime.timedelta,
+        uuid.UUID,
+        psycopg.Binary,
+        Json,
+        Jsonb,
+        Int2,
+        Int4,
+        Int8,
+        IntNumeric,
+    }
+)
+_MATCHES_PARAMS_BY_EXPRESSION_RE = re.compile(r"\b(?:GROUP\s+BY|DISTINCT)\b", re.IGNORECASE)
+_COPY_FROM_STDIN_RE = re.compile(r"\bFROM\s+STDIN\b", re.IGNORECASE)
 _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
 _ZONEINFO_CACHE: dict[str, zoneinfo.ZoneInfo | None] = {"UTC": None, "Etc/UTC": None}
 _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
@@ -261,11 +300,6 @@ def _quote_pg_literal(value: Any) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-_PSYCOPG_CLIENT_TRANSFORMER: Any = None
-_PSYCOPG_CLIENT_QUERY_CLS: Any = None
-_PSYCOPG_CLIENT_INIT_DONE: bool = False
-
-
 def _quote_pg_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -420,27 +454,41 @@ def _resolve_wrapper_tz(wrapper: "DatabaseWrapper | None") -> tuple[bool, Any]:
     return False, _resolve_session_zoneinfo(tz_name)
 
 
-def _compose_pg_client_sql(sql_str: str, params: Any) -> str:
-    global _PSYCOPG_CLIENT_TRANSFORMER, _PSYCOPG_CLIENT_QUERY_CLS, _PSYCOPG_CLIENT_INIT_DONE
-    if not _PSYCOPG_CLIENT_INIT_DONE:
-        _PSYCOPG_CLIENT_INIT_DONE = True
-        try:
-            from psycopg._queries import PostgresClientQuery
-            from psycopg.adapt import Transformer
+class _PsycopgAdaptContext:
+    connection = None
 
-            _PSYCOPG_CLIENT_TRANSFORMER = Transformer()
-            _PSYCOPG_CLIENT_QUERY_CLS = PostgresClientQuery
-        except Exception:
-            _PSYCOPG_CLIENT_TRANSFORMER = None
-            _PSYCOPG_CLIENT_QUERY_CLS = None
-    if _PSYCOPG_CLIENT_QUERY_CLS is not None and _PSYCOPG_CLIENT_TRANSFORMER is not None:
-        try:
-            q = _PSYCOPG_CLIENT_QUERY_CLS(_PSYCOPG_CLIENT_TRANSFORMER)
-            q.convert(sql_str, params)
-            return q.query.decode("utf-8")
-        except Exception:
-            pass
-    return _compose_pg_sql(sql_str, params)
+    def __init__(self, adapters: AdaptersMap) -> None:
+        self.adapters = adapters
+
+
+class _TzAwareListDumper(ListDumper):
+    def _find_list_element(self, L: list[Any], format: Any) -> Any:
+        el = super()._find_list_element(L, format)
+        if type(el) is datetime.datetime and el.tzinfo is None:
+            for item in self._flatiter(L, set()):
+                if type(item) is datetime.datetime and item.tzinfo is not None:
+                    return item
+        return el
+
+
+def _has_client_only_params(params: Any) -> bool:
+    values = params.values() if isinstance(params, Mapping) else params
+    return any(type(value) not in _SERVER_BINDABLE_TYPES for value in values)
+
+
+def _needs_client_side_params(sql_str: str, params: Any) -> bool:
+    return (
+        _has_client_only_params(params)
+        or _needs_pg_client_side_binding(sql_str)
+        or _MATCHES_PARAMS_BY_EXPRESSION_RE.search(sql_str) is not None
+    )
+
+
+def _uses_server_side_binding(wrapper: "DatabaseWrapper | None") -> bool:
+    if wrapper is None:
+        return False
+    options = wrapper.settings_dict.get("OPTIONS")
+    return bool(options) and options.get("server_side_binding") is True
 
 
 def _compose_pg_sql(sql_str: str, params: Any) -> str:
@@ -517,16 +565,14 @@ class RustPgOperations(DjangoPgDatabaseOperations):
         ) = None
 
     def compose_sql(self, sql, params):
-        return _compose_pg_sql(str(sql), params)
+        self.connection.ensure_connection()
+        return self.connection.connection.compose_client_sql(str(sql), params)
 
     def last_executed_query(self, cursor, sql, params):
         last_q = getattr(cursor, "last_query", None)
         if last_q is not None:
             return last_q
         return _compose_pg_sql(str(sql), params)
-
-    def adapt_integerfield_value(self, value, internal_type):
-        return value
 
     def _get_delete_safe_flush_meta(
         self, session: RustPgSession
@@ -725,7 +771,9 @@ class RustPgIntrospection(DjangoPgDatabaseIntrospection):
 
 class RustPgSchemaEditor(DjangoPgDatabaseSchemaEditor):
     def quote_value(self, value):
-        return _quote_pg_literal(value)
+        raw_connection = self.connection.connection
+        context = raw_connection.adapt_context if raw_connection is not None else None
+        return psycopg_sql.quote(value, context)
 
 
 try:
@@ -852,7 +900,85 @@ class _RustPgConnectionInfo:
 _RustPgConnInfo = _RustPgConnectionInfo
 
 
-class _RustPgDbapiCursor:
+class _RustPgCopy:
+    """A psycopg-style COPY context manager that buffers the whole payload in memory."""
+
+    def __init__(self, cursor: "_RustPgDbapiCursor", statement: str) -> None:
+        self._cursor = cursor
+        self._statement = statement
+        self._is_copy_in = _COPY_FROM_STDIN_RE.search(statement) is not None
+        self._chunks: Iterator[bytes] = iter(())
+        self._pending = bytearray()
+        self._transformer = Transformer(cursor.connection.adapt_context)
+        self._has_loaders = False
+
+    def __enter__(self) -> "_RustPgCopy":
+        if not self._is_copy_in:
+            self._chunks = iter(self._cursor._session.dbapi_copy_out(self._statement))
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._is_copy_in and exc_type is None:
+            self._cursor.rowcount = self._cursor._session.dbapi_copy_in(
+                self._statement, bytes(self._pending)
+            )
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self._chunks
+
+    def read(self) -> bytes:
+        return next(self._chunks, b"")
+
+    def set_types(self, types: Sequence[int | str]) -> None:
+        registry = self._transformer.adapters.types
+        oids = [t if isinstance(t, int) else registry.get_oid(t) for t in types]
+        if self._is_copy_in:
+            self._transformer.set_dumper_types(oids, psycopg.pq.Format.TEXT)
+        else:
+            self._set_loader_oids(oids)
+
+    def _set_loader_oids(self, oids: Sequence[int]) -> None:
+        self._transformer.set_loader_types(oids, psycopg.pq.Format.TEXT)
+        self._has_loaders = True
+
+    def read_row(self) -> tuple[Any, ...] | None:
+        chunk = self.read()
+        if not chunk:
+            return None
+        if not self._has_loaders:
+            self._set_loader_oids([0] * (chunk.count(b"\t") + 1))
+        return _parse_row_text(chunk, self._transformer)
+
+    def rows(self) -> Iterator[tuple[Any, ...]]:
+        return iter(self.read_row, None)
+
+    def write(self, data: str | bytes | bytearray | memoryview) -> None:
+        self._pending += data.encode() if isinstance(data, str) else data
+
+    def write_row(self, row: Any) -> None:
+        format_row_text(row, self._transformer, self._pending)
+
+
+class _RustPgCursorMixin(DjangoPgCursorMixin):
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise psycopg.InterfaceError("the cursor is closed")
+
+    def _to_query_text(self, query: Any) -> str:
+        if type(query) is str:
+            return query
+        if isinstance(query, psycopg_sql.Composable):
+            return query.as_string(self.connection.adapt_context)
+        if isinstance(query, bytes):
+            return query.decode()
+        return str(query)
+
+
+class _RustPgDbapiCursor(_RustPgCursorMixin):
     arraysize = 1
 
     def __init__(
@@ -872,10 +998,6 @@ class _RustPgDbapiCursor:
         self._rows: list[tuple[Any, ...]] = []
         self._idx: int = 0
         self._closed: bool = False
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
 
     @property
     def description(self) -> tuple[Column, ...] | None:
@@ -912,32 +1034,18 @@ class _RustPgDbapiCursor:
         return q.encode("utf-8") if q is not None else None
 
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
-        sql_str = query if type(query) is str else str(query)
+        self._check_open()
+        sql_str = self._to_query_text(query)
         exec_params = params
-        if params is not None:
-            if isinstance(params, Mapping):
-                sql_str, exec_params = _convert_named_pg_params(sql_str, params)
-            self._last_sql = sql_str
-            self._last_params = (
-                tuple(exec_params) if type(exec_params) is list else exec_params
-            )
-            self._last_query_cache = None
-            if exec_params:
-                opts = (
-                    self._wrapper.settings_dict.get("OPTIONS")
-                    if self._wrapper is not None
-                    else None
-                )
-                if (
-                    not (opts and opts.get("server_side_binding") is True)
-                    and _needs_pg_client_side_binding(sql_str)
-                ):
-                    sql_str = _compose_pg_client_sql(sql_str, exec_params)
-                    exec_params = None
-        else:
-            self._last_sql = sql_str
-            self._last_params = None
-            self._last_query_cache = None
+        if params and not _uses_server_side_binding(self._wrapper):
+            if _needs_client_side_params(sql_str, params):
+                sql_str = self.connection.compose_client_sql(sql_str, params)
+                exec_params = None
+        if isinstance(exec_params, Mapping):
+            sql_str, exec_params = _convert_named_pg_params(sql_str, exec_params)
+        self._last_sql = sql_str
+        self._last_params = tuple(exec_params) if type(exec_params) is list else exec_params
+        self._last_query_cache = None
 
         use_tz, tz = _resolve_wrapper_tz(self._wrapper)
         try:
@@ -946,6 +1054,7 @@ class _RustPgDbapiCursor:
                 exec_params,
                 use_tz=use_tz,
                 tz=tz,
+                text_loader=self.connection.load_text,
             )
         except Exception:
             try:
@@ -967,27 +1076,50 @@ class _RustPgDbapiCursor:
         return self
 
     def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
-        sql_str = str(query)
+        self._check_open()
+        sql_str = self._to_query_text(query)
+        rows = list(param_list)
+        if rows and isinstance(rows[0], Mapping):
+            named_sql = sql_str
+            sql_str, _ = _convert_named_pg_params(named_sql, rows[0])
+            rows = [_convert_named_pg_params(named_sql, row)[1] for row in rows]
+        if not _uses_server_side_binding(self._wrapper) and any(
+            _has_client_only_params(row) for row in rows
+        ):
+            rowcount = 0
+            for row in rows:
+                rowcount += self.execute(sql_str, row).rowcount
+            self.rowcount = rowcount
+        else:
+            try:
+                self.rowcount = self._session.dbapi_executemany(sql_str, rows)
+            except Exception:
+                try:
+                    if not self._session.is_closed() and self._session.in_transaction:
+                        self.connection._tx_aborted = True
+                except Exception:
+                    pass
+                raise
+            self.connection._tx_aborted = False
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str
-        try:
-            self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
-        except Exception:
-            try:
-                if not self._session.is_closed() and self._session.in_transaction:
-                    self.connection._tx_aborted = True
-            except Exception:
-                pass
-            raise
-        self.connection._tx_aborted = False
         self._col_meta = None
         self._description_cache = None
         self._rows = []
         self._idx = 0
         return self
 
+    def copy(self, statement: Any, params: Any = None) -> _RustPgCopy:
+        """Return a context manager for a COPY ... TO STDOUT or FROM STDIN statement."""
+        self._check_open()
+        copy_sql = self._to_query_text(statement)
+        if params is not None:
+            copy_sql = self.connection.compose_client_sql(copy_sql, params)
+        return _RustPgCopy(self, copy_sql)
+
     def fetchone(self) -> tuple[Any, ...] | None:
+        self._check_open()
         if self._idx >= len(self._rows):
             return None
         row = self._rows[self._idx]
@@ -995,6 +1127,7 @@ class _RustPgDbapiCursor:
         return row
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        self._check_open()
         n = self.arraysize if size is None else size
         if n <= 0 or self._idx >= len(self._rows):
             return []
@@ -1004,6 +1137,7 @@ class _RustPgDbapiCursor:
         return out
 
     def fetchall(self) -> list[tuple[Any, ...]]:
+        self._check_open()
         if self._idx >= len(self._rows):
             return []
         out = self._rows[self._idx :]
@@ -1030,7 +1164,7 @@ class _RustPgDbapiCursor:
         self.close()
 
 
-class _RustPgServerSideCursor:
+class _RustPgServerSideCursor(_RustPgCursorMixin):
     arraysize = 1
     itersize = 2000
 
@@ -1063,16 +1197,6 @@ class _RustPgServerSideCursor:
         self._closed: bool = False
         self._iter_buf: list[tuple[Any, ...]] = []
         self._iter_idx: int = 0
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    def _check_open(self) -> None:
-        if self._closed:
-            import psycopg
-
-            raise psycopg.InterfaceError("the cursor is closed")
 
     def _resolve_tz(self) -> tuple[bool, zoneinfo.ZoneInfo | Any]:
         return _resolve_wrapper_tz(self._wrapper)
@@ -1133,24 +1257,17 @@ class _RustPgServerSideCursor:
         self._col_meta = None
         self._description_cache = None
 
-        sql_str = str(query)
+        sql_str = self._to_query_text(query)
         exec_params = params
-        if params is not None and isinstance(params, Mapping):
-            sql_str, exec_params = _convert_named_pg_params(sql_str, params)
+        if params is not None and not _uses_server_side_binding(self._wrapper):
+            sql_str = self.connection.compose_client_sql(sql_str, params)
+            exec_params = None
+        if isinstance(exec_params, Mapping):
+            sql_str, exec_params = _convert_named_pg_params(sql_str, exec_params)
 
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
         self._last_query_cache = None
-
-        if exec_params:
-            opts = (
-                self._wrapper.settings_dict.get("OPTIONS")
-                if self._wrapper is not None
-                else None
-            )
-            if not (opts and opts.get("server_side_binding") is True):
-                sql_str = _compose_pg_client_sql(sql_str, exec_params)
-                exec_params = None
 
         _, tz = self._resolve_tz()
         try:
@@ -1323,19 +1440,14 @@ class _RustPgServerSideCursor:
         self.close()
 
 
-class _NoopAdapters:
-    class _Types:
-        def add(self, _info: Any) -> None:
-            pass
+def _build_timestamptz_loader(wrapper: "DatabaseWrapper") -> type[TimestamptzLoader]:
+    class WrapperTimestamptzLoader(TimestamptzLoader):
+        def load(self, data: Any) -> datetime.datetime:
+            use_tz, tz = _resolve_wrapper_tz(wrapper)
+            value = super().load(data).astimezone(tz or datetime.timezone.utc)
+            return value if use_tz else value.replace(tzinfo=None)
 
-    def __init__(self) -> None:
-        self.types = self._Types()
-
-    def register_dumper(self, _cls: Any, _dumper: Any) -> None:
-        pass
-
-    def register_loader(self, _oid: Any, _loader: Any) -> None:
-        pass
+    return WrapperTimestamptzLoader
 
 
 class _RustPgDbapiConnection:
@@ -1345,6 +1457,7 @@ class _RustPgDbapiConnection:
         wrapper: "DatabaseWrapper | None" = None,
         *,
         pool: SyncPgPool | None = None,
+        adapters: AdaptersMap | None = None,
         isolation_level: IsolationLevel | None = None,
         cursor_factory: Any = None,
     ) -> None:
@@ -1355,16 +1468,30 @@ class _RustPgDbapiConnection:
         self._closed = False
         self._broken = False
         self._tx_aborted = False
-        self._isolation_level = isolation_level
+        self.isolation_level = isolation_level
         self.cursor_factory = cursor_factory
         self._owner_pid = os.getpid()
         self._info = _RustPgConnectionInfo(session, self)
-        try:
-            from psycopg import adapt as _pg_adapt, adapters as _pg_adapters
+        self.adapters = AdaptersMap(psycopg.adapters if adapters is None else adapters)
+        self.adapt_context = _PsycopgAdaptContext(self.adapters)
+        self._text_transformer: Transformer | None = None
 
-            self.adapters: Any = _pg_adapt.AdaptersMap(_pg_adapters)
-        except Exception:
-            self.adapters = _NoopAdapters()
+    def compose_client_sql(self, sql_str: str, params: Any) -> str:
+        context = self.adapt_context
+        if self.adapters.get_dumper(list, PyFormat.TEXT) is ListDumper:
+            adapters = AdaptersMap(self.adapters)
+            adapters.register_dumper(list, _TzAwareListDumper)
+            context = _PsycopgAdaptContext(adapters)
+        query = PostgresClientQuery(Transformer(context))
+        query.convert(sql_str, params)
+        return query.query.decode()
+
+    def load_text(self, type_oid: int, value: str) -> Any:
+        if self._text_transformer is None:
+            adapters = AdaptersMap(self.adapters)
+            adapters.register_loader("timestamptz", _build_timestamptz_loader(self._wrapper))
+            self._text_transformer = Transformer(_PsycopgAdaptContext(adapters))
+        return self._text_transformer.get_loader(type_oid, Format.TEXT).load(value.encode())
 
     @property
     def info(self) -> _RustPgConnectionInfo:
@@ -1460,12 +1587,14 @@ class _RustPgDbapiConnection:
 def _make_pool_connection_factory(
     isolation_level: IsolationLevel | None,
     cursor_factory: Any,
+    adapters: AdaptersMap | None = None,
 ) -> Callable[[RustPgSession, SyncPgPool], _RustPgDbapiConnection]:
     def _factory(session: RustPgSession, pool: SyncPgPool) -> _RustPgDbapiConnection:
         return _RustPgDbapiConnection(
             session,
             None,
             pool=pool,
+            adapters=adapters,
             isolation_level=isolation_level,
             cursor_factory=cursor_factory,
         )
@@ -1552,15 +1681,19 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             connection_factory=_make_pool_connection_factory(
                 explicit_iso,
                 conn_params.get("cursor_factory"),
+                conn_params.get("context"),
             ),
-            check=(
-                SyncPgPool.check_connection
-                if self.settings_dict.get("CONN_HEALTH_CHECKS")
-                else None
-            ),
+            check=self._get_pool_check(),
         )
         self._stochelo_sync_pool = pool
         return pool
+
+    def _get_pool_check(self) -> Any:
+        return (
+            SyncPgPool.check_connection
+            if self.settings_dict.get("CONN_HEALTH_CHECKS")
+            else None
+        )
 
     def close_pool(self) -> None:
         self._stochelo_sync_pool = None
@@ -1641,23 +1774,14 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 connection_factory=_make_pool_connection_factory(
                     explicit_iso,
                     cursor_factory,
+                    conn_params.get("context"),
                 ),
-                check=(
-                    SyncPgPool.check_connection
-                    if self.settings_dict.get("CONN_HEALTH_CHECKS")
-                    else None
-                ),
+                check=self._get_pool_check(),
             )
             self._stochelo_sync_pool = pool
             session = pool.acquire()
             self._stochelo_rust_session = session
-            return _RustPgDbapiConnection(
-                session,
-                self,
-                pool=pool,
-                isolation_level=explicit_iso,
-                cursor_factory=cursor_factory,
-            )
+            return self._build_dbapi_connection(session, conn_params, pool=pool)
 
         self._stochelo_sync_pool = None
         session = RustPgSession(
@@ -1667,11 +1791,23 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             max_prepared_statements=default_max_prepared,
         )
         self._stochelo_rust_session = session
+        return self._build_dbapi_connection(session, conn_params)
+
+    def _build_dbapi_connection(
+        self,
+        session: RustPgSession,
+        conn_params: dict[str, Any],
+        *,
+        pool: SyncPgPool | None = None,
+    ) -> _RustPgDbapiConnection:
+        options = self.settings_dict.get("OPTIONS") or {}
         return _RustPgDbapiConnection(
             session,
             self,
-            isolation_level=explicit_iso,
-            cursor_factory=cursor_factory,
+            pool=pool,
+            adapters=conn_params.get("context"),
+            isolation_level=self.isolation_level if "isolation_level" in options else None,
+            cursor_factory=conn_params.get("cursor_factory"),
         )
 
     @async_unsafe
@@ -1779,4 +1915,4 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         if self._stochelo_rust_session is not None:
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
-        return BaseCursorDebugWrapper(cursor, self)
+        return DjangoPgCursorDebugWrapper(cursor, self)

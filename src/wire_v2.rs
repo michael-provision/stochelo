@@ -4188,7 +4188,7 @@ mod py_wire_v2 {
         WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{
-        bind_pg_params, PgNumeric, WireDialect, WireError, WireParam, COERCE_NONE,
+        bind_pg_params, widen_pg_float4, PgNumeric, WireDialect, WireError, WireParam, COERCE_NONE,
     };
     use crate::NativeQueryPlan;
 
@@ -5572,7 +5572,23 @@ mod py_wire_v2 {
                 .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
             let lim = sqlite_limit_from_i32(category)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported limit: {category}")))?;
-            Ok(conn.limit(lim))
+            conn.limit(lim).map_err(|e| sqlite_err_to_py(py, e))
+        }
+
+        fn setlimit(&self, py: Python<'_>, category: i32, limit: i32) -> PyResult<i32> {
+            self.ensure_owner_pid(py)?;
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            let lim = sqlite_limit_from_i32(category)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported limit: {category}")))?;
+            conn.set_limit(lim, limit)
+                .map_err(|e| sqlite_err_to_py(py, e))
         }
 
         #[pyo3(signature = (name, nargs, func, deterministic=false))]
@@ -7222,6 +7238,46 @@ mod py_wire_v2 {
         }
     }
 
+    fn ensure_pg_text_has_no_nul(py: Python<'_>, text: &str) -> PyResult<()> {
+        if !text.as_bytes().contains(&0) {
+            return Ok(());
+        }
+        let data_error = py.import("psycopg")?.getattr("DataError")?;
+        Err(PyErr::from_value(data_error.call1((
+            "PostgreSQL text fields cannot contain NUL (0x00) bytes",
+        ))?))
+    }
+
+    fn bind_pg_dbapi_statement_param(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        ty: &PgType,
+    ) -> PyResult<PgDbapiBoundParam> {
+        if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+            && let Ok(py_str) = obj.cast::<PyString>()
+        {
+            let text = py_str.to_str()?;
+            if !text.contains('\0') {
+                return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
+            }
+        }
+        if *ty == PgType::TSTZ_RANGE
+            && let Ok(range) = extract_wire_param_item(py, obj, false)
+            && let Some(text) = range
+                .naive_tstzrange_text()
+                .map_err(|_| PyValueError::new_err("invalid timestamp range bound"))?
+        {
+            return Ok(PgDbapiBoundParam::TextFmt(text));
+        }
+        match bind_pg_dbapi_param(py, obj, ty)? {
+            PgDbapiBoundParam::Numeric(s) => Ok(match encode_pg_numeric_vec(&s) {
+                Ok(bytes) => PgDbapiBoundParam::Bytes(bytes),
+                Err(_) => PgDbapiBoundParam::TextFmt(s),
+            }),
+            param => Ok(param),
+        }
+    }
+
     fn bind_pg_dbapi_param(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
@@ -7287,6 +7343,7 @@ mod py_wire_v2 {
 
         if let Ok(py_str) = obj.cast::<PyString>() {
             let s = py_str.to_str()?;
+            ensure_pg_text_has_no_nul(py, s)?;
             return match *ty {
                 PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::UNKNOWN => {
                     Ok(PgDbapiBoundParam::Text(s.to_owned()))
@@ -7511,6 +7568,15 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
+                if matches!(*elem_ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+                    && infer_pg_param_oid_py(obj)? != ty.oid()
+                    && let Ok(array) = extract_wire_param_item(py, obj, true)
+                    && let Some(text) = array
+                        .timestamp_array_text(elem_ty)
+                        .map_err(|_| PyValueError::new_err("invalid timestamp array"))?
+                {
+                    return Ok(PgDbapiBoundParam::TextFmt(text));
+                }
                 fn flatten_py_nd_array<'py>(
                     py: Python<'py>,
                     obj: &Bound<'py, PyAny>,
@@ -7779,6 +7845,44 @@ mod py_wire_v2 {
         Ok(bind_text_or_textfmt(ty, s))
     }
 
+    fn decode_pg_timestamptz<'py>(
+        py: Python<'py>,
+        us: i64,
+        use_tz: bool,
+        tz: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let utc = get_cached_utc_tz(py)
+            .map_err(|_| PyRuntimeError::new_err("failed to get UTC tz"))?;
+        let target_tz = tz.filter(|t| !t.is_none() && !t.is(utc));
+        let day_shifts: &[i64] = if target_tz.is_some() {
+            &[0, 1, -1]
+        } else {
+            &[0]
+        };
+        let (day_shift, (y, m, d, h, min, s, micro)) = day_shifts
+            .iter()
+            .find_map(|&days| {
+                let shifted = us.checked_sub(days * MICROS_PER_DAY)?;
+                pg_micros_to_ymdhmsu(shifted).map(|parts| (days, parts))
+            })
+            .ok_or_else(|| PyValueError::new_err("timestamptz out of range"))?;
+        let Some(target_tz) = target_tz else {
+            let tzinfo = use_tz.then_some(utc);
+            return Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, tzinfo)?.into_any());
+        };
+        let mut local = PyDateTime::new(py, y, m, d, h, min, s, micro, Some(utc))?
+            .call_method1("astimezone", (target_tz,))?;
+        if day_shift != 0 {
+            local = local.add(PyDelta::new(py, day_shift as i32, 0, 0, false)?)?;
+        }
+        if use_tz {
+            return Ok(local);
+        }
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("tzinfo", py.None())?;
+        local.call_method("replace", (), Some(&kwargs))
+    }
+
     fn decode_pg_dbapi_scalar_raw<'py>(
         py: Python<'py>,
         elem_oid: u32,
@@ -7805,7 +7909,7 @@ mod py_wire_v2 {
             }
             700 if raw.len() == 4 => {
                 let f = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                Ok(f64::from(f).into_pyobject(py)?.into_any())
+                Ok(widen_pg_float4(f).into_pyobject(py)?.into_any())
             }
             701 if raw.len() == 8 => {
                 let f = f64::from_be_bytes(raw.try_into().unwrap());
@@ -7875,35 +7979,7 @@ mod py_wire_v2 {
             }
             1184 if raw.len() == 8 => {
                 let us = i64::from_be_bytes(raw.try_into().unwrap());
-                let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
-                    .ok_or_else(|| PyValueError::new_err("timestamptz out of range"))?;
-                if use_tz {
-                    let utc = get_cached_utc_tz(py)
-                        .map_err(|_| PyRuntimeError::new_err("failed to get UTC tz"))?;
-                    let dt = PyDateTime::new(py, y, m, d, h, min, s, micro, Some(utc))?;
-                    if let Some(target_tz) = tz {
-                        if !target_tz.is_none() && !target_tz.is(utc) {
-                            return dt.call_method1("astimezone", (target_tz,));
-                        }
-                    }
-                    Ok(dt.into_any())
-                } else {
-                    if let Some(target_tz) = tz {
-                        if !target_tz.is_none() {
-                            let utc = get_cached_utc_tz(py)
-                                .map_err(|_| PyRuntimeError::new_err("failed to get UTC tz"))?;
-                            if !target_tz.is(utc) {
-                                let dt =
-                                    PyDateTime::new(py, y, m, d, h, min, s, micro, Some(utc))?;
-                                let local = dt.call_method1("astimezone", (target_tz,))?;
-                                let kwargs = PyDict::new(py);
-                                kwargs.set_item("tzinfo", py.None())?;
-                                return local.call_method("replace", (), Some(&kwargs));
-                            }
-                        }
-                    }
-                    Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
-                }
+                decode_pg_timestamptz(py, us, use_tz, tz)
             }
             1186 if raw.len() == 16 => {
                 let us = i64::from_be_bytes(raw[0..8].try_into().unwrap());
@@ -8037,7 +8113,7 @@ mod py_wire_v2 {
             },
             PgType::FLOAT4 => match row.try_get::<_, Option<f32>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                 None => Ok(py.None().into_bound(py)),
-                Some(f) => Ok((f as f64).into_pyobject(py)?.into_any()),
+                Some(f) => Ok(widen_pg_float4(f).into_pyobject(py)?.into_any()),
             },
             PgType::FLOAT8 => match row.try_get::<_, Option<f64>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                 None => Ok(py.None().into_bound(py)),
@@ -8139,51 +8215,12 @@ mod py_wire_v2 {
                     None => Ok(py.None().into_bound(py)),
                     Some(raw) if raw.0.len() == 8 => {
                         let us = i64::from_be_bytes(raw.0.try_into().unwrap());
+                        if *ty == PgType::TIMESTAMPTZ {
+                            return decode_pg_timestamptz(py, us, use_tz, tz);
+                        }
                         let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
                             .ok_or_else(|| PyValueError::new_err("timestamp out of range"))?;
-                        if *ty == PgType::TIMESTAMPTZ {
-                            if use_tz {
-                                let utc = get_cached_utc_tz(py)
-                                    .map_err(|_| PyRuntimeError::new_err("failed to get UTC tz"))?;
-                                let dt =
-                                    PyDateTime::new(py, y, m, d, h, min, s, micro, Some(utc))?;
-                                if let Some(target_tz) = tz {
-                                    if !target_tz.is_none() && !target_tz.is(utc) {
-                                        return dt.call_method1("astimezone", (target_tz,));
-                                    }
-                                }
-                                Ok(dt.into_any())
-                            } else {
-                                if let Some(target_tz) = tz {
-                                    if !target_tz.is_none() {
-                                        let utc = get_cached_utc_tz(py).map_err(|_| {
-                                            PyRuntimeError::new_err("failed to get UTC tz")
-                                        })?;
-                                        if !target_tz.is(utc) {
-                                            let dt = PyDateTime::new(
-                                                py,
-                                                y,
-                                                m,
-                                                d,
-                                                h,
-                                                min,
-                                                s,
-                                                micro,
-                                                Some(utc),
-                                            )?;
-                                            let local =
-                                                dt.call_method1("astimezone", (target_tz,))?;
-                                            let kwargs = PyDict::new(py);
-                                            kwargs.set_item("tzinfo", py.None())?;
-                                            return local.call_method("replace", (), Some(&kwargs));
-                                        }
-                                    }
-                                }
-                                Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
-                            }
-                        } else {
-                            Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
-                        }
+                        Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
                 }
@@ -8593,14 +8630,19 @@ mod py_wire_v2 {
         elem_ty: &PgType,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match node {
             PgTextArrayNode::Null => Ok(py.None().into_bound(py)),
-            PgTextArrayNode::Scalar(s) => decode_pg_text_cell(py, Some(s.as_str()), elem_ty, use_tz, tz),
+            PgTextArrayNode::Scalar(s) => {
+                decode_pg_text_cell(py, Some(s.as_str()), elem_ty, use_tz, tz, text_loader)
+            }
             PgTextArrayNode::Array(items) => {
                 let list = PyList::empty(py);
                 for it in items {
-                    list.append(decode_pg_text_array_node(py, it, elem_ty, use_tz, tz)?)?;
+                    list.append(decode_pg_text_array_node(
+                        py, it, elem_ty, use_tz, tz, text_loader,
+                    )?)?;
                 }
                 Ok(list.into_any())
             }
@@ -8613,6 +8655,7 @@ mod py_wire_v2 {
         ty: &PgType,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let Some(s) = raw_opt else {
             return Ok(py.None().into_bound(py));
@@ -8755,9 +8798,25 @@ mod py_wire_v2 {
                     )
                     && let Some(node) = parse_pg_text_array(s)
                 {
-                    return decode_pg_text_array_node(py, &node, elem_ty, use_tz, tz);
+                    return decode_pg_text_array_node(py, &node, elem_ty, use_tz, tz, text_loader);
                 }
-                Ok(s.into_pyobject(py)?.into_any())
+                match text_loader {
+                    Some(loader)
+                        if !matches!(
+                            *ty,
+                            PgType::TEXT
+                                | PgType::VARCHAR
+                                | PgType::BPCHAR
+                                | PgType::NAME
+                                | PgType::UNKNOWN
+                                | PgType::JSON
+                                | PgType::JSONB
+                        ) =>
+                    {
+                        loader.call1((ty.oid(), s))
+                    }
+                    _ => Ok(s.into_pyobject(py)?.into_any()),
+                }
             }
         }
     }
@@ -8769,6 +8828,7 @@ mod py_wire_v2 {
         col_types: Arc<Vec<PgType>>,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
         let out_rows = PyList::empty(py);
         let mut command_affected: Option<i64> = None;
@@ -8804,7 +8864,7 @@ mod py_wire_v2 {
                     let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
                     for idx in 0..ncols {
                         let py_val = if let Some(ty) = col_types.get(idx) {
-                            decode_pg_text_cell(py, srow.get(idx), ty, use_tz, tz)?
+                            decode_pg_text_cell(py, srow.get(idx), ty, use_tz, tz, text_loader)?
                         } else {
                             match srow.get(idx) {
                                 None => py.None().into_bound(py),
@@ -8992,6 +9052,7 @@ mod py_wire_v2 {
         }
         if let Ok(py_str) = obj.cast::<PyString>() {
             let s = py_str.to_str()?;
+            ensure_pg_text_has_no_nul(py, s)?;
             return Ok((PgUnnamedParam::UntypedText(s.to_owned()), oid_zero));
         }
         if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
@@ -9223,9 +9284,11 @@ mod py_wire_v2 {
         }
         if type_name_str == "Decimal" {
             let s: String = obj.str()?.extract()?;
-            let raw = encode_pg_numeric_vec(&s)
-                .map_err(|_| PyValueError::new_err(format!("invalid decimal: {s}")))?;
-            return Ok((PgUnnamedParam::Numeric(raw), PgType::NUMERIC));
+            let value = match encode_pg_numeric_vec(&s) {
+                Ok(bytes) => PgUnnamedParam::Numeric(bytes),
+                Err(_) => PgUnnamedParam::UntypedText(s),
+            };
+            return Ok((value, PgType::NUMERIC));
         }
         if type_name_str == "UUID" {
             let raw: Vec<u8> = obj.getattr("bytes")?.extract()?;
@@ -10747,7 +10810,43 @@ mod py_wire_v2 {
             self.is_usable(py)
         }
 
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None))]
+        fn dbapi_copy_out<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+        ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let chunks = py
+                .detach(|| {
+                    self.run_copy(async |client| {
+                        let stream = client.copy_out(sql).await?;
+                        let mut stream = std::pin::pin!(stream);
+                        let mut chunks = Vec::new();
+                        while let Some(chunk) = stream.try_next().await? {
+                            chunks.push(chunk);
+                        }
+                        Ok(chunks)
+                    })
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            Ok(chunks.iter().map(|chunk| PyBytes::new(py, chunk)).collect())
+        }
+
+        fn dbapi_copy_in(&self, py: Python<'_>, sql: &str, payload: &[u8]) -> PyResult<u64> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let payload = BytesMut::from(payload);
+            py.detach(|| {
+                self.run_copy(async |client| {
+                    let stmt = client.prepare(sql).await?;
+                    run_copy_in_payload(client, &stmt, payload).await
+                })
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))
+        }
+
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -10755,6 +10854,7 @@ mod py_wire_v2 {
             params: Option<&Bound<'py, PyAny>>,
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -11086,6 +11186,43 @@ mod py_wire_v2 {
                         if multi_touches_sp {
                             guard.savepoints_tracked = false;
                             guard.known_savepoints.clear();
+                        }
+                        if contains_ascii_ignore_case(sql, "pg_cursors") {
+                            let needs_begin = !guard.autocommit && !guard.in_tx;
+                            let ctrl = build_pg_control_batch(
+                                needs_begin,
+                                &guard.begin_sql,
+                                &guard.pending_savepoint_ops,
+                            );
+                            guard.pending_savepoint_ops.clear();
+                            let PgSessionCore {
+                                runtime,
+                                client,
+                                in_tx,
+                                tx_aborted,
+                                io_errored,
+                                ..
+                            } = &mut *guard;
+                            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                            return runtime
+                                .block_on(async {
+                                    if let Some(ctrl_sql) = ctrl {
+                                        client.batch_execute(&ctrl_sql).await?;
+                                        *in_tx |= needs_begin;
+                                    }
+                                    let stmt = client.prepare(sql).await?;
+                                    let col_meta =
+                                        Arc::new(super::extract_pg_col_desc(stmt.columns()));
+                                    let col_types: Arc<Vec<PgType>> = Arc::new(
+                                        stmt.columns().iter().map(|c| c.type_().clone()).collect(),
+                                    );
+                                    drop(stmt);
+                                    let msgs = client.simple_query(sql).await?;
+                                    Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
+                                })
+                                .map_err(|e| {
+                                    record_pg_query_err(e, in_tx, tx_aborted, io_errored)
+                                });
                         }
                         let skip_prepare = kw.eq_ignore_ascii_case("EXPLAIN")
                             || kw.eq_ignore_ascii_case("EXECUTE");
@@ -11452,7 +11589,7 @@ mod py_wire_v2 {
                         decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz)
+                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
                     }
                 };
             }
@@ -11762,7 +11899,7 @@ mod py_wire_v2 {
                         decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz)
+                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
                     }
                 };
             }
@@ -11941,7 +12078,7 @@ mod py_wire_v2 {
                 }
                 return match outcome {
                     DbapiOutcome::TextRows(cm, ct, msgs) => {
-                        decode_pg_text_rows(py, msgs, cm, ct, use_tz, tz)
+                        decode_pg_text_rows(py, msgs, cm, ct, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::NonQuery(affected) => {
                         Ok((PyList::empty(py), None, affected as i64))
@@ -11955,7 +12092,7 @@ mod py_wire_v2 {
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             for (i, ptype) in stmt.params().iter().enumerate() {
                 let item = seq.get_item(i)?;
-                bound_params.push(bind_pg_dbapi_param(py, &item, ptype)?);
+                bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
             }
 
             let outcome = py
@@ -12158,7 +12295,7 @@ mod py_wire_v2 {
                     decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
                 }
                 DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                    decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz)
+                    decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
                 }
             }
         }
@@ -12356,7 +12493,7 @@ mod py_wire_v2 {
                 let mut bound_params = Vec::with_capacity(expected_params);
                 for (i, ptype) in stmt.params().iter().enumerate() {
                     let v = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_param(py, &v, ptype)?);
+                    bound_params.push(bind_pg_dbapi_statement_param(py, &v, ptype)?);
                 }
                 all_rows_bound.push(bound_params);
             }
@@ -15183,7 +15320,7 @@ mod py_wire_v2 {
                     Vec::with_capacity(expected_params);
                 for (i, ptype) in stmt.params().iter().enumerate() {
                     let item = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_param(py, &item, ptype)?);
+                    bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
                 }
 
                 py.detach(|| {
@@ -15943,6 +16080,40 @@ mod py_wire_v2 {
                 &pg_rows,
             )?;
             Ok(true)
+        }
+    }
+
+    impl RustPgSession {
+        fn run_copy<T>(
+            &self,
+            copy: impl AsyncFnOnce(&super::AsyncPgClient) -> Result<T, postgres::Error>,
+        ) -> Result<T, PgExecErr> {
+            let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+            let needs_begin = !guard.autocommit && !guard.in_tx;
+            let ctrl = build_pg_control_batch(
+                needs_begin,
+                &guard.begin_sql,
+                &guard.pending_savepoint_ops,
+            );
+            guard.pending_savepoint_ops.clear();
+            let PgSessionCore {
+                runtime,
+                client,
+                in_tx,
+                tx_aborted,
+                io_errored,
+                ..
+            } = &mut *guard;
+            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+            runtime
+                .block_on(async {
+                    if let Some(ctrl_sql) = ctrl {
+                        client.batch_execute(&ctrl_sql).await?;
+                        *in_tx |= needs_begin;
+                    }
+                    copy(client).await
+                })
+                .map_err(|e| record_pg_query_err(e, in_tx, tx_aborted, io_errored))
         }
     }
 

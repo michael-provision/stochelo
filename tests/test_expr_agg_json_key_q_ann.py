@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from decimal import Decimal
 import os
 
@@ -1033,6 +1034,64 @@ class TestEajSqliteUnified:
         stock_alias, _ = sqlite_db
         native_alias, _ = sqlite_unified_db
         _run_q_annotation_and_shadowing_suite(stock_alias, native_alias)
+
+
+@pytest.mark.parametrize("mode", ["patch", "unified", "direct_driver"])
+def test_array_agg_json_elements(pg_unified_db, mode):
+    from django.contrib.postgres.aggregates import ArrayAgg
+
+    stock, unified, _ = pg_unified_db
+
+    def results(alias):
+        entries = EajEntry.objects.using(alias)
+        totals = entries.aggregate(
+            keys=ArrayAgg(
+                KeyTransform("k", "meta"),
+                filter=Q(meta__k__isnull=False),
+                order_by="id",
+            ),
+            text_keys=ArrayAgg(KeyTextTransform("k", "meta"), order_by="id"),
+            documents=ArrayAgg("meta", order_by="id"),
+            related=ArrayAgg("doc__meta", order_by="id"),
+            empty=ArrayAgg("meta", filter=Q(pk__lt=0)),
+        )
+        groups = list(
+            entries.values("group")
+            .annotate(keys=ArrayAgg(KeyTransform("k", "meta"), order_by="id"))
+            .order_by("group")
+        )
+        return totals, groups
+
+    expected = results(stock)
+    assert expected[0]["keys"] == ["val_str", 5, True, None]
+    assert expected[0]["text_keys"] == ["val_str", "5", "true", None, None, None]
+    driver = stochelo.direct_driver() if mode == "direct_driver" else nullcontext()
+    with stochelo.patch_django(), driver:
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        actual = results(unified if mode == "unified" else stock)
+        assert actual == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+        if mode == "direct_driver":
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 2
+
+
+def test_array_agg_preserves_custom_json_decoder(pg_db, monkeypatch):
+    import json
+
+    from django.contrib.postgres.aggregates import ArrayAgg
+
+    class CustomDecoder(json.JSONDecoder):
+        def decode(self, value):
+            return {"decoded": super().decode(value)}
+
+    monkeypatch.setattr(EajEntry._meta.get_field("meta"), "decoder", CustomDecoder)
+    alias, _ = pg_db
+    entries = EajEntry.objects.using(alias)
+    expected = entries.aggregate(items=ArrayAgg("meta", order_by="id"))
+    assert expected["items"][0]["decoded"]["k"] == "val_str"
+    with stochelo.patch_django():
+        assert entries.aggregate(items=ArrayAgg("meta", order_by="id")) == expected
 
 
 class TestEajPostgres:

@@ -169,6 +169,7 @@ jobs:
             tests/test_official_django_parity.py \
             tests/test_django61_orm_parity.py \
             tests/test_differential_lean_oracle.py \
+            tests/test_postgres_test_database.py \
             tests/test_production_readiness.py
           do
             echo "=== Running $suite ==="
@@ -347,3 +348,55 @@ jobs:
             contenttypes_tests migrations postgres_tests from_db_value \
             custom_lookups field_subclassing force_insert_update m2m_signals \
             m2m_multiple m2m_through_regress raw_query extra_regress
+
+  django-full-suite:
+    name: Full Django test suite (${{ matrix.configuration }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [sqlite, sqlite-backend, postgres, postgres-backend, postgres-direct]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Create virtualenv and install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "django==6.0.11" maturin "psycopg[binary,pool]" \
+            jinja2 PyYAML Pillow docutils tblib numpy
+
+      - name: Build PyO3 extension via maturin
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      - name: Clone Django 6.0.11
+        run: git clone --depth 1 -b 6.0.11 https://github.com/django/django.git vendor/django
+
+      - name: Compare the full Django suite with and without stochelo
+        run: .venv/bin/python tests/run_full_django_suite.py ${{ matrix.configuration }}

@@ -5,14 +5,12 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::{PyList, PyString, PyTuple};
 
-fn quote_ident(out: &mut String, ident: &str) {
-    crate::compiler::quote_identifier(out, ident);
-}
+use crate::compiler::quote_identifier;
 
 fn push_qual_col(out: &mut String, table: &str, col: &str) {
-    quote_ident(out, table);
+    quote_identifier(out, table);
     out.push('.');
-    quote_ident(out, col);
+    quote_identifier(out, col);
 }
 
 pub fn compile_bulk_update_sql(
@@ -42,21 +40,21 @@ pub fn compile_bulk_update_sql(
     let est_cap = 64 + field_cols.len() * (when_clauses.len() + 48) + in_placeholders.len();
     let mut sql = String::with_capacity(est_cap);
     sql.push_str("UPDATE ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     sql.push_str(" SET ");
 
     for (idx, col) in field_cols.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        quote_ident(&mut sql, col);
+        quote_identifier(&mut sql, col);
         sql.push_str(" = ");
         let cast_ty = pg_cast_types.and_then(|tys| tys.get(idx)).map(|s| s.as_str());
         if cast_ty.is_some() {
             sql.push_str("CAST(");
         }
         sql.push_str("CASE ");
-        quote_ident(&mut sql, pk_col);
+        quote_identifier(&mut sql, pk_col);
         sql.push_str(&when_clauses);
         sql.push_str(" END");
         if let Some(pg_ty) = cast_ty {
@@ -67,7 +65,7 @@ pub fn compile_bulk_update_sql(
     }
 
     sql.push_str(" WHERE ");
-    quote_ident(&mut sql, pk_col);
+    quote_identifier(&mut sql, pk_col);
     sql.push_str(" IN (");
     sql.push_str(&in_placeholders);
     sql.push(')');
@@ -90,16 +88,16 @@ fn push_on_conflict_suffix(
                 if idx > 0 {
                     sql.push_str(", ");
                 }
-                quote_ident(sql, ucol);
+                quote_identifier(sql, ucol);
             }
             sql.push_str(") DO UPDATE SET ");
             for (idx, fcol) in update_cols.iter().enumerate() {
                 if idx > 0 {
                     sql.push_str(", ");
                 }
-                quote_ident(sql, fcol);
+                quote_identifier(sql, fcol);
                 sql.push_str(" = EXCLUDED.");
-                quote_ident(sql, fcol);
+                quote_identifier(sql, fcol);
             }
         }
         _ => {}
@@ -120,7 +118,7 @@ pub fn compile_upsert_sql(
     }
     let mut sql = String::with_capacity(128 + columns.len() * 16 + row_count * columns.len() * 4);
     sql.push_str("INSERT INTO ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     if columns.is_empty() {
         sql.push_str(" DEFAULT VALUES");
     } else {
@@ -129,7 +127,7 @@ pub fn compile_upsert_sql(
             if idx > 0 {
                 sql.push_str(", ");
             }
-            quote_ident(&mut sql, col);
+            quote_identifier(&mut sql, col);
         }
         sql.push_str(") VALUES ");
         let mut row_pattern = String::with_capacity(2 + columns.len() * 4);
@@ -167,13 +165,13 @@ pub fn compile_pg_unnest_upsert_sql(
 ) -> String {
     let mut sql = String::with_capacity(160 + columns.len() * 36);
     sql.push_str("INSERT INTO ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     sql.push_str(" (");
     for (idx, col) in columns.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        quote_ident(&mut sql, col);
+        quote_identifier(&mut sql, col);
     }
     sql.push_str(") SELECT * FROM UNNEST(");
     for (idx, pg_type) in pg_types.iter().enumerate() {
@@ -199,13 +197,13 @@ pub fn compile_pk_update_sql(table: &str, pk_col: &str, update_cols: &[String]) 
     }
     let mut sql = String::with_capacity(64 + update_cols.len() * 20);
     sql.push_str("UPDATE ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     sql.push_str(" SET ");
     for (idx, col) in update_cols.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        quote_ident(&mut sql, col);
+        quote_identifier(&mut sql, col);
         sql.push_str(" = %s");
     }
     sql.push_str(" WHERE ");
@@ -227,13 +225,13 @@ pub fn compile_multi_pk_update_sql(
         64 + update_cols.len() * 20 + pk_cols.len() * 24 + returning_cols.len() * 20,
     );
     sql.push_str("UPDATE ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     sql.push_str(" SET ");
     for (idx, col) in update_cols.iter().enumerate() {
         if idx > 0 {
             sql.push_str(", ");
         }
-        quote_ident(&mut sql, col);
+        quote_identifier(&mut sql, col);
         sql.push_str(" = %s");
     }
     sql.push_str(" WHERE ");
@@ -272,7 +270,7 @@ pub fn compile_exact_lookup_sql(
         push_qual_col(&mut sql, table, col);
     }
     sql.push_str(" FROM ");
-    quote_ident(&mut sql, table);
+    quote_identifier(&mut sql, table);
     if !filter_terms.is_empty() {
         sql.push_str(" WHERE ");
         for (idx, (col, is_null)) in filter_terms.iter().enumerate() {

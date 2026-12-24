@@ -271,6 +271,21 @@ def test_install_uninstall_idempotent_and_restores_exact_originals():
 # ---------------------------------------------------------------------------
 
 
+def test_uninstall_clears_registry_caches_without_expiring_model_relations():
+    with _accel_inactive():
+        opts = global_apps.get_model("contenttypes", "ContentType")._meta
+        global_apps.get_models()
+        global_apps.get_swappable_settings_name(opts.label)
+        with _accel_active():
+            related = opts.related_objects
+            many_to_many = opts.many_to_many
+
+        assert global_apps.get_models.cache_info().currsize == 0
+        assert global_apps.get_swappable_settings_name.cache_info().currsize == 0
+        assert opts.related_objects is related
+        assert opts.many_to_many is many_to_many
+
+
 def test_state_apps_clear_cache_preserves_global_apps_cache():
     with _accel_active():
         global_apps.clear_cache()

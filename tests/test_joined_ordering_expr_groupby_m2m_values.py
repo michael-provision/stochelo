@@ -1388,3 +1388,48 @@ def test_jog_feature3_pg(pg_db):
 
 def test_jog_feature3_pg_unified(pg_unified_db):
     _run_multihop_m2m_values_suite(pg_unified_db, use_direct_wire=True)
+
+
+def _run_having_ungrouped_column_suite(alias: str, *, use_direct_wire: bool = False) -> None:
+    projects = JogProject.objects.using(alias).annotate(n=Count("org__members"))
+    orgs = JogOrg.objects.using(alias)
+
+    def read_having_results() -> tuple:
+        joined = projects.filter(n__lte=F("org__id"))
+        return (
+            [(p.pk, p.n) for p in joined.order_by("pk")],
+            joined.count(),
+            joined.exists(),
+            list(projects.filter(n__lte=F("org__id") + 0).order_by("pk").values_list("pk", "n")),
+            list(
+                orgs.values("active")
+                .annotate(n=Count("members"))
+                .filter(n__lte=F("id"))
+                .order_by("active", "n")
+            ),
+        )
+
+    results = _assert_parity_allow_fallback(read_having_results, use_direct_wire=use_direct_wire)
+    assert all(results)
+
+    def read_grouped_having() -> list:
+        annotated = orgs.values("id").annotate(n=Count("members"))
+        return list(annotated.filter(n__lte=F("id")).order_by("id"))
+
+    _assert_parity(read_grouped_having, use_direct_wire=use_direct_wire)
+
+
+def test_having_ungrouped_column_sqlite(sqlite_db):
+    _run_having_ungrouped_column_suite(sqlite_db, use_direct_wire=False)
+
+
+def test_having_ungrouped_column_sqlite_unified(sqlite_unified_db):
+    _run_having_ungrouped_column_suite(sqlite_unified_db, use_direct_wire=True)
+
+
+def test_having_ungrouped_column_pg(pg_db):
+    _run_having_ungrouped_column_suite(pg_db, use_direct_wire=False)
+
+
+def test_having_ungrouped_column_pg_unified(pg_unified_db):
+    _run_having_ungrouped_column_suite(pg_unified_db, use_direct_wire=True)

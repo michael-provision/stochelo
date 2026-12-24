@@ -2934,4 +2934,5 @@ def uninstall_migrations_accel() -> None:
     _INSTALLED = False
 
     # Ensure Django's stock global_apps lru caches start clean after uninstall
-    global_apps.clear_cache()
+    global_apps.get_swappable_settings_name.cache_clear()
+    global_apps.get_models.cache_clear()

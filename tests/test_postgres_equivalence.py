@@ -5,20 +5,13 @@ from pathlib import Path
 import subprocess
 import uuid
 
-from postgres_test_database import POSTGRES_TEST_DATABASE
+from postgres_test_database import get_postgres_test_settings
 import django
 from django.conf import settings
 
 if not settings.configured:
     settings.configure(
-        DATABASES={
-            "default": {
-                "ENGINE": "django.db.backends.postgresql",
-                "NAME": POSTGRES_TEST_DATABASE,
-                "HOST": "localhost",
-                "PORT": "5432",
-            }
-        },
+        DATABASES={"default": get_postgres_test_settings()},
         INSTALLED_APPS=["django.contrib.contenttypes"],
         USE_TZ=False,
     )

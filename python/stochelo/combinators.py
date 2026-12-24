@@ -193,11 +193,14 @@ def build_antijoin_exists_filter(
                 edge.parent_join_key,
                 getattr(edge, "extra_on", None),
             )
-        corr = NativeFilter.expr_cmp(
-            NativeExpr.col(outer_schema.pk_column, None),
-            "exact",
-            NativeExpr.outer_col(outer_schema.pk_column, None),
-        )
+        corr = None
+        for spec in outer_schema.pk_specs:
+            match = NativeFilter.expr_cmp(
+                NativeExpr.col(spec.column, None),
+                "exact",
+                NativeExpr.outer_col(spec.column, None),
+            )
+            corr = match if corr is None else NativeFilter.combine_and(corr, match)
         leaf_filter, reason = leaf_filter_builder(eff_target_jk)
         if reason is not None or leaf_filter is None:
             return None, reason or "has_unsupported_lookup"

@@ -4570,7 +4570,8 @@ def build_native_scalar_expr(
                 if not arr_ok:
                     return None, "has_annotations_or_expressions"
                 coerce_kind = "json_array" if arr_is_json else "array"
-            coerce_kind = ek
+            else:
+                coerce_kind = ek
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
@@ -5278,16 +5279,7 @@ def build_native_agg(
             if rust_meta is None:
                 rust_meta = get_rust_schema_meta(schema)
             eff_ann = filter_annotations if filter_annotations is not None else annotations
-            fast_res = rust_meta.compile_q_filter_fast(
-                q_cond,
-                _BRIDGE_FAST_FILTER_TYPES,
-                eff_ann if eff_ann else None,
-                allow_multi_valued,
-                subquery_dbs is not None,
-            )
-            if fast_res is None and rust_meta.is_stale():
-                schema.__dict__.pop("_rust_schema_meta", None)
-                rust_meta = get_rust_schema_meta(schema)
+            for _ in range(2):
                 fast_res = rust_meta.compile_q_filter_fast(
                     q_cond,
                     _BRIDGE_FAST_FILTER_TYPES,
@@ -5295,6 +5287,9 @@ def build_native_agg(
                     allow_multi_valued,
                     subquery_dbs is not None,
                 )
+                if fast_res is not None or not rust_meta.is_stale():
+                    break
+                rust_meta = get_rust_schema_meta(schema)
             if fast_res is not None:
                 wf_fast, flt_joins_fast, sub_dbs_fast, has_win_fast = fast_res
                 if sub_dbs_fast is not None and subquery_dbs is not None:

@@ -19,10 +19,11 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models, transaction
+from django.db import DataError, InterfaceError, connections, models, transaction
 from django.db.models import Max, Value
 from django.db.models.functions import Substr
 import psycopg
+from psycopg import sql
 from psycopg.types.json import Json, Jsonb
 import pytest
 
@@ -206,13 +207,14 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
 
     class _FakeConn:
         _session = _FakeSession()
+        load_text = None
 
     class _FakeWrapper:
         timezone = datetime.timezone.utc
@@ -285,6 +287,29 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert got_agg == stock_agg, alias
             assert got_vals == stock_vals, alias
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_decimal_exponent_limits(pg_pair, threshold):
+    from django.db import DataError
+
+    stock, _, _ = pg_pair
+    alias = "pg_dbapi_decimal_exponents"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for value in ("1e-16383", "1e131071", "-1.2345678e-8", "1.00e-2", "-0.000"):
+                sc.execute("SELECT numeric_send(%s::text::numeric)", (value,))
+                uc.execute("SELECT numeric_send(%s::numeric)", (Decimal(value),))
+                assert bytes(uc.fetchone()[0]) == bytes(sc.fetchone()[0])
+            for value in ("1e-16384", "1e131072"):
+                with pytest.raises(DataError) as exc:
+                    uc.execute("SELECT %s::numeric", (Decimal(value),))
+                assert exc.value.__cause__.sqlstate == "22003"
+    finally:
+        _unregister_alias(alias)
 
 
 def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
@@ -415,6 +440,55 @@ def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
         assert uc.fetchone() == sc.fetchone() == ("100%%",)
         uc.execute("SELECT 10 %% 3", ())
         assert uc.fetchone() == (1,)
+
+
+def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
+    stock, unified, _ = pg_pair
+    sql = """SELECT 'a''b %%s / %%%% / é' AS "cost%%" """
+    with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+        for params in (None, (), None, ()):
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchone() == sc.fetchone()
+            assert uc.description[0].name == sc.description[0].name
+
+        sql = "SELECT '%%s', %s::text, 10 %% 3"
+        for value in ("%%s", "100%"):
+            sc.execute(sql, (value,))
+            uc.execute(sql, (value,))
+            assert uc.fetchone() == sc.fetchone() == ("%s", value, 1)
+
+
+def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    winter = datetime.datetime(2026, 1, 1, 0, 15)
+    summer = winter.replace(month=7)
+    arrays = (
+        [str(winter), str(winter) + "+00", None],
+        [[str(winter), None], [str(summer), str(summer) + "+02"]],
+        [[winter], [summer]],
+        ["2026-01-01 00:15:00.1234567"],
+    )
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for values in arrays:
+                    for sql in ("SELECT %s::timestamptz[]::text", "SELECT %s::timestamp[]::text"):
+                        sc.execute(sql, (values,))
+                        uc.execute(sql, (values,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, values)
+                utc = winter.replace(tzinfo=datetime.timezone.utc)
+                for values in ([winter, utc], [utc, winter]):
+                    sc.execute("SELECT ARRAY[%s::timestamptz, %s::timestamptz]::text", values)
+                    uc.execute("SELECT %s::timestamptz[]::text", (values,))
+                    assert uc.fetchone() == sc.fetchone()
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
 
 
 def test_pg_executemany_widened_oids(pg_pair):
@@ -591,6 +665,47 @@ def test_pg_noparam_select_cache_ddl_invalidation_and_direct_wire_writes(pg_pair
         assert wsnap.direct_wire_fallbacks == 0, wsnap
 
 
+def test_pg_timestamp_strings_follow_session_timezone(pg_pair):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+                for value in (
+                    "2025-01-01 00:15:00",
+                    "2025-07-01 00:15:00",
+                    "2025-07-01 00:15:00+00",
+                    "2025-07-01 00:15:00.1234567",
+                ):
+                    for sql in ("SELECT (%s::timestamptz)::timestamp", "SELECT %s::timestamp"):
+                        sc.execute(sql, (value,))
+                        uc.execute(sql, (value,))
+                        assert uc.fetchone() == sc.fetchone(), (sql, value)
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
+def test_pg_invalid_timestamp_strings_raise_data_error(pg_pair):
+    from django.db import DataError
+
+    _, unified, _ = pg_pair
+    with connections[unified].cursor() as cursor:
+        for value, sqlstate in (
+            ("2026-06-1é 12:34:56", "22007"),
+            ("2025-02-29 00:00:00", "22008"),
+            ("2025-07-01 00:15:00+19", "22009"),
+        ):
+            with pytest.raises(DataError) as exc:
+                cursor.execute("SELECT %s::timestamptz", (value,))
+            assert exc.value.__cause__.sqlstate == sqlstate
+        cursor.execute("SELECT 1")
+        assert cursor.fetchone() == (1,)
+
+
 def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
     stock_alias, unified_alias, _ = pg_pair
     from django.test.utils import override_settings
@@ -608,4 +723,133 @@ def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
                 assert u_val == s_val == naive_dt
         finally:
             for alias in (stock_alias, unified_alias):
+                connections[alias].close()
+
+
+def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+    queries = [
+        ("SELECT ARRAY[1, 2]::bigint[] = %s::bigint[]", ([1, 2],)),
+        ("SELECT %s || ARRAY['b']", (["a"],)),
+        ("SELECT '%%', %s", ("%d",)),
+        ("SELECT 1 + %s, count(*) FROM generate_series(1, 3) n GROUP BY 1 + %s", (1, 1)),
+        ("SELECT DISTINCT n + %s FROM generate_series(1, 3) n ORDER BY n + %s", (1, 1)),
+        ("SELECT ARRAY['10.0.0.1', '::1']::inet[]", None),
+        ("SELECT ARRAY[int4range(1, 5)]", None),
+        ("SELECT 0.44444445::float4, ARRAY[0.1]::float4[]", None),
+        ("SELECT name FROM pg_cursors", None),
+        (sql.SQL("SELECT {}").format(sql.Literal("composed")), None),
+    ]
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        for query, params in queries:
+            sc.execute(query, params)
+            uc.execute(query, params)
+            assert uc.fetchall() == sc.fetchall(), query
+
+
+def test_pg_cursor_rejects_nul_and_use_after_close(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            with pytest.raises(DataError, match="NUL"):
+                cursor.execute("SELECT %s", ("a\x00b",))
+        assert cursor.closed
+        with pytest.raises(InterfaceError, match="the cursor is closed"):
+            cursor.execute("SELECT 1")
+
+
+def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMPORARY TABLE stochelo_copy (id integer, note text)")
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write_row((1, "tab\there"))
+            assert cursor.rowcount == 1
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write("2\tplain\n")
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                assert list(copy.rows()) == [("1", "tab\there"), ("2", "plain")]
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                copy.set_types(["int4", "text"])
+                assert copy.read_row() == (1, "tab\there")
+                assert copy.read_row() == (2, "plain")
+                assert copy.read_row() is None
+            with pytest.raises(RuntimeError, match="stop"):
+                with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                    copy.write("3\tdiscarded\n")
+                    raise RuntimeError("stop")
+            cursor.execute("SELECT count(*) FROM stochelo_copy")
+            assert cursor.fetchone() == (2,)
+            cursor.execute("DROP TABLE stochelo_copy")
+
+
+def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):
+    unified = connections[pg_pair[1]]
+    tz = datetime.timezone(datetime.timedelta(hours=-5))
+    with unified.cursor() as cursor:
+        for value in (datetime.datetime.max, datetime.datetime(1, 1, 1, 12)):
+            aware = value.replace(tzinfo=tz)
+            rows, _, _ = unified.connection._session.dbapi_execute(
+                "SELECT %s::timestamptz", (aware.isoformat(),), use_tz=True, tz=tz
+            )
+            assert rows == [(aware,)]
+
+
+def test_pg_bulk_create_rejects_over_long_strings_like_stock(pg_pair):
+    def build_record(**overrides) -> PtiRecord:
+        values = {
+            "uid": uuid.uuid4(),
+            "unit": "ok",
+            "small_code": 1,
+            "big_count": 1,
+            "amount": Decimal("1.5"),
+            "ratio": 0.5,
+            "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        }
+        return PtiRecord(**{**values, **overrides})
+
+    with stochelo.patch_django():
+        for alias in pg_pair[:2]:
+            manager = PtiRecord.objects.using(alias)
+            before = manager.count()
+            with pytest.raises(DataError, match="too long"):
+                manager.bulk_create([build_record(), build_record(unit="x" * 65)])
+            assert manager.count() == before
+
+
+@pytest.mark.parametrize("month", [1, 7])
+def test_tstzrange_naive_bounds_follow_session_timezone(pg_pair, month):
+    from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    start = datetime.datetime(2025, month, 1, 0, 15, 0, 123456)
+    end = start + datetime.timedelta(hours=2)
+    ranges = [
+        DateTimeTZRange(start, end),
+        DateTimeTZRange(None, end, "(]"),
+        DateTimeTZRange(start, None),
+        DateTimeTZRange(start.replace(tzinfo=datetime.timezone.utc), None),
+    ]
+
+    def bounds(alias):
+        with connections[alias].cursor() as cursor:
+            results = []
+            for value in ranges:
+                cursor.execute(
+                    "SELECT lower(r)::timestamp, upper(r)::timestamp, lower_inc(r), upper_inc(r) "
+                    "FROM (SELECT %s::tstzrange AS r) AS ranges",
+                    (value,),
+                )
+                results.append(cursor.fetchone())
+            return results
+
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            expected = bounds(stock)
+            assert expected[0] == (start, end, True, False)
+            assert bounds(unified) == expected
+        finally:
+            for alias in (stock, unified):
                 connections[alias].close()

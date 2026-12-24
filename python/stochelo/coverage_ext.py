@@ -4702,6 +4702,9 @@ def native_mti_create(
     for idx, (lvl_schema, _) in enumerate(chain_root_to_leaf):
         if not _mti_level_supports_native_create(lvl_schema, schema_mod, is_root=(idx == 0)):
             return False, None
+    for lvl_schema, ptr_field in chain_root_to_leaf[1:]:
+        if ptr_field is None or lvl_schema.pk_spec.attname != ptr_field.attname:
+            return False, None
 
     # Reject explicit PK / parent-link keys or expression kwargs before instantiating `cls`.
     forbidden_keys: set[str] = {
@@ -5351,7 +5354,7 @@ def _stream_native_iterator(
                     if direct_mode is not None and direct_coercions_b is not None:
                         conn._named_cursor_idx += 1
                         curs_name = (
-                            f"_stochelo_curs_{threading.get_ident()}_{conn._named_cursor_idx}"
+                            f"_django_curs_{threading.get_ident()}_sync_{conn._named_cursor_idx}"
                         )
                         with_hold = bool(session.autocommit)
                         with conn.wrap_database_errors:

@@ -7,7 +7,7 @@ import random
 import threading
 from typing import Any, Callable, Iterator
 
-from django.db import models
+from django.db import connections, models, transaction
 
 from stochelo.telemetry import get_telemetry_hook, suppress_telemetry
 
@@ -247,6 +247,17 @@ def enter_shadow_context() -> Iterator[None]:
         yield
     finally:
         _SHADOW_LOCAL.in_shadow_depth = depth
+
+
+@contextmanager
+def isolate_native_read(db_alias: str) -> Iterator[None]:
+    """Keep a failed native read from aborting the caller's PostgreSQL transaction."""
+    conn = connections[db_alias]
+    if conn.vendor != "postgresql" or conn.get_autocommit():
+        yield
+        return
+    with transaction.atomic(using=db_alias):
+        yield
 
 
 @contextmanager

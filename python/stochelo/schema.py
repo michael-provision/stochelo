@@ -862,6 +862,14 @@ def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) 
     )
 
 
+def has_nested_datetime(field: models.Field) -> bool:
+    if not hasattr(field, "base_field"):
+        return False
+    while hasattr(field, "base_field"):
+        field = field.base_field
+    return isinstance(field, models.DateTimeField)
+
+
 def _is_standard_pg_array_field(field: models.Field, depth: int = 0) -> bool:
     if _PgArrayField is None or type(field) is not _PgArrayField:
         return False
@@ -1916,10 +1924,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     )
     has_tz_sensitive_field = any(
         spec.is_datetime
-        or (
-            _PgDateTimeRangeField is not None
-            and type(spec.field) is _PgDateTimeRangeField
-        )
+        or has_nested_datetime(spec.field)
         or (
             not _is_standard_field_class(spec.field)
             and not spec.is_pg_array
@@ -2134,6 +2139,12 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     return schema
 
 
+def _get_single_column_target(field: Any) -> Any:
+    if getattr(field, "column", None) is None:
+        return None
+    return getattr(field, "target_field", None)
+
+
 def _get_relation_maps(
     schema: ModelNativeSchema,
 ) -> tuple[
@@ -2220,8 +2231,8 @@ def _get_relation_maps(
                 continue
             if from_field == to_field:
                 continue
-            from_target = getattr(from_field, "target_field", None)
-            to_target = getattr(to_field, "target_field", None)
+            from_target = _get_single_column_target(from_field)
+            to_target = _get_single_column_target(to_field)
             if (
                 getattr(from_field, "column", None) is None
                 or getattr(to_field, "column", None) is None
@@ -2277,8 +2288,8 @@ def _get_relation_maps(
             continue
         if from_field == to_field:
             continue
-        from_target = getattr(from_field, "target_field", None)
-        to_target = getattr(to_field, "target_field", None)
+        from_target = _get_single_column_target(from_field)
+        to_target = _get_single_column_target(to_field)
         if (
             getattr(from_field, "column", None) is None
             or getattr(to_field, "column", None) is None

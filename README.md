@@ -176,7 +176,7 @@ cargo clippy --no-default-features -- -D warnings
 for f in tests/test_*.py; do .venv/bin/python -m pytest -q "$f"; done
 ```
 
-PostgreSQL tests and benchmarks create and drop tables in their own `stochelo_test` database and refuse to run when `PGDATABASE` does not start with `stochelo`.
+PostgreSQL tests and benchmarks create and drop tables in their own `stochelo_test` database and refuse to run when `PGDATABASE` does not start with `stochelo`. Set `PGHOST` and `PGPORT` to use a dedicated PostgreSQL instance. The defaults are `localhost` and `5432`.
 
 ## License
 

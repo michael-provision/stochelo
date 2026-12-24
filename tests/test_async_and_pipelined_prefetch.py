@@ -545,6 +545,34 @@ def test_pipelined_multi_lookup_prefetch_postgres_standard_and_unified(
         assert W15Author.objects.using(uni_alias).filter(name="TxAuthor").exists() is False
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_pg_bulk_update_reserves_bind_parameters_for_filters(pg_unified_alias, use_async):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias)
+    items = rows.bulk_create(
+        [W15StandaloneItem(code=f"bind_{use_async}_{i}", name="old") for i in range(3)]
+    )
+    for i, item in enumerate(items):
+        item.score = i + 1
+        item.name = "new"
+
+    first = items[1].pk
+    filter_size = 65_535 - 5
+    stochelo.reset_async_wire_telemetry()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = rows.filter(pk__in=range(first, first + filter_size))
+        if use_async:
+            count = asyncio.run(selected.abulk_update(items, ["name", "score"]))
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
+        else:
+            count = selected.bulk_update(items, ["name", "score"])
+
+    assert count == 2
+    assert list(rows.filter(pk__in=[x.pk for x in items]).values_list("name", "score")) == [
+        ("old", 0), ("new", 2), ("new", 3)
+    ]
+
+
 def test_full_async_orm_postgres_parity_and_concurrency(pg_unified_alias):
     alias, _ = pg_unified_alias
 
