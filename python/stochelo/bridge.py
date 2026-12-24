@@ -728,7 +728,7 @@ def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
         agg_coerce = "float"
     elif agg_meta.coerce_kind in ("bool_sqlite", "bool"):
         agg_coerce = "bool"
-    elif agg_meta.coerce_kind in ("str", "json", "array"):
+    elif agg_meta.coerce_kind in ("str", "json", "array", "json_array"):
         agg_coerce = agg_meta.coerce_kind
     elif agg_meta.coerce_kind in RICH_VALUE_KINDS:
         agg_coerce = agg_meta.coerce_kind
@@ -1034,6 +1034,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
         if isinstance(val, (int, float)):
             return datetime.timedelta(0, 0, val)
         return val
+    if coerce_kind == "json_array":
+        return [coerce_output_value(item, "json", is_sqlite, conn) for item in val]
     if coerce_kind in ("json", "json_key"):
         if not isinstance(val, str):
             return val
@@ -5314,6 +5316,21 @@ def build_native_agg(
             return None, reason or "has_annotations_or_expressions"
         if explicit_kind is not None and explicit_kind != "pg_array":
             return None, "has_annotations_or_expressions"
+        source_field = None
+        if src_meta.is_col and src_meta.col_ref is not None:
+            join_key, column = src_meta.col_ref
+            if join_key is None:
+                spec = schema.fields_by_column.get(column)
+            else:
+                join = required_joins.get(join_key)
+                spec = join.target_schema.fields_by_column.get(column) if join else None
+            if spec is not None:
+                source_field = spec.field.target_field if spec.is_foreign_key else spec.field
+                if getattr(source_field, "generated", False):
+                    source_field = source_field.output_field
+        json_elements = src_meta.value_kind == "json" or isinstance(source_field, models.JSONField)
+        if json_elements and getattr(source_field, "decoder", None) is not None:
+            return None, "has_annotations_or_expressions"
         default_pg_cast: str | None = None
         default_elems: list[Any] | None = None
         empty_def = None
@@ -5322,22 +5339,8 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
             if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
                 default_pg_cast = _pg_array_cast_type(explicit_out.base_field)
-            if default_pg_cast is None and src_meta.is_col and src_meta.col_ref is not None:
-                c_jk, c_col = src_meta.col_ref
-                c_spec = (
-                    schema.fields_by_column.get(c_col)
-                    if c_jk is None
-                    else (
-                        required_joins[c_jk].target_schema.fields_by_column.get(c_col)
-                        if c_jk in required_joins
-                        else None
-                    )
-                )
-                if c_spec is not None:
-                    c_field = c_spec.field.target_field if c_spec.is_foreign_key else c_spec.field
-                    if getattr(c_field, "generated", False):
-                        c_field = getattr(c_field, "output_field", c_field)
-                    default_pg_cast = _pg_array_cast_type(c_field)
+            if default_pg_cast is None and source_field is not None:
+                default_pg_cast = _pg_array_cast_type(source_field)
             if default_pg_cast is None:
                 _vk_to_arr = {
                     "int": "integer[]",
@@ -5381,7 +5384,7 @@ def build_native_agg(
             AggMeta(
                 alias=alias,
                 native_agg=native_agg,
-                coerce_kind="array",
+                coerce_kind="json_array" if json_elements else "array",
                 empty_default=empty_def,
                 nullable=(not has_default) or (empty_def is None),
                 value_kind="pg_array",

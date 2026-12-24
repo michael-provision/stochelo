@@ -1556,7 +1556,7 @@ def _map_expr_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key" or (coerce_kind is None and value_kind == "json"):
         return COERCE_JSON_KEY
-    if coerce_kind == "array":
+    if coerce_kind in ("array", "json_array"):
         return None if is_sqlite else COERCE_ARRAY
     if coerce_kind == "range":
         return None if is_sqlite else COERCE_RANGE
@@ -1610,7 +1610,7 @@ def _map_agg_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key":
         return COERCE_JSON_KEY
-    if coerce_kind == "array":
+    if coerce_kind in ("array", "json_array"):
         return None if is_sqlite else COERCE_ARRAY
     if coerce_kind == "none":
         if value_kind not in _PRIMITIVE_VALUE_KINDS:

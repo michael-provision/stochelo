@@ -20,8 +20,6 @@ SQLITE_KNOWN_FAILURES = frozenset(
 
 POSTGRES_KNOWN_FAILURES = frozenset(
     {
-        "postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_jsonfield",
-        "postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_jsonfield_order_by",
         "postgres_tests.test_ranges.TestRangeContainsLookup.test_datetime_range_contains",
     }
 )
