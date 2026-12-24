@@ -85,7 +85,16 @@ private def parseLookup (op : String) (valJson : Json) : Except String Lookup :=
   | "iendswith" => return .iendswith (← valJson.getStr?)
   | other => throw s!"unknown lookup: {other}"
 
-private partial def parseFilter (j : Json) : Except String FilterNode := do
+private def negatedInMatchesNull (j : Json) : Bool :=
+  match j.getObjValAs? Bool "negated_in_matches_null" with
+  | .ok enabled => enabled
+  | .error _ => false
+
+private def hasNullInList : Lookup → Bool
+  | .inList vals => vals.any Val.isNull
+  | _ => false
+
+private partial def parseFilter (j : Json) (matchNull : Bool) (negated : Bool := false) : Except String FilterNode := do
   let kind ← j.getObjValAs? String "kind"
   match kind with
   | "always_true" => return .alwaysTrue
@@ -95,17 +104,19 @@ private partial def parseFilter (j : Json) : Except String FilterNode := do
     let op ← j.getObjValAs? String "op"
     let valJson ← j.getObjVal? "value"
     let lk ← parseLookup op valJson
+    if matchNull && negated && hasNullInList lk then
+      return .or (.atom col lk) (.atom col (.isNull true))
     return .atom col lk
   | "and" =>
-    let l ← parseFilter (← j.getObjVal? "left")
-    let r ← parseFilter (← j.getObjVal? "right")
+    let l ← parseFilter (← j.getObjVal? "left") matchNull negated
+    let r ← parseFilter (← j.getObjVal? "right") matchNull negated
     return .and l r
   | "or" =>
-    let l ← parseFilter (← j.getObjVal? "left")
-    let r ← parseFilter (← j.getObjVal? "right")
+    let l ← parseFilter (← j.getObjVal? "left") matchNull negated
+    let r ← parseFilter (← j.getObjVal? "right") matchNull negated
     return .or l r
   | "not" =>
-    let inner ← parseFilter (← j.getObjVal? "inner")
+    let inner ← parseFilter (← j.getObjVal? "inner") matchNull (!negated)
     return .not inner
   | other => throw s!"unknown filter kind: {other}"
 
@@ -169,7 +180,7 @@ private def applyRowEntriesUpdate (assignments : List (String × Val))
     | some (_, newV) => (k, newV)
     | none => (k, v))
 
-private partial def parseJoinFilter (j : Json) : Except String JoinFilterNode := do
+private partial def parseJoinFilter (j : Json) (matchNull : Bool) (negated : Bool := false) : Except String JoinFilterNode := do
   let kind ← j.getObjValAs? String "kind"
   match kind with
   | "always_true" => return .alwaysTrue
@@ -184,17 +195,19 @@ private partial def parseJoinFilter (j : Json) : Except String JoinFilterNode :=
       | .ok .null => pure (.base col)
       | .ok idxJson => pure (.joined (← idxJson.getNat?) col)
       | .error _ => pure (.base col)
+    if matchNull && negated && hasNullInList lk then
+      return .or (.atom cref lk) (.atom cref (.isNull true))
     return .atom cref lk
   | "and" =>
-    let l ← parseJoinFilter (← j.getObjVal? "left")
-    let r ← parseJoinFilter (← j.getObjVal? "right")
+    let l ← parseJoinFilter (← j.getObjVal? "left") matchNull negated
+    let r ← parseJoinFilter (← j.getObjVal? "right") matchNull negated
     return .and l r
   | "or" =>
-    let l ← parseJoinFilter (← j.getObjVal? "left")
-    let r ← parseJoinFilter (← j.getObjVal? "right")
+    let l ← parseJoinFilter (← j.getObjVal? "left") matchNull negated
+    let r ← parseJoinFilter (← j.getObjVal? "right") matchNull negated
     return .or l r
   | "not" =>
-    let inner ← parseJoinFilter (← j.getObjVal? "inner")
+    let inner ← parseJoinFilter (← j.getObjVal? "inner") matchNull (!negated)
     return .not inner
   | other => throw s!"unknown join filter kind: {other}"
 
@@ -219,7 +232,7 @@ private def evalJoinSelect (j : Json) : Except String Json := do
   let baseSchema : TableSchema := { table, columns }
   let joinsJson ← (← j.getObjVal? "joins").getArr?
   let joinSpecs ← joinsJson.toList.mapM parseJoinSpec
-  let filterNode ← parseJoinFilter (← j.getObjVal? "filter")
+  let filterNode ← parseJoinFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
   let baseRowsJson ← (← j.getObjVal? "rows").getArr?
   let baseRows ← baseRowsJson.toList.mapM parseRow
   let targetTablesJson ← (← j.getObjVal? "target_rows").getArr?
@@ -442,7 +455,7 @@ private def evalMultiHopSelect (j : Json) : Except String Json := do
   let baseSchema : TableSchema := { table, columns }
   let edgesJson ← (← j.getObjVal? "edges").getArr?
   let edges ← edgesJson.toList.mapM parseMultiHopEdge
-  let filterNode ← parseJoinFilter (← j.getObjVal? "filter")
+  let filterNode ← parseJoinFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
   let selectRefsJson ← (← j.getObjVal? "select_refs").getArr?
   let selectRefs ← selectRefsJson.toList.mapM (fun item => do
     let col ← item.getObjValAs? String "col"
@@ -1160,7 +1173,7 @@ private def evalRelComb (j : Json) : Except String Json := do
   | "anti_join" =>
     let parentPkCol ← j.getObjValAs? String "parent_pk_col"
     let childFkCol ← j.getObjValAs? String "child_fk_col"
-    let childFilter ← parseFilter (← j.getObjVal? "child_filter")
+    let childFilter ← parseFilter (← j.getObjVal? "child_filter") (negatedInMatchesNull j)
     let parentsJson ← (← j.getObjVal? "parents").getArr?
     let parentEntries ← parentsJson.toList.mapM parseRow
     let childrenJson ← (← j.getObjVal? "children").getArr?
@@ -1183,7 +1196,7 @@ private def evalRelComb (j : Json) : Except String Json := do
     let throughFromCol ← j.getObjValAs? String "through_from_col"
     let throughToCol ← j.getObjValAs? String "through_to_col"
     let targetPkCol ← j.getObjValAs? String "target_pk_col"
-    let targetFilter ← parseFilter (← j.getObjVal? "target_filter")
+    let targetFilter ← parseFilter (← j.getObjVal? "target_filter") (negatedInMatchesNull j)
     let baseRows := (← (← (← j.getObjVal? "base_rows").getArr?).toList.mapM parseRow).map lookupRow
     let throughRows := (← (← (← j.getObjVal? "through_rows").getArr?).toList.mapM parseRow).map lookupRow
     let targetRows := (← (← (← j.getObjVal? "target_rows").getArr?).toList.mapM parseRow).map lookupRow
@@ -1220,7 +1233,7 @@ private def evalRelComb (j : Json) : Except String Json := do
     let proxyName ← j.getObjValAs? String "proxy_name"
     let colsJson ← (← j.getObjVal? "columns").getArr?
     let columns ← colsJson.toList.mapM parseColumn
-    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let filterNode ← parseFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
     let rows := (← (← (← j.getObjVal? "rows").getArr?).toList.mapM parseRow).map lookupRow
     let spec : ProxyModelSpec := {
       concreteSchema := { table, columns },
@@ -1360,7 +1373,7 @@ private def evalCoverageExt (j : Json) : Except String Json := do
       let vals ← parseRow (← c.getObjVal? "vals")
       children := children ++ [{ parentPtr := ptr, childVals := vals }]
     let joined := mtiInnerJoin parents children
-    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let filterNode ← parseFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
     let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
     let merged := joined.map mtiMergedRow
     let kept := merged.filter (fun entries => evalFilterDjango filterNode (lookupRow entries))
@@ -1389,7 +1402,7 @@ private def evalCoverageExt (j : Json) : Except String Json := do
     let colsJson ← (← j.getObjVal? "columns").getArr?
     let columns ← colsJson.toList.mapM parseColumn
     let schema : TableSchema := { table, columns }
-    let filterNode ← parseFilter (← j.getObjVal? "filter")
+    let filterNode ← parseFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
     let rowsJson ← (← j.getObjVal? "rows").getArr?
     let rows ← rowsJson.toList.mapM parseRow
     let mut flags : List Json := []
@@ -1458,7 +1471,7 @@ private def evalRequest (j : Json) : Except String Json := do
   let columns ← colsJson.toList.mapM parseColumn
   let schema : TableSchema := { table, columns }
   let selectCols ← ((← j.getObjVal? "select_cols").getArr?).bind (·.toList.mapM (·.getStr?))
-  let filterNode ← parseFilter (← j.getObjVal? "filter")
+  let filterNode ← parseFilter (← j.getObjVal? "filter") (negatedInMatchesNull j)
   let rowsJson ← (← j.getObjVal? "rows").getArr?
   let rows ← rowsJson.toList.mapM parseRow
 
