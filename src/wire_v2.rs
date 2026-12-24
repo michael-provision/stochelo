@@ -20070,9 +20070,6 @@ impl AsyncPgDsnPool {
                         self.checkin(entry).await;
                         return Ok(AsyncWriteOutcome::Fallback);
                     }
-                    Err(AsyncPgWriteErr::Pg(e)) if attempt == 0 && e.as_db_error().is_none() => {
-                        continue;
-                    }
                     Err(AsyncPgWriteErr::Pg(e)) => {
                         if !entry.client.is_closed() {
                             self.checkin(entry).await;
