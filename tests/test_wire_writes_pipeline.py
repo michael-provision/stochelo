@@ -537,6 +537,30 @@ def test_bulk_create_returns_defaults_before_a_later_group_fails(unified_alias):
     assert not rows.filter(slug="first").exists()
 
 
+@pytest.mark.parametrize("in_transaction", [False, True])
+@pytest.mark.parametrize("with_default", [False, True])
+def test_async_bulk_insert_applies_completed_group_before_failure(pg_unified_alias, in_transaction, with_default):
+    alias = pg_unified_alias
+    model = W11Defaults if with_default else W11SimpleAccount
+    rows = model.objects.using(alias)
+    rows.all().delete()
+    rows.create(code="taken")
+    first = model(pk=-7, code="first")
+    second = model(code="taken")
+
+    async def insert():
+        async with stochelo.aatomic(using=alias) if in_transaction else nullcontext():
+            await model.objects.using(alias).abulk_create([first, second])
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(IntegrityError):
+        asyncio.run(insert())
+    assert not first._state.adding and first._state.db == alias
+    if with_default:
+        assert first.count == 3 and first.amount == Decimal("1.50")
+    assert second._state.adding and second._state.db is None and second.pk is None
+    assert list(rows.values_list("code", flat=True)) == ["taken"]
+
+
 def test_bulk_upsert_restores_explicit_timestamp_from_database(unified_alias):
     alias, _ = unified_alias
     rows = W11NowRecord.objects.using(alias)
