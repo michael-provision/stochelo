@@ -1,5 +1,5 @@
 from collections.abc import Iterable, KeysView, ValuesView
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 from decimal import Context as DecimalContext, Decimal, InvalidOperation
 import json
@@ -861,6 +861,16 @@ class AnnotationMeta:
     agg: AggMeta | None = None
     selected: bool = True
     uses_joins: bool = False
+
+
+def mask_unselected_annotations(
+    annotations: dict[str, AnnotationMeta], fields: tuple[Any, ...]
+) -> None:
+    if not annotations or not fields:
+        return
+    for alias, ann in annotations.items():
+        if ann.selected and alias not in fields:
+            annotations[alias] = replace(ann, selected=False)
 
 
 def _field_value_kind(spec: FieldSpec) -> str:
@@ -2715,6 +2725,7 @@ def _replay_inner_ops_with_outer(
                 plan = plan.with_select_columns([p for _, p in items])
             else:
                 plan = plan.with_select_items(_select_items_to_rust(items))
+            mask_unselected_annotations(annotations, fields)
             select_keys = keys
             select_items = items
             has_values = True
