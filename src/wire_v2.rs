@@ -4644,7 +4644,10 @@ mod py_wire_v2 {
         Ok(obj.bind(py))
     }
 
-    fn infer_pg_scalar_oid_py(obj: &Bound<'_, PyAny>) -> PyResult<(u32, bool)> {
+    fn infer_pg_scalar_oid_py(
+        obj: &Bound<'_, PyAny>,
+        client_binding: bool,
+    ) -> PyResult<(u32, bool)> {
         if obj.is_none() {
             return Ok((0, false));
         }
@@ -4652,11 +4655,11 @@ mod py_wire_v2 {
             return Ok((PgType::BOOL.oid(), false));
         }
         if obj.is_instance_of::<PyInt>() {
-            if is_pg_int4(obj) {
+            if !client_binding && is_pg_int4(obj) {
                 return Ok((PgType::INT4.oid(), true));
             }
             let oid = if let Ok(n) = obj.extract::<i64>() {
-                if i16::try_from(n).is_ok() {
+                if !client_binding && i16::try_from(n).is_ok() {
                     PgType::INT2.oid()
                 } else if i32::try_from(n).is_ok() {
                     PgType::INT4.oid()
@@ -4715,7 +4718,7 @@ mod py_wire_v2 {
         Ok((oid, false))
     }
 
-    fn infer_pg_param_oid_py(obj: &Bound<'_, PyAny>) -> PyResult<u32> {
+    fn infer_pg_param_oid_py(obj: &Bound<'_, PyAny>, client_binding: bool) -> PyResult<u32> {
         if obj.is_none() {
             return Ok(0);
         }
@@ -4735,7 +4738,7 @@ mod py_wire_v2 {
                 if el.is_instance_of::<PyList>() || el.is_instance_of::<PyTuple>() {
                     return Ok(0);
                 }
-                let (el_oid, el_is_int) = infer_pg_scalar_oid_py(&el)?;
+                let (el_oid, el_is_int) = infer_pg_scalar_oid_py(&el, false)?;
                 if el_oid == 0 {
                     return Ok(0);
                 }
@@ -4760,24 +4763,27 @@ mod py_wire_v2 {
             }
             return Ok(acc_oid.map(scalar_oid_to_array_oid).unwrap_or(0));
         }
-        let (oid, _) = infer_pg_scalar_oid_py(obj)?;
+        let (oid, _) = infer_pg_scalar_oid_py(obj, client_binding)?;
         Ok(oid)
     }
 
-    fn infer_pg_seq_oids_py(seq: &Bound<'_, PySequence>) -> PyResult<ParamOids> {
+    fn infer_pg_seq_oids_py(
+        seq: &Bound<'_, PySequence>,
+        client_binding: bool,
+    ) -> PyResult<ParamOids> {
         let len = seq.len()?;
         if len <= super::PG_STACK_PARAM_CAP {
             let mut buf = [0u32; super::PG_STACK_PARAM_CAP];
             for (i, slot) in buf.iter_mut().take(len).enumerate() {
                 let item = seq.get_item(i)?;
-                *slot = infer_pg_param_oid_py(&item)?;
+                *slot = infer_pg_param_oid_py(&item, client_binding)?;
             }
             Ok(ParamOids::Inline { buf, len })
         } else {
             let mut v = Vec::with_capacity(len);
             for i in 0..len {
                 let item = seq.get_item(i)?;
-                v.push(infer_pg_param_oid_py(&item)?);
+                v.push(infer_pg_param_oid_py(&item, client_binding)?);
             }
             Ok(ParamOids::Heap(v))
         }
@@ -8246,7 +8252,7 @@ mod py_wire_v2 {
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
                 if pg_requires_text_input(elem_ty)
-                    && infer_pg_param_oid_py(obj)? != ty.oid()
+                    && infer_pg_param_oid_py(obj, false)? != ty.oid()
                     && let Ok(array) = extract_wire_param_item(py, obj, true)
                     && let Some(text) = array
                         .array_text_for_binding(elem_ty)
@@ -9751,6 +9757,7 @@ mod py_wire_v2 {
     fn bind_pg_dbapi_param_unnamed(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
+        client_binding: bool,
     ) -> PyResult<(PgUnnamedParam, PgType)> {
         let oid_zero = pg_type_from_hint_oid(0);
         if obj.is_none() {
@@ -9761,11 +9768,11 @@ mod py_wire_v2 {
             return Ok((PgUnnamedParam::Bool(b), PgType::BOOL));
         }
         if obj.is_instance_of::<PyInt>() {
-            if is_pg_int4(obj) {
+            if !client_binding && is_pg_int4(obj) {
                 return Ok((PgUnnamedParam::Int4(obj.extract()?), PgType::INT4));
             }
             if let Ok(n) = obj.extract::<i64>() {
-                if let Ok(v) = i16::try_from(n) {
+                if !client_binding && let Ok(v) = i16::try_from(n) {
                     return Ok((PgUnnamedParam::Int2(v), PgType::INT2));
                 }
                 if let Ok(v) = i32::try_from(n) {
@@ -9877,7 +9884,7 @@ mod py_wire_v2 {
             ));
         }
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
-            let arr_oid = infer_pg_param_oid_py(obj)?;
+            let arr_oid = infer_pg_param_oid_py(obj, false)?;
             if arr_oid != 0
                 && let Some(arr_ty) = PgType::from_oid(arr_oid)
                 && let PgKind::Array(elem_ty) = arr_ty.kind()
@@ -11593,7 +11600,8 @@ mod py_wire_v2 {
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None))]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -11602,6 +11610,7 @@ mod py_wire_v2 {
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
             text_loader: Option<&Bound<'py, PyAny>>,
+            client_binding: bool,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -11621,7 +11630,9 @@ mod py_wire_v2 {
             {
                 let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count == 0 {
-                    return self.dbapi_execute(py, &rewritten, None, use_tz, tz, text_loader);
+                    return self.dbapi_execute(
+                        py, &rewritten, None, use_tz, tz, text_loader, client_binding,
+                    );
                 }
             }
             if no_params && let Some(command) = command
@@ -12327,7 +12338,7 @@ mod py_wire_v2 {
             let seq = params
                 .expect("non-empty params")
                 .cast::<PySequence>()?;
-            let param_oids = infer_pg_seq_oids_py(seq)?;
+            let param_oids = infer_pg_seq_oids_py(seq, client_binding)?;
             let oids_slice = param_oids.as_slice();
 
             let (use_prepared, cached_stmt) = {
@@ -12364,7 +12375,7 @@ mod py_wire_v2 {
                     Vec::with_capacity(expected_params);
                 for i in 0..expected_params {
                     let item = seq.get_item(i)?;
-                    unnamed_params.push(bind_pg_dbapi_param_unnamed(py, &item)?);
+                    unnamed_params.push(bind_pg_dbapi_param_unnamed(py, &item, client_binding)?);
                 }
 
                 enum UnnamedRetry {
@@ -12996,17 +13007,19 @@ mod py_wire_v2 {
             Ok(true)
         }
 
+        #[pyo3(signature = (sql, param_list, client_binding=false))]
         fn dbapi_executemany(
             &self,
             py: Python<'_>,
             sql: &str,
             param_list: &Bound<'_, PyAny>,
+            client_binding: bool,
         ) -> PyResult<i64> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             if super::is_pg_transaction_control_batch(sql) {
                 for item in param_list.try_iter()? {
-                    self.dbapi_execute(py, sql, Some(&item?), false, None, None)?;
+                    self.dbapi_execute(py, sql, Some(&item?), false, None, None, client_binding)?;
                 }
                 return Ok(0);
             }
@@ -13034,7 +13047,7 @@ mod py_wire_v2 {
                     if v.is_none() {
                         continue;
                     }
-                    let oid = infer_pg_param_oid_py(&v)?;
+                    let oid = infer_pg_param_oid_py(&v, client_binding)?;
                     *slot = Some(match *slot {
                         None => oid,
                         Some(cur) => {
@@ -13071,7 +13084,7 @@ mod py_wire_v2 {
                     let mut row_params = Vec::with_capacity(expected_params);
                     for i in 0..expected_params {
                         let v = seq.get_item(i)?;
-                        row_params.push(bind_pg_dbapi_param_unnamed(py, &v)?);
+                        row_params.push(bind_pg_dbapi_param_unnamed(py, &v, client_binding)?);
                     }
                     all_rows_unnamed.push(row_params);
                 }
@@ -16187,7 +16200,7 @@ mod py_wire_v2 {
             if use_prepared {
                 let prep_oids: Vec<u32> = match param_types {
                     Some(oids) if oids.len() == expected_params => oids,
-                    _ => infer_pg_seq_oids_py(seq)?.as_slice().to_vec(),
+                    _ => infer_pg_seq_oids_py(seq, false)?.as_slice().to_vec(),
                 };
                 let prep_types = build_pg_prepare_types(&prep_oids);
                 let stmt = py
@@ -16334,7 +16347,7 @@ mod py_wire_v2 {
                 Vec::with_capacity(expected_params);
             for i in 0..expected_params {
                 let item = seq.get_item(i)?;
-                unnamed_params.push(bind_pg_dbapi_param_unnamed(py, &item)?);
+                unnamed_params.push(bind_pg_dbapi_param_unnamed(py, &item, false)?);
             }
             let first_try = py.detach(|| -> Result<(), Result<postgres::Error, PgExecErr>> {
                 let mut guard = self
