@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import datetime
 from decimal import Decimal
 import os
+import sqlite3
 import sys
 import tempfile
 import uuid
@@ -477,6 +478,49 @@ def test_bulk_create_returns_mixed_explicit_and_default_values(unified_alias):
         result = rows.bulk_create(objs)
     assert [obj.const_db for obj in result] == [42, 13]
     assert list(rows.order_by("pk").values_list("const_db", flat=True)) == [42, 13]
+
+
+@pytest.mark.parametrize("upsert", [False, True])
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_caught_bulk_insert_preserves_transaction_boundaries(unified_alias, upsert, batch_size):
+    alias, vendor = unified_alias
+    rows = W11SimpleAccount.objects.using(alias)
+    options = (
+        {"update_conflicts": True, "unique_fields": ["code"], "update_fields": ["balance"]}
+        if upsert else {}
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=alias):
+            rows.create(code="marker")
+            with pytest.raises(IntegrityError):
+                rows.bulk_create(
+                    [W11SimpleAccount(code="new"), W11SimpleAccount(code="bad", balance=None)],
+                    batch_size=batch_size,
+                    **options,
+                )
+            assert transaction.get_rollback(using=alias) is (batch_size == 1)
+            if vendor == "sqlite" and batch_size is None:
+                rows.create(code="after")
+    expected = ["marker", "after"] if vendor == "sqlite" and batch_size is None else []
+    assert list(rows.order_by("pk").values_list("code", flat=True)) == expected
+
+
+def test_bulk_insert_counts_omitted_defaults_when_splitting_batches(sqlite_unified_alias):
+    alias = sqlite_unified_alias
+    rows = W11Defaults.objects.using(alias)
+    rows.all().delete()
+    conn = connections[alias].connection
+    limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+    previous = conn.setlimit(limit, 7)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+            rows.create(code="marker")
+            with pytest.raises(IntegrityError):
+                rows.bulk_create([W11Defaults(code="first"), W11Defaults(code="marker")])
+            assert transaction.get_rollback(using=alias)
+        assert not rows.exists()
+    finally:
+        conn.setlimit(limit, previous)
 
 
 def test_bulk_create_returns_defaults_before_a_later_group_fails(unified_alias):
