@@ -2468,6 +2468,14 @@ def _filter_or_exclude_inplace_materialized(
         if is_empty or (where_filter is None and having_filter is None and not qualify_out):
             return
 
+        if having_filter is not None and any(
+            ref not in (promote_cols or _EMPTY_FROZENSET)
+            for ref in having_filter.ungrouped_col_refs()
+        ):
+            _materialize_django_query(self, "has_annotations_or_expressions")
+            _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+            return
+
         base_plan = plan
         base_joins = self._native_joins
         base_mv = existing_mv
