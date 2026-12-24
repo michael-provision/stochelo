@@ -317,6 +317,45 @@ def test_pg_decimal_exponent_limits(pg_pair, threshold):
 
 @pytest.mark.parametrize("threshold", [0, None])
 @pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_text_results_keep_parameter_types(pg_pair, threshold, server_binding):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE products (n bigint)")
+                try:
+                    cur.execute(
+                        "INSERT INTO products SELECT %s * %s RETURNING pg_typeof(n)", [300, 300]
+                    )
+                    outcome = cur.fetchall()
+                except DataError:
+                    outcome = DataError
+                cur.execute("SELECT n FROM products")
+                stored = cur.fetchall()
+                types = []
+                for value in (
+                    -32768, 2**31, 3.0, 2.5, 1e20, datetime.date(2026, 1, 12),
+                    datetime.time(12, 34), datetime.datetime(2026, 1, 12, 12, 34),
+                    [1, None, 2], [True, False], [Decimal("1.25"), None],
+                ):
+                    cur.execute("SELECT pg_typeof(%s), %s", [value, value])
+                    types.append(cur.fetchone())
+                cur.execute("SELECT %s + %s = %s", [0.1, 0.2, 0.3])
+                equal = cur.fetchone()[0]
+                return outcome, stored, types, equal
+
+    expected = run(stock)
+    assert expected[1] == ([] if server_binding else [(90000,)])
+    assert expected[3] is (not server_binding)
+    assert run(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [False, True])
 def test_pg_integer_arithmetic_uses_configured_binding(pg_pair, threshold, server_binding):
     stock, unified, _ = pg_pair
 

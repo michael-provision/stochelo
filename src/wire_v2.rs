@@ -4665,6 +4665,9 @@ mod py_wire_v2 {
             return Ok((pg_integer_oid(obj, client_binding), true));
         }
         if obj.is_instance_of::<PyFloat>() {
+            if client_binding && obj.extract::<f64>()?.is_finite() {
+                return Ok((PgType::NUMERIC.oid(), false));
+            }
             return Ok((PgType::FLOAT8.oid(), false));
         }
         if obj.is_instance_of::<PyString>() {
@@ -8052,7 +8055,7 @@ mod py_wire_v2 {
             return match *ty {
                 PgType::FLOAT4 => Ok(PgDbapiBoundParam::Float4(f as f32)),
                 PgType::FLOAT8 => Ok(PgDbapiBoundParam::Float8(f)),
-                PgType::NUMERIC => Ok(PgDbapiBoundParam::Numeric(f.to_string())),
+                PgType::NUMERIC => Ok(PgDbapiBoundParam::Numeric(obj.str()?.extract()?)),
                 _ => Ok(bind_text_or_textfmt(ty, f.to_string())),
             };
         }
@@ -9194,6 +9197,25 @@ mod py_wire_v2 {
         }
     }
 
+    fn render_pg_dbapi_sql(
+        py: Python<'_>,
+        sql: &str,
+        params: &Bound<'_, PySequence>,
+        oids: &[u32],
+    ) -> PyResult<String> {
+        let mut literals = Vec::with_capacity(oids.len());
+        for (idx, &oid) in oids.iter().enumerate() {
+            let item = params.get_item(idx)?;
+            let literal = format_py_param_sql_literal(py, &item)?;
+            literals.push(match PgType::from_oid(oid) {
+                Some(ty) => format!("({literal})::pg_catalog.{}", ty.name()),
+                None => literal,
+            });
+        }
+        render_pg_sql_with_literals(sql, &literals)
+            .ok_or_else(|| PyValueError::new_err("failed to render SQL parameters"))
+    }
+
     fn format_py_param_sql_literal(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<String> {
         if obj.is_none() {
             return Ok("NULL".to_owned());
@@ -9218,7 +9240,7 @@ mod py_wire_v2 {
                     "'-Infinity'::float8".to_owned()
                 });
             }
-            return Ok(format!("{f}"));
+            return Ok(format!("{f:?}"));
         }
         if let Ok(py_str) = obj.cast::<PyString>() {
             let s = py_str.to_str()?;
@@ -9831,6 +9853,12 @@ mod py_wire_v2 {
         }
         if obj.is_instance_of::<PyFloat>() {
             let f: f64 = obj.extract()?;
+            if client_binding && f.is_finite() {
+                let s: String = obj.str()?.extract()?;
+                let raw = encode_pg_numeric_vec(&s)
+                    .map_err(|_| PyValueError::new_err(format!("invalid numeric float: {s}")))?;
+                return Ok((PgUnnamedParam::Numeric(raw), PgType::NUMERIC));
+            }
             return Ok((PgUnnamedParam::Float8(f), PgType::FLOAT8));
         }
         if let Ok(py_str) = obj.cast::<PyString>() {
@@ -12520,15 +12548,7 @@ mod py_wire_v2 {
                     Ok(o) => o,
                     Err(UnnamedRetry::Fatal(e)) => return Err(pg_exec_err_to_py(py, e)),
                     Err(UnnamedRetry::NoBinaryOutput(_orig_err)) => {
-                        let mut literals = Vec::with_capacity(expected_params);
-                        for i in 0..expected_params {
-                            let item = seq.get_item(i)?;
-                            literals.push(format_py_param_sql_literal(py, &item)?);
-                        }
-                        let rendered_sql = render_pg_sql_with_literals(&pg_sql, &literals)
-                            .ok_or_else(|| {
-                                PyValueError::new_err("failed to render SQL parameters")
-                            })?;
+                        let rendered_sql = render_pg_dbapi_sql(py, &pg_sql, seq, oids_slice)?;
                         py.detach(|| {
                             let mut guard =
                                 self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
@@ -12734,13 +12754,7 @@ mod py_wire_v2 {
 
             if has_text_fallback_cols {
                 let (pg_sql, _) = rewrite_django_sql(sql, WireDialect::Postgres);
-                let mut literals = Vec::with_capacity(expected_params);
-                for i in 0..expected_params {
-                    let item = seq.get_item(i)?;
-                    literals.push(format_py_param_sql_literal(py, &item)?);
-                }
-                let rendered_sql = render_pg_sql_with_literals(&pg_sql, &literals)
-                    .ok_or_else(|| PyValueError::new_err("failed to render SQL parameters"))?;
+                let rendered_sql = render_pg_dbapi_sql(py, &pg_sql, seq, oids_slice)?;
                 let outcome = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
