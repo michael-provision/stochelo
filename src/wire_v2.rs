@@ -157,14 +157,20 @@ pub struct AsyncPgPoolStatsSnapshot {
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
-    if !sql.contains(';') {
-        return false;
-    }
+fn skip_empty_sql_statements(sql: &str) -> &str {
     let mut sql = trim_sql_comments(sql);
     while let Some(rest) = sql.strip_prefix(';') {
         sql = trim_sql_comments(rest);
     }
+    sql
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
+    if !sql.contains(';') {
+        return false;
+    }
+    let sql = skip_empty_sql_statements(sql);
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -6683,20 +6689,16 @@ mod py_wire_v2 {
 
                 let col_count = stmt.column_count();
                 if col_count == 0 {
+                    if kw.is_empty() && super::skip_empty_sql_statements(sql).is_empty() {
+                        return Ok((PyList::empty(py), None, -1, None));
+                    }
                     let changes = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
                     let rowcount = if is_dml_keyword(kw) {
                         changes as i64
                     } else {
                         -1
                     };
-                    let lastrowid = if kw.eq_ignore_ascii_case("INSERT")
-                        || kw.eq_ignore_ascii_case("REPLACE")
-                    {
-                        Some(conn.last_insert_rowid())
-                    } else {
-                        None
-                    };
-                    return Ok((PyList::empty(py), None, rowcount, lastrowid));
+                    return Ok((PyList::empty(py), None, rowcount, Some(conn.last_insert_rowid())));
                 }
 
                 let col_meta: Vec<(String, Option<String>)> = stmt
@@ -6732,13 +6734,7 @@ mod py_wire_v2 {
                 } else {
                     -1
                 };
-                let lastrowid =
-                    if kw.eq_ignore_ascii_case("INSERT") || kw.eq_ignore_ascii_case("REPLACE") {
-                        Some(conn.last_insert_rowid())
-                    } else {
-                        None
-                    };
-                Ok((out_rows, Some(col_meta), rowcount, lastrowid))
+                Ok((out_rows, Some(col_meta), rowcount, Some(conn.last_insert_rowid())))
             };
 
             let res = if is_cacheable_sqlite_dbapi_keyword(kw) {
