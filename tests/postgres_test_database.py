@@ -25,6 +25,18 @@ def require_own_database(name: str) -> str:
     return name
 
 
+def get_postgres_test_settings(
+    engine: str = "django.db.backends.postgresql",
+) -> dict[str, str]:
+    """Return a fresh Django configuration for the server used by test setup."""
+    return {
+        "ENGINE": engine,
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": os.environ.get("PGHOST") or "localhost",
+        "PORT": os.environ.get("PGPORT") or "5432",
+    }
+
+
 def create_postgres_test_database() -> None:
     """Create the test database when a server is reachable and it is missing."""
     try:
@@ -32,10 +44,11 @@ def create_postgres_test_database() -> None:
         from psycopg import sql
     except ImportError:
         return
+    settings = get_postgres_test_settings()
     try:
         connection = psycopg.connect(
-            host=os.environ.get("PGHOST", "localhost"),
-            port=os.environ.get("PGPORT", "5432"),
+            host=settings["HOST"],
+            port=settings["PORT"],
             dbname=MAINTENANCE_DATABASE,
             connect_timeout=2,
             autocommit=True,

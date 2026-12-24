@@ -2,7 +2,7 @@ import os
 import uuid
 from decimal import Decimal
 
-from postgres_test_database import POSTGRES_TEST_DATABASE, require_own_database
+from postgres_test_database import get_postgres_test_settings, require_own_database
 import django
 from django.conf import settings
 
@@ -12,34 +12,25 @@ def _detect_pg_config():
         import psycopg
     except Exception:
         return None
+    cfg = get_postgres_test_settings()
     dsn = os.environ.get("STOCHELO_PG_DSN")
-    candidates = [dsn] if dsn else [
-        f"postgresql://postgres:postgres@127.0.0.1:5432/{POSTGRES_TEST_DATABASE}",
-        f"postgresql://postgres@127.0.0.1:5432/{POSTGRES_TEST_DATABASE}",
-    ]
-    for url in candidates:
-        if not url:
-            continue
-        try:
-            with psycopg.connect(url, connect_timeout=2):
-                pass
-        except Exception:
-            continue
-        from urllib.parse import urlparse
-
-        parsed = urlparse(url)
-        cfg = {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": require_own_database(parsed.path.lstrip("/") or POSTGRES_TEST_DATABASE),
-            "HOST": parsed.hostname or "127.0.0.1",
-            "PORT": str(parsed.port or 5432),
-        }
-        if parsed.username:
-            cfg["USER"] = parsed.username
-        if parsed.password:
-            cfg["PASSWORD"] = parsed.password
-        return cfg
-    return None
+    if dsn:
+        params = psycopg.conninfo.conninfo_to_dict(dsn)
+        cfg["NAME"] = require_own_database(params.get("dbname") or cfg["NAME"])
+        for key in ("host", "port", "user", "password"):
+            if key in params:
+                cfg[key.upper()] = params[key]
+    try:
+        with psycopg.connect(
+            dsn or "",
+            host=cfg["HOST"],
+            port=cfg["PORT"],
+            dbname=cfg["NAME"],
+            connect_timeout=2,
+        ):
+            return cfg
+    except psycopg.OperationalError:
+        return None
 
 
 _PG_CFG = _detect_pg_config()
