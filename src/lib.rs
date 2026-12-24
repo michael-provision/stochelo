@@ -5253,8 +5253,9 @@ pub(crate) mod py_bindings {
     }
 
     #[pyfunction]
-    fn pg_needs_client_side_binding(sql: &str) -> bool {
-        crate::wire_v2::pg_needs_client_side_binding(sql)
+    #[pyo3(signature = (sql, has_untyped=false))]
+    fn pg_needs_client_side_binding(sql: &str, has_untyped: bool) -> bool {
+        crate::wire_v2::pg_needs_client_binding_for_params(sql, has_untyped)
     }
 
     #[pymodule]

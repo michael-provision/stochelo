@@ -728,6 +728,48 @@ def test_pg_recover_invalidated_prepared_statements(pg_pair):
 
 
 @pytest.mark.parametrize("threshold", [0, None])
+def test_pg_client_binding_unknown_arguments(pg_pair, threshold):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.set_autocommit(False)
+            try:
+                with conn.cursor() as cur:
+                    result = []
+                    for arg in (None, "O'Brien", "100% 🍓"):
+                        cur.execute(
+                            "SELECT (%(v)s) IS NOT NULL, %(v)s IS NULL, pg_typeof(%(v)s)",
+                            {"v": arg},
+                        )
+                        result.append(cur.fetchone())
+                        cur.execute(
+                            "SELECT concat(%s, 'x'), json_build_object('key', %s), count(%s)",
+                            [arg, arg, arg],
+                        )
+                        result.append(cur.fetchone())
+                    cur.execute("CREATE TEMP TABLE untyped_values (id serial, missing boolean)")
+                    cur.executemany(
+                        "INSERT INTO untyped_values (missing) SELECT %s IS NULL",
+                        [(None,), ("text",), (1,)],
+                    )
+                    for rows in ([{"v": "x"}, {"v": None}], iter([{"v": None}])):
+                        cur.executemany(
+                            "INSERT INTO untyped_values (missing) SELECT %(v)s IS NULL", rows
+                        )
+                    cur.execute("SELECT missing FROM untyped_values ORDER BY id")
+                    result.append(cur.fetchall())
+                    return result
+            finally:
+                conn.rollback()
+
+    expected = run(stock)
+    assert expected[-1] == [(v,) for v in (True, False, False, False, True, True)]
+    assert run(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [0, None])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_pg_undefined_operators_cannot_turn_into_writes(pg_pair, threshold, server_binding):
     stock, unified, _ = pg_pair
