@@ -5909,6 +5909,7 @@ mod py_wire_v2 {
                             format!("Binding {idx} has no name, but you supplied a dictionary (which has only names)."),
                         )
                     })?;
+                    let key = &key[1..];
                     let value = mapping.get_item(key).map_err(|err| {
                         if err.is_instance_of::<PyKeyError>(py) {
                             sqlite_programming_err_to_py(
@@ -5926,7 +5927,27 @@ mod py_wire_v2 {
                     sqlite_programming_err_to_py(py, "parameters are of unsupported type".to_owned())
                 })?;
                 ensure_sqlite_param_count(py, names.len(), seq.len()?)?;
-                for i in 0..names.len() {
+                for (i, name) in names.iter().enumerate() {
+                    if let Some(name) = name
+                        && !name.starts_with('?')
+                    {
+                        let message = format!(
+                            "Binding {} ('{name}') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders.",
+                            i + 1
+                        );
+                        if py.version_info() >= (3, 14) {
+                            return Err(sqlite_programming_err_to_py(py, message));
+                        }
+                        let warning = std::ffi::CString::new(format!(
+                            "{message} Starting with Python 3.14 an sqlite3.ProgrammingError will be raised."
+                        ))?;
+                        PyErr::warn(
+                            py,
+                            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
+                            &warning,
+                            1,
+                        )?;
+                    }
                     values.push(self.adapt_value(i + 1, &seq.get_item(i)?)?);
                 }
             }
@@ -6011,9 +6032,13 @@ mod py_wire_v2 {
             Ok(stmt)
         }
 
+        fn may_have_named_params(sql: &str) -> bool {
+            sql.contains([':', '@', '$', '#'])
+        }
+
         fn parameter_names(stmt: &rusqlite::Statement<'_>) -> Vec<Option<String>> {
             (1..=stmt.parameter_count())
-                .map(|i| stmt.parameter_name(i).map(|name| name[1..].to_owned()))
+                .map(|i| stmt.parameter_name(i).map(str::to_owned))
                 .collect()
         }
 
@@ -6626,7 +6651,10 @@ mod py_wire_v2 {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
             let adapted = match params {
-                Some(row) if !SqliteAdapters::get(py)?.direct_row(row)? => {
+                Some(row)
+                    if Self::may_have_named_params(sql)
+                        || !SqliteAdapters::get(py)?.direct_row(row)? =>
+                {
                     let names = {
                         let guard = self.dbapi_guard(py)?;
                         let stmt = Self::prepare_bindings(&guard, py, sql, false)?;
@@ -6744,8 +6772,9 @@ mod py_wire_v2 {
             let names = {
                 let guard = self.dbapi_guard(py)?;
                 let mut stmt = Self::prepare_bindings(&guard, py, sql, true)?;
-                if param_list.is_exact_instance_of::<PyList>()
-                    || param_list.is_exact_instance_of::<PyTuple>()
+                if !Self::may_have_named_params(sql)
+                    && (param_list.is_exact_instance_of::<PyList>()
+                        || param_list.is_exact_instance_of::<PyTuple>())
                 {
                     for item in rows.by_ref() {
                         let row = item?;
