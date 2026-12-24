@@ -695,6 +695,47 @@ def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
                 connections[alias].close()
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_executemany_consumes_each_yielded_row_before_reuse(pg_pair, threshold):
+    alias = "pg_streamed_rows"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+
+    def rows(named):
+        buffer = bytearray(1)
+        row = {"n": 0, "data": buffer} if named else [0, buffer]
+        for value in (1, 2, 3):
+            row["n" if named else 0] = value
+            buffer[0] = value
+            yield row
+
+    def interrupted():
+        yield (4,)
+        raise RuntimeError("input interrupted")
+
+    try:
+        for db in (pg_pair[0], alias):
+            with connections[db].cursor() as cursor:
+                cursor.execute("CREATE TEMP TABLE streamed_rows (n int, data bytea)")
+                for named in (False, True):
+                    params = "%(n)s, %(data)s" if named else "%s, %s"
+                    cursor.executemany(f"INSERT INTO streamed_rows VALUES ({params})", rows(named))
+                    assert cursor.rowcount == 3
+                    cursor.execute("SELECT n, data FROM streamed_rows ORDER BY n")
+                    assert cursor.fetchall() == [(n, bytes([n])) for n in (1, 2, 3)]
+                    cursor.execute("TRUNCATE streamed_rows")
+                if db == alias:
+                    with pytest.raises(RuntimeError, match="input interrupted"):
+                        cursor.executemany("INSERT INTO streamed_rows(n) VALUES (%s)", interrupted())
+                    cursor.execute("SELECT n FROM streamed_rows")
+                    assert cursor.fetchall() == []
+                    assert connections[db].connection.autocommit
+                cursor.execute("DROP TABLE streamed_rows")
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_executemany_preserves_mixed_parameter_types(pg_pair):
     for alias in pg_pair[:2]:
         with connections[alias].cursor() as cursor:
