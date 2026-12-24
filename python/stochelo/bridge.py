@@ -11112,21 +11112,34 @@ def validate_pg_integer_bindings(
             raise
 
 
-def needs_pg_update_validation(
+def prepare_pg_update_binding(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
     conn: Any,
+    *,
+    save_fields: frozenset[str] | None = None,
+    async_tx: Any = None,
 ) -> bool:
-    if conn.vendor != "postgresql" or conn.settings_dict["OPTIONS"].get("server_side_binding") is True:
+    """Check server-bound integers and identify updates that need client-side binding."""
+    if conn.vendor != "postgresql":
         return False
+    server_binding = conn.settings_dict["OPTIONS"].get("server_side_binding") is True
     for name, value in kwargs.items():
-        if type(value) is Value:
-            value = value.value
         if value is None:
             continue
         spec = schema.fields_by_lookup_name.get(name)
         if spec is None or not (spec.is_fast_str or spec.is_fast_int or spec.is_decimal):
             continue
+        if spec.is_generated:
+            continue
+        if save_fields is not None and name not in save_fields and spec.name not in save_fields:
+            continue
+        if server_binding:
+            if spec.is_fast_int and type(value) in (int, str):
+                validate_pg_integer_bindings(conn, spec, (int(value),), async_tx=async_tx)
+            continue
+        if type(value) is Value:
+            value = value.value
         if type(value) not in (str, int, float, Decimal, uuid.UUID):
             if isinstance(value, (str, int, Decimal, models.Model)):
                 return True
