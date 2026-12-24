@@ -83,6 +83,7 @@ from stochelo.wire import (
     is_supported_native_vendor,
     try_execute_wire_coerced_rows,
     try_execute_wire_model_select,
+    try_execute_wire_models_with_key,
     try_execute_wire_pipelined_batch,
     try_execute_wire_plan_models,
 )
@@ -2069,6 +2070,7 @@ def _prefetch_m2m(
             is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
             if not is_empty:
                 key_col_idx = len(target_cols)
+                keyed_models = None
                 wire_used = False
                 wire_rows_out: list[tuple[Any, ...]] | None = None
                 wire_dbapi_fb = False
@@ -2088,7 +2090,7 @@ def _prefetch_m2m(
                         base_c_b = c_vals[1] if t_ok and c_vals is not None else b""
                         base_c_convs = c_vals[2] if t_ok and c_vals is not None else ()
                     else:
-                        t_ok, base_c_b, _, base_c_convs = _get_model_wire_meta_hybrid(
+                        t_ok, base_c_b, use_inline, base_c_convs = _get_model_wire_meta_hybrid(
                             target_schema, conn, tz_key
                         )
                     if t_ok:
@@ -2103,15 +2105,24 @@ def _prefetch_m2m(
                                 wire_hybrid_convs.append(
                                     (key_col_idx, key_conv_entry[0], key_conv_entry[1])
                                 )
-                            wire_used, wire_rows_out, wire_dbapi_fb = (
-                                try_execute_wire_coerced_rows(conn, full_c_b, sql_str, params)
-                            )
+                            if not has_m2m_deferred and not wire_hybrid_convs:
+                                keyed_models = try_execute_wire_models_with_key(
+                                    conn, target_schema, db_alias, sql_str, params, full_c_b, use_inline
+                                )
+                            if keyed_models is None:
+                                wire_used, wire_rows_out, wire_dbapi_fb = (
+                                    try_execute_wire_coerced_rows(conn, full_c_b, sql_str, params)
+                                )
                 m2m_fm = (
                     getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
                     if (HAS_FETCH_MODES and custom_qs is not None)
                     else None
                 )
-                if wire_used and wire_rows_out is not None and not wire_dbapi_fb:
+                if keyed_models is not None:
+                    all_targets, rows = keyed_models
+                    key_col_idx = None
+                    apply_fetch_mode_to_models(all_targets, m2m_fm)
+                elif wire_used and wire_rows_out is not None and not wire_dbapi_fb:
                     rows = wire_rows_out
                     if wire_hybrid_convs and rows:
                         rows = apply_row_converters(rows, wire_hybrid_convs, conn)

@@ -6751,6 +6751,32 @@ def try_execute_wire_values_list(
     return True, out
 
 
+def try_execute_wire_models_with_key(
+    conn: Any,
+    schema: ModelNativeSchema,
+    db_alias: str,
+    sql_str: str,
+    params: tuple[Any, ...],
+    coercions: bytes,
+    use_inline: bool,
+) -> tuple[list[Any], list[Any]] | None:
+    if not _DIRECT_DRIVER_ENABLED or conn.vendor != "postgresql" or not _is_unified_conn(conn):
+        return None
+    session = _get_unified_session_fast(conn)
+    if session is None or not can_hydrate_model_natively(schema):
+        return None
+    resolved = _resolve_wire_params(params, conn)
+    if resolved is None:
+        return None
+    with conn.wrap_database_errors:
+        result = session.exec_models_with_key(
+            sql_str, resolved, schema.model, ModelState, db_alias, schema.attnames, coercions, use_inline
+        )
+    if result is not None:
+        _WIRE_EXEC_INC()
+    return result
+
+
 def try_execute_wire_coerced_rows(
     conn: Any,
     coercions_b: bytes,

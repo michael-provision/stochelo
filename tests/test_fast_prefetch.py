@@ -944,6 +944,34 @@ def test_fast_prefetch_equivalence_postgres(pg_aliases):
         assert native_uni["multi_rows"][idx][5] == row[6]
 
 
+def test_single_pg_m2m_prefetch_hydrates_models_with_parent_keys(pg_aliases, monkeypatch):
+    from stochelo import prefetch
+
+    stock, native, _ = pg_aliases
+
+    def clubs(alias):
+        authors = list(W16Author.objects.using(alias).prefetch_related("clubs"))
+        results = [list(a.clubs.all()) for a in authors]
+        assert results[0][0] is not results[0][1]
+        return [[c.name for c in clubs] for clubs in results]
+
+    expected = clubs(stock)
+    assert expected[0] == ["GuildAlpha", "GuildAlpha", "GuildBeta"]
+    original = prefetch.hydrate_models
+
+    def reject_intermediate_club_rows(model, *args, **kwargs):
+        assert model is not W16Club
+        return original(model, *args, **kwargs)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with monkeypatch.context() as patch:
+            patch.setattr(prefetch, "hydrate_models", reject_intermediate_club_rows)
+            assert clubs(native) == expected
+        with CaptureQueriesContext(connections[native]) as queries:
+            assert clubs(native) == expected
+        assert len(queries) == 2
+
+
 def test_explain_sqlite(sqlite_aliases):
     std_alias, uni_alias, _ = sqlite_aliases
 
