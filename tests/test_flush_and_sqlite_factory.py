@@ -749,6 +749,38 @@ def test_sqlite_custom_factory_delegates_to_stdlib_and_supports_full_lifecycle(u
             td.cleanup()
 
 
+@pytest.mark.parametrize("mode", ["execute", "execute_params", "executemany"])
+def test_sqlite_rejects_multiple_statements_before_any_write(mode):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x)", None)
+        session.dbapi_execute("INSERT INTO t VALUES (1)", None)
+        session.commit()
+        sql = "INSERT INTO t VALUES (?); /* separate */ DELETE FROM t"
+        with pytest.raises(sqlite3.ProgrammingError):
+            if mode == "execute":
+                session.dbapi_execute(sql.replace("?", "2"), None)
+            elif mode == "execute_params":
+                session.dbapi_execute(sql, (2,))
+            else:
+                session.dbapi_executemany(sql, [(2,), (3,)])
+        assert not session.in_transaction
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(1,)]
+
+
+def test_sqlite_embedded_semicolons_preserve_results_and_trigger_bodies():
+    with closing(RustSqliteSession(":memory:")) as session:
+        query = "SELECT ';' AS [x;y], 'a'';b' AS `a;b`; /* trailing ; */ -- ok"
+        assert session.dbapi_execute(query, None)[0] == [(";", "a';b")]
+        session.dbapi_execute("CREATE TABLE t (x)", None)
+        session.dbapi_execute(
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN "
+            "UPDATE t SET x = x + 1; UPDATE t SET x = x * 2; END;",
+            None,
+        )
+        session.dbapi_execute("INSERT INTO t VALUES (?); -- one statement", (3,))
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(8,)]
+
+
 def test_stock_sqlite_custom_factory_bypasses_direct_wire_v1():
     td = tempfile.TemporaryDirectory(prefix="stochelo_w20_stock_sq_factory_")
     db_name = os.path.join(td.name, "stock_factory.sqlite3")
@@ -780,6 +812,53 @@ def test_stock_sqlite_custom_factory_bypasses_direct_wire_v1():
         td.cleanup()
 
 
+@pytest.mark.parametrize(
+    "placeholders, params",
+    [
+        ("?, ?", None),
+        ("?, ?", ()),
+        ("?, ?", (1,)),
+        ("?, ?", (1, 2, 3)),
+        ("?, ?", {"x": 1, "y": 2}),
+        (":x, :y", {"x": 1, "extra": 2}),
+    ],
+)
+def test_sqlite_invalid_bindings_never_write_partial_rows(placeholders, params):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.isolation_level = None
+        session.dbapi_execute("CREATE TABLE t (x, y)", None)
+        sql = f"INSERT INTO t VALUES ({placeholders})"
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_execute(sql, params)
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == []
+        session.dbapi_execute("INSERT INTO t VALUES (?, ?)", (1, None))
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, None)]
+
+
+def test_sqlite_named_bindings_use_statement_parameters():
+    with closing(RustSqliteSession(":memory:")) as session:
+        sql = "SELECT :x, :x, @y, $y, ?4"
+        params = {"x": 3, "y": 4, "4": 5, "unused": 6}
+        assert session.dbapi_execute(sql, params)[0] == [(3, 3, 4, 4, 5)]
+
+
+@pytest.mark.parametrize(
+    "sql, rows",
+    [
+        ("INSERT INTO t VALUES (?, ?)", [(1, 2), (3,)]),
+        ("INSERT INTO t VALUES (:x, :y)", [{"x": 1, "y": 2}, {"x": 3}]),
+    ],
+)
+def test_sqlite_executemany_checks_each_binding_before_writing(sql, rows):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x, y)", None)
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_executemany(sql, rows)
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, 2)]
+        session.rollback()
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == []
+
+
 def test_sqlite_without_factory_keeps_rust_session_and_shared_memory_bridge():
     uri = "file:test_w20_no_factory_shm?mode=memory&cache=shared"
     alias = "w20_sq_normal_shm"
@@ -806,3 +885,46 @@ def test_sqlite_without_factory_keeps_rust_session_and_shared_memory_bridge():
                 assert cur.fetchall() == [(1, "bridged")]
         finally:
             _unregister_alias(alias)
+
+
+def test_sqlite_enabling_autocommit_commits_pending_django_writes(tmp_path):
+    alias = "w20_enable_autocommit"
+    path = str(tmp_path / "autocommit.sqlite3")
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": path})
+    try:
+        conn = connections[alias]
+        with conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE t (x INTEGER)")
+            conn.set_autocommit(False)
+            cursor.execute("INSERT INTO t VALUES (1)")
+            with closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT x FROM t").fetchall() == []
+                conn.set_autocommit(True)
+                assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+                with transaction.atomic(using=alias):
+                    cursor.execute("INSERT INTO t VALUES (2)")
+                assert reader.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,)]
+    finally:
+        _unregister_alias(alias)
+
+
+def test_sqlite_autocommit_transition_reports_deferred_constraint_failure():
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("PRAGMA foreign_keys = ON", None)
+        session.dbapi_execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", None)
+        session.dbapi_execute(
+            "CREATE TABLE child (id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            None,
+        )
+        session.dbapi_execute("INSERT INTO child VALUES (1)", None)
+        with pytest.raises(sqlite3.IntegrityError):
+            session.isolation_level = None
+        assert session.in_transaction
+        assert session.isolation_level is None
+        session.rollback()
+        assert session.dbapi_execute("SELECT id FROM child", None)[0] == []
+        session.dbapi_execute("BEGIN", None)
+        session.dbapi_execute("INSERT INTO parent VALUES (1)", None)
+        session.isolation_level = None
+        assert not session.in_transaction
+        assert session.dbapi_execute("SELECT id FROM parent", None)[0] == [(1,)]

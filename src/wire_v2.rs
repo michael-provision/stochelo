@@ -158,14 +158,20 @@ pub struct AsyncPgPoolStatsSnapshot {
 
 #[cfg(any(feature = "python", test))]
 pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
+    if !sql.contains(';') {
+        return false;
+    }
+    let mut sql = trim_sql_comments(sql);
+    while let Some(rest) = sql.strip_prefix(';') {
+        sql = trim_sql_comments(rest);
+    }
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut saw_semi = false;
     while i < len {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' {
-            let q = b;
+        if matches!(b, b'\'' | b'"' | b'`' | b'[') {
+            let q = if b == b'[' { b']' } else { b };
             i += 1;
             while i < len {
                 if bytes[i] == q {
@@ -191,10 +197,15 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
             }
             i = (i + 2).min(len);
         } else if b == b';' {
-            saw_semi = true;
             i += 1;
-        } else if saw_semi && !b.is_ascii_whitespace() {
-            return true;
+            if trim_sql_comments(&sql[i..]).is_empty() {
+                return false;
+            }
+            if let Ok(prefix) = std::ffi::CString::new(&bytes[..i])
+                && unsafe { rusqlite::ffi::sqlite3_complete(prefix.as_ptr()) } != 0
+            {
+                return true;
+            }
         } else {
             i += 1;
         }
@@ -203,7 +214,7 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn first_sql_keyword(sql: &str) -> &str {
+fn trim_sql_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -229,7 +240,12 @@ pub(crate) fn first_sql_keyword(sql: &str) -> &str {
             break;
         }
     }
-    let trimmed = &sql[i..];
+    &sql[i..]
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn first_sql_keyword(sql: &str) -> &str {
+    let trimmed = trim_sql_comments(sql);
     let end = trimmed
         .find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
         .unwrap_or(trimmed.len());
@@ -4541,7 +4557,7 @@ mod py_wire_v2 {
         private::BytesMut, FromSql, IsNull, Kind as PgKind, ToSql, Type as PgType,
     };
     use postgres::Row as PgRow;
-    use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
+    use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTimeoutError, PyValueError};
     use pyo3::ffi;
     use pyo3::prelude::*;
     use pyo3::sync::PyOnceLock;
@@ -4791,6 +4807,16 @@ mod py_wire_v2 {
             }
         }
         PyRuntimeError::new_err(msg)
+    }
+
+    fn ensure_single_sqlite_statement(py: Python<'_>, sql: &str) -> PyResult<()> {
+        if has_multiple_sql_statements(sql) {
+            return Err(PyErr::from_value(py.import("sqlite3")?.call_method1(
+                "ProgrammingError",
+                ("You can only execute one statement at a time.",),
+            )?));
+        }
+        Ok(())
     }
 
     fn sqlite_operational_err_to_py(py: Python<'_>, msg: String) -> PyErr {
@@ -5770,36 +5796,66 @@ mod py_wire_v2 {
         Ok(result)
     }
 
+    fn sqlite_programming_err_to_py(py: Python<'_>, msg: String) -> PyErr {
+        match py
+            .import("sqlite3")
+            .and_then(|m| m.call_method1("ProgrammingError", (msg,)))
+        {
+            Ok(value) => PyErr::from_value(value),
+            Err(err) => err,
+        }
+    }
+
     fn bind_sqlite_params(
         py: Python<'_>,
         stmt: &mut rusqlite::Statement<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let Some(p) = params else {
-            return Ok(());
+        let expected = stmt.parameter_count();
+        let count_error = |given: usize| {
+            sqlite_programming_err_to_py(
+                py,
+                format!(
+                    "Incorrect number of bindings supplied. The current statement uses {expected}, and there are {given} supplied."
+                ),
+            )
         };
-        if p.is_none() {
-            return Ok(());
-        }
+        let Some(p) = params.filter(|p| !p.is_none()) else {
+            return if expected == 0 {
+                Ok(())
+            } else {
+                Err(count_error(0))
+            };
+        };
         if let Ok(mapping) = p.cast::<PyMapping>() {
-            let items = mapping.items()?;
-            for item in items.iter() {
-                let pair = item.cast::<PyTuple>()?;
-                let k: String = pair.get_item(0)?.extract()?;
-                let v = py_to_sqlite_value(py, &pair.get_item(1)?)?;
-                let named = format!(":{k}");
-                if let Some(idx) = stmt
-                    .parameter_index(&named)
-                    .map_err(|e| sqlite_err_to_py(py, e))?
-                {
-                    stmt.raw_bind_parameter(idx, v)
-                        .map_err(|e| sqlite_err_to_py(py, e))?;
-                }
+            for idx in 1..=expected {
+                let name = stmt.parameter_name(idx).ok_or_else(|| {
+                    sqlite_programming_err_to_py(
+                        py,
+                        format!("Binding {idx} has no name, but you supplied a dictionary (which has only names)."),
+                    )
+                })?;
+                let key = &name[1..];
+                let value = mapping.get_item(key).map_err(|err| {
+                    if err.is_instance_of::<PyKeyError>(py) {
+                        sqlite_programming_err_to_py(
+                            py,
+                            format!("You did not supply a value for binding parameter :{key}."),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+                stmt.raw_bind_parameter(idx, py_to_sqlite_value(py, &value)?)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
             }
             return Ok(());
         }
         let seq = p.cast::<PySequence>()?;
         let len = seq.len()?;
+        if len != expected {
+            return Err(count_error(len));
+        }
         for idx in 0..len {
             let item = seq.get_item(idx)?;
             let val = py_to_sqlite_value(py, &item)?;
@@ -5937,6 +5993,9 @@ mod py_wire_v2 {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
             guard.isolation_level = level;
+            if guard.isolation_level.is_none() {
+                guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))?;
+            }
             Ok(())
         }
 
@@ -6434,6 +6493,7 @@ mod py_wire_v2 {
             Option<i64>,
         )> {
             self.ensure_owner_pid(py)?;
+            ensure_single_sqlite_statement(py, sql)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -6444,14 +6504,6 @@ mod py_wire_v2 {
             let conn = guard
                 .conn_mut()
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
-
-            let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
-            if no_params && has_multiple_sql_statements(sql) {
-                conn.execute_batch(sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-                conn.flush_prepared_statement_cache();
-                return Ok((PyList::empty(py), None, -1, None));
-            }
 
             let kw = first_sql_keyword(sql);
             let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<(
@@ -6545,6 +6597,7 @@ mod py_wire_v2 {
             param_list: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
             self.ensure_owner_pid(py)?;
+            ensure_single_sqlite_statement(py, sql)?;
             let mut guard = self
                 .inner
                 .lock()
