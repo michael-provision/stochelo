@@ -52,6 +52,7 @@ from django.db.backends.postgresql.psycopg_any import (
 )
 from django.db.models import Count, F, Q, StringAgg as DbStringAgg, Sum, Value
 from django.db.models.signals import pre_delete
+from django.test import override_settings
 import pytest
 
 import stochelo
@@ -1275,6 +1276,29 @@ def test_pg_range_fields(pg_env, mode):
     if use_wire:
         assert wire_snap.direct_wire_executions > 0
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
+
+
+@pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
+@pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
+@override_settings(USE_TZ=False)
+def test_datetime_range_contains_naive_bounds(pg_env, mode):
+    start = datetime.datetime(2025, 1, 1)
+    end = datetime.datetime(2025, 1, 2)
+    rows = W16RangeRow.objects.using(pg_env["stock"])
+    row = rows.create(label="naive", dt_range=(start, end))
+
+    def contains_bounds(alias):
+        selected = W16RangeRow.objects.using(alias).filter(pk=row.pk)
+        return [selected.filter(dt_range__contains=value).exists() for value in (start, end)]
+
+    expected = contains_bounds(pg_env["stock"])
+    assert expected == [True, False]
+    alias = pg_env["uni"] if mode == "unified_wire" else pg_env["stock"]
+    driver = nullcontext() if mode == "patch" else stochelo.direct_driver()
+    with stochelo.patch_django(), driver:
+        stochelo.reset_telemetry()
+        assert contains_bounds(alias) == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")

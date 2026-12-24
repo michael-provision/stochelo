@@ -3509,7 +3509,7 @@ def _pg_range_base_cast_type(field: models.Field) -> str | None:
     if ft is _DateRangeField:
         return "date"
     if ft is _DateTimeRangeField:
-        return "timestamp with time zone" if settings.USE_TZ else "timestamp"
+        return "timestamp with time zone"
     return None
 
 
