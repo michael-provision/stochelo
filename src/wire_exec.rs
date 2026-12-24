@@ -2050,7 +2050,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             let Kind::Array(elem_ty) = ty.kind() else {
                 return Err(WireError::UnsupportedParam);
             };
-            if let Some(text) = p.temporal_array_text(elem_ty)? {
+            if let Some(text) = p.array_text_for_binding(elem_ty)? {
                 return Ok(PgBoundParam::TextFmt(text));
             }
             let (dims, flat_items) = flatten_nd_wire_array(items)?;
@@ -2446,12 +2446,15 @@ pub(crate) fn encode_wire_params_untyped_text(
     Ok(out)
 }
 
-pub(crate) fn is_pg_temporal_type(ty: &Type) -> bool {
-    matches!(*ty, Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ)
+pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
+    matches!(
+        *ty,
+        Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::FLOAT4 | Type::FLOAT8
+    )
 }
 
 impl WireParam {
-    pub(crate) fn temporal_array_text(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
+    pub(crate) fn array_text_for_binding(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
         fn needs_text(value: &WireParam, elem_ty: &Type) -> bool {
             match value {
                 WireParam::Str(_) => true,
@@ -2462,7 +2465,7 @@ impl WireParam {
         }
 
         if let Self::Array(items) = self
-            && is_pg_temporal_type(elem_ty)
+            && pg_requires_text_input(elem_ty)
             && needs_text(self, elem_ty)
         {
             return format_pg_array_text_literal_wire(items).map(Some);
@@ -2503,7 +2506,7 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        if is_pg_temporal_type(ty)
+        if pg_requires_text_input(ty)
             && let WireParam::Str(text) = p
             && !text.contains('\0')
         {
@@ -6436,8 +6439,10 @@ mod tests {
     }
 
     #[test]
-    fn pg_date_time_strings_keep_server_parsing() {
+    fn pg_scalar_array_strings_keep_server_parsing() {
         for (ty, array_ty, text) in [
+            (Type::FLOAT4, Type::FLOAT4_ARRAY, "1e50"),
+            (Type::FLOAT8, Type::FLOAT8_ARRAY, "1e-999"),
             (Type::DATE, Type::DATE_ARRAY, "20250201"),
             (Type::TIME, Type::TIME_ARRAY, "01:23:45.1234567"),
         ] {

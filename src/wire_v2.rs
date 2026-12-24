@@ -4187,7 +4187,7 @@ mod py_wire_v2 {
         WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{
-        bind_pg_params, is_pg_temporal_type, widen_pg_float4, PgNumeric, WireDialect, WireError,
+        bind_pg_params, pg_requires_text_input, widen_pg_float4, PgNumeric, WireDialect, WireError,
         WireParam, COERCE_NONE,
     };
     use crate::NativeQueryPlan;
@@ -7260,12 +7260,10 @@ mod py_wire_v2 {
         obj: &Bound<'_, PyAny>,
         ty: &PgType,
     ) -> PyResult<PgDbapiBoundParam> {
-        if is_pg_temporal_type(ty)
-            && let Ok(py_str) = obj.cast::<PyString>()
-        {
+        if let Ok(py_str) = obj.cast::<PyString>() {
             let text = py_str.to_str()?;
             ensure_pg_text_has_no_nul(py, text)?;
-            return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
+            return Ok(bind_text_or_textfmt(ty, text.to_owned()));
         }
         if *ty == PgType::TSTZ_RANGE
             && let Ok(range) = extract_wire_param_item(py, obj, false)
@@ -7574,12 +7572,12 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
-                if is_pg_temporal_type(elem_ty)
+                if pg_requires_text_input(elem_ty)
                     && infer_pg_param_oid_py(obj)? != ty.oid()
                     && let Ok(array) = extract_wire_param_item(py, obj, true)
                     && let Some(text) = array
-                        .temporal_array_text(elem_ty)
-                        .map_err(|_| PyValueError::new_err("invalid temporal array"))?
+                        .array_text_for_binding(elem_ty)
+                        .map_err(|_| PyValueError::new_err("invalid array parameter"))?
                 {
                     return Ok(PgDbapiBoundParam::TextFmt(text));
                 }

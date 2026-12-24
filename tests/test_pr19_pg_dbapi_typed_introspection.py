@@ -442,6 +442,43 @@ def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
         assert uc.fetchone() == (1,)
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_float_strings_cannot_store_silent_overflow_or_underflow(pg_pair, threshold):
+    alias = "pr19_float_input"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE float_input (x float4, y float8, z float8[])")
+            for values in (
+                ("1e50", None, None),
+                ("1e-50", None, None),
+                (None, "1e999", None),
+                (None, "1e-999", None),
+                (None, None, ["1e-999", None]),
+            ):
+                with pytest.raises(DataError) as exc:
+                    cursor.execute("INSERT INTO float_input VALUES (%s, %s, %s)", values)
+                assert exc.value.__cause__.sqlstate == "22003"
+            cursor.execute(
+                "INSERT INTO float_input VALUES (%s, %s, %s)",
+                ("Infinity", "-Infinity", ["1.25", None]),
+            )
+            cursor.execute("SELECT * FROM float_input")
+            assert cursor.fetchall() == [(float("inf"), float("-inf"), [1.25, None])]
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_invalid_integer_string_reports_server_error(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            with pytest.raises(DataError) as exc:
+                cursor.execute("SELECT %s::integer", ("invalid",))
+            assert exc.value.__cause__.sqlstate == "22P02"
+
+
 def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
     stock, unified, _ = pg_pair
     sql = """SELECT 'a''b %%s / %%%% / é' AS "cost%%" """
@@ -773,6 +810,8 @@ def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
 def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
     stock_alias, unified_alias, _ = pg_pair
     queries = [
+        ("SELECT %s::boolean, %s::inet", ("of", "192.0.2/24")),
+        ("SELECT %s::uuid", ("{18d266ef-90ec-4442-ac5b-168b8769c74f}",)),
         ("SELECT ARRAY[1, 2]::bigint[] = %s::bigint[]", ([1, 2],)),
         ("SELECT %s || ARRAY['b']", (["a"],)),
         ("SELECT '%%', %s", ("%d",)),
