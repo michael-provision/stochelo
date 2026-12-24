@@ -3479,9 +3479,10 @@ def _patched_aggregate_impl(
             with _shadow.enter_shadow_context():
                 t0 = time.perf_counter_ns()
                 try:
-                    native_res = _execute_native_aggregate(
-                        self, conn, plan, required_joins, agg_metas
-                    )
+                    with _shadow.isolate_native_read(db_alias):
+                        native_res = _execute_native_aggregate(
+                            self, conn, plan, required_joins, agg_metas
+                        )
                 except Exception as exc:
                     native_err = exc
                 native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -5492,14 +5493,15 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                 with _shadow.enter_shadow_context():
                     t0 = time.perf_counter_ns()
                     try:
-                        execute_combinator_fetch(
-                            native_qs,
-                            _ORIG_METHODS["_fetch_all"],
-                            _resolve_items_converters,
-                            apply_row_converters,
-                            apply_row_coercions,
-                        )
-                        native_res = native_qs._result_cache
+                        with _shadow.isolate_native_read(_resolve_qs_db(self)):
+                            execute_combinator_fetch(
+                                native_qs,
+                                _ORIG_METHODS["_fetch_all"],
+                                _resolve_items_converters,
+                                apply_row_converters,
+                                apply_row_coercions,
+                            )
+                            native_res = native_qs._result_cache
                     except Exception as exc:
                         native_err = exc
                     native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -5644,18 +5646,19 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
             with _shadow.enter_shadow_context():
                 t0 = time.perf_counter_ns()
                 try:
-                    _execute_native_fetch(
-                        native_qs,
-                        conn,
-                        base_specs,
-                        rel_specs_by_key,
-                        for_update_args,
-                        selected_annotations,
-                        select_related_keys,
-                        joins_by_key,
-                        deferred,
-                    )
-                    native_res = native_qs._result_cache
+                    with _shadow.isolate_native_read(db_alias):
+                        _execute_native_fetch(
+                            native_qs,
+                            conn,
+                            base_specs,
+                            rel_specs_by_key,
+                            for_update_args,
+                            selected_annotations,
+                            select_related_keys,
+                            joins_by_key,
+                            deferred,
+                        )
+                        native_res = native_qs._result_cache
                 except Exception as exc:
                     native_err = exc
                 native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -5804,7 +5807,8 @@ def _patched_count_impl(self: QuerySet) -> int:
                 with _shadow.enter_shadow_context():
                     t0 = time.perf_counter_ns()
                     try:
-                        native_res = execute_combinator_count(native_qs, _ORIG_METHODS["count"])
+                        with _shadow.isolate_native_read(_resolve_qs_db(self)):
+                            native_res = execute_combinator_count(native_qs, _ORIG_METHODS["count"])
                     except Exception as exc:
                         native_err = exc
                     native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -5960,7 +5964,8 @@ def _patched_count_impl(self: QuerySet) -> int:
             with _shadow.enter_shadow_context():
                 t0 = time.perf_counter_ns()
                 try:
-                    native_res = _execute_native_count(exec_plan, conn)
+                    with _shadow.isolate_native_read(db_alias):
+                        native_res = _execute_native_count(exec_plan, conn)
                 except Exception as exc:
                     native_err = exc
                 native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -6071,7 +6076,8 @@ def _patched_exists_impl(self: QuerySet) -> bool:
                 with _shadow.enter_shadow_context():
                     t0 = time.perf_counter_ns()
                     try:
-                        native_res = execute_combinator_exists(native_qs, _ORIG_METHODS["exists"])
+                        with _shadow.isolate_native_read(_resolve_qs_db(self)):
+                            native_res = execute_combinator_exists(native_qs, _ORIG_METHODS["exists"])
                     except Exception as exc:
                         native_err = exc
                     native_us = (time.perf_counter_ns() - t0) / 1000.0
@@ -6226,7 +6232,8 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             with _shadow.enter_shadow_context():
                 t0 = time.perf_counter_ns()
                 try:
-                    native_res = _execute_native_exists(exec_plan, conn)
+                    with _shadow.isolate_native_read(db_alias):
+                        native_res = _execute_native_exists(exec_plan, conn)
                 except Exception as exc:
                     native_err = exc
                 native_us = (time.perf_counter_ns() - t0) / 1000.0
