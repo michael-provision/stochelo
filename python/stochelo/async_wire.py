@@ -1,3 +1,4 @@
+from _thread import LockType
 import asyncio
 from collections import Counter
 from collections.abc import Mapping
@@ -1532,7 +1533,7 @@ async def _run_async_wrapped_exec(
     fetch_mode: str,
     rowcount_fn: Callable[[Any], int] | None = None,
     cancel_state: list[Any] | None = None,
-    cancel_lock: threading.Lock | None = None,
+    cancel_lock: LockType | None = None,
 ) -> tuple[str, Any]:
     obs = target.obs
     obs_conn = obs.obs_conn
@@ -1789,7 +1790,7 @@ def _make_aatomic_sync_runner(
     tx: Any,
     method_name: str,
     build_args: Callable[[str, tuple[Any, ...]], tuple[Any, ...]],
-) -> tuple[Callable[[str, tuple[Any, ...]], Any], list[Any], threading.Lock]:
+) -> tuple[Callable[[str, tuple[Any, ...]], Any], list[Any], LockType]:
     cancel_state: list[Any] = [False, None]
     cancel_lock = threading.Lock()
 
