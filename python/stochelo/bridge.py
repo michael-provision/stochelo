@@ -2340,6 +2340,32 @@ def _attach_joins_local(
     return next_plan, merged, frozenset(mv_set)
 
 
+def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+    preserve_groups = (
+        _DJANGO_61
+        and qs._fields is not None
+        and qs._native_order_explicit
+        and plan.has_group_by()
+    )
+    if preserve_groups:
+        plan = plan.with_ordering_columns_in_group_by()
+    if (
+        (preserve_groups or plan.is_sliced() or plan.has_distinct_on())
+        and (
+            (qs._native_schema.default_ordering_edges and not qs._native_order_explicit)
+            or qs._native_order_joins
+        )
+    ):
+        plan, _ = attach_default_ordering_joins(
+            plan,
+            qs._native_schema,
+            qs._native_joins,
+            qs._native_order_explicit,
+            qs._native_order_joins,
+        )
+    return plan
+
+
 def attach_default_ordering_joins(
     plan: NativeQueryPlan,
     schema: ModelNativeSchema,
