@@ -63,7 +63,55 @@ pub enum SqlExpr {
     ConstFalse,
 }
 
+fn is_prequoted_identifier(identifier: &str) -> bool {
+    let bytes = identifier.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            return false;
+        }
+        i += 1;
+        let content_start = i;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if i == content_start {
+                    return false;
+                }
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+        if i < bytes.len() {
+            if bytes[i] != b'.' {
+                return false;
+            }
+            i += 1;
+            if i == bytes.len() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn quote_identifier(out: &mut String, identifier: &str) {
+    if is_prequoted_identifier(identifier) {
+        out.push_str(identifier);
+        return;
+    }
     out.push('"');
     if !identifier.as_bytes().contains(&b'"') {
         out.push_str(identifier);
@@ -8035,6 +8083,39 @@ mod tests {
         assert_eq!(
             pg.sql,
             "SELECT \"books\".\"id\", \"j1\".\"name\" FROM \"books\" LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"books\".\"author_id\" = \"j1\".\"id\") ORDER BY \"books\".\"id\" ASC FOR NO KEY UPDATE OF \"books\" SKIP LOCKED"
+        );
+    }
+    #[test]
+    fn quote_identifier_preserves_prequoted_and_escapes_embedded_quotes() {
+        let quote = |s: &str| {
+            let mut out = String::new();
+            quote_identifier(&mut out, s);
+            out
+        };
+        assert_eq!(quote("items"), "\"items\"");
+        assert_eq!(quote("\"foo\""), "\"foo\"");
+        assert_eq!(quote("\"quoted_id\""), "\"quoted_id\"");
+        assert_eq!(quote("\"myschema\".\"mytable\""), "\"myschema\".\"mytable\"");
+        assert_eq!(quote("\"my\"\"tbl\""), "\"my\"\"tbl\"");
+        assert_eq!(quote("my\"tbl"), "\"my\"\"tbl\"");
+        assert_eq!(quote("\"foo\"bar"), "\"\"\"foo\"\"bar\"");
+        assert_eq!(quote("foo\"bar\""), "\"foo\"\"bar\"\"\"");
+        assert_eq!(quote("\"\""), "\"\"\"\"\"\"");
+        assert_eq!(quote("\""), "\"\"\"\"");
+        assert_eq!(
+            quote("\"a\"; DROP TABLE x; --\""),
+            "\"\"\"a\"\"; DROP TABLE x; --\"\"\""
+        );
+
+        let ins_col = compile_insert_sql("schema_foo", &[], 1, Some("\"quoted_id\""), false);
+        assert_eq!(
+            ins_col,
+            "INSERT INTO \"schema_foo\" DEFAULT VALUES RETURNING \"schema_foo\".\"quoted_id\""
+        );
+        let ins_tbl = compile_insert_sql("\"foo\"", &[], 1, Some("id"), false);
+        assert_eq!(
+            ins_tbl,
+            "INSERT INTO \"foo\" DEFAULT VALUES RETURNING \"foo\".\"id\""
         );
     }
 }

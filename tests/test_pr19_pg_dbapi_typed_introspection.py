@@ -19,10 +19,11 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models, transaction
+from django.db import DataError, InterfaceError, connections, models, transaction
 from django.db.models import Max, Value
 from django.db.models.functions import Substr
 import psycopg
+from psycopg import sql
 from psycopg.types.json import Json, Jsonb
 import pytest
 
@@ -206,13 +207,14 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
 
     class _FakeConn:
         _session = _FakeSession()
+        load_text = None
 
     class _FakeWrapper:
         timezone = datetime.timezone.utc
@@ -609,3 +611,88 @@ def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
         finally:
             for alias in (stock_alias, unified_alias):
                 connections[alias].close()
+
+
+def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
+    stock_alias, unified_alias, _ = pg_pair
+    queries = [
+        ("SELECT ARRAY[1, 2]::bigint[] = %s::bigint[]", ([1, 2],)),
+        ("SELECT %s || ARRAY['b']", (["a"],)),
+        ("SELECT '%%', %s", ("%d",)),
+        ("SELECT 1 + %s, count(*) FROM generate_series(1, 3) n GROUP BY 1 + %s", (1, 1)),
+        ("SELECT DISTINCT n + %s FROM generate_series(1, 3) n ORDER BY n + %s", (1, 1)),
+        ("SELECT ARRAY['10.0.0.1', '::1']::inet[]", None),
+        ("SELECT ARRAY[int4range(1, 5)]", None),
+        ("SELECT 0.44444445::float4, ARRAY[0.1]::float4[]", None),
+        ("SELECT name FROM pg_cursors", None),
+        (sql.SQL("SELECT {}").format(sql.Literal("composed")), None),
+    ]
+    with connections[stock_alias].cursor() as sc, connections[unified_alias].cursor() as uc:
+        for query, params in queries:
+            sc.execute(query, params)
+            uc.execute(query, params)
+            assert uc.fetchall() == sc.fetchall(), query
+
+
+def test_pg_cursor_rejects_nul_and_use_after_close(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            with pytest.raises(DataError, match="NUL"):
+                cursor.execute("SELECT %s", ("a\x00b",))
+        assert cursor.closed
+        with pytest.raises(InterfaceError, match="the cursor is closed"):
+            cursor.execute("SELECT 1")
+
+
+def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMPORARY TABLE stochelo_copy (id integer, note text)")
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write_row((1, "tab\there"))
+            assert cursor.rowcount == 1
+            with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                copy.write("2\tplain\n")
+            with cursor.copy("COPY stochelo_copy TO STDOUT") as copy:
+                assert list(copy.rows()) == [("1", "tab\there"), ("2", "plain")]
+            with pytest.raises(RuntimeError, match="stop"):
+                with cursor.copy("COPY stochelo_copy FROM STDIN") as copy:
+                    copy.write("3\tdiscarded\n")
+                    raise RuntimeError("stop")
+            cursor.execute("SELECT count(*) FROM stochelo_copy")
+            assert cursor.fetchone() == (2,)
+            cursor.execute("DROP TABLE stochelo_copy")
+
+
+def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):
+    unified = connections[pg_pair[1]]
+    tz = datetime.timezone(datetime.timedelta(hours=-5))
+    with unified.cursor() as cursor:
+        for value in (datetime.datetime.max, datetime.datetime(1, 1, 1, 12)):
+            aware = value.replace(tzinfo=tz)
+            rows, _, _ = unified.connection._session.dbapi_execute(
+                "SELECT %s::timestamptz", (aware.isoformat(),), use_tz=True, tz=tz
+            )
+            assert rows == [(aware,)]
+
+
+def test_pg_bulk_create_rejects_over_long_strings_like_stock(pg_pair):
+    def build_record(**overrides) -> Pr19Record:
+        values = {
+            "uid": uuid.uuid4(),
+            "unit": "ok",
+            "small_code": 1,
+            "big_count": 1,
+            "amount": Decimal("1.5"),
+            "ratio": 0.5,
+            "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        }
+        return Pr19Record(**{**values, **overrides})
+
+    with stochelo.patch_django():
+        for alias in pg_pair[:2]:
+            manager = Pr19Record.objects.using(alias)
+            before = manager.count()
+            with pytest.raises(DataError, match="too long"):
+                manager.bulk_create([build_record(), build_record(unit="x" * 65)])
+            assert manager.count() == before

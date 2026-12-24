@@ -174,9 +174,11 @@ def renderTargetSql (segs : List TargetSegment) : String :=
   String.join (segs.map renderTargetSegment)
 
 /-- Lex a Django SQL string into structured segments (handling `'...'` with `''` escapes,
-`"..."` with `""` escapes, `%%` literal percent, and `%s` placeholders). -/
+`"..."` with `""` escapes, `%%` literal percent inside and outside quotes, and `%s`
+placeholders). -/
 private partial def scanQuoted (quote : Char) (acc : List Char) : List Char → (String × List Char)
   | [] => (String.ofList acc.reverse, [])
+  | '%' :: '%' :: rest => scanQuoted quote ('%' :: acc) rest
   | c :: rest =>
     if c == quote then
       match rest with

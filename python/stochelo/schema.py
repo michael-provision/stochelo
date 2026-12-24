@@ -825,6 +825,14 @@ def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) 
     )
 
 
+def has_nested_datetime(field: models.Field) -> bool:
+    if not hasattr(field, "base_field"):
+        return False
+    while hasattr(field, "base_field"):
+        field = field.base_field
+    return isinstance(field, models.DateTimeField)
+
+
 def _is_standard_pg_array_field(field: models.Field, depth: int = 0) -> bool:
     if _PgArrayField is None or type(field) is not _PgArrayField:
         return False
@@ -1738,10 +1746,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     )
     has_tz_sensitive_field = any(
         spec.is_datetime
-        or (
-            _PgDateTimeRangeField is not None
-            and type(spec.field) is _PgDateTimeRangeField
-        )
+        or has_nested_datetime(spec.field)
         or (
             not _is_standard_field_class(spec.field)
             and not spec.is_pg_array

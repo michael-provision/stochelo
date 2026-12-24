@@ -3281,7 +3281,7 @@ def _pg_array_cast_type(base_field: models.Field, _depth: int = 0) -> str | None
     if ft is models.DateField:
         return "date[]"
     if ft is models.DateTimeField:
-        return "timestamp with time zone[]" if settings.USE_TZ else "timestamp[]"
+        return "timestamp with time zone[]"
     if ft is models.TimeField:
         return "time[]"
     if isinstance(
@@ -3509,7 +3509,7 @@ def _pg_range_base_cast_type(field: models.Field) -> str | None:
     if ft is _DateRangeField:
         return "date"
     if ft is _DateTimeRangeField:
-        return "timestamp with time zone" if settings.USE_TZ else "timestamp"
+        return "timestamp with time zone"
     return None
 
 
@@ -5227,7 +5227,7 @@ def _stream_native_iterator(
                     if direct_mode is not None and direct_coercions_b is not None:
                         conn._named_cursor_idx += 1
                         curs_name = (
-                            f"_stochelo_curs_{threading.get_ident()}_{conn._named_cursor_idx}"
+                            f"_django_curs_{threading.get_ident()}_sync_{conn._named_cursor_idx}"
                         )
                         with_hold = bool(session.autocommit)
                         with conn.wrap_database_errors:

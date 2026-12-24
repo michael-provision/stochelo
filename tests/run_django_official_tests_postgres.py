@@ -9,11 +9,6 @@ import tempfile
 import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from official_known_failures import (
-    POSTGRES_BACKEND_KNOWN_FAILURES,
-    POSTGRES_KNOWN_FAILURES,
-    get_unexpected_failures,
-)
 from postgres_test_database import POSTGRES_TEST_DATABASE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +70,6 @@ def _write_temp_pg_settings(
     settings_dir: Path,
     default_test_db: str,
     other_test_db: str,
-    engine: str,
 ) -> str:
     module_name = "stochelo_pg_test_settings"
     host = os.environ.get("PGHOST", "localhost")
@@ -87,7 +81,7 @@ def _write_temp_pg_settings(
     settings_src = f"""
 DATABASES = {{
     "default": {{
-        "ENGINE": {engine!r},
+        "ENGINE": "django.db.backends.postgresql",
         "NAME": {dbname!r},
         "USER": {user!r},
         "PASSWORD": {password!r},
@@ -98,7 +92,7 @@ DATABASES = {{
         }},
     }},
     "other": {{
-        "ENGINE": {engine!r},
+        "ENGINE": "django.db.backends.postgresql",
         "NAME": {dbname!r},
         "USER": {user!r},
         "PASSWORD": {password!r},
@@ -127,7 +121,6 @@ def run_suite_subprocess(
     *,
     strangler_enabled: bool,
     test_db_prefix: str = "test_stochelo_djtest_pg",
-    engine: str = "django.db.backends.postgresql",
     verbosity: int = 1,
 ) -> dict:
     if not DJANGO_TESTS_DIR.exists():
@@ -145,9 +138,7 @@ def run_suite_subprocess(
 
     with tempfile.TemporaryDirectory(prefix="stochelo_pg_settings_") as tmp_dir:
         settings_dir = Path(tmp_dir)
-        settings_module = _write_temp_pg_settings(
-            settings_dir, default_test_db, other_test_db, engine
-        )
+        settings_module = _write_temp_pg_settings(settings_dir, default_test_db, other_test_db)
 
         runner_code = f"""
 import json
@@ -228,7 +219,6 @@ print("STRANGLER_PG_REPORT_JSON:" + json.dumps(result))
             f"Django PostgreSQL test runner failed to emit report (rc={proc.returncode})"
         )
     stderr_lines = proc.stderr.splitlines()
-    report["stderr"] = proc.stderr
     report["stderr_tail"] = "\n".join(stderr_lines[-200:])
     ran_line = next((ln for ln in reversed(stderr_lines) if ln.startswith("Ran ")), "")
     report["ran_summary"] = ran_line
@@ -248,11 +238,6 @@ def main() -> None:
         "--skip-stock",
         action="store_true",
         help="Run only the Stochelo strangler pass (skip stock Django baseline pass).",
-    )
-    parser.add_argument(
-        "--stochelo-backend",
-        action="store_true",
-        help="Run the Stochelo strangler pass on stochelo.backends.postgresql.",
     )
     parser.add_argument(
         "--test-db",
@@ -291,23 +276,13 @@ def main() -> None:
         suites,
         strangler_enabled=True,
         test_db_prefix=args.test_db,
-        engine=(
-            "stochelo.backends.postgresql"
-            if args.stochelo_backend
-            else "django.db.backends.postgresql"
-        ),
         verbosity=args.verbosity,
     )
     print(f"[strangler-pg] failures={strangled['failures']} ({strangled['ran_summary']})")
     print(f"[telemetry-pg] {json.dumps(strangled['telemetry'], indent=2)}")
-    known_failures = (
-        POSTGRES_BACKEND_KNOWN_FAILURES if args.stochelo_backend else POSTGRES_KNOWN_FAILURES
-    )
-    unexpected = get_unexpected_failures(strangled, known_failures)
-    if unexpected:
-        print("=== UNEXPECTED STRANGLER POSTGRES FAILURES ===")
-        print("\n".join(unexpected))
-        print(strangled["stderr"])
+    if strangled["failures"] > 0:
+        print("=== STRANGLER POSTGRES FAILURE DETAILS ===")
+        print(strangled["stderr_tail"])
         sys.exit(1)
 
 

@@ -130,6 +130,10 @@ class _RustSqliteDbapiCursor:
         self._idx: int = 0
         self._closed: bool = False
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise Database.ProgrammingError("Cannot operate on a closed cursor.")
+
     def convert_query(self, query: str, *, param_names: list[str] | None = None) -> str:
         if param_names is None:
             cached = _SQLITE_CONVERT_QUERY_CACHE.get(query)
@@ -143,6 +147,7 @@ class _RustSqliteDbapiCursor:
         return query % {name: f":{name}" for name in param_names}
 
     def execute(self, query: str, params: Any = None) -> "_RustSqliteDbapiCursor":
+        self._check_open()
         if params is not None:
             param_names = list(params) if isinstance(params, Mapping) else None
             query = self.convert_query(query, param_names=param_names)
@@ -180,6 +185,7 @@ class _RustSqliteDbapiCursor:
         return self
 
     def executemany(self, query: str, param_list: Any) -> "_RustSqliteDbapiCursor":
+        self._check_open()
         peekable, param_list = tee(iter(param_list))
         first = next(peekable, None)
         param_names = list(first) if first is not None and isinstance(first, Mapping) else None
@@ -191,6 +197,7 @@ class _RustSqliteDbapiCursor:
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:
+        self._check_open()
         if self._idx >= len(self._rows):
             return None
         row = self._rows[self._idx]
@@ -198,6 +205,7 @@ class _RustSqliteDbapiCursor:
         return row
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        self._check_open()
         n = self.arraysize if size is None else size
         if n <= 0 or self._idx >= len(self._rows):
             return []
@@ -207,6 +215,7 @@ class _RustSqliteDbapiCursor:
         return out
 
     def fetchall(self) -> list[tuple[Any, ...]]:
+        self._check_open()
         if self._idx >= len(self._rows):
             return []
         out = self._rows[self._idx :]
@@ -267,6 +276,9 @@ class _RustSqliteDbapiConnection:
 
     def getlimit(self, category: int) -> int:
         return self._session.getlimit(category)
+
+    def setlimit(self, category: int, limit: int) -> int:
+        return self._session.setlimit(category, limit)
 
     def create_function(
         self,

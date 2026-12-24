@@ -212,6 +212,10 @@ pub enum WireError {
 /// placeholders while preserving single-quoted string literals (`'...'` with `''` escapes),
 /// double-quoted identifiers (`"..."` with `""` escapes), and SQL comments (`/* ... */`, `-- ...`)
 /// verbatim, and unescaping `%%` -> `%`.
+pub(crate) fn widen_pg_float4(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(f64::from(value))
+}
+
 pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -237,7 +241,7 @@ pub fn rewrite_django_sql(sql: &str, dialect: WireDialect) -> (String, usize) {
                     i += 1;
                 }
             }
-            out.push_str(&sql[start..i]);
+            out.push_str(&sql[start..i].replace("%%", "%"));
         } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -2952,7 +2956,7 @@ pub mod py_wire {
         is_valid_ymd, parse_iso_date, parse_iso_datetime, parse_iso_time, parse_prepare_threshold,
         parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu, pg_micros_to_ymdhmsu,
         rewrite_django_sql, ymdhmsu_to_pg_micros, PgAnyPresent, PgNumeric, PgRawBytes, WireDialect,
-        WireError, WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
+        widen_pg_float4, WireError, WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
         COERCE_DURATION, COERCE_FLOAT, COERCE_HSTORE, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY,
         COERCE_NONE, COERCE_RANGE, COERCE_RANGE_NAIVE, COERCE_STR, COERCE_TIME, COERCE_UUID,
@@ -3795,7 +3799,9 @@ pub mod py_wire {
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(f) => coerce_float_to_py(py, f as f64, coercion, cache),
+                        Some(f) => {
+                            coerce_float_to_py(py, widen_pg_float4(f), coercion, cache)
+                        }
                     },
                     PgType::FLOAT8 => match self
                         .try_get::<_, Option<f64>>(idx)
@@ -4154,7 +4160,7 @@ pub mod py_wire {
                                                 let f = f32::from_be_bytes(arr);
                                                 OwnedPyPtr::from_new(
                                                     py,
-                                                    ffi::PyFloat_FromDouble(f64::from(f)),
+                                                    ffi::PyFloat_FromDouble(widen_pg_float4(f)),
                                                 )
                                                 .map_err(|_| WireError::CoercionFailed)?
                                             }
@@ -5990,7 +5996,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rewrite_sql_sqlite_and_postgres_preserves_literals_and_identifiers() {
+    fn rewrite_sql_keeps_quoted_placeholders_and_unescapes_percent() {
         let sql = concat!(
             "SELECT \"t\".\"id\", \"100%s\" FROM \"t\" ",
             "WHERE \"t\".\"note\" != '%s''%s' ",
@@ -6010,7 +6016,7 @@ mod tests {
                 "AND \"t\".\"a\" = ? ",
                 "AND \"t\".\"b\" LIKE ? ESCAPE '\\' ",
                 "AND \"t\".\"c\" = ? ",
-                "AND \"t\".\"pct\" = '100%%' ",
+                "AND \"t\".\"pct\" = '100%' ",
                 "AND \"t\".\"mod\" = 10 % 3"
             )
         );
@@ -6025,7 +6031,7 @@ mod tests {
                 "AND \"t\".\"a\" = $1 ",
                 "AND \"t\".\"b\" LIKE $2 ESCAPE '\\' ",
                 "AND \"t\".\"c\" = $3 ",
-                "AND \"t\".\"pct\" = '100%%' ",
+                "AND \"t\".\"pct\" = '100%' ",
                 "AND \"t\".\"mod\" = 10 % 3"
             )
         );
