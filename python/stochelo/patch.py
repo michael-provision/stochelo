@@ -103,6 +103,7 @@ from stochelo.bridge import (
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
+    prepare_count_plan,
     build_native_agg,
     build_native_distinct_fields,
     build_native_filter,
@@ -3028,6 +3029,8 @@ def _apply_native_annotate(
                 next_plan = next_plan.with_group_by([p for _, p in group_terms])
             else:
                 next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(group_terms))
+            if self._native_has_expr_order and next_plan.has_ungrouped_ordering_expression():
+                return _fallback("has_annotations_or_expressions")
             next_group_by = tuple(group_terms)
 
         new_select_keys = tuple(keys_list)
@@ -6342,20 +6345,7 @@ def _patched_count_impl(self: QuerySet) -> int:
                         ):
                             full_group_cnt.append(p_g)
                     exec_plan = exec_plan.with_group_by(full_group_cnt)
-    if (
-        (plan.is_sliced() or plan.has_distinct_on())
-        and (
-            (self._native_schema.default_ordering_edges and not self._native_order_explicit)
-            or self._native_order_joins
-        )
-    ):
-        exec_plan, _ = attach_default_ordering_joins(
-            exec_plan,
-            self._native_schema,
-            self._native_joins,
-            self._native_order_explicit,
-            self._native_order_joins,
-        )
+    exec_plan = prepare_count_plan(self, exec_plan)
 
     if _shadow._SHADOW_ENABLED:
         action = _shadow.decide_shadow_action()

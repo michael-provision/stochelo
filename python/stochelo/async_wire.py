@@ -90,6 +90,7 @@ from stochelo.bridge import (
     _prep_write_scalar,
     apply_row_converters,
     attach_default_ordering_joins,
+    prepare_count_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
     prepare_bulk_create_rich_params,
@@ -6097,14 +6098,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
                 elif ann.scalar is not None:
                     model_items_cnt.append(("expr", (alias, ann.scalar)))
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
-    if plan.is_sliced() or plan.has_distinct_on():
-        exec_plan, _ = attach_default_ordering_joins(
-            exec_plan,
-            schema,
-            getattr(qs, "_native_joins", {}),
-            order_explicit,
-            getattr(qs, "_native_order_joins", None),
-        )
+    exec_plan = prepare_count_plan(qs, exec_plan)
 
     u4, u7, u7s = exec_plan.uuid_feature_flags()
     if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):

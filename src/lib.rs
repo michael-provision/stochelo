@@ -4469,6 +4469,33 @@ pub(crate) mod py_bindings {
             next
         }
 
+        fn has_ungrouped_ordering_expression(&self) -> bool {
+            self.effective_ordering().iter().any(|term| {
+                matches!(&term.target, OrderTarget::Expr(expr)
+                    if !expr.contains_agg()
+                        && !matches!(expr, ScalarExpr::Lit(_))
+                        && !self.group_by.iter().any(|group| {
+                            matches!(group, GroupByTerm::Expr(e) if e == expr)
+                        }))
+            })
+        }
+
+        fn with_ordering_columns_in_group_by(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            for term in self.effective_ordering() {
+                if let OrderTarget::Col(col) = &term.target {
+                    let group = GroupByTerm::Col(col.clone());
+                    if !next.group_by.contains(&group) {
+                        next.group_by.push(group);
+                        if next.distinct && !next.select_items.contains(&SelectItem::Col(col.clone())) {
+                            next.select_items.push(SelectItem::Col(col.clone()));
+                        }
+                    }
+                }
+            }
+            next
+        }
+
         fn with_group_by_items(
             &self,
             py: Python<'_>,

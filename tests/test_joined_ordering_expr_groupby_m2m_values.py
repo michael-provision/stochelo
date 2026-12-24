@@ -1210,6 +1210,58 @@ def _run_expr_groupby_suite(alias: str, *, use_direct_wire: bool = False) -> Non
     _assert_parity_allow_fallback(run_ungrouped_order_fallback, use_direct_wire=use_direct_wire)
 
 
+def _invoice_groups(alias):
+    return JogInvoice.objects.using(alias).values("status").annotate(total=Count("id"))
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_grouped_counts_preserve_explicit_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def counts():
+        groups = _invoice_groups(alias)
+        tickets = JogTicket.objects.using(alias).values("priority").annotate(n=Count("id"))
+        by_expr = (
+            JogInvoice.objects.using(alias)
+            .order_by(F("id") + Value(1))
+            .values("status")
+            .annotate(total=Count("id"))
+        )
+        return (
+            groups.order_by("id").count(),
+            groups.order_by("-id").count(),
+            groups.order_by("status").count(),
+            groups.order_by("-total").count(),
+            groups.order_by("id")[1:4].count(),
+            groups.count(),
+            tickets.order_by("department__division__code").count(),
+            groups.order_by("id").distinct().count(),
+            by_expr.count(),
+            len(by_expr),
+        )
+
+    expected = counts()
+    if django.VERSION >= (6, 1):
+        assert expected[0] == len(_invoice_groups(alias).order_by("id")) == 6
+    with stochelo.patch_django():
+        assert counts() == expected
+        with stochelo.direct_driver():
+            assert counts() == expected
+
+
+def test_grouped_counts_async_pg_wire(pg_db):
+    expected = _invoice_groups(pg_db).order_by("-id").count()
+
+    async def count():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_async_wire_telemetry()
+            result = await _invoice_groups(pg_db).order_by("-id").acount()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
+            return result
+
+    assert asyncio.run(count()) == expected
+
+
 def test_jog_feature2_sqlite(sqlite_db):
     _run_expr_groupby_suite(sqlite_db, use_direct_wire=False)
 
