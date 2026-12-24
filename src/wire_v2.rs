@@ -1384,9 +1384,9 @@ pub(crate) fn sqlite_auth_action_to_parts<'a>(
 struct SqliteSessionCore {
     owner_pid: u32,
     conn: Option<SqliteConnection>,
-    sql_cache: HashMap<String, (String, usize)>,
+    sql_cache: std::cell::RefCell<HashMap<String, (String, usize)>>,
     #[cfg(feature = "python")]
-    scratch_sql: String,
+    scratch_sql: std::cell::RefCell<String>,
     isolation_level: Option<String>,
 }
 
@@ -1406,7 +1406,7 @@ impl SqliteSessionCore {
             if let Some(c) = self.conn.take() {
                 std::mem::forget(c);
             }
-            self.sql_cache.clear();
+            self.sql_cache.get_mut().clear();
         }
     }
 
@@ -1428,9 +1428,9 @@ impl SqliteSessionCore {
         Ok(Self {
             owner_pid: std::process::id(),
             conn: Some(conn),
-            sql_cache: HashMap::new(),
+            sql_cache: Default::default(),
             #[cfg(feature = "python")]
-            scratch_sql: String::with_capacity(256),
+            scratch_sql: std::cell::RefCell::new(String::with_capacity(256)),
             isolation_level: Some(String::new()),
         })
     }
@@ -1468,8 +1468,8 @@ impl SqliteSessionCore {
         Ok(())
     }
 
-    fn begin_tx(&mut self, mode: Option<&str>) -> Result<(), rusqlite::Error> {
-        let Some(conn) = self.conn.as_mut() else {
+    fn begin_tx(&self, mode: Option<&str>) -> Result<(), rusqlite::Error> {
+        let Some(conn) = self.conn.as_ref() else {
             return Ok(());
         };
         match mode {
@@ -1498,28 +1498,28 @@ impl SqliteSessionCore {
         Ok(())
     }
 
-    fn commit_tx(&mut self) -> Result<(), rusqlite::Error> {
-        if let Some(conn) = self.conn.as_mut() {
-            if !conn.is_autocommit() {
-                let mut stmt = conn.prepare_cached("COMMIT")?;
-                stmt.raw_execute()?;
-            }
+    fn commit_tx(&self) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_ref()
+            && !conn.is_autocommit()
+        {
+            let mut stmt = conn.prepare_cached("COMMIT")?;
+            stmt.raw_execute()?;
         }
         Ok(())
     }
 
-    fn rollback_tx(&mut self) -> Result<(), rusqlite::Error> {
-        if let Some(conn) = self.conn.as_mut() {
-            if !conn.is_autocommit() {
-                let mut stmt = conn.prepare_cached("ROLLBACK")?;
-                stmt.raw_execute()?;
-            }
+    fn rollback_tx(&self) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_ref()
+            && !conn.is_autocommit()
+        {
+            let mut stmt = conn.prepare_cached("ROLLBACK")?;
+            stmt.raw_execute()?;
         }
         Ok(())
     }
 
-    fn execute_control_sql(&mut self, sql: &str) -> Result<(), rusqlite::Error> {
-        if let Some(conn) = self.conn.as_mut() {
+    fn execute_control_sql(&self, sql: &str) -> Result<(), rusqlite::Error> {
+        if let Some(conn) = self.conn.as_ref() {
             conn.execute_batch(sql)?;
         }
         Ok(())
@@ -1541,7 +1541,7 @@ impl SqliteSessionCore {
 
     #[allow(dead_code)]
     fn with_wire_rows<T, F>(
-        &mut self,
+        &self,
         django_sql: &str,
         params: &[WireParam],
         mut f: F,
@@ -1553,12 +1553,13 @@ impl SqliteSessionCore {
             conn, sql_cache, ..
         } = self;
         let conn = conn
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(django_sql) {
+        let mut cache = sql_cache.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
+        let (sqlite_sql, expected_params) = if let Some(hit) = cache.get(django_sql) {
             hit
         } else {
-            Self::rewrite_cached(sql_cache, django_sql)
+            Self::rewrite_cached(&mut cache, django_sql)
         };
         if *expected_params != params.len() {
             return Err(WireError::ParamCountMismatch);
@@ -1566,6 +1567,7 @@ impl SqliteSessionCore {
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
             .map_err(map_sqlite_wire_err)?;
+        drop(cache);
         let mut rows = stmt
             .query(params_from_iter(params.iter()))
             .map_err(map_sqlite_wire_err)?;
@@ -1574,7 +1576,7 @@ impl SqliteSessionCore {
 
     #[cfg(feature = "python")]
     fn with_wire_rows_py<T, F>(
-        &mut self,
+        &self,
         django_sql: &str,
         params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
         mut f: F,
@@ -1586,12 +1588,13 @@ impl SqliteSessionCore {
             conn, sql_cache, ..
         } = self;
         let conn = conn
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(django_sql) {
+        let mut cache = sql_cache.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
+        let (sqlite_sql, expected_params) = if let Some(hit) = cache.get(django_sql) {
             hit
         } else {
-            Self::rewrite_cached(sql_cache, django_sql)
+            Self::rewrite_cached(&mut cache, django_sql)
         };
         if *expected_params != params.len() {
             return Err(WireError::ParamCountMismatch);
@@ -1599,6 +1602,7 @@ impl SqliteSessionCore {
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
             .map_err(map_sqlite_wire_err)?;
+        drop(cache);
         if params.is_empty() {
             stmt.clear_bindings();
         } else {
@@ -1610,7 +1614,7 @@ impl SqliteSessionCore {
 
     #[cfg(feature = "python")]
     fn with_direct_sqlite_rows_sql_params<T, F>(
-        &mut self,
+        &self,
         py: pyo3::Python<'_>,
         sqlite_sql: &str,
         expected_params: usize,
@@ -1627,7 +1631,7 @@ impl SqliteSessionCore {
         }
         let conn = self
             .conn
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
@@ -1649,7 +1653,7 @@ impl SqliteSessionCore {
 
     #[cfg(feature = "python")]
     fn with_get_pk_rows<T, F>(
-        &mut self,
+        &self,
         py: pyo3::Python<'_>,
         table: &str,
         pk_col: &str,
@@ -1666,10 +1670,11 @@ impl SqliteSessionCore {
             conn, scratch_sql, ..
         } = self;
         let conn = conn
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
+        let mut scratch_sql = scratch_sql.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
         crate::plan_exec::py_plan_exec::build_get_pk_sql_from_py(
-            scratch_sql,
+            &mut scratch_sql,
             table,
             pk_col,
             select_cols,
@@ -1679,6 +1684,7 @@ impl SqliteSessionCore {
         let mut stmt = conn
             .prepare_cached(scratch_sql.as_str())
             .map_err(map_sqlite_wire_err)?;
+        drop(scratch_sql);
         stmt.clear_bindings();
         if !pk_is_null {
             if let Err(err) = crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
@@ -4614,7 +4620,7 @@ mod py_wire_v2 {
     use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTimeoutError, PyValueError};
     use pyo3::ffi;
     use pyo3::prelude::*;
-    use pyo3::sync::PyOnceLock;
+    use pyo3::sync::{MutexExt, PyOnceLock};
     use pyo3::types::{
         PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess,
         PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString, PyTime, PyTimeAccess,
@@ -6105,10 +6111,50 @@ mod py_wire_v2 {
         Ok(())
     }
 
+    struct ActiveSqliteHook<'a>(&'a AtomicBool);
+
+    impl<'a> ActiveSqliteHook<'a> {
+        fn enter(flag: &'a AtomicBool) -> Self {
+            flag.store(true, Ordering::Relaxed);
+            Self(flag)
+        }
+    }
+
+    impl Drop for ActiveSqliteHook<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    struct SqliteSessionState {
+        core: std::cell::RefCell<SqliteSessionCore>,
+        in_hook: Arc<AtomicBool>,
+    }
+
+    impl SqliteSessionState {
+        fn read(&self, py: Python<'_>) -> PyResult<std::cell::Ref<'_, SqliteSessionCore>> {
+            if self.in_hook.load(Ordering::Relaxed) {
+                return Err(sqlite_programming_err_to_py(
+                    py,
+                    "Cannot reenter a SQLite authorizer or progress handler.".to_owned(),
+                ));
+            }
+            self.core.try_borrow().map_err(|_| Self::busy(py))
+        }
+
+        fn write(&self, py: Python<'_>) -> PyResult<std::cell::RefMut<'_, SqliteSessionCore>> {
+            self.core.try_borrow_mut().map_err(|_| Self::busy(py))
+        }
+
+        fn busy(py: Python<'_>) -> PyErr {
+            sqlite_programming_err_to_py(py, "SQLite connection is busy.".to_owned())
+        }
+    }
+
     #[pyclass]
     pub struct RustSqliteSession {
         owner_pid: u32,
-        inner: Mutex<SqliteSessionCore>,
+        inner: parking_lot::ReentrantMutex<SqliteSessionState>,
     }
 
     impl RustSqliteSession {
@@ -6124,11 +6170,9 @@ mod py_wire_v2 {
         fn dbapi_guard(
             &self,
             py: Python<'_>,
-        ) -> PyResult<std::sync::MutexGuard<'_, SqliteSessionCore>> {
+        ) -> PyResult<parking_lot::ReentrantMutexGuard<'_, SqliteSessionState>> {
             self.ensure_owner_pid(py)?;
-            self.inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))
+            Ok(self.inner.lock_py_attached(py))
         }
 
         fn prepare_bindings<'a>(
@@ -6175,7 +6219,9 @@ mod py_wire_v2 {
         #[inline]
         fn discard_if_forked(&self) -> bool {
             if std::process::id() != self.owner_pid {
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Some(state) = self.inner.try_lock()
+                    && let Ok(mut guard) = state.core.try_borrow_mut()
+                {
                     guard.discard_inherited_after_fork();
                 }
                 true
@@ -6188,7 +6234,9 @@ mod py_wire_v2 {
         fn ensure_owner_pid(&self, py: Python<'_>) -> PyResult<()> {
             let pid = std::process::id();
             if pid != self.owner_pid {
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Some(state) = self.inner.try_lock()
+                    && let Ok(mut guard) = state.core.try_borrow_mut()
+                {
                     guard.discard_inherited_after_fork();
                 }
                 return Err(sqlite_operational_err_to_py(
@@ -6212,7 +6260,10 @@ mod py_wire_v2 {
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             Ok(Self {
                 owner_pid: std::process::id(),
-                inner: Mutex::new(core),
+                inner: parking_lot::ReentrantMutex::new(SqliteSessionState {
+                    core: std::cell::RefCell::new(core),
+                    in_hook: Arc::default(),
+                }),
             })
         }
 
@@ -6232,14 +6283,12 @@ mod py_wire_v2 {
         }
 
         #[getter]
-        fn in_transaction(&self) -> PyResult<bool> {
+        fn in_transaction(&self, py: Python<'_>) -> PyResult<bool> {
             if self.discard_if_forked() {
                 return Ok(false);
             }
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             Ok(guard
                 .conn
                 .as_ref()
@@ -6252,15 +6301,18 @@ mod py_wire_v2 {
             if self.discard_if_forked() {
                 return Ok(None);
             }
-            let guard = self.dbapi_guard(py)?;
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             Self::dbapi_connection(py, &guard)?;
             Ok(guard.isolation_level.clone())
         }
 
         #[setter]
         fn set_isolation_level(&self, py: Python<'_>, level: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.ensure_owner_pid(py)?;
             if level.is_none() {
-                let mut guard = self.dbapi_guard(py)?;
+                let state = self.inner.lock_py_attached(py);
+                let mut guard = state.write(py)?;
                 Self::dbapi_connection(py, &guard)?;
                 guard.isolation_level = None;
                 guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))?;
@@ -6277,80 +6329,61 @@ mod py_wire_v2 {
                     .ok_or_else(|| PyValueError::new_err(
                         "isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'",
                     ))?;
-                self.dbapi_guard(py)?.isolation_level = Some(mode.to_owned());
+                self.inner.lock_py_attached(py).write(py)?.isolation_level = Some(mode.to_owned());
             }
             Ok(())
         }
 
-        fn is_closed(&self) -> PyResult<bool> {
+        fn is_closed(&self, py: Python<'_>) -> PyResult<bool> {
             if self.discard_if_forked() {
                 return Ok(true);
             }
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             Ok(guard.conn.is_none())
         }
 
-        fn close(&self) -> PyResult<()> {
+        fn close(&self, py: Python<'_>) -> PyResult<()> {
             if self.discard_if_forked() {
                 return Ok(());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard.sql_cache.clear();
+            let state = self.inner.lock_py_attached(py);
+            let mut guard = state.write(py)?;
+            guard.sql_cache.get_mut().clear();
             guard.conn = None;
             Ok(())
         }
 
         #[pyo3(signature = (mode=None))]
         fn begin(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             guard.begin_tx(mode).map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn execute_control(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             guard
                 .execute_control_sql(sql)
                 .map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn commit(&self, py: Python<'_>) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             guard.rollback_tx().map_err(|e| sqlite_err_to_py(py, e))
         }
 
         fn getlimit(&self, py: Python<'_>, category: i32) -> PyResult<i32> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6361,11 +6394,8 @@ mod py_wire_v2 {
         }
 
         fn setlimit(&self, py: Python<'_>, category: i32, limit: i32) -> PyResult<i32> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.write(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6385,11 +6415,8 @@ mod py_wire_v2 {
             func: Py<PyAny>,
             deterministic: bool,
         ) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.write(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6421,11 +6448,8 @@ mod py_wire_v2 {
             nargs: i32,
             agg_cls: Py<PyAny>,
         ) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.write(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6448,11 +6472,8 @@ mod py_wire_v2 {
             handler: Option<Py<PyAny>>,
             n: i32,
         ) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.write(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6460,9 +6481,11 @@ mod py_wire_v2 {
             match handler {
                 Some(func) if n > 0 => {
                     let func_wrap = AssertUnwindSafe(func);
+                    let in_hook = state.in_hook.clone();
                     conn.progress_handler(
                         n as c_int,
                         Some(move || -> bool {
+                            let _hook = ActiveSqliteHook::enter(&in_hook);
                             Python::attach(|py| match func_wrap.0.call0(py) {
                                 Ok(res) => res.is_truthy(py).unwrap_or(true),
                                 Err(_) => true,
@@ -6482,12 +6505,9 @@ mod py_wire_v2 {
             py: Python<'_>,
             callback: Option<Py<PyAny>>,
         ) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard.sql_cache.clear();
+            let state = self.dbapi_guard(py)?;
+            let mut guard = state.write(py)?;
+            guard.sql_cache.get_mut().clear();
             let conn = guard
                 .conn
                 .as_ref()
@@ -6496,10 +6516,12 @@ mod py_wire_v2 {
             match callback {
                 Some(func) => {
                     let func_wrap = AssertUnwindSafe(func);
+                    let in_hook = state.in_hook.clone();
                     conn.authorizer(Some(
                         move |ctx: rusqlite::hooks::AuthContext<'_>| -> rusqlite::hooks::Authorization {
                             let (action_code, arg1, arg2) =
                                 super::sqlite_auth_action_to_parts(ctx.action);
+                            let _hook = ActiveSqliteHook::enter(&in_hook);
                             Python::attach(|py| {
                                 let res = func_wrap.0.call1(
                                     py,
@@ -6542,11 +6564,8 @@ mod py_wire_v2 {
             sleep_ms: u64,
             progress: Option<Py<PyAny>>,
         ) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let src = guard
                 .conn
                 .as_ref()
@@ -6575,51 +6594,28 @@ mod py_wire_v2 {
             }
             let self_addr = std::ptr::from_ref(self) as usize;
             let target_addr = std::ptr::from_ref(target) as usize;
-            if self_addr < target_addr {
-                let src_guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-                let mut dst_guard = target
-                    .inner
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-                let src = src_guard
-                    .conn
-                    .as_ref()
-                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
-                let dst = dst_guard
-                    .conn
-                    .as_mut()
-                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
-                run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
+            let (src_state, dst_state) = if self_addr < target_addr {
+                (self.inner.lock_py_attached(py), target.inner.lock_py_attached(py))
             } else {
-                let mut dst_guard = target
-                    .inner
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-                let src_guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-                let src = src_guard
-                    .conn
-                    .as_ref()
-                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
-                let dst = dst_guard
-                    .conn
-                    .as_mut()
-                    .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
-                run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
-            }
+                let dst = target.inner.lock_py_attached(py);
+                (self.inner.lock_py_attached(py), dst)
+            };
+            let src_guard = src_state.read(py)?;
+            let mut dst_guard = dst_state.write(py)?;
+            let src = src_guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            let dst = dst_guard
+                .conn
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
         }
 
         fn is_empty_schema(&self, py: Python<'_>) -> PyResult<bool> {
-            self.ensure_owner_pid(py)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let conn = guard
                 .conn
                 .as_ref()
@@ -6638,10 +6634,8 @@ mod py_wire_v2 {
                 return Ok(());
             }
             let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| Err("sqlite session lock poisoned"))?;
+                let state = self.inner.lock();
+                let mut guard = state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?;
                 let dst_conn = guard
                     .conn
                     .as_mut()
@@ -6670,7 +6664,7 @@ mod py_wire_v2 {
                         .map_err(Ok)?;
                 }
                 dst_conn.flush_prepared_statement_cache();
-                guard.sql_cache.clear();
+                guard.sql_cache.get_mut().clear();
                 Ok(())
             });
             match res {
@@ -6686,10 +6680,8 @@ mod py_wire_v2 {
                 return Ok(());
             }
             let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| Err("sqlite session lock poisoned"))?;
+                let state = self.inner.lock();
+                let mut guard = state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?;
                 let conn = guard
                     .conn
                     .as_mut()
@@ -6774,7 +6766,8 @@ mod py_wire_v2 {
                         || !SqliteAdapters::get(py)?.direct_row(row)? =>
                 {
                     let names = {
-                        let guard = self.dbapi_guard(py)?;
+                        let state = self.dbapi_guard(py)?;
+                        let guard = state.read(py)?;
                         let stmt = Self::prepare_bindings(&guard, py, sql, false)?;
                         Self::parameter_names(&stmt)
                     };
@@ -6782,7 +6775,8 @@ mod py_wire_v2 {
                 }
                 _ => None,
             };
-            let guard = self.dbapi_guard(py)?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let conn = Self::dbapi_connection(py, &guard)?;
 
             let kw = first_sql_keyword(sql);
@@ -6878,7 +6872,8 @@ mod py_wire_v2 {
             let mut total = 0;
             let mut pending = None;
             let names = {
-                let guard = self.dbapi_guard(py)?;
+                let state = self.dbapi_guard(py)?;
+                let guard = state.read(py)?;
                 let mut stmt = Self::prepare_bindings(&guard, py, sql, true)?;
                 if !Self::may_have_named_params(sql)
                     && (param_list.is_exact_instance_of::<PyList>()
@@ -6901,7 +6896,8 @@ mod py_wire_v2 {
 
             for item in pending.into_iter().chain(rows) {
                 let row = adapters.adapt_row(&names, &item?)?;
-                let guard = self.dbapi_guard(py)?;
+                let state = self.dbapi_guard(py)?;
+                let guard = state.read(py)?;
                 let conn = Self::dbapi_connection(py, &guard)?;
                 let mut stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
                 total += Self::execute_batch_row(py, &mut stmt, row.as_any())?;
@@ -6951,9 +6947,8 @@ mod py_wire_v2 {
                 &heap_ptrs
             };
 
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
@@ -7039,9 +7034,8 @@ mod py_wire_v2 {
             };
             let rel_specs = parse_wire_relation_specs(relations, dunder_new)?;
 
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
@@ -7106,9 +7100,8 @@ mod py_wire_v2 {
                 }
                 &heap_ptrs
             };
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
@@ -7152,9 +7145,8 @@ mod py_wire_v2 {
             self.ensure_owner_pid(py)?;
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let result = PyList::empty(py);
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
@@ -7210,10 +7202,8 @@ mod py_wire_v2 {
             sql: &str,
             params: &Bound<'_, PyTuple>,
         ) -> PyResult<Option<i64>> {
-            self.ensure_owner_pid(py)?;
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let res = guard.with_wire_rows_py(sql, params, |rows| {
                 match rows.next().map_err(map_sqlite_wire_err)? {
                     None => Ok(0),
@@ -7236,10 +7226,8 @@ mod py_wire_v2 {
             sql: &str,
             params: &Bound<'_, PyTuple>,
         ) -> PyResult<Option<bool>> {
-            self.ensure_owner_pid(py)?;
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let res = guard.with_wire_rows_py(sql, params, |rows| {
                 let hit = rows.next().map_err(map_sqlite_wire_err)?.is_some();
                 Ok(hit)
@@ -7264,9 +7252,8 @@ mod py_wire_v2 {
             let col_count = aliases.len();
             let mut cache = WirePyCache::new(py)?;
             let out_dict = PyDict::new(py);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_wire_rows_py(sql, params, |rows| {
                 let first = rows.next().map_err(map_sqlite_wire_err)?;
                 unsafe {
@@ -7322,24 +7309,24 @@ mod py_wire_v2 {
             params: &Bound<'py, PyTuple>,
             returning_single: bool,
         ) -> PyResult<Option<(i64, Py<PyAny>)>> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let SqliteSessionCore {
                 conn,
                 sql_cache,
                 isolation_level,
                 ..
-            } = &mut *guard;
-            let Some(conn) = conn.as_mut() else {
+            } = &*guard;
+            let Some(conn) = conn.as_ref() else {
                 return Ok(None);
             };
-            let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(sql) {
+            let Ok(mut rewrites) = sql_cache.try_borrow_mut() else {
+                return Ok(None);
+            };
+            let (sqlite_sql, expected_params) = if let Some(hit) = rewrites.get(sql) {
                 hit
             } else {
-                SqliteSessionCore::rewrite_cached(sql_cache, sql)
+                SqliteSessionCore::rewrite_cached(&mut rewrites, sql)
             };
             if *expected_params != params.len() {
                 return Ok(None);
@@ -7347,6 +7334,7 @@ mod py_wire_v2 {
             let mut stmt = conn
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
+            drop(rewrites);
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if params.is_empty() {
@@ -7392,23 +7380,24 @@ mod py_wire_v2 {
             self.ensure_owner_pid(py)?;
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let SqliteSessionCore {
                 conn,
                 sql_cache,
                 isolation_level,
                 ..
-            } = &mut *guard;
-            let Some(conn) = conn.as_mut() else {
+            } = &*guard;
+            let Some(conn) = conn.as_ref() else {
                 return Ok(None);
             };
-            let (sqlite_sql, expected_params) = if let Some(hit) = sql_cache.get(sql) {
+            let Ok(mut rewrites) = sql_cache.try_borrow_mut() else {
+                return Ok(None);
+            };
+            let (sqlite_sql, expected_params) = if let Some(hit) = rewrites.get(sql) {
                 hit
             } else {
-                SqliteSessionCore::rewrite_cached(sql_cache, sql)
+                SqliteSessionCore::rewrite_cached(&mut rewrites, sql)
             };
             if *expected_params != params.len() {
                 return Ok(None);
@@ -7416,6 +7405,7 @@ mod py_wire_v2 {
             let mut stmt = conn
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
+            drop(rewrites);
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if params.is_empty() {
@@ -7480,9 +7470,8 @@ mod py_wire_v2 {
                 return Ok(Some(PyList::empty(py)));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7538,9 +7527,8 @@ mod py_wire_v2 {
                 return Ok(Some(PyList::empty(py)));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7591,9 +7579,8 @@ mod py_wire_v2 {
                 return Ok(Some(PyList::empty(py)));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7632,9 +7619,8 @@ mod py_wire_v2 {
                 return Ok(Some(PyList::empty(py)));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7663,9 +7649,8 @@ mod py_wire_v2 {
                 return Ok(Some(0));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7701,9 +7686,8 @@ mod py_wire_v2 {
                 return Ok(Some(false));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7763,9 +7747,8 @@ mod py_wire_v2 {
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let mut cache = WirePyCache::new(py)?;
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7846,9 +7829,8 @@ mod py_wire_v2 {
                 return Ok(Some(PyList::empty(py)));
             }
             let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.inner.lock_py_attached(py);
+            let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
                 &sqlite_sql,
@@ -7892,10 +7874,8 @@ mod py_wire_v2 {
             use_inline_setattr: bool,
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            self.ensure_owner_pid(py)?;
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let run_res = guard.with_get_pk_rows(
                 py,
                 table,
@@ -7934,10 +7914,8 @@ mod py_wire_v2 {
             col_coercions: &[u8],
             sqlite_tz_is_utc: bool,
         ) -> PyResult<Option<Bound<'py, PyList>>> {
-            self.ensure_owner_pid(py)?;
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(None);
-            };
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
             let run_res = guard.with_get_pk_rows(
                 py,
                 table,
