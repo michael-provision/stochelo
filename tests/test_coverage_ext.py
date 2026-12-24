@@ -387,7 +387,6 @@ def test_concrete_mti_reads_and_safe_write_fallback_sqlite():
         expect_fallback=True,
     )
 
-    # Linear MTI create runs natively; multi-parent create and MTI update/delete fall back cleanly.
     with stochelo.patch_django():
         stochelo.reset_telemetry()
         created = S12Restaurant.objects.create(name="NewSpot", city="Delft", serves_hot_dogs=True, rating=3)
@@ -402,10 +401,15 @@ def test_concrete_mti_reads_and_safe_write_fallback_sqlite():
         stochelo.reset_telemetry()
         updated = S12Restaurant.objects.filter(pk=created.pk).update(rating=5)
         assert updated == 1
-        assert stochelo.get_telemetry().fallback_executions >= 1
-        stochelo.reset_telemetry()
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == 1
+        assert snap.fallback_executions == 0
+
+    pk = created.pk
+    assert S12Restaurant.objects.get(pk=pk).rating == 5
+    with stochelo.patch_django():
         created.delete()
-        assert not S12Place.objects.filter(pk=created.pk).exists()
+    assert not S12Place.objects.filter(pk=pk).exists()
 
 
 def test_iterator_chunk_size_expr_wrapper_q_and_decimal_having_sqlite():
