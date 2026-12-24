@@ -2,10 +2,14 @@ import _thread
 from collections.abc import Mapping
 from contextlib import closing
 from itertools import chain
+from operator import index
 import os
 from sqlite3 import dbapi2 as Database
+import sys
 import tempfile
+from types import MemberDescriptorType
 from typing import Any
+import warnings
 
 from django.conf import settings
 from django.db.backends.base.base import BaseDatabaseWrapper
@@ -117,22 +121,81 @@ def _extract_col_name_and_converter(raw_name: str, decl_type: str | None):
     return col_name, conv
 
 
+_DEFAULT_FETCH_SIZE = object()
+_LEGACY_FETCH_SIZE = isinstance(Database.Cursor.arraysize, MemberDescriptorType)
+
+
+def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
+    if type(size) is int and 0 <= size <= 2**31 - 1:
+        return size
+    if not _LEGACY_FETCH_SIZE and sys.version_info < (3, 14) and not isinstance(size, int):
+        raise TypeError("an integer is required")
+    n = index(size)
+    if _LEGACY_FETCH_SIZE:
+        if not -(2**31) <= n < 2**31:
+            if not arraysize:
+                raise OverflowError("Python int too large to convert to C int")
+            if not -sys.maxsize - 1 <= n <= sys.maxsize:
+                raise OverflowError("Python int too large to convert to C long")
+            warnings.warn("Truncation of value to int", RuntimeWarning, stacklevel=3)
+            return (n + 2**31) % 2**32 - 2**31
+        return n
+    if n < 0:
+        if sys.version_info < (3, 14):
+            raise ValueError("value must be positive")
+        raise ValueError("Cannot convert negative int")
+    if n >= 2**32:
+        if sys.version_info < (3, 14) and n > 2 * sys.maxsize + 1:
+            raise OverflowError("Python int too large to convert to C size_t")
+        if arraysize:
+            if sys.version_info >= (3, 14):
+                return n
+            raise OverflowError("Python int too large to convert to C uint32_t")
+        raise OverflowError("Python int too large for C uint32_t")
+    return n
+
+
 class _RustSqliteDbapiCursor:
-    arraysize = 1
+    _arraysize = 1
 
     def __init__(self, conn: "_RustSqliteDbapiConnection") -> None:
         self.connection = conn
         self._session: RustSqliteSession = conn._session
         self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
+        self._rowcount: int = -1
         self.lastrowid: int | None = None
         self._rows: list[tuple[Any, ...]] = []
         self._idx: int = 0
         self._closed: bool = False
 
+    @property
+    def arraysize(self) -> int:
+        return self._arraysize
+
+    @arraysize.setter
+    def arraysize(self, size: int) -> None:
+        n = _sqlite_fetch_size(size, arraysize=True)
+        if n >= 2**32:
+            self._arraysize = n % 2**32
+            raise OverflowError("Python int too large to convert to C uint32_t")
+        self._arraysize = n
+
+    @property
+    def rowcount(self) -> int:
+        if self._rowcount > 0 and self._idx < len(self._rows):
+            return 0
+        return self._rowcount
+
     def _check_open(self) -> None:
         if self._closed:
             raise Database.ProgrammingError("Cannot operate on a closed cursor.")
+        self.connection._check_open()
+
+    def _clear_result(self) -> None:
+        self.description = None
+        self._rows = []
+        self._idx = 0
+        self._rowcount = -1
 
     def convert_query(self, query: str, *, param_names: list[str] | None = None) -> str:
         if param_names is None:
@@ -151,14 +214,13 @@ class _RustSqliteDbapiCursor:
         if params is not None:
             param_names = list(params) if isinstance(params, Mapping) else None
             query = self.convert_query(query, param_names=param_names)
+        self._clear_result()
         rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(query, params)
-        self.rowcount = rowcount
-        self.lastrowid = lastrowid
-        self._idx = 0
+        self._rowcount = rowcount
+        if lastrowid is not None:
+            self.lastrowid = lastrowid
 
         if col_meta is None:
-            self.description = None
-            self._rows = []
             return self
 
         desc_entries = []
@@ -198,10 +260,8 @@ class _RustSqliteDbapiCursor:
                 param_list = chain((first,), rows)
         param_names = list(first) if first is not None and isinstance(first, Mapping) else None
         query = self.convert_query(query, param_names=param_names)
-        self.rowcount = self._session.dbapi_executemany(query, param_list)
-        self.description = None
-        self._rows = []
-        self._idx = 0
+        self._clear_result()
+        self._rowcount = self._session.dbapi_executemany(query, param_list)
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -212,10 +272,12 @@ class _RustSqliteDbapiCursor:
         self._idx += 1
         return row
 
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+    def fetchmany(self, size: Any = _DEFAULT_FETCH_SIZE) -> list[tuple[Any, ...]]:
         self._check_open()
-        n = self.arraysize if size is None else size
-        if n <= 0 or self._idx >= len(self._rows):
+        n = self._arraysize if size is _DEFAULT_FETCH_SIZE else _sqlite_fetch_size(size)
+        if n <= 0:
+            return self.fetchall() if _LEGACY_FETCH_SIZE else []
+        if self._idx >= len(self._rows):
             return []
         end = min(self._idx + n, len(self._rows))
         out = self._rows[self._idx : end]
@@ -231,7 +293,9 @@ class _RustSqliteDbapiCursor:
         return out
 
     def close(self) -> None:
+        self.connection._check_open()
         self._closed = True
+        self._rowcount = self.rowcount
         self._rows = []
 
     def __iter__(self):
@@ -253,8 +317,14 @@ class _RustSqliteDbapiCursor:
 class _RustSqliteDbapiConnection:
     def __init__(self, session: RustSqliteSession) -> None:
         self._session = session
+        self._closed = False
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise Database.ProgrammingError("Cannot operate on a closed database.")
 
     def cursor(self, factory: Any = None) -> _RustSqliteDbapiCursor:
+        self._check_open()
         return _RustSqliteDbapiCursor(self)
 
     def execute(self, sql: str, params: Any = None) -> _RustSqliteDbapiCursor:
@@ -262,16 +332,20 @@ class _RustSqliteDbapiConnection:
         return cur.execute(sql, params)
 
     def commit(self) -> None:
+        self._check_open()
         self._session.commit()
 
     def rollback(self) -> None:
+        self._check_open()
         self._session.rollback()
 
     def close(self) -> None:
         self._session.close()
+        self._closed = True
 
     @property
     def in_transaction(self) -> bool:
+        self._check_open()
         return self._session.in_transaction
 
     @property

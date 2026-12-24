@@ -38,6 +38,7 @@ from stochelo.backends.postgresql.base import (
     _parse_simple_truncate_sql,
     _parse_truncate_flush_sql,
 )
+from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
 
 
 class W20Parent(models.Model):
@@ -682,6 +683,133 @@ def test_sqlite_named_sequence_bindings(method, markers, params):
             closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
         ):
             assert run(native, action) == run(stock, action)
+
+
+@pytest.mark.parametrize(
+    "operation, sql, params, error",
+    [
+        ("execute", "SELECT * FROM missing", (), sqlite3.OperationalError),
+        ("execute", "SELECT ?, ?", (1,), sqlite3.ProgrammingError),
+        ("execute", "INSERT INTO t VALUES (?)", (1,), sqlite3.IntegrityError),
+        ("executemany", "INSERT INTO t VALUES (?)", [(4,), (1,)], sqlite3.IntegrityError),
+        ("executemany", "SELECT ?", [(1,)], sqlite3.ProgrammingError),
+    ],
+)
+def test_sqlite_failed_execution_clears_previous_results(operation, sql, params, error):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        cur.execute("INSERT INTO t VALUES (1), (2), (3)")
+        conn.commit()
+        cur.execute("SELECT id FROM t ORDER BY id")
+        assert cur.fetchone() == (1,)
+        with pytest.raises(error):
+            getattr(cur, operation)(sql, params)
+        assert cur.description is None
+        assert cur.rowcount == -1
+        assert cur.fetchone() is None
+        assert cur.fetchmany(2) == []
+        assert cur.fetchall() == []
+        assert cur.lastrowid == 3
+        conn.rollback()
+        cur.execute("SELECT COUNT(*) FROM t")
+        assert cur.fetchall() == [(3,)]
+
+
+def test_sqlite_empty_statement_resets_results_without_updating_lastrowid():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        cur = conn.cursor()
+        cur.execute(" -- comment")
+        assert cur.lastrowid is None
+        cur.execute("SELECT id FROM t")
+        assert cur.lastrowid == 1
+        conn.execute("INSERT INTO t VALUES (2)")
+        cur.execute(" ; /* comment */ ;")
+        assert cur.description is None
+        assert cur.rowcount == -1
+        assert cur.lastrowid == 1
+        assert cur.fetchall() == []
+        with pytest.raises(sqlite3.ProgrammingError):
+            cur.execute("", (1,))
+        cur.execute("; INSERT INTO t VALUES (3)")
+        assert cur.lastrowid == 3
+
+
+def test_sqlite_closed_connection_invalidates_buffered_cursors():
+    conn = _RustSqliteDbapiConnection(RustSqliteSession(":memory:"))
+    cur = conn.execute("SELECT 1 UNION ALL SELECT 2")
+    assert cur.fetchone() == (1,)
+    conn.close()
+    for operation in (
+        cur.fetchone,
+        cur.fetchmany,
+        cur.fetchall,
+        lambda: next(cur),
+        lambda: cur.execute("SELECT 3"),
+        cur.close,
+        conn.cursor,
+        conn.commit,
+        conn.rollback,
+        lambda: conn.in_transaction,
+    ):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            operation()
+    conn.close()
+
+
+@pytest.mark.parametrize("size", [0, -1, 2, None, 1.5, 2**65])
+@pytest.mark.parametrize("default", [False, True])
+def test_sqlite_fetch_size_preserves_remaining_rows(size, default):
+    def read(conn):
+        cur = conn.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        try:
+            if default:
+                cur.arraysize = size
+                value = cur.fetchmany()
+            else:
+                value = cur.fetchmany(size)
+        except (ValueError, TypeError, OverflowError) as exc:
+            value = type(exc)
+        return value, cur.arraysize, cur.fetchall()
+
+    with (
+        closing(sqlite3.connect(":memory:")) as stock,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+    ):
+        assert read(native) == read(stock)
+
+
+@pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall", "__next__"])
+def test_sqlite_returning_metadata_follows_fetch_progress(fetch):
+    def read(conn):
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        results = [(cur.rowcount, cur.lastrowid)]
+        for sql in (
+            "INSERT INTO t VALUES (1), (2), (3) RETURNING id",
+            "UPDATE t SET id=id+10 RETURNING id",
+            "DELETE FROM t RETURNING id",
+            "SELECT 1",
+        ):
+            cur.execute(sql)
+            results.append((cur.rowcount, cur.lastrowid))
+            for _ in range(3):
+                if fetch == "__next__":
+                    row = next(cur, None)
+                elif fetch == "fetchmany":
+                    row = cur.fetchmany(2)
+                else:
+                    row = getattr(cur, fetch)()
+                results.append((row, cur.rowcount, cur.lastrowid))
+        return results
+
+    with (
+        closing(sqlite3.connect(":memory:")) as stock,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+    ):
+        assert read(native) == read(stock)
 
 
 @pytest.mark.parametrize("isolation", ["IMMEDIATE", None])
