@@ -1003,6 +1003,10 @@ def test_prefetch_edge_cases_postgres(pg_aliases):
 # =============================================================================
 
 
+class FallbackRawSQL(RawSQL):
+    """Use a custom expression so Django must evaluate the annotated queryset."""
+
+
 def _run_fallback_reason_and_subclass_recovery_suite(stock_alias: str, test_alias: str) -> None:
     _clear_tables(stock_alias)
     W14Item.objects.using(stock_alias).create(sku="A1", deleted=False)
@@ -1012,7 +1016,7 @@ def _run_fallback_reason_and_subclass_recovery_suite(stock_alias: str, test_alia
     with stochelo.patch_django():
         # 4a. Specific fallback reasons are preserved across _clone(), .all(), .filter(), deepcopy,
         # and custom QuerySet subclass clones (never overwritten to "direct_query_access").
-        qs_raw = W14Item.objects.using(test_alias).annotate(one=RawSQL("1", []))
+        qs_raw = W14Item.objects.using(test_alias).annotate(one=FallbackRawSQL("1", []))
         assert qs_raw._native_fallback_reason == "has_annotations_or_expressions"
         assert qs_raw._clone()._native_fallback_reason == "has_annotations_or_expressions"
         assert qs_raw.all()._native_fallback_reason == "has_annotations_or_expressions"
@@ -1028,7 +1032,7 @@ def _run_fallback_reason_and_subclass_recovery_suite(stock_alias: str, test_alia
         assert snap.fallback_reasons.get("direct_query_access", 0) == 0
 
         # Direct-init custom QuerySet subclass preserves specific fallback reason across _clone()
-        direct_raw = W14Item.direct_objects.using(test_alias).annotate(two=RawSQL("2", []))
+        direct_raw = W14Item.direct_objects.using(test_alias).annotate(two=FallbackRawSQL("2", []))
         assert isinstance(direct_raw, W14DirectInitQuerySet)
         assert direct_raw._native_fallback_reason == "has_annotations_or_expressions"
         direct_cloned = direct_raw._clone()
