@@ -32,6 +32,8 @@ from stochelo.backends.postgresql.base import (
     DatabaseWrapper as StocheloPgDatabaseWrapper,
 )
 from stochelo.sync_pool import (
+    SyncPgPool,
+    SyncPoolConfig,
     close_sync_pools,
     get_sync_pool_stats,
     reset_sync_pool_stats,
@@ -1153,3 +1155,60 @@ def test_sync_pool_fork_safety_parent_and_child_isolated():
         assert val_after == 5678
     finally:
         _unregister_alias(alias)
+
+
+class _InterruptedByTimeLimit(BaseException):
+    pass
+
+
+class _InterruptingSession:
+    def __init__(self, interrupted_method: str) -> None:
+        self.interrupted_method = interrupted_method
+        self.closed = False
+
+    def _interrupt_if_selected(self, method: str) -> None:
+        if method == self.interrupted_method:
+            raise _InterruptedByTimeLimit
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def is_usable(self) -> bool:
+        self._interrupt_if_selected("is_usable")
+        return True
+
+    def reset_for_pool(self) -> bool:
+        self._interrupt_if_selected("reset_for_pool")
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("interrupted_step", ["connect", "is_usable", "reset_for_pool"])
+def test_interrupted_pool_operations_do_not_leak_slots(interrupted_step, monkeypatch):
+    pool = SyncPgPool(
+        alias="w22_interrupt",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=None,
+        config=SyncPoolConfig(min_size=0, max_size=1, timeout=0.2),
+    )
+    session = _InterruptingSession(interrupted_step)
+
+    def create_session():
+        if interrupted_step == "connect":
+            raise _InterruptedByTimeLimit
+        return session
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pool, "_create_session", create_session)
+        with pytest.raises(_InterruptedByTimeLimit):
+            pool.release(pool.acquire())
+            pool.acquire()
+
+    assert pool.get_stats()["total"] == 0
+    assert session.closed is (interrupted_step != "connect")
+    real_session = pool.acquire()
+    pool.release(real_session)
+    pool.close()

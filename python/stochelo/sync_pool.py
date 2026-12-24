@@ -278,6 +278,15 @@ class SyncPgPool:
             except Exception:
                 pass
 
+    def _discard_active(self, session: RustPgSession) -> None:
+        try:
+            self._close_sessions_safely([session], self._owner_pid)
+        finally:
+            with self._cond:
+                self._active -= 1
+                self._discards += 1
+                self._cond.notify()
+
     def acquire(self, timeout: float | None = None) -> RustPgSession:
         if os.getpid() != self._owner_pid:
             _raise_pool_operational_error(
@@ -344,6 +353,9 @@ class SyncPgPool:
                         alive = True
                 except Exception:
                     alive = False
+                except BaseException:
+                    self._discard_active(candidate.session)
+                    raise
 
                 if alive:
                     close_after = False
@@ -362,17 +374,13 @@ class SyncPgPool:
                         _raise_pool_operational_error("connection pool is closed")
                     return candidate.session
 
-                self._close_sessions_safely([candidate.session], self._owner_pid)
-                with self._cond:
-                    self._active -= 1
-                    self._discards += 1
-                    self._cond.notify()
+                self._discard_active(candidate.session)
                 continue
 
             if should_create:
                 try:
                     session = self._create_session()
-                except Exception:
+                except BaseException:
                     with self._cond:
                         self._active -= 1
                         self._cond.notify()
@@ -424,6 +432,9 @@ class SyncPgPool:
                 keep = bool(session.reset_for_pool())
             except Exception:
                 keep = False
+            except BaseException:
+                self._discard_active(session)
+                raise
 
         if not keep:
             self._close_sessions_safely([session], self._owner_pid)
