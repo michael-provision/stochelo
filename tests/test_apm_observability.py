@@ -1144,7 +1144,8 @@ def test_sentry_with_capture_queries_context_no_double_spans(backend_pair):
     assert wire_cnt == stock_cnt == 4
     assert len(wire_ctx.captured_queries) == len(stock_ctx.captured_queries) == 2
     assert len(wire_spans) == len(stock_spans) == 2, (vendor, wire_spans)
-    assert wsnap.direct_wire_executions == 0
+    assert wsnap.direct_wire_executions == 2
+    assert wsnap.direct_wire_fallbacks == 0
 
 
 def test_uninstrumented_hotpath_zero_overhead_and_instrumented_benchmark(backend_pair):

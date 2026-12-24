@@ -1335,8 +1335,9 @@ fn joins_match_edge(a: &JoinSpec, b: &JoinSpec, b_parent: Option<&str>) -> bool 
         && a.fk_col == b.fk_col
         && a.target_table == b.target_table
         && a.target_pk_col == b.target_pk_col
-        && a.extra_on.is_none()
-        && b.extra_on.is_none()
+        && a.extra_on == b.extra_on
+        && (a.extra_on.is_none()
+            || (a.fk_name == b.fk_name && b.parent_join_key.as_deref() == b_parent))
 }
 
 pub fn combine_joins(

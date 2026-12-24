@@ -515,13 +515,14 @@ def test_expr_agg_sound_fallbacks_preserve_django_semantics():
         assert stochelo.get_telemetry().native_executions == 2
         assert stochelo.get_telemetry().fallback_executions == 0
 
-        # Unsupported RawSQL cleanly falls back
+        # RawSQL executes natively with exact output
         from django.db.models.expressions import RawSQL
 
         stochelo.reset_telemetry()
         raw_vals = list(Metric.objects.annotate(r=RawSQL("base + 1", [])).order_by("id").values_list("r", flat=True))
         assert raw_vals[0] == 6
-        assert stochelo.get_telemetry().fallback_executions == 1
+        assert stochelo.get_telemetry().native_executions == 1
+        assert stochelo.get_telemetry().fallback_executions == 0
 
         # Django validation errors preserved via fallback
         with pytest.raises(OutputFieldIsNoneError):

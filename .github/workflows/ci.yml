@@ -168,6 +168,8 @@ jobs:
             tests/test_apm_observability.py \
             tests/test_official_django_parity.py \
             tests/test_django61_orm_parity.py \
+            tests/test_debug_queries_direct_wire.py \
+            tests/test_expression_and_relation_parity.py \
             tests/test_differential_lean_oracle.py \
             tests/test_postgres_test_database.py \
             tests/test_production_readiness.py
@@ -197,7 +199,7 @@ jobs:
             proxy_models proxy_model_inheritance filtered_relation composite_pk \
             contenttypes_tests schema from_db_value custom_lookups \
             field_subclassing force_insert_update m2m_signals m2m_multiple \
-            m2m_through_regress raw_query extra_regress
+            m2m_through_regress raw_query extra_regress foreign_object
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -325,6 +327,9 @@ jobs:
             tests/test_converters_and_async_parity.py \
             tests/test_official_django_parity.py \
             tests/test_django61_orm_parity.py \
+            tests/test_debug_queries_direct_wire.py \
+            tests/test_async_transactions_rust.py \
+            tests/test_expression_and_relation_parity.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
@@ -347,7 +352,7 @@ jobs:
             filtered_relation async composite_pk model_fields queries \
             contenttypes_tests migrations postgres_tests from_db_value \
             custom_lookups field_subclassing force_insert_update m2m_signals \
-            m2m_multiple m2m_through_regress raw_query extra_regress
+            m2m_multiple m2m_through_regress raw_query extra_regress foreign_object
 
   django-full-suite:
     name: Full Django test suite (${{ matrix.configuration }})

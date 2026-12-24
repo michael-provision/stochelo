@@ -19,7 +19,9 @@ from django.db.models.expressions import (
     BaseExpression,
     Combinable,
     DatabaseDefault,
+    F,
     Func,
+    RawSQL,
     Subquery,
     Value,
     Window,
@@ -41,13 +43,39 @@ from django.db.models.fields.json import (
     KeyTransformRegex,
     KeyTransformStartsWith,
 )
+from django.db.models import lookups as _django_lookups
 from django.db.models.lookups import Lookup
+try:
+    from django.db.models.fields.tuple_lookups import (
+        Tuple as _DjangoTuple,
+        TupleExact as _TupleExact,
+        TupleGreaterThan as _TupleGreaterThan,
+        TupleGreaterThanOrEqual as _TupleGreaterThanOrEqual,
+        TupleIn as _TupleIn,
+        TupleIsNull as _TupleIsNull,
+        TupleLessThan as _TupleLessThan,
+        TupleLessThanOrEqual as _TupleLessThanOrEqual,
+    )
+except ImportError:
+    _DjangoTuple = None
+    _TupleExact = None
+    _TupleGreaterThan = None
+    _TupleGreaterThanOrEqual = None
+    _TupleIn = None
+    _TupleIsNull = None
+    _TupleLessThan = None
+    _TupleLessThanOrEqual = None
+try:
+    from django.db.models.functions import JSONArray as _DjangoJSONArray
+except ImportError:
+    _DjangoJSONArray = None
 from django.db.models.functions import (
     ACos,
     ASin,
     ATan,
     ATan2,
     Abs,
+    Cast,
     Ceil,
     Chr,
     Collate,
@@ -437,8 +465,42 @@ _EXT_SCALAR_EXPR_TYPES = (
     Ord,
     *_UNARY_HASH_TEXT_MAP.keys(),
     Collate,
+    RawSQL,
+    *((_DjangoJSONArray,) if _DjangoJSONArray is not None else ()),
     *_PG_CONTRIB_EXPR_TYPES,
 )
+_RAW_SQL_FUNC_PREFIX = "\x1f__stochelo_raw_sql__:"
+_JSON_ARRAY_FUNC_NAME = "__stochelo_json_array__"
+_JSON_EXPR_EXTRACT_FUNC_NAME = "__stochelo_json_extract__"
+_TUPLE_CMP_LOOKUP_MAP: dict[type, str] = {
+    cls: name
+    for cls, name in (
+        (_TupleExact, "exact"),
+        (_TupleGreaterThan, "gt"),
+        (_TupleGreaterThanOrEqual, "gte"),
+        (_TupleLessThan, "lt"),
+        (_TupleLessThanOrEqual, "lte"),
+    )
+    if cls is not None
+}
+_STD_EXPR_CMP_LOOKUP_MAP: dict[type, str] = {
+    _django_lookups.Exact: "exact",
+    _django_lookups.GreaterThan: "gt",
+    _django_lookups.GreaterThanOrEqual: "gte",
+    _django_lookups.LessThan: "lt",
+    _django_lookups.LessThanOrEqual: "lte",
+}
+_STD_EXPR_TEXT_LOOKUP_MAP: dict[type, str] = {
+    _django_lookups.IExact: "iexact",
+    _django_lookups.Contains: "contains",
+    _django_lookups.IContains: "icontains",
+    _django_lookups.StartsWith: "startswith",
+    _django_lookups.IStartsWith: "istartswith",
+    _django_lookups.EndsWith: "endswith",
+    _django_lookups.IEndsWith: "iendswith",
+    _django_lookups.Regex: "regex",
+    _django_lookups.IRegex: "iregex",
+}
 _SUPPORTED_STD_TRANSFORMS = frozenset(
     {
         *EXTRACT_FUNC_MAP.keys(),
@@ -708,6 +770,139 @@ def make_initial_plan(schema: Any) -> tuple[NativeQueryPlan, dict[str, Any]]:
     return plan, joins
 
 
+_RAW_SQL_TLS = threading.local()
+
+
+def get_raw_sql_seq() -> int:
+    return getattr(_RAW_SQL_TLS, "seq", 0)
+
+
+def get_raw_sqls_since(seq_before: int) -> tuple[str, ...]:
+    cur_seq = getattr(_RAW_SQL_TLS, "seq", 0)
+    if cur_seq == seq_before:
+        return ()
+    buf = getattr(_RAW_SQL_TLS, "buf", None)
+    if not buf:
+        return ()
+    delta = cur_seq - seq_before
+    return tuple(buf[-delta:])
+
+
+def _record_lowered_raw_sql(raw_sql: str) -> None:
+    buf = getattr(_RAW_SQL_TLS, "buf", None)
+    if buf is None:
+        buf = []
+        _RAW_SQL_TLS.buf = buf
+    buf.append(raw_sql.lower())
+    if len(buf) > 64:
+        del buf[:-32]
+    _RAW_SQL_TLS.seq = getattr(_RAW_SQL_TLS, "seq", 0) + 1
+
+
+def _count_raw_sql_placeholders(sql: str) -> tuple[bool, int]:
+    """Count Django `%s` placeholders matching `rewrite_django_sql`, rejecting ambiguous `%`."""
+    n = len(sql)
+    i = 0
+    count = 0
+    while i < n:
+        ch = sql[i]
+        if ch == "'" or ch == '"':
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                elif sql[i] == "%":
+                    if i + 1 < n and sql[i + 1] == "%":
+                        i += 2
+                    else:
+                        return False, 0
+                else:
+                    i += 1
+            if not closed:
+                return False, 0
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end < 0:
+                return False, 0
+            i = end + 2
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "%":
+            if i + 1 >= n:
+                return False, 0
+            nxt = sql[i + 1]
+            if nxt == "%":
+                i += 2
+            elif nxt == "s":
+                count += 1
+                i += 2
+            else:
+                return False, 0
+        else:
+            i += 1
+    return True, count
+
+
+def _prep_raw_sql_param(bridge: Any, val: Any) -> tuple[bool, Any]:
+    if isinstance(val, (BaseExpression, Combinable, QuerySet, Q)):
+        return False, None
+    if val is None or type(val) is bool or type(val) is str or type(val) is bytes:
+        return True, val
+    if type(val) is int:
+        if bridge.I64_MIN <= val <= bridge.I64_MAX:
+            return True, val
+        return False, None
+    if type(val) is float:
+        return (True, val) if math.isfinite(val) else (False, None)
+    if type(val) is bytearray:
+        return True, bytes(val)
+    if isinstance(val, Decimal):
+        if val.is_finite():
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "exact")
+        return False, None
+    if type(val) is datetime.datetime:
+        return True, bridge.DeferredDbPrep(bridge._SYNTH_DATETIME_FIELD, val, "exact")
+    if type(val) is datetime.date:
+        return True, bridge.DeferredDbPrep(bridge._SYNTH_DATE_FIELD, val, "exact")
+    if type(val) is datetime.time:
+        if val.tzinfo is None:
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_TIME_FIELD, val, "exact")
+        return False, None
+    if isinstance(val, uuid.UUID):
+        return True, bridge.DeferredDbPrep(bridge._SYNTH_UUID_FIELD, val, "exact")
+    if isinstance(val, datetime.timedelta):
+        return True, bridge.DeferredDbPrep(bridge._SYNTH_DURATION_FIELD, val, "exact")
+    return False, None
+
+
+def build_json_expr_extract_meta(
+    bridge: Any,
+    target_meta: Any,
+    path_segments: list[str] | tuple[str, ...],
+) -> Any:
+    args = [target_meta.native_expr] + [NativeExpr.lit(str(seg)) for seg in path_segments]
+    return bridge.ScalarExprMeta(
+        native_expr=NativeExpr.generic_func(_JSON_EXPR_EXTRACT_FUNC_NAME, args),
+        value_kind="json",
+        is_col=False,
+        nullable=True,
+        coerce_kind="json_key",
+        contains_window=target_meta.contains_window,
+        has_frame_exclusion=target_meta.has_frame_exclusion,
+        has_bounded_value_range=target_meta.has_bounded_value_range,
+        contains_agg=target_meta.contains_agg,
+        ungrouped_col_refs=target_meta.ungrouped_col_refs,
+    )
+
+
 def build_ext_scalar_expr(
     bridge: Any,
     schema: Any,
@@ -721,6 +916,132 @@ def build_ext_scalar_expr(
     allow_aggregates: bool = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
+
+    if expr_type is RawSQL:
+        raw_sql = getattr(expr, "sql", None)
+        raw_params = getattr(expr, "params", None)
+        if not isinstance(raw_sql, str) or not raw_sql.strip():
+            return None, "has_annotations_or_expressions"
+        if not isinstance(raw_params, (tuple, list)):
+            return None, "has_annotations_or_expressions"
+        ok_ph, ph_count = _count_raw_sql_placeholders(raw_sql)
+        if not ok_ph or ph_count != len(raw_params):
+            return None, "has_annotations_or_expressions"
+        param_exprs: list[NativeExpr] = []
+        for p in raw_params:
+            ok_p, prepped = _prep_raw_sql_param(bridge, p)
+            if not ok_p:
+                return None, "has_annotations_or_expressions"
+            param_exprs.append(NativeExpr.lit(prepped))
+        out_field = getattr(expr, "_output_field_or_none", None)
+        if out_field is None or type(out_field) is models.Field:
+            res_kind = "raw"
+            coerce_kind = None
+        else:
+            if (
+                isinstance(out_field, models.JSONField)
+                and getattr(out_field, "decoder", None) is not None
+            ):
+                return None, "has_annotations_or_expressions"
+            res_kind = bridge._output_field_value_kind(out_field)
+            if res_kind is None:
+                return None, "has_annotations_or_expressions"
+            if (
+                getattr(type(out_field), "from_db_value", None) is not None
+                and res_kind not in ("json", "uuid", "decimal", "date", "datetime", "time", "duration")
+            ):
+                return None, "has_annotations_or_expressions"
+            coerce_kind = res_kind
+        _record_lowered_raw_sql(raw_sql)
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.generic_func(
+                    f"{_RAW_SQL_FUNC_PREFIX}{raw_sql}", param_exprs
+                ),
+                value_kind=res_kind,
+                is_col=False,
+                nullable=True,
+                coerce_kind=coerce_kind,
+                is_raw_sql=True,
+            ),
+            None,
+        )
+
+    if _DjangoJSONArray is not None and expr_type is _DjangoJSONArray:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != _DjangoJSONArray.template
+            or expr.function != _DjangoJSONArray.function
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "json":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if src_exprs is None:
+            return None, "has_annotations_or_expressions"
+        lowered_args: list[NativeExpr] = []
+        parsed_vals: list[Any] = []
+        json_joins: dict[str, Any] = {}
+        for sub_expr in src_exprs:
+            v_meta, v_reason = bridge.build_native_scalar_expr(
+                schema,
+                sub_expr,
+                annotations,
+                json_joins,
+                allow_other_col=True,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if v_reason is not None or v_meta is None:
+                return None, v_reason or "has_annotations_or_expressions"
+            if v_meta.value_kind == "other":
+                is_std_json = False
+                if v_meta.is_col and v_meta.col_ref is not None:
+                    c_jk, c_col = v_meta.col_ref
+                    if c_jk is None:
+                        c_spec = schema.fields_by_column.get(c_col)
+                    elif c_jk in json_joins:
+                        c_spec = json_joins[c_jk].target_schema.fields_by_column.get(c_col)
+                    elif c_jk in required_joins:
+                        c_spec = required_joins[c_jk].target_schema.fields_by_column.get(c_col)
+                    else:
+                        c_spec = None
+                    is_std_json = bool(c_spec is not None and bridge._is_standard_json_field(c_spec))
+                if not is_std_json:
+                    return None, "has_annotations_or_expressions"
+            v_native = v_meta.native_expr
+            if type(sub_expr) is not Cast and v_meta.value_kind == "str" and not v_meta.is_col:
+                v_native = NativeExpr.pg_type_cast(v_native, "text")
+            lowered_args.append(v_native)
+            parsed_vals.append(v_meta)
+        has_agg = any(m.contains_agg for m in parsed_vals)
+        hw, he, hb = bridge._merge_win_flags(*parsed_vals) if parsed_vals else (False, False, False)
+        if hw and has_agg:
+            return None, "has_annotations_or_expressions"
+        bridge._record_edges(required_joins, list(json_joins.values()))
+        merged_ungrouped: list[tuple[str | None, str]] = []
+        for m in parsed_vals:
+            for r in m.ungrouped_col_refs:
+                if r not in merged_ungrouped:
+                    merged_ungrouped.append(r)
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.generic_func(_JSON_ARRAY_FUNC_NAME, lowered_args),
+                value_kind="json",
+                is_col=False,
+                nullable=False,
+                coerce_kind="json",
+                contains_window=hw,
+                has_frame_exclusion=he,
+                has_bounded_value_range=hb,
+                contains_agg=has_agg,
+                ungrouped_col_refs=tuple(merged_ungrouped),
+            ),
+            None,
+        )
 
     if expr_type is Now:
         if (
@@ -4611,6 +4932,401 @@ def build_composite_pk_filter(
         return NativeFilter.tuple_in(cols, prepped_rows, guard_null=True), None
 
     return None, "has_unsupported_lookup"
+
+
+def build_foreign_object_filter(
+    bridge: Any,
+    fo_spec: Any,
+    lookup_name: str,
+    value: Any,
+    join_key: str | None,
+    under_negation: bool,
+) -> tuple[NativeFilter | None, str | None]:
+    from stochelo.schema import resolve_mti_join_key
+
+    from_specs = fo_spec.from_specs
+    arity = len(from_specs)
+    cols = [(resolve_mti_join_key(join_key, s.parent_join_key), s.column) for s in from_specs]
+
+    if lookup_name == "isnull":
+        if type(value) is not bool:
+            return None, "has_unsupported_lookup"
+        atoms = [NativeFilter.atom(col, "isnull", value, jk) for jk, col in cols]
+        combined = atoms[0]
+        for atom in atoms[1:]:
+            combined = (
+                NativeFilter.combine_or(combined, atom)
+                if value
+                else NativeFilter.combine_and(combined, atom)
+            )
+        return combined, None
+
+    if lookup_name in ("exact", "gt", "gte", "lt", "lte"):
+        if isinstance(value, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if value is None and lookup_name == "exact":
+            atoms = [NativeFilter.atom(col, "isnull", True, jk) for jk, col in cols]
+            combined = atoms[0]
+            for atom in atoms[1:]:
+                combined = NativeFilter.combine_or(combined, atom)
+            return combined, None
+        if isinstance(value, fo_spec.target_model):
+            raw_vals = tuple(getattr(value, att) for att in fo_spec.to_attnames)
+        elif isinstance(value, (tuple, list)) and len(value) == arity:
+            raw_vals = tuple(value)
+        elif arity == 1:
+            raw_vals = (value,)
+        else:
+            return None, "has_joins_or_relations"
+        if arity == 1:
+            if raw_vals[0] is None:
+                if lookup_name == "exact":
+                    return NativeFilter.atom(cols[0][1], "isnull", True, cols[0][0]), None
+                return None, "has_joins_or_relations"
+            ok_v, pv = bridge._prep_scalar_value(from_specs[0], raw_vals[0], lookup_name)
+            if not ok_v:
+                return None, "has_joins_or_relations"
+            return NativeFilter.atom(cols[0][1], lookup_name, pv, cols[0][0]), None
+        prepped_vals: list[Any] = []
+        for sp, raw_v in zip(from_specs, raw_vals):
+            if raw_v is None:
+                prepped_vals.append(None)
+                continue
+            ok_v, pv = bridge._prep_scalar_value(sp, raw_v, lookup_name)
+            if not ok_v:
+                return None, "has_joins_or_relations"
+            prepped_vals.append(pv)
+        return NativeFilter.tuple_cmp(cols, lookup_name, prepped_vals, guard_null=True), None
+
+    if lookup_name == "in":
+        if isinstance(value, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if not bridge.is_supported_in_iterable(value):
+            return None, "has_joins_or_relations"
+        if arity == 1:
+            prepped_single: list[Any] = []
+            for item in value:
+                if item is None:
+                    prepped_single.append(None)
+                    continue
+                raw_v = getattr(item, fo_spec.to_attnames[0]) if isinstance(item, fo_spec.target_model) else item
+                if raw_v is None:
+                    prepped_single.append(None)
+                    continue
+                ok_v, pv = bridge._prep_scalar_value(from_specs[0], raw_v, "in")
+                if not ok_v:
+                    return None, "has_joins_or_relations"
+                prepped_single.append(pv)
+            return NativeFilter.atom(cols[0][1], "in", prepped_single, cols[0][0]), None
+        prepped_rows: list[list[Any]] = []
+        for item in value:
+            if isinstance(item, fo_spec.target_model):
+                row_raw = tuple(getattr(item, att) for att in fo_spec.to_attnames)
+            elif isinstance(item, (tuple, list)) and len(item) == arity:
+                row_raw = tuple(item)
+            else:
+                return None, "has_joins_or_relations"
+            p_row: list[Any] = []
+            for sp, raw_v in zip(from_specs, row_raw):
+                if raw_v is None:
+                    p_row.append(None)
+                    continue
+                ok_v, pv = bridge._prep_scalar_value(sp, raw_v, "in")
+                if not ok_v:
+                    return None, "has_joins_or_relations"
+                p_row.append(pv)
+            prepped_rows.append(p_row)
+        return NativeFilter.tuple_in(cols, prepped_rows, guard_null=True), None
+
+    return None, "has_joins_or_relations"
+
+
+def build_tuple_lookup_filter(
+    bridge: Any,
+    schema: Any,
+    lookup_obj: Any,
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    *,
+    filtered_relations: dict[str, Any] | None = None,
+) -> tuple[NativeFilter | None, str | None]:
+    from stochelo.schema import resolve_mti_join_key
+
+    lkp_type = type(lookup_obj)
+    lhs = getattr(lookup_obj, "lhs", None)
+    rhs = getattr(lookup_obj, "rhs", None)
+    if _DjangoTuple is None or type(lhs) is not _DjangoTuple:
+        return None, "has_annotations_or_expressions"
+    lhs_exprs = lhs.get_source_expressions()
+    if not lhs_exprs:
+        return None, "has_annotations_or_expressions"
+    cols: list[tuple[str | None, str]] = []
+    specs: list[Any] = []
+    local_joins: dict[str, Any] = {}
+    for item in lhs_exprs:
+        if type(item) is not F or not isinstance(item.name, str) or not item.name:
+            return None, "has_annotations_or_expressions"
+        if "__" in item.name:
+            parts = item.name.split("__")
+            edges, t_schema, jk, _, reason = bridge.resolve_join_path(
+                schema,
+                parts[:-1],
+                allow_multi_valued=False,
+                for_select_related=False,
+                filtered_relations=filtered_relations or {},
+            )
+            if reason is not None or not edges or t_schema is None or jk is None:
+                return None, "has_annotations_or_expressions"
+            sp = t_schema.fields_by_lookup_name.get(parts[-1])
+            if sp is None:
+                return None, "has_annotations_or_expressions"
+            bridge._record_edges(local_joins, edges)
+            cols.append((resolve_mti_join_key(jk, sp.parent_join_key), sp.column))
+            specs.append(sp)
+        else:
+            sp = schema.fields_by_lookup_name.get(item.name)
+            if sp is None:
+                return None, "has_annotations_or_expressions"
+            cols.append((sp.parent_join_key, sp.column))
+            specs.append(sp)
+
+    arity = len(specs)
+    if lkp_type is _TupleIsNull:
+        if type(rhs) is not bool:
+            return None, "has_annotations_or_expressions"
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        atoms = [NativeFilter.atom(col, "isnull", rhs, jk) for jk, col in cols]
+        combined = atoms[0]
+        for atom in atoms[1:]:
+            combined = (
+                NativeFilter.combine_or(combined, atom)
+                if rhs
+                else NativeFilter.combine_and(combined, atom)
+            )
+        return combined, None
+
+    if lkp_type in _TUPLE_CMP_LOOKUP_MAP:
+        op_name = _TUPLE_CMP_LOOKUP_MAP[lkp_type]
+        if isinstance(rhs, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if not isinstance(rhs, (tuple, list)) or len(rhs) != arity:
+            return None, "has_annotations_or_expressions"
+        prepped_vals: list[Any] = []
+        for sp, raw_v in zip(specs, rhs):
+            if raw_v is None:
+                prepped_vals.append(None)
+                continue
+            ok_v, pv = bridge._prep_scalar_value(sp, raw_v, op_name)
+            if not ok_v:
+                return None, "has_annotations_or_expressions"
+            prepped_vals.append(pv)
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return NativeFilter.tuple_cmp(cols, op_name, prepped_vals, guard_null=True), None
+
+    if lkp_type is _TupleIn:
+        if isinstance(rhs, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if not bridge.is_supported_in_iterable(rhs):
+            return None, "has_annotations_or_expressions"
+        prepped_rows: list[list[Any]] = []
+        for row in rhs:
+            if not isinstance(row, (tuple, list)) or len(row) != arity:
+                return None, "has_annotations_or_expressions"
+            p_row: list[Any] = []
+            for sp, raw_v in zip(specs, row):
+                if raw_v is None:
+                    p_row.append(None)
+                    continue
+                ok_v, pv = bridge._prep_scalar_value(sp, raw_v, "in")
+                if not ok_v:
+                    return None, "has_annotations_or_expressions"
+                p_row.append(pv)
+            prepped_rows.append(p_row)
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return NativeFilter.tuple_in(cols, prepped_rows, guard_null=True), None
+
+    return None, "has_annotations_or_expressions"
+
+
+def build_standard_lookup_filter(
+    bridge: Any,
+    schema: Any,
+    lookup_obj: Any,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    under_negation: bool,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None = None,
+    *,
+    allow_multi_valued: bool = True,
+) -> tuple[NativeFilter | None, str | None]:
+    lkp_type = type(lookup_obj)
+    if (
+        lkp_type not in _STD_EXPR_CMP_LOOKUP_MAP
+        and lkp_type not in _STD_EXPR_TEXT_LOOKUP_MAP
+        and lkp_type is not _django_lookups.IsNull
+        and lkp_type is not _django_lookups.In
+    ):
+        return None, "has_annotations_or_expressions"
+    lhs = getattr(lookup_obj, "lhs", None)
+    rhs = getattr(lookup_obj, "rhs", None)
+    if lhs is None or isinstance(lhs, QuerySet):
+        return None, "has_annotations_or_expressions"
+    local_joins: dict[str, Any] = {}
+    lhs_meta, lhs_reason = bridge.build_native_scalar_expr(
+        schema,
+        lhs,
+        annotations,
+        local_joins,
+        allow_other_col=False,
+        allow_multi_valued=allow_multi_valued,
+        outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
+        allow_aggregates=False,
+        filter_annotations=annotations,
+    )
+    if (
+        lhs_reason is not None
+        or lhs_meta is None
+        or lhs_meta.contains_window
+        or lhs_meta.contains_agg
+        or lhs_meta.value_kind == "null"
+    ):
+        return None, lhs_reason or "has_annotations_or_expressions"
+
+    if lkp_type is _django_lookups.IsNull:
+        if type(rhs) is not bool:
+            return None, "has_annotations_or_expressions"
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        op = "isnull_true" if rhs else "isnull_false"
+        return NativeFilter.expr_cmp(lhs_meta.native_expr, op, None, False, False), None
+
+    if lkp_type is _django_lookups.In:
+        if isinstance(rhs, (QuerySet, Subquery, BaseExpression, Combinable)):
+            return None, "has_annotations_or_expressions"
+        if not bridge.is_supported_in_iterable(rhs):
+            return None, "has_annotations_or_expressions"
+        prepped_items: list[Any] = []
+        for item in rhs:
+            if item is None:
+                prepped_items.append(None)
+                continue
+            ok, pv = bridge._prep_kind_value(lhs_meta.value_kind, item)
+            if not ok:
+                return None, "has_annotations_or_expressions"
+            prepped_items.append(pv)
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return NativeFilter.expr_in_list(lhs_meta.native_expr, prepped_items, guard_lhs_null=True), None
+
+    if lkp_type in _STD_EXPR_TEXT_LOOKUP_MAP:
+        txt_op = _STD_EXPR_TEXT_LOOKUP_MAP[lkp_type]
+        if lhs_meta.value_kind not in ("str", "raw"):
+            return None, "has_annotations_or_expressions"
+        if isinstance(rhs, (BaseExpression, Combinable)):
+            if isinstance(rhs, QuerySet):
+                return None, "has_annotations_or_expressions"
+            rhs_meta, rhs_reason = bridge.build_native_scalar_expr(
+                schema,
+                rhs,
+                annotations,
+                local_joins,
+                allow_other_col=False,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=False,
+                filter_annotations=annotations,
+            )
+            if (
+                rhs_reason is not None
+                or rhs_meta is None
+                or rhs_meta.contains_window
+                or rhs_meta.contains_agg
+                or rhs_meta.value_kind not in ("str", "raw")
+            ):
+                return None, rhs_reason or "has_annotations_or_expressions"
+            bridge._record_edges(required_joins, list(local_joins.values()))
+            return (
+                NativeFilter.expr_text_lookup_expr(
+                    lhs_meta.native_expr,
+                    txt_op,
+                    rhs_meta.native_expr,
+                    guard_lhs_null=True,
+                    guard_rhs_null=True,
+                ),
+                None,
+            )
+        if not isinstance(rhs, str):
+            return None, "has_annotations_or_expressions"
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return (
+            NativeFilter.expr_text_lookup(
+                lhs_meta.native_expr,
+                txt_op,
+                str(rhs),
+                guard_lhs_null=True,
+            ),
+            None,
+        )
+
+    cmp_op = _STD_EXPR_CMP_LOOKUP_MAP[lkp_type]
+    if cmp_op == "exact" and rhs is None:
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return NativeFilter.expr_cmp(lhs_meta.native_expr, "isnull_true", None, False, False), None
+    if isinstance(rhs, (BaseExpression, Combinable)):
+        if isinstance(rhs, QuerySet):
+            return None, "has_annotations_or_expressions"
+        rhs_meta, rhs_reason = bridge.build_native_scalar_expr(
+            schema,
+            rhs,
+            annotations,
+            local_joins,
+            allow_other_col=False,
+            allow_multi_valued=allow_multi_valued,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=False,
+            filter_annotations=annotations,
+        )
+        if (
+            rhs_reason is not None
+            or rhs_meta is None
+            or rhs_meta.contains_window
+            or rhs_meta.contains_agg
+            or rhs_meta.value_kind == "null"
+            or not bridge._kinds_comparable(lhs_meta.value_kind, rhs_meta.value_kind)
+        ):
+            return None, rhs_reason or "has_annotations_or_expressions"
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return (
+            NativeFilter.expr_cmp(
+                lhs_meta.native_expr,
+                cmp_op,
+                rhs_meta.native_expr,
+                guard_lhs_null=True,
+                guard_rhs_null=True,
+            ),
+            None,
+        )
+    if rhs is None:
+        return None, "has_annotations_or_expressions"
+    ok_r, prepped_r = bridge._prep_kind_value(lhs_meta.value_kind, rhs)
+    if not ok_r:
+        return None, "has_annotations_or_expressions"
+    rhs_lit = NativeExpr.lit(prepped_r)
+    if lhs_meta.value_kind == "decimal":
+        rhs_lit = NativeExpr.cast_numeric(rhs_lit)
+    bridge._record_edges(required_joins, list(local_joins.values()))
+    return (
+        NativeFilter.expr_cmp(
+            lhs_meta.native_expr,
+            cmp_op,
+            rhs_lit,
+            guard_lhs_null=True,
+            guard_rhs_null=False,
+        ),
+        None,
+    )
 
 
 def _mti_level_supports_native_create(

@@ -84,7 +84,7 @@ STOCHELO = {
 }
 ```
 
-On PostgreSQL, async ORM queries (`alist`, `async for`, `aiterator`, `aget`, `acount`, `aexists`, `aaggregate`, `acreate`, `aupdate`, `adelete`, `abulk_create`, `abulk_update`, `Model.asave`, `Model.adelete`, and concurrent `prefetch_related`) run on a fork-safe, GIL-free `tokio-postgres` pool:
+On PostgreSQL, async ORM queries (`alist`, `async for`, `aiterator`, `aget`, `acount`, `aexists`, `aaggregate`, `acreate`, `aupdate`, `adelete`, `abulk_create`, `abulk_update`, `Model.asave`, `Model.adelete`, `select_for_update`, and concurrent `prefetch_related`) run on a fork-safe, GIL-free `tokio-postgres` pool, with native async transactions via `async with stochelo.aatomic():` (plus native async routing inside sync `transaction.atomic()` when using `stochelo.backends.postgresql`):
 
 ```python
 import asyncio
@@ -98,6 +98,11 @@ async def load_dashboard():
         Article.objects.filter(published=True).aaggregate(avg_score=Avg("score")),
     )
     return total, recent, summary
+
+async def publish_article(article_id: int):
+    async with stochelo.aatomic():
+        article = await Article.objects.select_for_update().aget(pk=article_id)
+        await Article.objects.filter(pk=article.pk).aupdate(published=True)
 ```
 
 ## Safe Production Rollout
@@ -107,7 +112,7 @@ async def load_dashboard():
 - **Shadow mode**: Run `stochelo` alongside stock Django on a sample of reads, log any mismatches, and keep returning Django's results until you are ready to flip.
 - **Fail-open read circuit breaker**: On unexpected native read faults, transparently serve the query through stock Django and trip a cooldown breaker (writes are never retried, and normal database/Django exceptions always propagate).
 - **Kill-switch**: Set `STOCHELO_DISABLED=1` in the environment to bypass patching at startup, or toggle `stochelo.set_enabled(False)` at runtime.
-- **Observability**: Direct-wire execution honors both `connection.execute_wrappers` and monkey-patched `CursorWrapper.execute` hooks (Sentry, OpenTelemetry, `sqlcommenter`) with full span parity.
+- **Observability**: Direct-wire execution honors `DEBUG = True` / `CaptureQueriesContext` / `assertNumQueries`, `connection.execute_wrappers`, and monkey-patched `CursorWrapper.execute` hooks (Sentry, OpenTelemetry, `sqlcommenter`) with full span and `queries_log` parity.
 
 ```python
 STOCHELO = {
@@ -126,7 +131,7 @@ Inspect live coverage, circuit-breaker state, and pool metrics with `stochelo.ge
 ## What's Supported
 
 - **Reads & relations**: Filtering (`Q`/`~Q`, nested lookups, `Exists`, `Subquery`, `OuterRef`), `select_related`, pipelined & async `prefetch_related` (including `Prefetch`, `to_attr`, and `GenericForeignKey`), `values` / `values_list`, `only` / `defer`, `distinct` / `DISTINCT ON`, slicing, `select_for_update`, `iterator(chunk_size=...)`, `union` / `intersection` / `difference`, bitwise `|`/`&`/`^` combinators, concrete multi-table inheritance, proxy models, `CompositePrimaryKey`, and `fetch_mode()` (`FETCH_ONE`, `FETCH_PEERS`, `FETCH_RAISE`).
-- **Expressions & aggregates**: Arithmetic and temporal math, `F`, `Value`, `Case`/`When`, `Coalesce`, `NullIf`, `Greatest`/`Least`, math/string/hash/date `Func` expressions, `JSONObject`, `JSONNull`, `UUID4`/`UUID7`, `Window` functions, `annotate` / `alias` / `aggregate` (`Count`, `Sum`, `Min`, `Max`, `Avg`, `BitAnd`/`BitOr`/`BitXor`, PostgreSQL `StringAgg`/`ArrayAgg`/`JSONBAgg`/`BoolAnd`/`BoolOr`), and PostgreSQL full-text search & trigram lookups.
+- **Expressions & aggregates**: Arithmetic and temporal math, `F`, `Value`, `RawSQL`, `Case`/`When`, `Coalesce`, `NullIf`, `Greatest`/`Least`, math/string/hash/date `Func` expressions, `JSONObject`, `JSONArray`, `JSONNull`, `UUID4`/`UUID7`, `Window` functions, `annotate` / `alias` / `aggregate` (`Count`, `Sum`, `Min`, `Max`, `Avg`, `BitAnd`/`BitOr`/`BitXor`, PostgreSQL `StringAgg`/`ArrayAgg`/`JSONBAgg`/`BoolAnd`/`BoolOr`), and PostgreSQL full-text search & trigram lookups.
 - **Writes & cascades**: `create`, `Model.save()`, `refresh_from_db`, `get_or_create`, `update_or_create`, `update`, `bulk_create` (with PostgreSQL binary `COPY` / `UNNEST` and conflict handling), `bulk_update`, multi-level cascade `delete()` (including `DB_CASCADE` / `DB_SET_NULL` / `DB_SET_DEFAULT`), and Django model signals.
 - **Field types**: Standard numeric, text, boolean, temporal, `DecimalField`, `UUIDField`, `JSONField`, `BinaryField`, `FileField`/`ImageField`, `GenericIPAddressField`, `GeneratedField`, custom `Field.from_db_value` converters, PostgreSQL `ArrayField`, `RangeField`, `HStoreField`, `SearchVectorField`, plus safe text pass-through for custom domains, enums, composites, and extensions (`pgvector`, `ltree`, `citext`, etc.).
 - **PostgreSQL & SQLite Rust backends**: Fork-safe bounded sync & async pools (with `psycopg_pool`-compatible `open`/`getconn`/`putconn`/`get_stats`), bounded LRU prepared-statement cache with `DEALLOCATE`, pure-Rust `rustls` TLS, PgBouncer transaction pooling (`prepare_threshold=None`), TCP pipelining for transactions/savepoints/prefetches, `psycopg.errors` parity, SQLite shared-memory/backup/authorizer/progress-handler support, and accelerated Django migrations & `post_migrate` sync.
@@ -145,11 +150,13 @@ Measured on Apple Silicon (`darwin/arm64`, CPython 3.14.5, Django 6.0.11, SQLite
 | `prefetch_related` (100 parents x 5 children) | `4,575.6 us` | `633.8 us` | **7.22x** | `5,558.1 us` | `1,212.2 us` | **4.59x** |
 | Inside `atomic()` (5-query batch) | `1,064.7 us` | `212.6 us` | **5.01x** | `1,477.2 us` | `581.0 us` | **2.54x** |
 | Active Sentry-style APM instrumentation | `47.0 ms` | `11.1 ms` | **4.23x** | `39.2 ms` | `18.5 ms` | **2.12x** |
+| `DEBUG = True` mixed ORM workload (direct wire) | `220.2 ms` | `103.4 ms` | **2.13x** | `130.5 ms` | `43.0 ms` | **3.04x** |
 | `Model.refresh_from_db()` | `85.1 us` | `10.2 us` | **8.31x** | `137.2 us` | `66.1 us` | **2.08x** |
 | `bulk_create()` (500 models) | `3,526.0 us` | `1,449.0 us` | **2.43x** | `4,659.5 us` | `2,277.4 us` | **2.05x** |
 | `bulk_update()` (200 rows, 2 fields) | `16,200.4 us` | `332.6 us` | **48.71x** | `22,325.3 us` | `3,973.0 us` | **5.62x** |
 | 200 sequential `CONN_MAX_AGE=0` PG requests (`OPTIONS["pool"]`) | N/A | N/A | N/A | `473.7 ms` | `20.0 ms` | **23.66x** |
 | 20 concurrent async `alist(select_related[:25])` | N/A | N/A | N/A | `16.1 ms` | `3.1 ms` | **5.27x** |
+| 20 concurrent async transactions (`stochelo.aatomic` + `select_for_update`) | N/A | N/A | N/A | `14.5 ms` | `4.0 ms` | **3.63x** |
 
 ## Correctness & Verification
 

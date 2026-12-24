@@ -898,7 +898,8 @@ def test_capture_queries_context_and_assert_num_queries_with_execute_wrappers(ba
     if vendor == "postgresql":
         assert ctx.captured_queries[0]["sql"].startswith("/* My comment */")
         assert ctx.captured_queries[1]["sql"].startswith("/* My comment */")
-    assert wsnap.direct_wire_executions == 0
+    assert wsnap.direct_wire_executions == 2
+    assert wsnap.direct_wire_fallbacks == 0
 
 
 def test_cursor_shim_attributes_and_last_executed_query(backend_pair):

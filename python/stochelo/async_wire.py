@@ -1,17 +1,22 @@
 import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import dataclass, field
+import functools
+import itertools
 import math
 import os
 import threading
 from typing import Any
 
 from asgiref.sync import AsyncToSync
-from django.db import IntegrityError, NotSupportedError, connections, models, router
+from django.core.exceptions import FieldError
+from django.db import DEFAULT_DB_ALIAS, IntegrityError, NotSupportedError, connections, models, router
 from django.db.models import Model, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
+from django.db.models.deletion import CASCADE, get_candidate_relations_to_delete
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ManyToManyDescriptor,
@@ -28,13 +33,15 @@ from django.db.models.query import (
     ValuesIterable,
     ValuesListIterable,
 )
-from django.db.models.signals import post_save, pre_save
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.db.models.utils import create_namedtuple_class, resolve_callables
+from django.db.transaction import TransactionManagementError
 
 from stochelo import shadow as _shadow
 from stochelo._native import (
     NativeExpr,
     NativeFilter,
+    RustAsyncPgTx,
     apply_refresh_row,
     async_wire_close_pools,
     async_wire_exec_aggregate,
@@ -112,6 +119,7 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
+    DELETION_SKIP_COLLECTION,
     FieldSpec,
     ForwardFkSpec,
     HAS_FETCH_MODES,
@@ -119,6 +127,7 @@ from stochelo.schema import (
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
+    _signal_has_listeners,
     apply_bulk_auto_now_fields,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
@@ -334,9 +343,989 @@ def close_async_wire_pools() -> None:
     async_wire_close_pools()
 
 
-async def _ensure_async_pg_version(
-    dsn: str, conn: Any, prepare_threshold: int | None
-) -> None:
+_UPSERT_SP_COUNTER = itertools.count(1)
+
+
+def _resolve_future_ok(fut: asyncio.Future[Any], val: Any) -> None:
+    if not fut.done():
+        fut.set_result(val)
+
+
+def _resolve_future_err(fut: asyncio.Future[Any], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+
+
+def _resolve_begin_ok(fut: asyncio.Future[Any], tx: Any) -> None:
+    if fut.done():
+        tx.discard_sync()
+    else:
+        fut.set_result(tx)
+
+
+async def _tx_begin(
+    dsn: str,
+    isolation_level: str | None,
+    prepare_threshold: int | None,
+) -> Any:
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+    abort_handle = RustAsyncPgTx.begin_async(
+        loop,
+        fut,
+        _resolve_begin_ok,
+        _resolve_future_err,
+        dsn,
+        isolation_level,
+        prepare_threshold,
+    )
+
+    def _on_done(f: asyncio.Future[Any]) -> None:
+        if f.cancelled():
+            abort_handle.abort()
+
+    fut.add_done_callback(_on_done)
+    return await fut
+
+
+async def _await_tx_op(tx: Any, method_name: str, *args: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+    op_id = getattr(tx, method_name)(
+        loop, fut, _resolve_future_ok, _resolve_future_err, *args
+    )
+    if op_id:
+
+        def _on_done(f: asyncio.Future[Any]) -> None:
+            if f.cancelled():
+                tx.cancel_op(op_id)
+
+        fut.add_done_callback(_on_done)
+    return await fut
+
+
+def _resolve_pg_isolation_level_sql(settings_dict: dict[str, Any]) -> str | None:
+    options = settings_dict.get("OPTIONS") or {}
+    if "isolation_level" not in options:
+        return None
+    val = options["isolation_level"]
+    if val is None:
+        return None
+    if isinstance(val, str):
+        norm = val.strip().upper()
+        if norm in (
+            "READ UNCOMMITTED",
+            "READ COMMITTED",
+            "REPEATABLE READ",
+            "SERIALIZABLE",
+        ):
+            return norm
+        raise ValueError(f"Invalid transaction isolation level {val!r}.")
+    try:
+        import psycopg
+
+        iso = psycopg.IsolationLevel(val)
+        return {
+            psycopg.IsolationLevel.READ_UNCOMMITTED: "READ UNCOMMITTED",
+            psycopg.IsolationLevel.READ_COMMITTED: "READ COMMITTED",
+            psycopg.IsolationLevel.REPEATABLE_READ: "REPEATABLE READ",
+            psycopg.IsolationLevel.SERIALIZABLE: "SERIALIZABLE",
+        }.get(iso)
+    except Exception as err:
+        raise ValueError(f"Invalid transaction isolation level {val!r}.") from err
+
+
+@dataclass
+class _AsyncTxState:
+    db_alias: str
+    dsn: str
+    conn: Any
+    prepare_threshold: int | None
+    tx: Any
+    depth: int = 1
+    savepoint_seq: int = 0
+    savepoint_stack: list[str | None] = field(default_factory=list)
+    needs_rollback: bool = False
+
+
+_ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
+    contextvars.ContextVar("stochelo_active_async_tx", default=None)
+)
+
+
+def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
+    active = _ACTIVE_ASYNC_TX.get()
+    return active.get(db_alias) if active else None
+
+
+def _is_async_wire_active() -> bool:
+    return is_direct_driver_enabled() or bool(_ACTIVE_ASYNC_TX.get())
+
+
+class AsyncAtomic:
+    """Native async PostgreSQL transaction context manager and decorator."""
+
+    def __init__(
+        self,
+        using: str | None = None,
+        savepoint: bool = True,
+        durable: bool = False,
+    ) -> None:
+        self.using = using
+        self.savepoint = savepoint
+        self.durable = durable
+        self._task_frames: dict[int, list[tuple[bool, str, _AsyncTxState, Any]]] = {}
+
+    def __call__(self, func: Any) -> Any:
+        @functools.wraps(func)
+        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            async with AsyncAtomic(
+                using=self.using,
+                savepoint=self.savepoint,
+                durable=self.durable,
+            ):
+                return await func(*args, **kwargs)
+
+        return _wrapped
+
+    async def __aenter__(self) -> _AsyncTxState:
+        db_alias = self.using or DEFAULT_DB_ALIAS
+        task_key = id(asyncio.current_task())
+        active_map = _ACTIVE_ASYNC_TX.get()
+        existing = active_map.get(db_alias) if active_map else None
+
+        if existing is not None:
+            if self.durable:
+                raise RuntimeError(
+                    "A durable atomic block cannot be nested within another atomic block."
+                )
+            if existing.tx.is_closed:
+                raise TransactionManagementError(
+                    "Cannot enter nested aatomic() on a closed transaction."
+                )
+            if self.savepoint and not existing.needs_rollback:
+                existing.savepoint_seq += 1
+                sid = f"stochelo_sp_{existing.savepoint_seq}"
+                with existing.conn.wrap_database_errors:
+                    await _await_tx_op(existing.tx, "savepoint_async", sid)
+                existing.savepoint_stack.append(sid)
+            else:
+                existing.savepoint_stack.append(None)
+            existing.depth += 1
+            self._task_frames.setdefault(task_key, []).append((False, db_alias, existing, None))
+            return existing
+
+        conn = connections[db_alias]
+        if not is_supported_native_vendor(conn) or conn.vendor != "postgresql":
+            raise NotSupportedError("stochelo.aatomic() requires a PostgreSQL database connection.")
+        dsn, dsn_err = resolve_pg_dsn(conn.settings_dict)
+        if dsn_err is not None or dsn is None:
+            raise NotSupportedError(
+                f"stochelo.aatomic() cannot resolve PostgreSQL DSN: {dsn_err or 'unavailable'}"
+            )
+        prepare_threshold, pt_err = resolve_pg_prepare_threshold(conn.settings_dict)
+        if pt_err is not None:
+            raise ValueError(f"Invalid prepare_threshold: {pt_err}")
+        iso_sql = _resolve_pg_isolation_level_sql(conn.settings_dict)
+
+        with conn.wrap_database_errors:
+            tx = await _tx_begin(dsn, iso_sql, prepare_threshold)
+
+        tx_state = _AsyncTxState(
+            db_alias=db_alias,
+            dsn=dsn,
+            conn=conn,
+            prepare_threshold=prepare_threshold,
+            tx=tx,
+        )
+        new_map = dict(active_map) if active_map else {}
+        new_map[db_alias] = tx_state
+        cv_token = _ACTIVE_ASYNC_TX.set(new_map)
+        self._task_frames.setdefault(task_key, []).append((True, db_alias, tx_state, cv_token))
+        return tx_state
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: Any,
+    ) -> bool:
+        task_key = id(asyncio.current_task())
+        frames = self._task_frames.get(task_key)
+        if not frames:
+            return False
+        is_outer, _db_alias, tx_state, cv_token = frames.pop()
+        if not frames:
+            self._task_frames.pop(task_key, None)
+
+        if not is_outer:
+            tx_state.depth -= 1
+            sid = tx_state.savepoint_stack.pop()
+            if exc_type is None and not tx_state.needs_rollback:
+                if sid is not None:
+                    try:
+                        with tx_state.conn.wrap_database_errors:
+                            await _await_tx_op(tx_state.tx, "release_savepoint_async", sid)
+                    except Exception:
+                        try:
+                            await _await_tx_op(
+                                tx_state.tx, "rollback_to_savepoint_async", sid, True
+                            )
+                        except BaseException:
+                            tx_state.needs_rollback = True
+                        raise
+            else:
+                tx_state.needs_rollback = False
+                if sid is None:
+                    tx_state.needs_rollback = True
+                elif tx_state.tx.is_broken or tx_state.tx.is_closed:
+                    tx_state.needs_rollback = True
+                else:
+                    try:
+                        with tx_state.conn.wrap_database_errors:
+                            await _await_tx_op(
+                                tx_state.tx, "rollback_to_savepoint_async", sid, True
+                            )
+                    except BaseException:
+                        tx_state.needs_rollback = True
+                        if exc_type is None:
+                            raise
+            return False
+
+        try:
+            should_commit = (
+                exc_type is None
+                and not tx_state.needs_rollback
+                and not tx_state.tx.tx_aborted
+                and not tx_state.tx.is_broken
+            )
+            if should_commit:
+                try:
+                    with tx_state.conn.wrap_database_errors:
+                        await _await_tx_op(tx_state.tx, "commit_async")
+                except BaseException:
+                    try:
+                        if not tx_state.tx.is_closed:
+                            await _await_tx_op(tx_state.tx, "rollback_async")
+                    finally:
+                        if not tx_state.tx.is_closed:
+                            tx_state.tx.discard_sync()
+                    raise
+            else:
+                try:
+                    if not tx_state.tx.is_closed:
+                        await _await_tx_op(tx_state.tx, "rollback_async")
+                except BaseException:
+                    if not tx_state.tx.is_closed:
+                        tx_state.tx.discard_sync()
+                    if exc_type is None:
+                        raise
+                finally:
+                    if not tx_state.tx.is_closed:
+                        tx_state.tx.discard_sync()
+        finally:
+            if cv_token is not None:
+                _ACTIVE_ASYNC_TX.reset(cv_token)
+        return False
+
+
+def aatomic(
+    using: str | Any | None = None,
+    savepoint: bool = True,
+    durable: bool = False,
+) -> Any:
+    """Async PostgreSQL transaction context manager or decorator."""
+    if callable(using):
+        return AsyncAtomic(DEFAULT_DB_ALIAS, savepoint=savepoint, durable=durable)(using)
+    return AsyncAtomic(using, savepoint=savepoint, durable=durable)
+
+
+@dataclass(slots=True)
+class _AsyncExecTarget:
+    kind: str
+    dsn: str
+    conn: Any
+    prepare_threshold: int | None
+    tx_state: _AsyncTxState | None = None
+    rust_session: Any = None
+    in_transaction: bool = False
+
+
+async def _target_exec_models(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    model_cls: Any,
+    db_alias: str,
+    attnames: tuple[str, ...],
+    coercions_b: bytes,
+    use_inline: bool,
+) -> list[Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_models_async",
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_models,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_models,
+        target.dsn,
+        sql_str,
+        params,
+        model_cls,
+        ModelState,
+        db_alias,
+        attnames,
+        coercions_b,
+        use_inline,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_models_with_relations(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    model_cls: Any,
+    db_alias: str,
+    base_attnames: tuple[str, ...],
+    base_coercions_b: bytes,
+    base_use_inline: bool,
+    rel_payload: list[Any],
+) -> list[Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_models_with_relations_async",
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                base_attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_models_with_relations,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                base_attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_models_with_relations,
+        target.dsn,
+        sql_str,
+        params,
+        model_cls,
+        ModelState,
+        db_alias,
+        base_attnames,
+        base_coercions_b,
+        base_use_inline,
+        rel_payload,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_models_with_key(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    model_cls: Any,
+    db_alias: str,
+    attnames: tuple[str, ...],
+    coercions_b: bytes,
+    use_inline: bool,
+) -> tuple[list[Any], list[Any]] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_models_with_key_async",
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_models_with_key,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_models_with_key,
+        target.dsn,
+        sql_str,
+        params,
+        model_cls,
+        ModelState,
+        db_alias,
+        attnames,
+        coercions_b,
+        use_inline,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_values(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    field_names: tuple[str, ...],
+    coercions_b: bytes,
+) -> list[dict[str, Any]] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_values_async",
+                sql_str,
+                params,
+                field_names,
+                coercions_b,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_values,
+                sql_str,
+                params,
+                field_names,
+                coercions_b,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_values,
+        target.dsn,
+        sql_str,
+        params,
+        field_names,
+        coercions_b,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_values_list(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    coercions_b: bytes,
+    flat: bool,
+) -> list[Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_values_list_async",
+                sql_str,
+                params,
+                coercions_b,
+                flat,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_values_list,
+                sql_str,
+                params,
+                coercions_b,
+                flat,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_values_list,
+        target.dsn,
+        sql_str,
+        params,
+        coercions_b,
+        flat,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_count(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+) -> int | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_count_async",
+                sql_str,
+                params,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_count,
+                sql_str,
+                params,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_count,
+        target.dsn,
+        sql_str,
+        params,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_exists(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+) -> bool | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_exists_async",
+                sql_str,
+                params,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_exists,
+                sql_str,
+                params,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_exists,
+        target.dsn,
+        sql_str,
+        params,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_aggregate(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    aliases: tuple[str, ...],
+    coercions_b: bytes,
+    empty_defaults: tuple[Any, ...],
+) -> dict[str, Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_aggregate_async",
+                sql_str,
+                params,
+                aliases,
+                coercions_b,
+                empty_defaults,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_aggregate,
+                sql_str,
+                params,
+                aliases,
+                coercions_b,
+                empty_defaults,
+            )
+    return await loop.run_in_executor(
+        executor,
+        async_wire_exec_aggregate,
+        target.dsn,
+        sql_str,
+        params,
+        aliases,
+        coercions_b,
+        empty_defaults,
+        target.prepare_threshold,
+    )
+
+
+async def _target_exec_write(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    returning_single: bool = False,
+) -> tuple[int, Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_write_async",
+                sql_str,
+                params,
+                returning_single,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_write,
+                sql_str,
+                params,
+                returning_single,
+            )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_write,
+            target.dsn,
+            sql_str,
+            params,
+            returning_single,
+            target.prepare_threshold,
+        )
+
+
+async def _target_exec_write_returning(
+    target: _AsyncExecTarget,
+    sql_str: str,
+    params: tuple[Any, ...],
+    coercions_b: bytes,
+) -> list[Any] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_write_returning_async",
+                sql_str,
+                params,
+                coercions_b,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_write_returning,
+                sql_str,
+                params,
+                coercions_b,
+            )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_write_returning,
+            target.dsn,
+            sql_str,
+            params,
+            coercions_b,
+            target.prepare_threshold,
+        )
+
+
+async def _target_exec_write_batch(
+    target: _AsyncExecTarget,
+    statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
+    atomic: bool,
+) -> list[tuple[int, Any]] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_write_batch_async",
+                statements,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_write_batch,
+                statements,
+            )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_write_batch,
+            target.dsn,
+            statements,
+            atomic,
+            target.prepare_threshold,
+        )
+
+
+async def _target_exec_select_for_update_and_write(
+    target: _AsyncExecTarget,
+    select_sql: str,
+    select_params: tuple[Any, ...],
+    pk_col_idx: int,
+    update_sql: str | None,
+    update_params_prefix: tuple[Any, ...] | None,
+    model_cls: Any,
+    db_alias: str,
+    attnames: tuple[str, ...],
+    coercions_b: bytes,
+    use_inline: bool,
+) -> tuple[list[Any], int] | None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            return await _await_tx_op(
+                target.tx_state.tx,
+                "exec_select_for_update_and_write_async",
+                select_sql,
+                select_params,
+                pk_col_idx,
+                update_sql,
+                update_params_prefix,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    loop = asyncio.get_running_loop()
+    executor = _get_async_executor()
+    if target.kind == "rust_session":
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                target.rust_session.exec_select_for_update_and_write,
+                select_sql,
+                select_params,
+                pk_col_idx,
+                update_sql,
+                update_params_prefix,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+            )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_select_for_update_and_write,
+            target.dsn,
+            select_sql,
+            select_params,
+            pk_col_idx,
+            update_sql,
+            update_params_prefix,
+            model_cls,
+            ModelState,
+            db_alias,
+            attnames,
+            coercions_b,
+            use_inline,
+            target.prepare_threshold,
+        )
+
+
+async def _target_savepoint(target: _AsyncExecTarget, sid: str) -> None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            await _await_tx_op(target.tx_state.tx, "savepoint_async", sid)
+    elif target.kind == "rust_session":
+        loop = asyncio.get_running_loop()
+        with target.conn.wrap_database_errors:
+            await loop.run_in_executor(
+                _get_async_executor(), target.rust_session.queue_savepoint, sid
+            )
+
+
+async def _target_release_savepoint(target: _AsyncExecTarget, sid: str) -> None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            await _await_tx_op(target.tx_state.tx, "release_savepoint_async", sid)
+    elif target.kind == "rust_session":
+        loop = asyncio.get_running_loop()
+        with target.conn.wrap_database_errors:
+            await loop.run_in_executor(
+                _get_async_executor(), target.rust_session.queue_savepoint_commit, sid
+            )
+
+
+async def _target_rollback_and_release_savepoint(target: _AsyncExecTarget, sid: str) -> None:
+    if target.kind == "aatomic":
+        assert target.tx_state is not None
+        with target.conn.wrap_database_errors:
+            await _await_tx_op(target.tx_state.tx, "rollback_to_savepoint_async", sid, True)
+    elif target.kind == "rust_session":
+        loop = asyncio.get_running_loop()
+        executor = _get_async_executor()
+        with target.conn.wrap_database_errors:
+            await loop.run_in_executor(
+                executor, target.rust_session.exec_savepoint_rollback, sid
+            )
+            await loop.run_in_executor(
+                executor, target.rust_session.queue_savepoint_commit, sid
+            )
+
+
+def _resolve_async_for_update(
+    for_update: tuple[bool, bool, tuple[str, ...], bool] | None,
+    target: _AsyncExecTarget,
+    iterable_cls: Any,
+    plan: Any,
+    select_related_keys: tuple[str, ...],
+    *,
+    schema: ModelNativeSchema | None = None,
+    select_items: tuple[tuple[str, Any], ...] = (),
+    for_exists: bool = False,
+) -> tuple[bool, tuple[bool, bool, bool, list[str | None]] | None, str | None]:
+    if for_update is None:
+        return True, None, None
+    conn = target.conn
+    if not conn.features.has_select_for_update:
+        return True, None, None
+    if not target.in_transaction:
+        return False, None, "select_for_update"
+    if conn.features.for_update_after_from:
+        return False, None, "select_for_update"
+    if (plan.is_sliced() or for_exists) and not conn.features.supports_select_for_update_with_limit:
+        raise NotSupportedError(
+            "LIMIT/OFFSET is not supported with select_for_update on this database backend."
+        )
+    if plan.has_group_by() or plan.is_distinct() or plan.has_distinct_on():
+        return False, None, "select_for_update"
+    nowait, skip_locked, of, no_key = for_update
+    if nowait and not conn.features.has_select_for_update_nowait:
+        raise NotSupportedError("NOWAIT is not supported on this database backend.")
+    if skip_locked and not conn.features.has_select_for_update_skip_locked:
+        raise NotSupportedError("SKIP LOCKED is not supported on this database backend.")
+    if of and not conn.features.has_select_for_update_of:
+        raise NotSupportedError("FOR UPDATE OF is not supported on this database backend.")
+    if no_key and not conn.features.has_select_for_no_key_update:
+        raise NotSupportedError("FOR NO KEY UPDATE is not supported on this database backend.")
+    of_join_keys: list[str | None] = []
+    if of:
+        if for_exists:
+            return True, (nowait, skip_locked, no_key, of_join_keys), None
+        if iterable_cls is ModelIterable:
+            sr_set = set(select_related_keys)
+            for name in of:
+                if name == "self":
+                    of_join_keys.append(None)
+                elif name in sr_set:
+                    of_join_keys.append(name)
+                else:
+                    return False, None, "select_for_update"
+        elif iterable_cls in (
+            ValuesIterable,
+            ValuesListIterable,
+            FlatValuesListIterable,
+            NamedValuesListIterable,
+        ):
+            if schema is None or schema.is_mti:
+                return False, None, "select_for_update"
+            has_any_col = any(kind == "col" for kind, _ in select_items)
+            if has_any_col:
+                invalid_names = [name for name in of if name != "self"]
+                if invalid_names:
+                    raise FieldError(
+                        "Invalid field name(s) given in select_for_update(of=(...)): %s. "
+                        "Only relational fields followed in the query are allowed. "
+                        "Choices are: self."
+                        % ", ".join(invalid_names)
+                    )
+                has_self_col = any(
+                    kind == "col" and payload[0] is None for kind, payload in select_items
+                )
+                if has_self_col:
+                    of_join_keys.extend(None for _ in of)
+        else:
+            return False, None, "select_for_update"
+    return True, (nowait, skip_locked, no_key, of_join_keys), None
+
+
+async def _ensure_async_pg_version(target: _AsyncExecTarget) -> None:
+    conn = target.conn
     if conn.vendor != "postgresql":
         return
     if "pg_version" in conn.__dict__:
@@ -348,22 +1337,24 @@ async def _ensure_async_pg_version(
         and "supports_uuid7_function_shift" in feats_dict
     ):
         return
-    cached = _ASYNC_PG_VERSION_CACHE.get(dsn)
-    if cached is not None:
-        conn.__dict__["pg_version"] = cached
+    if target.kind == "rust_session" and target.rust_session is not None:
+        ver_int = int(target.rust_session.server_version)
+        conn.__dict__["pg_version"] = ver_int
         return
-    loop = asyncio.get_running_loop()
-    ver = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_count,
-        dsn,
+    if target.dsn:
+        cached = _ASYNC_PG_VERSION_CACHE.get(target.dsn)
+        if cached is not None:
+            conn.__dict__["pg_version"] = cached
+            return
+    ver = await _target_exec_count(
+        target,
         "SELECT current_setting('server_version_num')::bigint",
         (),
-        prepare_threshold,
     )
     if ver is not None:
         ver_int = int(ver)
-        _ASYNC_PG_VERSION_CACHE[dsn] = ver_int
+        if target.dsn:
+            _ASYNC_PG_VERSION_CACHE[target.dsn] = ver_int
         conn.__dict__["pg_version"] = ver_int
 
 
@@ -371,14 +1362,12 @@ async def _validate_async_uuid_features(
     has_uuid4: bool,
     has_uuid7: bool,
     has_uuid7_shift: bool,
-    dsn: str,
-    conn: Any,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
 ) -> bool:
     if not (has_uuid4 or has_uuid7 or has_uuid7_shift):
         return False
-    await _ensure_async_pg_version(dsn, conn, prepare_threshold)
-    return validate_uuid_features(has_uuid4, has_uuid7, has_uuid7_shift, conn)
+    await _ensure_async_pg_version(target)
+    return validate_uuid_features(has_uuid4, has_uuid7, has_uuid7_shift, target.conn)
 
 
 def evaluate_async_pg_route(
@@ -449,37 +1438,43 @@ def _get_async_executor() -> ThreadPoolExecutor:
     return _ASYNC_EXECUTOR
 
 
-def _check_conn_async_pool_blockers(conn: Any) -> str | None:
-    if conn.in_atomic_block:
-        return "in_atomic_block"
+def _inspect_conn_for_async_route(conn: Any) -> tuple[str | None, Any | None, Any | None]:
+    if getattr(conn, "needs_rollback", False):
+        return "needs_rollback", None, None
+
+    if getattr(conn, "closed_in_transaction", False):
+        return "closed_in_transaction", None, None
+
+    if conn.force_debug_cursor or conn.queries_logged:
+        return "debug_cursor_or_queries_logged", None, None
+
+    if getattr(conn, "execute_wrappers", None):
+        return "execute_wrappers_active", None, None
 
     if conn.connection is not None:
         autocommit = bool(conn.autocommit)
     else:
         autocommit = bool(conn.settings_dict.get("AUTOCOMMIT", True))
-    if not autocommit:
-        return "autocommit_disabled"
 
-    if getattr(conn, "needs_rollback", False):
-        return "needs_rollback"
+    if conn.in_atomic_block or not autocommit:
+        session = getattr(conn, "_stochelo_rust_session", None)
+        if session is not None and not session.is_closed():
+            return None, conn, session
+        if conn.in_atomic_block:
+            return "in_atomic_block", None, None
+        return "autocommit_disabled", None, None
 
-    if conn.force_debug_cursor or conn.queries_logged:
-        return "debug_cursor_or_queries_logged"
-
-    if getattr(conn, "execute_wrappers", None):
-        return "execute_wrappers_active"
-
-    return None
+    return None, None, None
 
 
-def _inspect_sync_connection_state(db_alias: str) -> str | None:
+def _inspect_sync_connection_detail(db_alias: str) -> tuple[str | None, Any | None, Any | None]:
     sync_storage = getattr(connections._connections, "_storage", None)
     if sync_storage is None:
-        return None
+        return None, None, None
     sync_conn = getattr(sync_storage, db_alias, None)
     if sync_conn is None:
-        return None
-    return _check_conn_async_pool_blockers(sync_conn)
+        return None, None, None
+    return _inspect_conn_for_async_route(sync_conn)
 
 
 def _get_active_current_thread_executor() -> Any | None:
@@ -502,58 +1497,107 @@ def _get_active_current_thread_executor() -> Any | None:
 async def _resolve_async_pg_target_for_db(
     db_alias: str,
     sub_dbs: Any = (),
-) -> tuple[str | None, Any, int | None, str | None]:
+) -> tuple[_AsyncExecTarget | None, str | None]:
+    active_tx = _get_active_async_tx(db_alias)
+    if active_tx is not None:
+        if _shadow._SHADOW_ENABLED:
+            return None, "shadow_mode_enabled"
+        if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
+            return None, "cross_db_subquery"
+        if active_tx.needs_rollback:
+            raise TransactionManagementError(
+                "An error occurred in the current transaction. You can't "
+                "execute queries until the end of the 'atomic' block."
+            )
+        if active_tx.tx.is_closed:
+            raise TransactionManagementError("Cannot execute queries on a closed async transaction.")
+        return (
+            _AsyncExecTarget(
+                kind="aatomic",
+                dsn=active_tx.dsn,
+                conn=active_tx.conn,
+                prepare_threshold=active_tx.prepare_threshold,
+                tx_state=active_tx,
+                in_transaction=True,
+            ),
+            None,
+        )
+
     if not is_direct_driver_enabled():
-        return None, None, 0, "direct_driver_disabled"
+        return None, "direct_driver_disabled"
 
     if _shadow._SHADOW_ENABLED:
-        return None, None, 0, "shadow_mode_enabled"
+        return None, "shadow_mode_enabled"
 
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
-        return None, None, 0, "cross_db_subquery"
+        return None, "cross_db_subquery"
 
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn) or conn.vendor != "postgresql":
-        return None, conn, 0, "non_postgres_vendor"
+        return None, "non_postgres_vendor"
 
-    blocker = _check_conn_async_pool_blockers(conn)
+    blocker, tx_conn, rust_session = _inspect_conn_for_async_route(conn)
     if blocker is not None:
-        return None, conn, 0, blocker
+        return None, blocker
 
-    # Check the calling thread's sync connection storage (e.g. asyncio.run()
-    # invoked inside a sync transaction.atomic() or execute_wrapper()).
-    same_thread_blocker = _inspect_sync_connection_state(db_alias)
-    if same_thread_blocker is not None:
-        return None, conn, 0, same_thread_blocker
+    if rust_session is None:
+        same_blocker, same_conn, same_session = _inspect_sync_connection_detail(db_alias)
+        if same_blocker is not None:
+            return None, same_blocker
+        if same_session is not None:
+            tx_conn, rust_session = same_conn, same_session
 
-    # When bridged via async_to_sync (including Django TestCase async tests),
-    # inspect the parent sync thread's DatabaseWrapper without creating one.
-    cur_exec = _get_active_current_thread_executor()
-    if cur_exec is not None:
-        loop = asyncio.get_running_loop()
-        try:
-            parent_blocker = await loop.run_in_executor(
-                cur_exec, _inspect_sync_connection_state, db_alias
-            )
-        except RuntimeError:
-            return None, conn, 0, "sync_executor_unavailable"
-        if parent_blocker is not None:
-            return None, conn, 0, parent_blocker
+    if rust_session is None:
+        cur_exec = _get_active_current_thread_executor()
+        if cur_exec is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                parent_blocker, parent_conn, parent_session = await loop.run_in_executor(
+                    cur_exec, _inspect_sync_connection_detail, db_alias
+                )
+            except RuntimeError:
+                return None, "sync_executor_unavailable"
+            if parent_blocker is not None:
+                return None, parent_blocker
+            if parent_session is not None:
+                tx_conn, rust_session = parent_conn, parent_session
+
+    if rust_session is not None and tx_conn is not None:
+        return (
+            _AsyncExecTarget(
+                kind="rust_session",
+                dsn="",
+                conn=tx_conn,
+                prepare_threshold=None,
+                rust_session=rust_session,
+                in_transaction=True,
+            ),
+            None,
+        )
 
     dsn, err = resolve_pg_dsn(conn.settings_dict)
     if err is not None or dsn is None:
-        return None, conn, 0, err or "dsn_unavailable"
+        return None, err or "dsn_unavailable"
 
     prepare_threshold, pt_err = resolve_pg_prepare_threshold(conn.settings_dict)
     if pt_err is not None:
-        return None, conn, 0, pt_err
+        return None, pt_err
 
-    return dsn, conn, prepare_threshold, None
+    return (
+        _AsyncExecTarget(
+            kind="pool",
+            dsn=dsn,
+            conn=conn,
+            prepare_threshold=prepare_threshold,
+            in_transaction=False,
+        ),
+        None,
+    )
 
 
 async def _resolve_async_pg_target(
     qs: QuerySet,
-) -> tuple[str | None, Any, int | None, str | None]:
+) -> tuple[_AsyncExecTarget | None, str | None]:
     return await _resolve_async_pg_target_for_db(qs.db, getattr(qs, "_native_subquery_dbs", ()))
 
 
@@ -600,11 +1644,11 @@ async def _prepare_async_model_select_spec(
     group_by_items: tuple[tuple[str, Any], ...],
     select_related_restricted: bool,
     filtered_relations: dict[str, Any] | None,
-    conn: Any,
-    dsn: str,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
+    for_update_args: tuple[bool, bool, bool, list[str | None]] | None = None,
     fetch_mode: Any = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
+    conn = target.conn
     if schema.is_mti and not schema.parent_joins:
         return False, None, "mti_model"
 
@@ -748,10 +1792,11 @@ async def _prepare_async_model_select_spec(
         order_explicit,
         order_joins,
     )
+    if for_update_args is not None:
+        fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
+        exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
     u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
@@ -926,29 +1971,22 @@ async def _prepare_async_model_select_spec(
 
 async def _exec_async_model_select_spec(
     spec: dict[str, Any],
-    dsn: str,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
 ) -> list[Any] | None:
     if spec["is_empty"]:
         return []
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
     mode = spec["mode"]
     if mode == "models_with_relations":
-        result = await loop.run_in_executor(
-            executor,
-            async_wire_exec_models_with_relations,
-            dsn,
+        result = await _target_exec_models_with_relations(
+            target,
             spec["sql"],
             spec["params"],
             spec["model"],
-            ModelState,
             spec["db_alias"],
             spec["base_attnames"],
             spec["base_coercions_b"],
             spec["base_use_inline"],
             spec["rel_payload"],
-            prepare_threshold,
         )
         if result is not None and (spec.get("base_attr_convs") or spec.get("rel_attr_convs")):
             _apply_model_and_rel_attr_converters_fast(
@@ -958,15 +1996,12 @@ async def _exec_async_model_select_spec(
             apply_fetch_mode_to_models(result, spec.get("fetch_mode"), spec.get("rel_chain"))
         return result
     if mode == "rows_with_relations":
-        rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            dsn,
+        rows = await _target_exec_values_list(
+            target,
             spec["sql"],
             spec["params"],
             spec["all_coercions_b"],
             False,
-            prepare_threshold,
         )
         if rows is None:
             return None
@@ -984,19 +2019,15 @@ async def _exec_async_model_select_spec(
         if hydrated:
             apply_fetch_mode_to_models(hydrated, spec.get("fetch_mode"), spec.get("rel_chain"))
         return hydrated
-    result = await loop.run_in_executor(
-        executor,
-        async_wire_exec_models,
-        dsn,
+    result = await _target_exec_models(
+        target,
         spec["sql"],
         spec["params"],
         spec["model"],
-        ModelState,
         spec["db_alias"],
         spec["base_attnames"],
         spec["coercions_b"],
         spec["use_inline"],
-        prepare_threshold,
     )
     if result is not None and spec.get("converters"):
         _apply_model_attr_converters_fast(
@@ -1261,9 +2292,7 @@ async def _prepare_async_prefetch_model_task(
     cur_schema: ModelNativeSchema,
     target_schema: ModelNativeSchema,
     db_alias: str,
-    conn: Any,
-    dsn: str,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
     custom_qs: QuerySet | None,
     to_attr: str | None,
     fk: ForwardFkSpec | None = None,
@@ -1445,9 +2474,7 @@ async def _prepare_async_prefetch_model_task(
             group_by_items=gb_items,
             select_related_restricted=sr_restricted,
             filtered_relations=filtered_rels,
-            conn=conn,
-            dsn=dsn,
-            prepare_threshold=prepare_threshold,
+            target=target,
         )
         if not ok_sel or select_spec is None:
             return False, None, sel_reason or "prefetch_unsupported_queryset"
@@ -1489,12 +2516,11 @@ async def _prepare_async_prefetch_m2m_task(
     m2m: M2MRelSpec,
     target_schema: ModelNativeSchema,
     db_alias: str,
-    conn: Any,
-    dsn: str,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
     custom_qs: QuerySet | None,
     to_attr: str | None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
+    conn = target.conn
     if to_attr is None and m2m.reverse_query_name is None:
         return False, None, "prefetch_unsupported_m2m"
     if target_schema.is_mti and not target_schema.parent_joins:
@@ -1709,9 +2735,7 @@ async def _prepare_async_prefetch_m2m_task(
             )
 
         u4, u7, u7s = exec_plan.uuid_feature_flags()
-        if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-            u4, u7, u7s, dsn, conn, prepare_threshold
-        ):
+        if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
             exec_plan = exec_plan.with_pg_legacy_uuid4()
         is_empty, sql_str, params = exec_plan.compile_select("postgresql")
         if not is_empty:
@@ -1827,27 +2851,20 @@ async def _prepare_async_prefetch_m2m_task(
 
 async def _exec_async_prefetch_db_task(
     task: dict[str, Any],
-    dsn: str,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
 ) -> Any:
     if task["kind"] == "m2m":
         spec = task["m2m_exec_spec"]
-        loop = asyncio.get_running_loop()
-        executor = _get_async_executor()
         if spec["mode"] == "models_with_key":
-            raw_m2m = await loop.run_in_executor(
-                executor,
-                async_wire_exec_models_with_key,
-                dsn,
+            raw_m2m = await _target_exec_models_with_key(
+                target,
                 spec["sql"],
                 spec["params"],
                 spec["model"],
-                ModelState,
                 spec["db_alias"],
                 spec["base_attnames"],
                 spec["full_coercions_b"],
                 spec["base_use_inline"],
-                prepare_threshold,
             )
             if raw_m2m is None:
                 return None
@@ -1865,15 +2882,12 @@ async def _exec_async_prefetch_db_task(
                     )
                 return (models_out, keys_out)
             return raw_m2m
-        rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            dsn,
+        rows = await _target_exec_values_list(
+            target,
             spec["sql"],
             spec["params"],
             spec["full_coercions_b"],
             False,
-            prepare_threshold,
         )
         if rows is None:
             return None
@@ -1891,7 +2905,7 @@ async def _exec_async_prefetch_db_task(
         )
         return (models_out, rows, spec["key_col_idx"])
 
-    return await _exec_async_model_select_spec(task["select_spec"], dsn, prepare_threshold)
+    return await _exec_async_model_select_spec(task["select_spec"], target)
 
 
 def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[Model]:
@@ -2091,9 +3105,7 @@ async def _run_async_prefetch_related(
     instances: list[Model],
     lookups: tuple[Any, ...],
     db_alias: str,
-    dsn: str,
-    conn: Any,
-    prepare_threshold: int | None,
+    target: _AsyncExecTarget,
 ) -> tuple[bool, str | None]:
     if not instances or not lookups:
         return True, None
@@ -2230,9 +3242,7 @@ async def _run_async_prefetch_related(
                     cur_schema=cur_schema,
                     target_schema=target_schema,
                     db_alias=db_alias,
-                    conn=conn,
-                    dsn=dsn,
-                    prepare_threshold=prepare_threshold,
+                    target=target,
                     custom_qs=cur_custom_qs,
                     to_attr=cur_to_attr,
                     fk=fk,
@@ -2264,9 +3274,7 @@ async def _run_async_prefetch_related(
                         cur_schema=cur_schema,
                         target_schema=target_schema,
                         db_alias=db_alias,
-                        conn=conn,
-                        dsn=dsn,
-                        prepare_threshold=prepare_threshold,
+                        target=target,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                         rev=rev,
@@ -2298,9 +3306,7 @@ async def _run_async_prefetch_related(
                         m2m=m2m,
                         target_schema=target_schema,
                         db_alias=db_alias,
-                        conn=conn,
-                        dsn=dsn,
-                        prepare_threshold=prepare_threshold,
+                        target=target,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                     )
@@ -2336,10 +3342,10 @@ async def _run_async_prefetch_related(
 
         db_indices = [idx for idx, (_, t, _, _) in enumerate(scheduled) if t["needs_db"]]
         raw_results: dict[int, Any] = {}
-        if len(db_indices) >= 2:
+        if len(db_indices) >= 2 and not target.in_transaction:
             batch_out = await asyncio.gather(
                 *(
-                    _exec_async_prefetch_db_task(scheduled[idx][1], dsn, prepare_threshold)
+                    _exec_async_prefetch_db_task(scheduled[idx][1], target)
                     for idx in db_indices
                 )
             )
@@ -2353,16 +3359,17 @@ async def _run_async_prefetch_related(
                 record_native_execution(empty_short_circuit=False)
                 _ASYNC_WIRE_TELEMETRY.record_execution()
                 record_external_wire_execution()
-        elif len(db_indices) == 1:
-            idx0 = db_indices[0]
-            res0 = await _exec_async_prefetch_db_task(scheduled[idx0][1], dsn, prepare_threshold)
-            if res0 is None:
-                return False, "async_wire_exec_fallback"
-            raw_results[idx0] = res0
-            _ASYNC_WIRE_TELEMETRY.record_prefetch_query(1)
-            record_native_execution(empty_short_circuit=False)
-            _ASYNC_WIRE_TELEMETRY.record_execution()
-            record_external_wire_execution()
+        elif db_indices:
+            for idx in db_indices:
+                res_i = await _exec_async_prefetch_db_task(scheduled[idx][1], target)
+                if res_i is None:
+                    return False, "async_wire_exec_fallback"
+                raw_results[idx] = res_i
+            _ASYNC_WIRE_TELEMETRY.record_prefetch_query(len(db_indices))
+            for _ in db_indices:
+                record_native_execution(empty_short_circuit=False)
+                _ASYNC_WIRE_TELEMETRY.record_execution()
+                record_external_wire_execution()
 
         next_wave_cursors: list[_AsyncPrefetchCursor] = []
         for idx, (cursor, task, cur_full_to, edge_key) in enumerate(scheduled):
@@ -2449,10 +3456,11 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
         return False, None
 
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
+    conn = target.conn
 
     err_code, is_empty, sql_str, params = comb_plan.compile_select("postgresql")
     if err_code is not None:
@@ -2470,8 +3478,6 @@ async def _try_async_wire_combinator_select(
         return False, None
 
     joins_by_key = getattr(qs, "_native_joins", {})
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
 
     if iterable_cls is ModelIterable:
         ann_aliases, _ = _selected_model_ann_items(qs)
@@ -2495,19 +3501,15 @@ async def _try_async_wire_combinator_select(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return False, None
             base_attnames = schema.attnames
-        result = await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            dsn,
+        result = await _target_exec_models(
+            target,
             sql_str,
             resolved_params,
             qs.model,
-            ModelState,
             qs.db,
             base_attnames,
             coercions_b,
             use_inline,
-            prepare_threshold,
         )
         if result is not None and custom_converters:
             _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
@@ -2522,43 +3524,34 @@ async def _try_async_wire_combinator_select(
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
         if iterable_cls is ValuesIterable:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values,
-                dsn,
+            result = await _target_exec_values(
+                target,
                 sql_str,
                 resolved_params,
                 qs._native_select_keys,
                 coercions_b,
-                prepare_threshold,
             )
             if result is not None and custom_converters:
                 _apply_values_dict_converters_fast(
                     result, qs._native_select_keys, custom_converters, conn
                 )
         elif iterable_cls is FlatValuesListIterable:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values_list,
-                dsn,
+            result = await _target_exec_values_list(
+                target,
                 sql_str,
                 resolved_params,
                 coercions_b,
                 True,
-                prepare_threshold,
             )
             if result is not None and custom_converters:
                 result = _apply_flat_converters_fast(result, custom_converters[0], conn)
         elif iterable_cls is NamedValuesListIterable:
-            raw_rows = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values_list,
-                dsn,
+            raw_rows = await _target_exec_values_list(
+                target,
                 sql_str,
                 resolved_params,
                 coercions_b,
                 False,
-                prepare_threshold,
             )
             if raw_rows is None:
                 result = None
@@ -2570,15 +3563,12 @@ async def _try_async_wire_combinator_select(
                     tuple_cls, [False] * len(qs._native_select_keys), raw_rows
                 )
         else:
-            result = await loop.run_in_executor(
-                executor,
-                async_wire_exec_values_list,
-                dsn,
+            result = await _target_exec_values_list(
+                target,
                 sql_str,
                 resolved_params,
                 coercions_b,
                 False,
-                prepare_threshold,
             )
             if result is not None and custom_converters:
                 result = _apply_row_converters_fast(result, custom_converters, conn)
@@ -2605,10 +3595,11 @@ async def _try_async_wire_combinator_count(
         if rebuilt is not None and rebuilt._native_combinator_plan is not None:
             comb_plan = rebuilt._native_combinator_plan
 
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
+    conn = target.conn
 
     err_code, is_empty, sql_str, params = comb_plan.compile_count("postgresql")
     if err_code is not None:
@@ -2625,15 +3616,7 @@ async def _try_async_wire_combinator_count(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, 0
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_count,
-        dsn,
-        sql_str,
-        resolved_params,
-        prepare_threshold,
-    )
+    result = await _target_exec_count(target, sql_str, resolved_params)
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, 0
@@ -2656,10 +3639,11 @@ async def _try_async_wire_combinator_exists(
         _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_visible_cols")
         return False, False
 
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
+    conn = target.conn
 
     err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql")
     if err_code is not None:
@@ -2676,15 +3660,7 @@ async def _try_async_wire_combinator_exists(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, False
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_exists,
-        dsn,
-        sql_str,
-        resolved_params,
-        prepare_threshold,
-    )
+    result = await _target_exec_exists(target, sql_str, resolved_params)
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, False
@@ -2696,7 +3672,7 @@ async def _try_async_wire_combinator_exists(
 
 
 async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return False, None
 
     comb_plan = getattr(qs, "_native_combinator_plan", None)
@@ -2723,10 +3699,6 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
-    if getattr(qs, "_native_for_update", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
-        return False, None
-
     iterable_cls = qs._iterable_class
     if iterable_cls not in (
         ModelIterable,
@@ -2748,9 +3720,30 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             _ASYNC_WIRE_TELEMETRY.record_fallback(pre_reason or "prefetch_related")
             return False, None
 
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, None
+    conn = target.conn
+
+    joins_by_key: dict[str, JoinEdge] = getattr(qs, "_native_joins", {})
+    select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
+    annotations = getattr(qs, "_native_annotations", {})
+    selected_annotations = {k: v for k, v in annotations.items() if v.selected}
+    deferred = getattr(qs, "_native_deferred", (frozenset(), True))
+
+    for_update = getattr(qs, "_native_for_update", None)
+    ok_fu, for_update_args, fu_reason = _resolve_async_for_update(
+        for_update,
+        target,
+        iterable_cls,
+        plan,
+        select_related_keys,
+        schema=schema,
+        select_items=getattr(qs, "_native_select_items", ()),
+    )
+    if not ok_fu:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(fu_reason or "select_for_update")
         return False, None
 
     if plan.has_distinct_on():
@@ -2765,12 +3758,6 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             )
         if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
-
-    joins_by_key: dict[str, JoinEdge] = getattr(qs, "_native_joins", {})
-    select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
-    annotations = getattr(qs, "_native_annotations", {})
-    selected_annotations = {k: v for k, v in annotations.items() if v.selected}
-    deferred = getattr(qs, "_native_deferred", (frozenset(), True))
 
     if iterable_cls is ModelIterable:
         qs_fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
@@ -2790,9 +3777,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 getattr(qs, "_native_select_related_restricted", True)
             ),
             filtered_relations=getattr(qs, "_native_filtered_relations", None),
-            conn=conn,
-            dsn=dsn,
-            prepare_threshold=prepare_threshold,
+            target=target,
+            for_update_args=for_update_args,
             fetch_mode=qs_fetch_mode,
         )
         if not ok_spec or model_spec is None:
@@ -2805,7 +3791,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             record_external_wire_execution()
             return True, []
 
-        result = await _exec_async_model_select_spec(model_spec, dsn, prepare_threshold)
+        result = await _exec_async_model_select_spec(model_spec, target)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
             return False, None
@@ -2818,9 +3804,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 result,
                 prefetch_lookups,
                 qs.db,
-                dsn,
-                conn,
-                prepare_threshold,
+                target,
             )
             if not ok_pf:
                 _ASYNC_WIRE_TELEMETRY.record_fallback(pf_reason or "prefetch_related")
@@ -2844,10 +3828,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         order_explicit,
         getattr(qs, "_native_order_joins", None),
     )
+    if for_update_args is not None:
+        fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
+        exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
     u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
@@ -2868,46 +3853,35 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
 
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
     if iterable_cls is ValuesIterable:
-        result = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values,
-            dsn,
+        result = await _target_exec_values(
+            target,
             sql_str,
             resolved_params,
             qs._native_select_keys,
             coercions_b,
-            prepare_threshold,
         )
         if result is not None and custom_converters:
             _apply_values_dict_converters_fast(
                 result, qs._native_select_keys, custom_converters, conn
             )
     elif iterable_cls is FlatValuesListIterable:
-        result = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            dsn,
+        result = await _target_exec_values_list(
+            target,
             sql_str,
             resolved_params,
             coercions_b,
             True,
-            prepare_threshold,
         )
         if result is not None and custom_converters:
             result = _apply_flat_converters_fast(result, custom_converters[0], conn)
     elif iterable_cls is NamedValuesListIterable:
-        raw_rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            dsn,
+        raw_rows = await _target_exec_values_list(
+            target,
             sql_str,
             resolved_params,
             coercions_b,
             False,
-            prepare_threshold,
         )
         if raw_rows is None:
             result = None
@@ -2919,15 +3893,12 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
                 tuple_cls, [False] * len(qs._native_select_keys), raw_rows
             )
     else:
-        result = await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            dsn,
+        result = await _target_exec_values_list(
+            target,
             sql_str,
             resolved_params,
             coercions_b,
             False,
-            prepare_threshold,
         )
         if result is not None and custom_converters:
             result = _apply_row_converters_fast(result, custom_converters, conn)
@@ -2943,7 +3914,7 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
 
 
 async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return False, 0
 
     comb_plan = getattr(qs, "_native_combinator_plan", None)
@@ -2967,10 +3938,11 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, 0
 
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
+    conn = target.conn
 
     if plan.has_distinct_on():
         if plan.is_known_empty():
@@ -3022,9 +3994,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         )
 
     u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_count("postgresql")
     if is_empty:
@@ -3039,15 +4009,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         return False, 0
     params = resolved_params
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_count,
-        dsn,
-        sql_str,
-        params,
-        prepare_threshold,
-    )
+    result = await _target_exec_count(target, sql_str, params)
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, 0
@@ -3059,7 +4021,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
 
 
 async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return False, False
 
     comb_plan = getattr(qs, "_native_combinator_plan", None)
@@ -3083,13 +4045,25 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, False
 
-    if getattr(qs, "_native_for_update", None) is not None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("select_for_update")
-        return False, False
-
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(qs)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(qs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return False, False
+    conn = target.conn
+
+    for_update = getattr(qs, "_native_for_update", None)
+    ok_fu, for_update_args, fu_reason = _resolve_async_for_update(
+        for_update,
+        target,
+        qs._iterable_class,
+        plan,
+        getattr(qs, "_native_select_related", ()),
+        schema=schema,
+        select_items=getattr(qs, "_native_select_items", ()),
+        for_exists=True,
+    )
+    if not ok_fu:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(fu_reason or "select_for_update")
         return False, False
 
     if plan.has_distinct_on():
@@ -3149,10 +4123,11 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
             order_joins_ex,
         )
 
+    if for_update_args is not None:
+        fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
+        exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
     u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")
     if is_empty:
@@ -3167,15 +4142,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         return False, False
     params = resolved_params
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_exists,
-        dsn,
-        sql_str,
-        params,
-        prepare_threshold,
-    )
+    result = await _target_exec_exists(target, sql_str, params)
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, False
@@ -3188,7 +4155,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         comb_plan = getattr(self, "_native_combinator_plan", None)
         if comb_plan is not None:
             if args or kwargs:
@@ -3247,7 +4214,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
 async def patched_acount_impl(self: QuerySet, orig_acount: Any) -> int:
     if self._result_cache is not None:
         return len(self._result_cache)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         ok, count_val = await try_async_wire_count(self)
         if ok:
             return count_val
@@ -3257,7 +4224,7 @@ async def patched_acount_impl(self: QuerySet, orig_acount: Any) -> int:
 async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
     if self._result_cache is not None:
         return bool(self._result_cache)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         ok, exists_val = await try_async_wire_exists(self)
         if ok:
             return exists_val
@@ -3266,7 +4233,7 @@ async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
 
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         if getattr(self, "_native_combinator_plan", None) is not None:
             if self.ordered and self._result_cache is not None:
                 return self._result_cache[0] if self._result_cache else None
@@ -3292,7 +4259,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
     _flush_async_deferred_filter(self)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         if getattr(self, "_native_combinator_plan", None) is not None:
             qs = self.reverse() if self.ordered else self.order_by("-pk")
             ok, rows = await try_async_wire_select(qs[:1])
@@ -3311,7 +4278,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
 async def alist(qs: QuerySet) -> list[Any]:
     if qs._result_cache is not None and (not qs._prefetch_related_lookups or qs._prefetch_done):
         return list(qs._result_cache)
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         ok, rows = await try_async_wire_select(qs)
         if ok and rows is not None:
             qs._result_cache = rows
@@ -3329,7 +4296,7 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
             for item in self._result_cache:
                 yield item
             return
-        if is_direct_driver_enabled() and _has_standard_qs_methods(self, ("_fetch_all",)):
+        if _is_async_wire_active() and _has_standard_qs_methods(self, ("_fetch_all",)):
             ok, rows = await try_async_wire_select(self)
             if ok and rows is not None:
                 self._result_cache = rows
@@ -3355,7 +4322,7 @@ async def patched_aiterator_impl(
         return
     if chunk_size <= 0:
         raise ValueError("Chunk size must be strictly positive.")
-    if is_direct_driver_enabled():
+    if _is_async_wire_active():
         ok, rows = await try_async_wire_select(self)
         if ok and rows is not None:
             for item in rows:
@@ -3372,7 +4339,7 @@ async def patched_ain_bulk_impl(
     *,
     field_name: str = "pk",
 ) -> dict[Any, Any]:
-    if not is_direct_driver_enabled() or not _has_standard_qs_methods(self, ("in_bulk",)):
+    if not _is_async_wire_active() or not _has_standard_qs_methods(self, ("in_bulk",)):
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
     conn_in_bulk = connections[self.db]
@@ -3527,7 +4494,7 @@ async def _patched_aearliest_or_alatest_impl(
 ) -> Any:
     _flush_async_deferred_filter(self)
     if (
-        is_direct_driver_enabled()
+        _is_async_wire_active()
         and _has_standard_qs_methods(self, (method_name, "_earliest", "get"))
         and getattr(self, "_native_plan", None) is not None
     ):
@@ -3579,7 +4546,7 @@ async def patched_alatest_impl(
 async def patched_acontains_impl(
     self: QuerySet, orig_acontains: Any, obj: Any
 ) -> bool:
-    if not is_direct_driver_enabled() or not _has_standard_qs_methods(
+    if not _is_async_wire_active() or not _has_standard_qs_methods(
         self, ("contains", "exists")
     ):
         return await orig_acontains(self, obj)
@@ -3625,14 +4592,13 @@ def _has_any_save_signals(cls: type[models.Model]) -> bool:
     )
 
 
-async def _async_create_on_pool(
-    dsn: str,
-    conn: Any,
+async def _async_create_on_target(
+    target: _AsyncExecTarget,
     db_alias: str,
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
-    prepare_threshold: int | None = 0,
 ) -> tuple[bool, Any, str | None]:
+    conn = target.conn
     cls = schema.model
     reverse_o2o_fields = frozenset(kwargs).intersection(
         cls._meta._reverse_one_to_one_field_names
@@ -3642,9 +4608,6 @@ async def _async_create_on_pool(
             "The following fields do not exist in this model: %s"
             % ", ".join(reverse_o2o_fields)
         )
-
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
 
     fast_res = try_fast_create_instance_and_params(
         schema, kwargs, db_alias, conn, extract_params=True, adding=False
@@ -3657,16 +4620,12 @@ async def _async_create_on_pool(
         resolved_params = _resolve_wire_params(db_params, conn)
         if resolved_params is None:
             return False, None, "non_primitive_or_converter"
-        with conn.wrap_database_errors:
-            wire_res = await loop.run_in_executor(
-                executor,
-                async_wire_exec_write,
-                dsn,
-                sql_str,
-                resolved_params,
-                returning_pk,
-                prepare_threshold,
-            )
+        wire_res = await _target_exec_write(
+            target,
+            sql_str,
+            resolved_params,
+            returning_pk,
+        )
         if wire_res is None:
             return False, None, "async_wire_exec_fallback"
         if returning_pk:
@@ -3722,16 +4681,12 @@ async def _async_create_on_pool(
             resolved_params = ()
         ret_sql = ", ".join(qn(s.column) for s in ret_specs)
         sql_str = f"{sql_str} RETURNING {ret_sql}"
-        with conn.wrap_database_errors:
-            wire_rows = await loop.run_in_executor(
-                executor,
-                async_wire_exec_write_returning,
-                dsn,
-                sql_str,
-                resolved_params,
-                ret_coercions_b,
-                prepare_threshold,
-            )
+        wire_rows = await _target_exec_write_returning(
+            target,
+            sql_str,
+            resolved_params,
+            ret_coercions_b,
+        )
         if wire_rows is None:
             return False, None, "async_wire_exec_fallback"
         if not wire_rows:
@@ -3750,16 +4705,12 @@ async def _async_create_on_pool(
         resolved_params = _resolve_wire_params(db_params, conn)
         if resolved_params is None:
             return False, None, "non_primitive_or_converter"
-        with conn.wrap_database_errors:
-            wire_res = await loop.run_in_executor(
-                executor,
-                async_wire_exec_write,
-                dsn,
-                sql_str,
-                resolved_params,
-                returning_pk,
-                prepare_threshold,
-            )
+        wire_res = await _target_exec_write(
+            target,
+            sql_str,
+            resolved_params,
+            returning_pk,
+        )
         if wire_res is None:
             return False, None, "async_wire_exec_fallback"
         if returning_pk:
@@ -3795,17 +4746,18 @@ async def patched_aaggregate_impl(
     *args: Any,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_aaggregate(self, *args, **kwargs)
     if not _has_standard_qs_methods(self, ("aggregate",)):
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_aaggregate(self, *args, **kwargs)
 
     _flush_async_deferred_filter(self)
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target(self)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target(self)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_aaggregate(self, *args, **kwargs)
+    conn = target.conn
 
     from stochelo.patch import prepare_aggregate_for_async
 
@@ -3831,9 +4783,7 @@ async def patched_aaggregate_impl(
         return dict(zip(aliases, empty_defaults))
 
     u4, u7, u7s = uuid_flags
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
         rust_items = [
             ("agg", item.with_pg_legacy_uuid4())
@@ -3874,17 +4824,13 @@ async def patched_aaggregate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aaggregate(self, *args, **kwargs)
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_aggregate,
-        dsn,
+    result = await _target_exec_aggregate(
+        target,
         sql_str,
         resolved_params,
         aliases,
         coercions_b,
         empty_defaults,
-        prepare_threshold,
     )
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -3901,7 +4847,7 @@ async def patched_acreate_impl(
     orig_acreate: Any,
     **kwargs: Any,
 ) -> Any:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_acreate(self, **kwargs)
     if not _has_standard_qs_methods(self, ("create",)):
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
@@ -3938,14 +4884,12 @@ async def patched_acreate_impl(
 
     self._for_write = True
     db_alias = self.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_acreate(self, **kwargs)
 
-    ok, instance, err_reason = await _async_create_on_pool(
-        dsn, conn, db_alias, schema, kwargs, prepare_threshold
-    )
+    ok, instance, err_reason = await _async_create_on_target(target, db_alias, schema, kwargs)
     if not ok:
         _ASYNC_WIRE_TELEMETRY.record_fallback(err_reason or "async_wire_exec_fallback")
         return await orig_acreate(self, **kwargs)
@@ -3965,7 +4909,7 @@ async def patched_aupdate_impl(
 ) -> int:
     if getattr(self, "_native_combinator_op", None) is not None:
         check_not_supported_on_combinator(self, "update")
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_aupdate(self, **kwargs)
     if not _has_standard_qs_methods(self, ("update",)):
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
@@ -4026,12 +4970,11 @@ async def patched_aupdate_impl(
     self._for_write = True
     db_alias = self.db
     all_sub_dbs = getattr(self, "_native_subquery_dbs", frozenset()) | assign_subquery_dbs
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(
-        db_alias, all_sub_dbs
-    )
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias, all_sub_dbs)
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_aupdate(self, **kwargs)
+    conn = target.conn
 
     u4, u7, u7s = plan.uuid_feature_flags()
     for _col, val in assignments:
@@ -4040,9 +4983,7 @@ async def patched_aupdate_impl(
             u4 = u4 or vu4
             u7 = u7 or vu7
             u7s = u7s or vu7s
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -4062,17 +5003,7 @@ async def patched_aupdate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aupdate(self, **kwargs)
 
-    loop = asyncio.get_running_loop()
-    with conn.wrap_database_errors:
-        wire_res = await loop.run_in_executor(
-            _get_async_executor(),
-            async_wire_exec_write,
-            dsn,
-            sql_str,
-            resolved_params,
-            False,
-            prepare_threshold,
-        )
+    wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_aupdate(self, **kwargs)
@@ -4084,13 +5015,56 @@ async def patched_aupdate_impl(
     return int(wire_res[0])
 
 
+def _resolve_async_m2m_only_delete_edges(
+    schema: ModelNativeSchema,
+) -> list[tuple[str, str, str]] | None:
+    if schema.is_mti or not _pk_is_supported_scalar(schema):
+        return None
+    model = schema.model
+    wref = schema._model_weakref
+    if (pre_delete.receivers and _signal_has_listeners(pre_delete, model, wref)) or (
+        post_delete.receivers and _signal_has_listeners(post_delete, model, wref)
+    ):
+        return None
+    opts = model._meta
+    if not opts.many_to_many:
+        return None
+    if any(hasattr(field, "bulk_related_objects") for field in opts.private_fields):
+        return None
+    edges: list[tuple[str, str, str]] = []
+    for rel in get_candidate_relations_to_delete(opts):
+        if rel.field.remote_field.on_delete in DELETION_SKIP_COLLECTION:
+            continue
+        if rel.field.remote_field.on_delete is not CASCADE:
+            return None
+        through = rel.related_model
+        through_opts = through._meta
+        if not through_opts.auto_created:
+            return None
+        if rel.field.target_field is not opts.pk:
+            return None
+        if (pre_delete.receivers and _signal_has_listeners(pre_delete, through, None)) or (
+            post_delete.receivers and _signal_has_listeners(post_delete, through, None)
+        ):
+            return None
+        if any(hasattr(field, "bulk_related_objects") for field in through_opts.private_fields):
+            return None
+        if any(
+            sub_rel.field.remote_field.on_delete not in DELETION_SKIP_COLLECTION
+            for sub_rel in get_candidate_relations_to_delete(through_opts)
+        ):
+            return None
+        edges.append((through_opts.db_table, rel.field.column, through_opts.label))
+    return edges if edges else None
+
+
 async def patched_adelete_impl(
     self: QuerySet,
     orig_adelete: Any,
 ) -> tuple[int, dict[str, int]]:
     if getattr(self, "_native_combinator_op", None) is not None:
         check_not_supported_on_combinator(self, "delete")
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_adelete(self)
     if not _has_standard_qs_methods(self, ("delete",)):
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
@@ -4122,25 +5096,111 @@ async def patched_adelete_impl(
         return await orig_adelete(self)
 
     ok_del, del_reason = can_native_delete(schema)
+    m2m_edges: list[tuple[str, str, str]] | None = None
     if not ok_del:
-        _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
-        return await orig_adelete(self)
+        m2m_edges = _resolve_async_m2m_only_delete_edges(schema)
+        if not m2m_edges:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
+            return await orig_adelete(self)
 
     del_qs = self._chain()
     del_qs._for_write = True
     db_alias = del_qs.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(
+    target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
-    if reason is not None or dsn is None or conn is None:
+    if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_adelete(self)
+    conn = target.conn
 
     u4, u7, u7s = plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(
-        u4, u7, u7s, dsn, conn, prepare_threshold
-    ):
+    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
         plan = plan.with_pg_legacy_uuid4()
+
+    if m2m_edges:
+        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
+        if pk_plan.is_known_empty():
+            self._result_cache = None
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return 0, {}
+        is_empty, pk_sql, pk_params = pk_plan.compile_select("postgresql")
+        if is_empty:
+            self._result_cache = None
+            record_native_execution(empty_short_circuit=True)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return 0, {}
+        resolved_pk_params = _resolve_wire_params(pk_params, conn)
+        if resolved_pk_params is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return await orig_adelete(self)
+        pk_coercion = _resolve_wire_col_coercion_hybrid(schema, None, schema.pk_column, {}, conn)
+        if pk_coercion is None or pk_coercion[1] is not None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return await orig_adelete(self)
+        pk_vals = await _target_exec_values_list(
+            target, pk_sql, resolved_pk_params, bytes((pk_coercion[0],)), True
+        )
+        if pk_vals is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+            return await orig_adelete(self)
+        if not pk_vals:
+            self._result_cache = None
+            record_native_execution(empty_short_circuit=False)
+            _ASYNC_WIRE_TELEMETRY.record_execution()
+            record_external_wire_execution()
+            return 0, {}
+        dedup_pks = tuple(
+            _prep_pk_param(schema.pk_spec, pk_val, conn) for pk_val in dict.fromkeys(pk_vals)
+        )
+        resolved_del_pks = _resolve_wire_params(dedup_pks, conn)
+        if resolved_del_pks is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            return await orig_adelete(self)
+        qn = conn.ops.quote_name
+        chunk_size = 5000
+        statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
+        stmt_labels: list[str] = []
+        for start in range(0, len(resolved_del_pks), chunk_size):
+            chunk = resolved_del_pks[start : start + chunk_size]
+            placeholders = ", ".join(["%s"] * len(chunk))
+            for through_table, fk_col, through_label in m2m_edges:
+                statements.append(
+                    (
+                        f"DELETE FROM {qn(through_table)} WHERE {qn(fk_col)} IN ({placeholders})",
+                        chunk,
+                        None,
+                    )
+                )
+                stmt_labels.append(through_label)
+            statements.append(
+                (
+                    f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({placeholders})",
+                    chunk,
+                    None,
+                )
+            )
+            stmt_labels.append(self.model._meta.label)
+        batch_res = await _target_exec_write_batch(target, statements, not target.in_transaction)
+        if batch_res is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+            return await orig_adelete(self)
+        counts: dict[str, int] = {}
+        total_deleted = 0
+        for label, res in zip(stmt_labels, batch_res):
+            n = int(res[0]) if res[0] and res[0] > 0 else 0
+            if n > 0:
+                counts[label] = counts.get(label, 0) + n
+                total_deleted += n
+        self._result_cache = None
+        record_native_execution(empty_short_circuit=False)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return total_deleted, counts
+
     if plan.has_joins():
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
@@ -4157,17 +5217,7 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_adelete(self)
 
-    loop = asyncio.get_running_loop()
-    with conn.wrap_database_errors:
-        wire_res = await loop.run_in_executor(
-            _get_async_executor(),
-            async_wire_exec_write,
-            dsn,
-            sql_str,
-            resolved_params,
-            False,
-            prepare_threshold,
-        )
+    wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_adelete(self)
@@ -4197,7 +5247,7 @@ async def patched_abulk_create_impl(
             raise ValueError("Can't bulk create a multi-table inherited model")
     if not objs:
         return objs
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_abulk_create(
             self,
             objs,
@@ -4268,9 +5318,10 @@ async def patched_abulk_create_impl(
 
     self._for_write = True
     db_alias = self.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias)
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     if not conn.features.can_return_rows_from_bulk_insert:
         return await _fb("unsupported_vendor")
@@ -4530,16 +5581,7 @@ async def patched_abulk_create_impl(
             else:
                 statements.append((exec_sql, resolved_chunk, None))
 
-    loop = asyncio.get_running_loop()
-    with conn.wrap_database_errors:
-        batch_results = await loop.run_in_executor(
-            _get_async_executor(),
-            async_wire_exec_write_batch,
-            dsn,
-            statements,
-            len(statements) > 1,
-            prepare_threshold,
-        )
+    batch_results = await _target_exec_write_batch(target, statements, len(statements) > 1)
     if batch_results is None:
         return await _fb("async_wire_exec_fallback")
 
@@ -4593,12 +5635,12 @@ async def patched_abulk_update_impl(
 
     if not objs_tuple:
         record_native_execution(empty_short_circuit=True)
-        if is_direct_driver_enabled():
+        if _is_async_wire_active():
             _ASYNC_WIRE_TELEMETRY.record_execution()
             record_external_wire_execution()
         return 0
 
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_abulk_update(
             self, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
         )
@@ -4667,11 +5709,12 @@ async def patched_abulk_update_impl(
 
     self._for_write = True
     db_alias = self.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(
+    target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
-    if reason is not None or dsn is None or conn is None:
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
         _compile_bulk_update_where(self, plan, schema, conn, db_alias)
@@ -4753,16 +5796,7 @@ async def patched_abulk_update_impl(
         statements.append((sql_str, resolved_chunk, None))
         start = end
 
-    loop = asyncio.get_running_loop()
-    with conn.wrap_database_errors:
-        batch_results = await loop.run_in_executor(
-            _get_async_executor(),
-            async_wire_exec_write_batch,
-            dsn,
-            statements,
-            len(statements) > 1,
-            prepare_threshold,
-        )
+    batch_results = await _target_exec_write_batch(target, statements, len(statements) > 1)
     if batch_results is None:
         return await _fb("async_wire_exec_fallback")
 
@@ -4891,7 +5925,7 @@ async def patched_aget_or_create_impl(
     defaults: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> tuple[Any, bool]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_aget_or_create(self, defaults=defaults, **kwargs)
 
     def _fb(reason: str) -> Any:
@@ -4947,11 +5981,12 @@ async def patched_aget_or_create_impl(
 
     self._for_write = True
     db_alias = self.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(
+    target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
-    if reason is not None or dsn is None or conn is None:
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     (
         ok_sel,
@@ -4977,24 +6012,18 @@ async def patched_aget_or_create_impl(
     if not ok_sel:
         return await _fb(sel_reason or "unsupported_filter_or_value")
 
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
     if lookup_is_empty:
         hydrated: list[Any] = []
     else:
-        rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            dsn,
+        rows = await _target_exec_models(
+            target,
             sql_sel,
             sel_params,
             cls,
-            ModelState,
             db_alias,
             attnames,
             coercions_b,
             use_inline,
-            prepare_threshold,
         )
         if rows is None:
             return await _fb("async_wire_exec_fallback")
@@ -5018,12 +6047,20 @@ async def patched_aget_or_create_impl(
     if schema.file_fields and kwargs_has_uncommitted_file(schema, resolved):
         return await _fb("uncommitted_file")
 
+    sp_id: str | None = None
+    if target.in_transaction:
+        sp_id = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
+        await _target_savepoint(target, sp_id)
     try:
-        ok_ins, instance, ins_reason = await _async_create_on_pool(
-            dsn, conn, db_alias, schema, resolved, prepare_threshold
+        ok_ins, instance, ins_reason = await _async_create_on_target(
+            target, db_alias, schema, resolved
         )
         if not ok_ins:
+            if sp_id is not None:
+                await _target_rollback_and_release_savepoint(target, sp_id)
             return await _fb(ins_reason or "async_wire_exec_fallback")
+        if sp_id is not None:
+            await _target_release_savepoint(target, sp_id)
         if HAS_FETCH_MODES and instance is not None:
             instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         record_native_execution(empty_short_circuit=False)
@@ -5031,21 +6068,19 @@ async def patched_aget_or_create_impl(
         record_external_wire_execution()
         return instance, True
     except IntegrityError:
+        if sp_id is not None:
+            await _target_rollback_and_release_savepoint(target, sp_id)
         if lookup_is_empty:
             raise
-        retry_rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            dsn,
+        retry_rows = await _target_exec_models(
+            target,
             sql_sel,
             sel_params,
             cls,
-            ModelState,
             db_alias,
             attnames,
             coercions_b,
             use_inline,
-            prepare_threshold,
         )
         if retry_rows is None:
             raise
@@ -5061,6 +6096,13 @@ async def patched_aget_or_create_impl(
             return retry_rows[0], False
         if len(retry_rows) > 1:
             _raise_multiple_objects(cls, len(retry_rows))
+        raise
+    except BaseException:
+        if sp_id is not None:
+            try:
+                await _target_rollback_and_release_savepoint(target, sp_id)
+            except BaseException:
+                pass
         raise
 
 
@@ -5183,7 +6225,7 @@ async def patched_aupdate_or_create_impl(
     create_defaults: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> tuple[Any, bool]:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_aupdate_or_create(
             self, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
@@ -5265,11 +6307,12 @@ async def patched_aupdate_or_create_impl(
 
     self._for_write = True
     db_alias = self.db
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(
+    target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
-    if reason is not None or dsn is None or conn is None:
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     (
         ok_sel,
@@ -5297,8 +6340,6 @@ async def patched_aupdate_or_create_impl(
 
     pk_col_idx = attnames.index(schema.pk_spec.attname)
     has_update_callables = any(callable(v) for v in update_defaults.values())
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
 
     async def _run_locked_update(
         resolved_upd: dict[str, Any],
@@ -5308,24 +6349,19 @@ async def patched_aupdate_or_create_impl(
         )
         if not ok_u:
             return "fallback", None
-        with conn.wrap_database_errors:
-            res = await loop.run_in_executor(
-                executor,
-                async_wire_exec_select_for_update_and_write,
-                dsn,
-                sql_sel_fu,
-                sel_params,
-                pk_col_idx,
-                sql_upd,
-                upd_prefix,
-                cls,
-                ModelState,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-                prepare_threshold,
-            )
+        res = await _target_exec_select_for_update_and_write(
+            target,
+            sql_sel_fu,
+            sel_params,
+            pk_col_idx,
+            sql_upd,
+            upd_prefix,
+            cls,
+            db_alias,
+            attnames,
+            coercions_b,
+            use_inline,
+        )
         if res is None:
             return "fallback", None
         rows, affected = res
@@ -5355,19 +6391,15 @@ async def patched_aupdate_or_create_impl(
             return updated_obj, False
     elif not lookup_is_empty and has_update_callables:
         probe_sql = sql_sel_fu[:-11] if sql_sel_fu.endswith(" FOR UPDATE") else sql_sel_fu
-        probe_rows = await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            dsn,
+        probe_rows = await _target_exec_models(
+            target,
             probe_sql,
             sel_params,
             cls,
-            ModelState,
             db_alias,
             attnames,
             coercions_b,
             use_inline,
-            prepare_threshold,
         )
         if probe_rows is None:
             return await _fb("async_wire_exec_fallback")
@@ -5386,12 +6418,20 @@ async def patched_aupdate_or_create_impl(
 
     params = self._extract_model_params(effective_create_defaults, **kwargs)
     resolved_create = dict(resolve_callables(params))
+    sp_id: str | None = None
+    if target.in_transaction:
+        sp_id = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
+        await _target_savepoint(target, sp_id)
     try:
-        ok_ins, instance, ins_reason = await _async_create_on_pool(
-            dsn, conn, db_alias, schema, resolved_create, prepare_threshold
+        ok_ins, instance, ins_reason = await _async_create_on_target(
+            target, db_alias, schema, resolved_create
         )
         if not ok_ins:
+            if sp_id is not None:
+                await _target_rollback_and_release_savepoint(target, sp_id)
             return await _fb(ins_reason or "async_wire_exec_fallback")
+        if sp_id is not None:
+            await _target_release_savepoint(target, sp_id)
         if HAS_FETCH_MODES and instance is not None:
             instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         record_native_execution(empty_short_circuit=False)
@@ -5399,6 +6439,8 @@ async def patched_aupdate_or_create_impl(
         record_external_wire_execution()
         return instance, True
     except IntegrityError:
+        if sp_id is not None:
+            await _target_rollback_and_release_savepoint(target, sp_id)
         if lookup_is_empty:
             raise
         resolved_upd = (
@@ -5411,6 +6453,13 @@ async def patched_aupdate_or_create_impl(
             record_external_wire_execution()
             return updated_obj, False
         raise
+    except BaseException:
+        if sp_id is not None:
+            try:
+                await _target_rollback_and_release_savepoint(target, sp_id)
+            except BaseException:
+                pass
+        raise
 
 
 async def patched_model_asave_impl(
@@ -5422,7 +6471,7 @@ async def patched_model_asave_impl(
     using: str | None = None,
     update_fields: Any = None,
 ) -> None:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_asave(
             self,
             force_insert=force_insert,
@@ -5475,9 +6524,10 @@ async def patched_model_asave_impl(
         raise ValueError("Cannot force both insert and updating in model saving.")
 
     db_alias = using or router.db_for_write(origin, instance=self)
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias)
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     if (schema.has_foreign_keys or write_meta.has_private_relations) and self._state.fields_cache:
         self._prepare_related_fields_for_save(operation_name="save")
@@ -5536,8 +6586,6 @@ async def patched_model_asave_impl(
     ):
         effective_force_insert = True
 
-    loop = asyncio.get_running_loop()
-    executor = _get_async_executor()
     updated = False
 
     if pk_set and not effective_force_insert:
@@ -5605,16 +6653,7 @@ async def patched_model_asave_impl(
         if resolved_upd is None:
             return await _fb("non_primitive_or_converter")
 
-        with conn.wrap_database_errors:
-            wire_res = await loop.run_in_executor(
-                executor,
-                async_wire_exec_write,
-                dsn,
-                sql_upd,
-                resolved_upd,
-                False,
-                prepare_threshold,
-            )
+        wire_res = await _target_exec_write(target, sql_upd, resolved_upd, False)
         if wire_res is None:
             return await _fb("async_wire_exec_fallback")
 
@@ -5677,16 +6716,7 @@ async def patched_model_asave_impl(
             return await _fb("non_primitive_or_converter")
 
         sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
-        with conn.wrap_database_errors:
-            wire_res = await loop.run_in_executor(
-                executor,
-                async_wire_exec_write,
-                dsn,
-                sql_ins,
-                resolved_ins,
-                returning_pk,
-                prepare_threshold,
-            )
+        wire_res = await _target_exec_write(target, sql_ins, resolved_ins, returning_pk)
         if wire_res is None:
             return await _fb("async_wire_exec_fallback")
 
@@ -5717,7 +6747,7 @@ async def patched_model_adelete_impl(
             "%s object can't be deleted because its %s attribute is set "
             "to None." % (self._meta.object_name, self._meta.pk.attname)
         )
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_adelete(self, using=using, keep_parents=keep_parents)
 
     def _fb(reason: str) -> Any:
@@ -5735,13 +6765,17 @@ async def patched_model_adelete_impl(
         return await _fb("has_cascade_or_private_relations")
 
     ok_del, del_reason = can_native_delete(schema)
+    m2m_edges: list[tuple[str, str, str]] | None = None
     if not ok_del:
-        return await _fb(del_reason or "has_cascade_or_private_relations")
+        m2m_edges = _resolve_async_m2m_only_delete_edges(schema)
+        if not m2m_edges:
+            return await _fb(del_reason or "has_cascade_or_private_relations")
 
     db_alias = using or router.db_for_write(model, instance=self)
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias)
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     raw_pk = getattr(self, schema.pk_spec.attname)
     pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
@@ -5750,18 +6784,46 @@ async def patched_model_adelete_impl(
         return await _fb("non_primitive_or_converter")
 
     qn = conn.ops.quote_name
-    sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
-    loop = asyncio.get_running_loop()
-    with conn.wrap_database_errors:
-        wire_res = await loop.run_in_executor(
-            _get_async_executor(),
-            async_wire_exec_write,
-            dsn,
-            sql_str,
-            resolved_params,
-            False,
-            prepare_threshold,
+    if m2m_edges:
+        statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
+        stmt_labels: list[str] = []
+        for through_table, fk_col, through_label in m2m_edges:
+            statements.append(
+                (
+                    f"DELETE FROM {qn(through_table)} WHERE {qn(fk_col)} IN (%s)",
+                    resolved_params,
+                    None,
+                )
+            )
+            stmt_labels.append(through_label)
+        statements.append(
+            (
+                f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)",
+                resolved_params,
+                None,
+            )
         )
+        stmt_labels.append(model._meta.label)
+        batch_res = await _target_exec_write_batch(target, statements, not target.in_transaction)
+        if batch_res is None:
+            return await _fb("async_wire_exec_fallback")
+        counts: dict[str, int] = {}
+        total_deleted = 0
+        for label, res in zip(stmt_labels, batch_res):
+            n = int(res[0]) if res[0] and res[0] > 0 else 0
+            if n > 0:
+                counts[label] = counts.get(label, 0) + n
+                total_deleted += n
+        if model._meta.label not in counts and total_deleted == 0:
+            counts = {model._meta.label: 0}
+        setattr(self, model._meta.pk.attname, None)
+        record_native_execution(empty_short_circuit=False)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return total_deleted, counts
+
+    sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
+    wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         return await _fb("async_wire_exec_fallback")
 
@@ -5780,7 +6842,7 @@ async def patched_model_arefresh_from_db_impl(
     fields: Any = None,
     from_queryset: Any = None,
 ) -> None:
-    if not is_direct_driver_enabled():
+    if not _is_async_wire_active():
         return await orig_arefresh(
             self, using=using, fields=fields, from_queryset=from_queryset
         )
@@ -5813,9 +6875,10 @@ async def patched_model_arefresh_from_db_impl(
         return await _fb("unsupported_filter_or_value")
 
     db_alias = using or router.db_for_read(cls, instance=self)
-    dsn, conn, prepare_threshold, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or dsn is None or conn is None:
+    target, reason = await _resolve_async_pg_target_for_db(db_alias)
+    if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    conn = target.conn
 
     inst_dict = self.__dict__
     deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
@@ -5893,16 +6956,12 @@ async def patched_model_arefresh_from_db_impl(
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
 
-    loop = asyncio.get_running_loop()
-    rows = await loop.run_in_executor(
-        _get_async_executor(),
-        async_wire_exec_values_list,
-        dsn,
+    rows = await _target_exec_values_list(
+        target,
         sql_str,
         resolved_params,
         coercions_b,
         False,
-        prepare_threshold,
     )
     if rows is None:
         return await _fb("async_wire_exec_fallback")

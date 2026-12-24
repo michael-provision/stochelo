@@ -654,7 +654,7 @@ def _run_direct_wire_write_suite(alias: str, is_pg: bool, *, sqlite_path: str | 
         assert uc2 is False and u2.pk == u1.pk and u2.score == 42
         assert stochelo.get_wire_telemetry().direct_wire_executions == 4
 
-        # 7. CaptureQueriesContext and execute_wrappers fall back to cursor and log every query
+        # 7. CaptureQueriesContext logs every query while staying on direct wire
         stochelo.reset_wire_telemetry()
         with CaptureQueriesContext(conn) as ctx:
             c_art = W9Article.objects.using(alias).create(
@@ -665,7 +665,8 @@ def _run_direct_wire_write_suite(alias: str, is_pg: bool, *, sqlite_path: str | 
             c_art.refresh_from_db(using=alias)
             W9Article.objects.using(alias).get_or_create(title="LoggedCreate")
         assert len(ctx) >= 4
-        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+        assert stochelo.get_wire_telemetry().direct_wire_executions >= 4
+        assert stochelo.get_wire_telemetry().direct_wire_fallbacks == 0
 
         wrapper_sqls: list[str] = []
 

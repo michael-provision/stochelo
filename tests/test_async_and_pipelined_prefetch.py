@@ -861,8 +861,12 @@ def test_async_soundness_guards_atomic_signals_custom_hooks_and_cascade(pg_unifi
 
             async_to_sync(run_in_atomic)()
             asnap_tx = stochelo.get_async_wire_telemetry()
-            assert asnap_tx.async_wire_executions == 0, asnap_tx
-            assert asnap_tx.fallback_reasons.get("in_atomic_block", 0) >= 10, asnap_tx
+            if hasattr(connections[alias], "_stochelo_rust_session"):
+                assert asnap_tx.async_wire_executions >= 10, asnap_tx
+                assert asnap_tx.async_wire_fallbacks == 0, asnap_tx
+            else:
+                assert asnap_tx.async_wire_executions == 0, asnap_tx
+                assert asnap_tx.fallback_reasons.get("in_atomic_block", 0) >= 10, asnap_tx
             transaction.set_rollback(True, using=alias)
 
         assert W15StandaloneItem.objects.using(alias).filter(code__startswith="atomic_").count() == 0
@@ -880,8 +884,12 @@ def test_async_soundness_guards_atomic_signals_custom_hooks_and_cascade(pg_unifi
 
             async_to_sync(run_no_autocommit)()
             asnap_ac = stochelo.get_async_wire_telemetry()
-            assert asnap_ac.async_wire_executions == 0, asnap_ac
-            assert asnap_ac.fallback_reasons.get("autocommit_disabled", 0) >= 2, asnap_ac
+            if hasattr(connections[alias], "_stochelo_rust_session"):
+                assert asnap_ac.async_wire_executions >= 2, asnap_ac
+                assert asnap_ac.async_wire_fallbacks == 0, asnap_ac
+            else:
+                assert asnap_ac.async_wire_executions == 0, asnap_ac
+                assert asnap_ac.fallback_reasons.get("autocommit_disabled", 0) >= 2, asnap_ac
             transaction.rollback(using=alias)
         finally:
             transaction.set_autocommit(True, using=alias)

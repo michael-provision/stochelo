@@ -509,7 +509,7 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
         got_rel = alice_uni.books.using(uni_alias).get(pk=pub_book.pk)
         assert got_rel._state.fields_cache.get("author") is alice_uni
 
-        # 7. CaptureQueriesContext bypass (logs query, skips direct wire)
+        # 7. CaptureQueriesContext logs every query while staying on direct wire
         stochelo.reset_wire_telemetry()
         with CaptureQueriesContext(connections[uni_alias]) as ctx:
             got_cap = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
@@ -517,7 +517,8 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
         assert got_cap.pk == pub_book.pk
         assert got_u_cap.pk == u1.pk
         assert len(ctx.captured_queries) == 2
-        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 2
+        assert stochelo.get_wire_telemetry().direct_wire_fallbacks == 0
 
         # 8. execute_wrappers bypasses fused SQL-less plan and stays on direct wire
         wrapped_calls = []
@@ -535,14 +536,15 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
         assert wsnap_wrap.direct_wire_executions == 1
         assert wsnap_wrap.direct_wire_fallbacks == 0
 
-        # 9. DEBUG=True bypass
+        # 9. DEBUG=True logs queries while staying on direct wire
         stochelo.reset_wire_telemetry()
         with override_settings(DEBUG=True):
             connections[uni_alias].queries_log.clear()
             got_dbg = W11Book.objects.using(uni_alias).get(pk=pub_book.pk)
             assert got_dbg.pk == pub_book.pk
             assert len(connections[uni_alias].queries) == 1
-        assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+        assert stochelo.get_wire_telemetry().direct_wire_fallbacks == 0
 
         # 10. Shadow mode parity
         with stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):

@@ -1120,7 +1120,8 @@ def test_async_select_for_update_transaction_safety_and_lock_contention_pg18(pg_
 
             async_to_sync(_lock_in_atomic)()
             asnap_in = stochelo.get_async_wire_telemetry()
-            assert asnap_in.async_wire_executions == 0, asnap_in
+            assert asnap_in.async_wire_executions == 3, asnap_in
+            assert asnap_in.async_wire_fallbacks == 0, asnap_in
 
             # Verify lock is actively held on pg_uni's transaction by probing from independent pg_aux connection
             with transaction.atomic(using=pg_aux):
