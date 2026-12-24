@@ -354,6 +354,20 @@ def test_bulk_update_limit_preserves_duplicate_keys_per_batch(batch_size, expect
         connection.connection.setlimit(limit, previous)
 
 
+def test_upsert_applies_returned_key_for_conflicts_on_another_field():
+    existing = S8Item.objects.create(code="existing", score=1)
+    offered = existing.pk + 100
+    changed = S8Item(pk=offered, code="existing", score=2)
+    with stochelo.patch_django():
+        result = S8Item.objects.bulk_create(
+            [changed], update_conflicts=True, unique_fields=["code"], update_fields=["score"]
+        )
+    assert result[0] is changed
+    assert changed.pk == (existing.pk if django.VERSION >= (6, 1) else offered)
+    assert not changed._state.adding
+    assert list(S8Item.objects.values_list("pk", "score")) == [(existing.pk, 2)]
+
+
 def test_native_bulk_create_ignore_and_update_conflicts():
     with stochelo.patch_django():
         S8Item.objects.bulk_create(

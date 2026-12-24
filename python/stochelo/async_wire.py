@@ -173,6 +173,7 @@ from stochelo.upserts import (
     _prepare_exact_lookup_kwargs,
     _raise_multiple_objects,
     _resolve_upsert_deferred_specs,
+    _upsert_returns_supplied_pk,
     has_now_db_default_in_objs,
     try_fast_create_instance_and_params,
 )
@@ -7491,6 +7492,7 @@ async def patched_abulk_create_impl(
     )
     use_pg_unnest = not has_non_unnest_field
 
+    want_returning_with_pk = _upsert_returns_supplied_pk(schema, on_conflict)
     want_returning_without_pk = on_conflict is None or on_conflict == OnConflict.UPDATE
     apply_const_defaults_after = on_conflict is None or on_conflict == OnConflict.UPDATE
     conflict_mode = (
@@ -7572,7 +7574,7 @@ async def patched_abulk_create_impl(
 
     ret_pk_coercions: list[int] | None = None
     ret_pk_converters: tuple[Any, ...] = ()
-    if objs_without_pk and want_returning_without_pk:
+    if (objs_with_pk and want_returning_with_pk) or (objs_without_pk and want_returning_without_pk):
         ret_meta = _get_returning_wire_coercions(schema, (schema.pk_spec,), conn)
         if ret_meta is None:
             return await _fb("non_primitive_or_converter")
@@ -7580,7 +7582,6 @@ async def patched_abulk_create_impl(
         ret_pk_converters = ret_meta[1]
 
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
-    returning_stmt_indices: list[int] = []
 
     if objs_with_pk and params_with_pk is not None:
         max_batch_with = conn.ops.bulk_batch_size(
@@ -7589,6 +7590,7 @@ async def patched_abulk_create_impl(
         step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
         cols = list(schema.insert_columns_with_pk)
         col_count = len(cols)
+        ret_col = schema.pk_column if want_returning_with_pk else None
         columnar_with = use_pg_unnest and len(objs_with_pk) > 1
         if columnar_with:
             unnest_sql = (
@@ -7599,7 +7601,7 @@ async def patched_abulk_create_impl(
                     conflict_mode,
                     unique_cols,
                     update_cols,
-                    None,
+                    ret_col,
                 )
                 if conflict_mode
                 else compile_pg_unnest_insert(
@@ -7631,7 +7633,7 @@ async def patched_abulk_create_impl(
                         conflict_mode,
                         unique_cols,
                         update_cols,
-                        None,
+                        ret_col,
                     )
                     if conflict_mode
                     else compile_insert(schema.table, cols, chunk_len, None, ignore_conflicts)
@@ -7640,8 +7642,9 @@ async def patched_abulk_create_impl(
             resolved_chunk = _resolve_wire_params(chunk_params, conn)
             if resolved_chunk is None:
                 return await _fb("non_primitive_or_converter")
-            statements.append((exec_sql, resolved_chunk, None))
+            statements.append((exec_sql, resolved_chunk, ret_pk_coercions if want_returning_with_pk else None))
 
+    with_pk_end = len(statements)
     if objs_without_pk and params_without_pk is not None:
         max_batch_without = conn.ops.bulk_batch_size(
             [s.field for s in schema.insert_fields_without_pk], objs_without_pk
@@ -7704,7 +7707,6 @@ async def patched_abulk_create_impl(
             if resolved_chunk is None:
                 return await _fb("non_primitive_or_converter")
             if want_returning_without_pk:
-                returning_stmt_indices.append(len(statements))
                 statements.append((exec_sql, resolved_chunk, ret_pk_coercions))
             else:
                 statements.append((exec_sql, resolved_chunk, None))
@@ -7713,17 +7715,22 @@ async def patched_abulk_create_impl(
     if batch_results is None:
         return await _fb("async_wire_exec_fallback")
 
-    if objs_with_pk:
+    if objs_with_pk and not want_returning_with_pk:
         finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
-    if objs_without_pk and want_returning_without_pk:
+    for group, returning, start, end in (
+        (objs_with_pk, want_returning_with_pk, 0, with_pk_end),
+        (objs_without_pk, want_returning_without_pk, with_pk_end, len(statements)),
+    ):
+        if not group or not returning:
+            continue
         returned_rows: list[Any] = []
-        for sidx in returning_stmt_indices:
+        for sidx in range(start, end):
             rows_part = batch_results[sidx][1]
             if rows_part:
                 if ret_pk_converters:
                     rows_part = apply_row_converters(rows_part, list(ret_pk_converters), conn)
                 returned_rows.extend(rows_part)
-        finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
+        finalize_bulk_insert_objs(group, pk_attname, db_alias, returned_rows)
     if apply_const_defaults_after:
         for obj, att, val in pending_const_defaults_with:
             obj.__dict__[att] = val
