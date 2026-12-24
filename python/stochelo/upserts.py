@@ -3940,6 +3940,7 @@ def native_model_refresh_from_db(
     deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
 
     if fields is None:
+        instance._prefetched_objects_cache = {}
         if deferred_fields:
             deferred_set = set(deferred_fields)
             target_specs = tuple(
@@ -3974,11 +3975,9 @@ def native_model_refresh_from_db(
                 'Found "__" in fields argument. Relations and transforms '
                 "are not allowed in fields."
             )
-        wanted_attnames: set[str] = set()
+        wanted_attnames = {spec.attname for spec in pk_specs}
         for fname in fields_set:
             if schema.is_composite_pk and fname == "pk":
-                for pks in pk_specs:
-                    wanted_attnames.add(pks.attname)
                 continue
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
@@ -3990,9 +3989,6 @@ def native_model_refresh_from_db(
         if prefetched_cache:
             for fld in prefetched_hits:
                 prefetched_cache.pop(fld, None)
-        if not use_fast_refresh:
-            for pks in pk_specs:
-                wanted_attnames.add(pks.attname)
         target_specs = tuple(s for s in schema.concrete_fields if s.attname in wanted_attnames)
 
     is_full_refresh = fields is None and not deferred_fields
@@ -4067,7 +4063,6 @@ def native_model_refresh_from_db(
         apply_refresh_row(instance, target_attnames, bool_mask, row, db_alias)
 
         if fields is None:
-            instance._prefetched_objects_cache = {}
             fields_cache = instance._state.fields_cache
             if fields_cache:
                 if not deferred_fields:
@@ -4125,8 +4120,6 @@ def native_model_refresh_from_db(
                 and fld.is_cached(instance)
             ):
                 fld.delete_cached_value(instance)
-        if fields is None:
-            instance._prefetched_objects_cache = {}
         instance._state.db = db_instance._state.db
 
     record_native_execution(empty_short_circuit=False)

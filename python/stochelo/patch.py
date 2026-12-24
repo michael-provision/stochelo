@@ -9154,14 +9154,14 @@ def _try_native_mti_refresh_from_db(
     inst_dict = instance.__dict__
     fields_set: set[str] | None = None
     if fields is None:
+        instance._prefetched_objects_cache = {}
         target_specs = tuple(s for s in schema.concrete_fields if s.attname in inst_dict)
         if not target_specs:
             return False
     else:
-        fields_list = list(fields)
-        if not fields_list:
+        if not fields:
             return True
-        fields_set = set(fields_list)
+        fields_set = set(fields)
         prefetched_cache = getattr(instance, "_prefetched_objects_cache", None)
         if prefetched_cache:
             for fld in list(fields_set):
@@ -9170,8 +9170,8 @@ def _try_native_mti_refresh_from_db(
                     fields_set.discard(fld)
             if not fields_set:
                 return True
-        resolved_specs: list[Any] = []
-        seen_att: set[str] = set()
+        resolved_specs = [schema.pk_spec]
+        seen_att = {schema.pk_spec.attname}
         for fld in fields_set:
             sp = schema.fields_by_lookup_name.get(fld)
             if sp is None:
@@ -9205,7 +9205,9 @@ def _try_native_mti_refresh_from_db(
         if bool_mask_t[idx] and val in (1, 0):
             val = bool(val)
         inst_dict[sp.attname] = val
-    for rel_field in cls._meta.related_objects + cls._meta.concrete_fields:
+        if sp.field.is_relation and sp.field.is_cached(instance):
+            sp.field.delete_cached_value(instance)
+    for rel_field in chain(cls._meta.related_objects, cls._meta.private_fields):
         if (
             (fields_set is None or rel_field.name in fields_set)
             and rel_field.is_relation
@@ -9487,6 +9489,8 @@ def _patched_model_refresh_from_db(
     if from_queryset is None:
         schema = get_native_schema(self.__class__)
         if schema is not None and schema.is_mti:
+            if fields is not None:
+                fields = tuple(fields)
             if _try_native_mti_refresh_from_db(self, schema, using=using, fields=fields):
                 return
     native_model_refresh_from_db(
