@@ -239,6 +239,7 @@ from stochelo.upserts import (
     try_pg_unnest_bulk_group,
 )
 from stochelo.async_wire import (
+    guard_async_fallback,
     patched_aaggregate_impl,
     patched_abulk_create_impl,
     patched_abulk_update_impl,
@@ -404,6 +405,8 @@ _MASK_VALUES_FAST_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_O
 
 _ORIG_METHODS: dict[str, Any] = {}
 _ORIG_MODEL_METHODS: dict[str, Any] = {}
+_ASYNC_QS_FALLBACKS: dict[str, Any] = {}
+_ASYNC_MODEL_FALLBACKS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
@@ -9812,67 +9815,67 @@ async def _patched_aget(self: QuerySet, *args, **kwargs) -> Any:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["aget"](target, *args, **kwargs)
-    return await patched_aget_impl(self, _ORIG_METHODS["aget"], *args, **kwargs)
+            return await _ASYNC_QS_FALLBACKS["aget"](target, *args, **kwargs)
+    return await patched_aget_impl(self, _ASYNC_QS_FALLBACKS["aget"], *args, **kwargs)
 
 
 async def _patched_acount(self: QuerySet) -> int:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["acount"](target)
-    return await patched_acount_impl(self, _ORIG_METHODS["acount"])
+            return await _ASYNC_QS_FALLBACKS["acount"](target)
+    return await patched_acount_impl(self, _ASYNC_QS_FALLBACKS["acount"])
 
 
 async def _patched_aexists(self: QuerySet) -> bool:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["aexists"](target)
-    return await patched_aexists_impl(self, _ORIG_METHODS["aexists"])
+            return await _ASYNC_QS_FALLBACKS["aexists"](target)
+    return await patched_aexists_impl(self, _ASYNC_QS_FALLBACKS["aexists"])
 
 
 async def _patched_afirst(self: QuerySet) -> Any:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["afirst"](target)
-    return await patched_afirst_impl(self, _ORIG_METHODS["afirst"])
+            return await _ASYNC_QS_FALLBACKS["afirst"](target)
+    return await patched_afirst_impl(self, _ASYNC_QS_FALLBACKS["afirst"])
 
 
 async def _patched_alast(self: QuerySet) -> Any:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["alast"](target)
-    return await patched_alast_impl(self, _ORIG_METHODS["alast"])
+            return await _ASYNC_QS_FALLBACKS["alast"](target)
+    return await patched_alast_impl(self, _ASYNC_QS_FALLBACKS["alast"])
 
 
 async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["aaggregate"](target, *args, **kwargs)
-    return await patched_aaggregate_impl(self, _ORIG_METHODS["aaggregate"], *args, **kwargs)
+            return await _ASYNC_QS_FALLBACKS["aaggregate"](target, *args, **kwargs)
+    return await patched_aaggregate_impl(self, _ASYNC_QS_FALLBACKS["aaggregate"], *args, **kwargs)
 
 
 def _patched_aiter(self: QuerySet):
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return _ORIG_METHODS["__aiter__"](target)
-    return patched_aiter_impl(self, _ORIG_METHODS["__aiter__"])
+            return _ASYNC_QS_FALLBACKS["__aiter__"](target)
+    return patched_aiter_impl(self, _ASYNC_QS_FALLBACKS["__aiter__"])
 
 
 async def _patched_aiterator(self: QuerySet, chunk_size=2000):
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            async for item in _ORIG_METHODS["aiterator"](target, chunk_size=chunk_size):
+            async for item in _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size):
                 yield item
             return
     async for item in patched_aiterator_impl(
-        self, _ORIG_METHODS["aiterator"], chunk_size=chunk_size
+        self, _ASYNC_QS_FALLBACKS["aiterator"], chunk_size=chunk_size
     ):
         yield item
 
@@ -9883,9 +9886,9 @@ async def _patched_ain_bulk(
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["ain_bulk"](target, id_list=id_list, field_name=field_name)
+            return await _ASYNC_QS_FALLBACKS["ain_bulk"](target, id_list=id_list, field_name=field_name)
     return await patched_ain_bulk_impl(
-        self, _ORIG_METHODS["ain_bulk"], id_list=id_list, field_name=field_name
+        self, _ASYNC_QS_FALLBACKS["ain_bulk"], id_list=id_list, field_name=field_name
     )
 
 
@@ -9893,45 +9896,45 @@ async def _patched_aearliest(self: QuerySet, *fields) -> Any:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["aearliest"](target, *fields)
-    return await patched_aearliest_impl(self, _ORIG_METHODS["aearliest"], *fields)
+            return await _ASYNC_QS_FALLBACKS["aearliest"](target, *fields)
+    return await patched_aearliest_impl(self, _ASYNC_QS_FALLBACKS["aearliest"], *fields)
 
 
 async def _patched_alatest(self: QuerySet, *fields) -> Any:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["alatest"](target, *fields)
-    return await patched_alatest_impl(self, _ORIG_METHODS["alatest"], *fields)
+            return await _ASYNC_QS_FALLBACKS["alatest"](target, *fields)
+    return await patched_alatest_impl(self, _ASYNC_QS_FALLBACKS["alatest"], *fields)
 
 
 async def _patched_acontains(self: QuerySet, obj: Any) -> bool:
     if not _FAST_NATIVE_OK:
         target = _get_async_read_fallback(self)
         if target is not None:
-            return await _ORIG_METHODS["acontains"](target, obj)
-    return await patched_acontains_impl(self, _ORIG_METHODS["acontains"], obj)
+            return await _ASYNC_QS_FALLBACKS["acontains"](target, obj)
+    return await patched_acontains_impl(self, _ASYNC_QS_FALLBACKS["acontains"], obj)
 
 
 async def _patched_acreate(self: QuerySet, **kwargs) -> Any:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["acreate"](self, **kwargs)
-    return await patched_acreate_impl(self, _ORIG_METHODS["acreate"], **kwargs)
+        return await _ASYNC_QS_FALLBACKS["acreate"](self, **kwargs)
+    return await patched_acreate_impl(self, _ASYNC_QS_FALLBACKS["acreate"], **kwargs)
 
 
 async def _patched_aupdate(self: QuerySet, **kwargs) -> int:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["aupdate"](self, **kwargs)
-    return await patched_aupdate_impl(self, _ORIG_METHODS["aupdate"], **kwargs)
+        return await _ASYNC_QS_FALLBACKS["aupdate"](self, **kwargs)
+    return await patched_aupdate_impl(self, _ASYNC_QS_FALLBACKS["aupdate"], **kwargs)
 
 
 async def _patched_adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["adelete"](self)
-    return await patched_adelete_impl(self, _ORIG_METHODS["adelete"])
+        return await _ASYNC_QS_FALLBACKS["adelete"](self)
+    return await patched_adelete_impl(self, _ASYNC_QS_FALLBACKS["adelete"])
 
 
 async def _patched_abulk_create(
@@ -9945,7 +9948,7 @@ async def _patched_abulk_create(
 ):
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["abulk_create"](
+        return await _ASYNC_QS_FALLBACKS["abulk_create"](
             self,
             objs,
             batch_size=batch_size,
@@ -9956,7 +9959,7 @@ async def _patched_abulk_create(
         )
     return await patched_abulk_create_impl(
         self,
-        _ORIG_METHODS["abulk_create"],
+        _ASYNC_QS_FALLBACKS["abulk_create"],
         objs,
         batch_size=batch_size,
         ignore_conflicts=ignore_conflicts,
@@ -9969,12 +9972,12 @@ async def _patched_abulk_create(
 async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["abulk_update"](
+        return await _ASYNC_QS_FALLBACKS["abulk_update"](
             self, objs, fields, batch_size=batch_size
         )
     return await patched_abulk_update_impl(
         self,
-        _ORIG_METHODS["abulk_update"],
+        _ASYNC_QS_FALLBACKS["abulk_update"],
         objs,
         fields,
         batch_size=batch_size,
@@ -9984,10 +9987,10 @@ async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -
 async def _patched_aget_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["aget_or_create"](self, defaults=defaults, **kwargs)
+        return await _ASYNC_QS_FALLBACKS["aget_or_create"](self, defaults=defaults, **kwargs)
     return await patched_aget_or_create_impl(
         self,
-        _ORIG_METHODS["aget_or_create"],
+        _ASYNC_QS_FALLBACKS["aget_or_create"],
         defaults=defaults,
         **kwargs,
     )
@@ -10001,7 +10004,7 @@ async def _patched_aupdate_or_create(
 ) -> tuple[Any, bool]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
-        return await _ORIG_METHODS["aupdate_or_create"](
+        return await _ASYNC_QS_FALLBACKS["aupdate_or_create"](
             self,
             defaults=defaults,
             create_defaults=create_defaults,
@@ -10009,7 +10012,7 @@ async def _patched_aupdate_or_create(
         )
     return await patched_aupdate_or_create_impl(
         self,
-        _ORIG_METHODS["aupdate_or_create"],
+        _ASYNC_QS_FALLBACKS["aupdate_or_create"],
         defaults=defaults,
         create_defaults=create_defaults,
         **kwargs,
@@ -10025,7 +10028,7 @@ async def _patched_model_asave(
     update_fields=None,
 ) -> None:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        return await _ORIG_MODEL_METHODS["asave"](
+        return await _ASYNC_MODEL_FALLBACKS["asave"](
             self,
             force_insert=force_insert,
             force_update=force_update,
@@ -10034,7 +10037,7 @@ async def _patched_model_asave(
         )
     return await patched_model_asave_impl(
         self,
-        _ORIG_MODEL_METHODS["asave"],
+        _ASYNC_MODEL_FALLBACKS["asave"],
         force_insert=force_insert,
         force_update=force_update,
         using=using,
@@ -10048,12 +10051,12 @@ async def _patched_model_adelete(
     keep_parents=False,
 ) -> tuple[int, dict[str, int]]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        return await _ORIG_MODEL_METHODS["adelete"](
+        return await _ASYNC_MODEL_FALLBACKS["adelete"](
             self, using=using, keep_parents=keep_parents
         )
     return await patched_model_adelete_impl(
         self,
-        _ORIG_MODEL_METHODS["adelete"],
+        _ASYNC_MODEL_FALLBACKS["adelete"],
         using=using,
         keep_parents=keep_parents,
     )
@@ -10066,12 +10069,12 @@ async def _patched_model_arefresh_from_db(
     from_queryset=None,
 ) -> None:
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
-        return await _ORIG_MODEL_METHODS["arefresh_from_db"](
+        return await _ASYNC_MODEL_FALLBACKS["arefresh_from_db"](
             self, using=using, fields=fields, from_queryset=from_queryset
         )
     return await patched_model_arefresh_from_db_impl(
         self,
-        _ORIG_MODEL_METHODS["arefresh_from_db"],
+        _ASYNC_MODEL_FALLBACKS["arefresh_from_db"],
         using=using,
         fields=fields,
         from_queryset=from_queryset,
@@ -10191,6 +10194,8 @@ def install(
         "__and__": _patched_and,
         "__or__": _patched_or,
         "__xor__": _patched_xor,
+    }
+    async_targets = {
         "aget": _patched_aget,
         "acount": _patched_acount,
         "aexists": _patched_aexists,
@@ -10214,9 +10219,11 @@ def install(
     if HAS_FETCH_MODES and "fetch_mode" in QuerySet.__dict__:
         targets["fetch_mode"] = _patched_fetch_mode
 
-    for name, replacement in targets.items():
+    for name, replacement in (targets | async_targets).items():
         orig = QuerySet.__dict__[name]
         _ORIG_METHODS[name] = orig
+        if name in async_targets:
+            _ASYNC_QS_FALLBACKS[name] = guard_async_fallback(orig)
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
     model_targets = {
@@ -10230,6 +10237,8 @@ def install(
     for name, replacement in model_targets.items():
         orig = models.Model.__dict__[name]
         _ORIG_MODEL_METHODS[name] = orig
+        if name in ("asave", "arefresh_from_db", "adelete"):
+            _ASYNC_MODEL_FALLBACKS[name] = guard_async_fallback(orig)
         setattr(models.Model, name, _copy_method_metadata(orig, replacement))
 
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"] = Subquery.__dict__["__init__"]
@@ -10325,6 +10334,8 @@ def uninstall() -> None:
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)
     _ORIG_MODEL_METHODS.clear()
+    _ASYNC_QS_FALLBACKS.clear()
+    _ASYNC_MODEL_FALLBACKS.clear()
 
     for name, original in _ORIG_METHODS.items():
         setattr(QuerySet, name, original)

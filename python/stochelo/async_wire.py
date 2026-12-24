@@ -458,6 +458,36 @@ def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     return active.get(db_alias) if active else None
 
 
+def guard_async_fallback(method: Any) -> Any:
+    """Keep Django's synchronous fallback off a separate connection during aatomic()."""
+    is_write = getattr(method, "alters_data", False)
+
+    @functools.wraps(method)
+    def fallback(instance: Any, /, *args: Any, **kwargs: Any) -> Any:
+        active = _ACTIVE_ASYNC_TX.get()
+        if active:
+            if isinstance(instance, QuerySet):
+                alias = instance._db
+                if not alias:
+                    if is_write:
+                        alias = router.db_for_write(instance.model, **instance._hints)
+                    else:
+                        alias = instance.db
+            else:
+                alias = kwargs.get("using") or getattr(kwargs.get("from_queryset"), "_db", None)
+                if not alias:
+                    route = router.db_for_write if is_write else router.db_for_read
+                    alias = route(type(instance), instance=instance)
+            if alias in active:
+                raise NotSupportedError(
+                    f"{method.__name__}() cannot fall back to a separate connection "
+                    f"inside stochelo.aatomic() on {alias!r}."
+                )
+        return method(instance, *args, **kwargs)
+
+    return fallback
+
+
 def _is_async_wire_active() -> bool:
     return is_direct_driver_enabled() or bool(_ACTIVE_ASYNC_TX.get())
 
@@ -515,6 +545,10 @@ class AsyncAtomic:
             self._task_frames.setdefault(task_key, []).append((False, db_alias, existing, None))
             return existing
 
+        from stochelo.patch import is_installed
+
+        if not is_installed():
+            raise NotSupportedError("stochelo.aatomic() requires stochelo.install() before use.")
         conn = connections[db_alias]
         if not is_supported_native_vendor(conn) or conn.vendor != "postgresql":
             raise NotSupportedError("stochelo.aatomic() requires a PostgreSQL database connection.")

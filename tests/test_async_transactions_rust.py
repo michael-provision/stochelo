@@ -24,12 +24,14 @@ if not settings.configured:
 
 from django.db import (
     IntegrityError,
+    NotSupportedError,
     OperationalError,
     connections,
     models,
     transaction,
 )
 from django.db.models import Count, F, Sum
+from django.db.models.signals import pre_save
 from django.db.transaction import TransactionManagementError
 import psycopg
 import pytest
@@ -385,6 +387,84 @@ def test_aatomic_unhandled_exception_rolls_back_all_writes(pg_aliases):
         rows = await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
         assert [(r.code, r.balance) for r in rows] == [("seed-1", 50)]
         assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_requires_patched_orm(pg_aliases):
+    async def _run():
+        with pytest.raises(NotSupportedError, match="install"):
+            async with stochelo.aatomic(using=pg_aliases["uni"]):
+                pytest.fail("The unpatched ORM runs outside the async transaction")
+
+    stochelo.uninstall()
+    try:
+        asyncio.run(_run())
+        assert get_pool_stats().in_use_connections == 0
+    finally:
+        stochelo.install()
+
+
+def test_aatomic_prevents_fallback_writes_from_committing_elsewhere(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        seed = await categories.acreate(slug="seed", title="original")
+        with pytest.raises(NotSupportedError, match="aatomic"):
+            async with stochelo.aatomic(using=alias):
+                await categories.acreate(slug="native", title="transactional")
+                await categories.extra(where=["1=1"]).filter(pk=seed.pk).aupdate(title="escaped")
+        assert await categories.acount() == 1
+        assert (await categories.aget(pk=seed.pk)).title == "original"
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_guards_signal_fallbacks_for_queryset_and_model(pg_aliases):
+    alias = pg_aliases["uni"]
+    saved = []
+
+    def record_save(sender, instance, **kwargs):
+        saved.append(instance.slug)
+
+    async def _run():
+        pre_save.connect(record_save, sender=AsyncTxCategory)
+        try:
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await AsyncTxCategory.objects.using(alias).acreate(slug="direct", title="direct")
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await AsyncTxCategory(slug="model", title="model").asave(using=alias)
+                assert saved == []
+                await AsyncTxCategory.objects.using(pg_aliases["aux"]).acreate(slug="other", title="other")
+            await AsyncTxCategory.objects.using(alias).acreate(slug="outside", title="outside")
+            assert saved == ["other", "outside"]
+        finally:
+            pre_save.disconnect(record_save, sender=AsyncTxCategory)
+        assert await AsyncTxCategory.objects.using(alias).acount() == 2
+
+    asyncio.run(_run())
+
+
+def test_aatomic_does_not_serve_stale_fallback_reads(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await categories.acreate(slug="pending", title="pending")
+            unsupported = categories.extra(where=["1=1"])
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await unsupported.acount()
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await stochelo.alist(unsupported)
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                _ = [row async for row in unsupported.aiterator()]
+            assert await categories.acount() == 1
+            assert await unsupported.using(pg_aliases["aux"]).acount() == 0
+        assert await unsupported.acount() == 1
 
     asyncio.run(_run())
 
