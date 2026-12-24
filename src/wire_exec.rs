@@ -77,6 +77,7 @@ pub enum WireParam {
     Bool(bool),
     Int(i64),
     PgInt4(i32),
+    PgInt8(i64),
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
@@ -138,6 +139,7 @@ pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
         }
         WireParam::Bool(_) => Type::BOOL.oid(),
         WireParam::PgInt4(_) => Type::INT4.oid(),
+        WireParam::PgInt8(_) => Type::INT8.oid(),
         WireParam::Int(n) => {
             if i16::try_from(*n).is_ok() {
                 Type::INT2.oid()
@@ -1511,7 +1513,7 @@ pub(crate) fn decode_pg_binary_tsvector(raw: &[u8]) -> Option<String> {
 
 fn push_pg_range_bound_text(out: &mut String, bound: &WireParam) -> Result<(), WireError> {
     let raw = match bound {
-        WireParam::Int(v) => v.to_string(),
+        WireParam::Int(v) | WireParam::PgInt8(v) => v.to_string(),
         WireParam::PgInt4(v) => v.to_string(),
         WireParam::Float(v) => {
             if !v.is_finite() {
@@ -1643,7 +1645,7 @@ fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, Wire
         match item {
             WireParam::Null => out.push_str("NULL"),
             WireParam::Bool(b) => out.push_str(if *b { "t" } else { "f" }),
-            WireParam::Int(v) => {
+            WireParam::Int(v) | WireParam::PgInt8(v) => {
                 let _ = write!(out, "{v}");
             }
             WireParam::PgInt4(v) => {
@@ -1839,7 +1841,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             _ => return Err(WireError::UnsupportedParam),
         },
         WireParam::PgInt4(n) => return bind_pg_param_one(&WireParam::Int(i64::from(*n)), ty),
-        WireParam::Int(n) => match *ty {
+        WireParam::Int(n) | WireParam::PgInt8(n) => match *ty {
             Type::INT2 => {
                 PgBoundParam::Int2(i16::try_from(*n).map_err(|_| WireError::UnsupportedParam)?)
             }
@@ -2298,6 +2300,7 @@ pub(crate) fn encode_wire_params_unnamed(
             WireParam::Null => (PgUnnamedParam::Null, pg_type_from_hint_oid(0)),
             WireParam::Bool(b) => (PgUnnamedParam::Bool(*b), Type::BOOL),
             WireParam::PgInt4(n) => (PgUnnamedParam::Int4(*n), Type::INT4),
+            WireParam::PgInt8(n) => (PgUnnamedParam::Int8(*n), Type::INT8),
             WireParam::Int(n) => {
                 if let Ok(v) = i16::try_from(*n) {
                     (PgUnnamedParam::Int2(v), Type::INT2)
@@ -2401,7 +2404,7 @@ pub(crate) fn encode_wire_params_untyped_text(
                 PgUnnamedParam::UntypedText(n.to_string()),
                 pg_type_from_hint_oid(0),
             ),
-            WireParam::Int(n) => (
+            WireParam::Int(n) | WireParam::PgInt8(n) => (
                 PgUnnamedParam::UntypedText(n.to_string()),
                 pg_type_from_hint_oid(0),
             ),
@@ -2545,7 +2548,9 @@ impl SqliteToSql for WireParam {
             Self::Bool(b) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(
                 if *b { 1 } else { 0 },
             ))),
-            Self::Int(n) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(*n))),
+            Self::Int(n) | Self::PgInt8(n) => {
+                Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(*n)))
+            }
             Self::PgInt4(n) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(
                 i64::from(*n),
             ))),
@@ -4726,11 +4731,15 @@ pub mod py_wire {
                 .map_err(|_| WireError::UnsupportedParam)?;
             Ok(WireParam::Bool(b))
         } else if item.is_instance_of::<PyInt>() {
-            if array_depth_remaining > 0 && pg_integer_type(item) == Some(PgType::INT4) {
-                return item
-                    .extract::<i32>()
-                    .map(WireParam::PgInt4)
-                    .map_err(|_| WireError::UnsupportedParam);
+            if array_depth_remaining > 0 && let Some(ty) = pg_integer_type(item) {
+                return match ty {
+                    PgType::INT2 => item.extract::<i16>().map(|n| WireParam::Int(n.into())),
+                    PgType::INT4 => item.extract::<i32>().map(WireParam::PgInt4),
+                    PgType::INT8 => item.extract::<i64>().map(WireParam::PgInt8),
+                    PgType::NUMERIC => item.str().and_then(|s| s.extract()).map(WireParam::Decimal),
+                    _ => return Err(WireError::UnsupportedParam),
+                }
+                .map_err(|_| WireError::UnsupportedParam);
             }
             if let Ok(n) = item.extract::<i64>() {
                 Ok(WireParam::Int(n))
@@ -6790,6 +6799,8 @@ mod tests {
         assert_eq!(infer_wire_param_oid(&WireParam::Null), 0);
         assert_eq!(infer_wire_param_oid(&WireParam::Str("abc".to_string())), 0);
         assert_eq!(infer_wire_param_oid(&WireParam::Bool(true)), Type::BOOL.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::PgInt4(300)), Type::INT4.oid());
+        assert_eq!(infer_wire_param_oid(&WireParam::PgInt8(300)), Type::INT8.oid());
         assert_eq!(infer_wire_param_oid(&WireParam::Int(-32768)), Type::INT2.oid());
         assert_eq!(infer_wire_param_oid(&WireParam::Int(32767)), Type::INT2.oid());
         assert_eq!(infer_wire_param_oid(&WireParam::Int(32768)), Type::INT4.oid());
