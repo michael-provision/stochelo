@@ -852,6 +852,67 @@ def test_sqlite_stock_and_unified_high_prec_decimal_ip_duration_direct_wire(sqli
         _assert_duration_wire(stock_alias, alias)
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_postgres_decimal_literal_binding(pg_pair, server_binding, threshold):
+    stock, unified = "wdi_dec_stock", "wdi_dec_unified"
+    for alias, engine in (
+        (stock, "django.db.backends.postgresql"),
+        (unified, "stochelo.backends.postgresql"),
+    ):
+        config = _pg_cfg(engine)
+        config["OPTIONS"] = {"server_side_binding": server_binding, "prepare_threshold": threshold}
+        _register_alias(alias, config)
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias).order_by("id")
+        result = []
+        for raw in (
+            "2", "2.0", "-2", "2E+1", "2147483648", "9223372036854775807", "9223372036854775808"
+        ):
+            n = Decimal(raw)
+            with connections[alias].cursor() as cursor:
+                cursor.execute("SELECT pg_typeof(%s)::text, 3 / %s", [n, n])
+                result.append(cursor.fetchone())
+            value = models.Value(n)
+            projected = qs.annotate(q=F("id") / value, r=value / F("id"))
+            result.append(list(projected.values_list("q", "r")))
+            result.append(list(projected.filter(q=1).values_list("id", flat=True)))
+            result.append(qs.aggregate(total=models.Sum("id") / value))
+        factor = models.Value(Decimal("300"))
+        base = models.Value(Decimal("2147483647"))
+        result.append(
+            qs.annotate(product=factor * factor, square=base ** models.Value(Decimal("2")))
+            .values("product", "square")
+            .first()
+        )
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE decimal_batch (id serial, kind text, quotient numeric)")
+            try:
+                cursor.executemany(
+                    "INSERT INTO decimal_batch (kind, quotient) SELECT pg_typeof(%s)::text, 3 / %s",
+                    [(d, d) for d in (Decimal("2"), Decimal("2.0"), Decimal("2147483648"))],
+                )
+                cursor.execute("SELECT kind, quotient FROM decimal_batch ORDER BY id")
+                result.append(cursor.fetchall())
+            finally:
+                cursor.execute("DROP TABLE decimal_batch")
+        return result
+
+    try:
+        expected = read(stock)
+        assert expected[0] == (("numeric", Decimal("1.5")) if server_binding else ("integer", 1))
+        for alias in (stock, unified):
+            with stochelo.patch_django():
+                assert read(alias) == expected
+                with stochelo.direct_driver():
+                    assert read(alias) == expected
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(unified)
+        _unregister_alias(stock)
+
+
 def test_postgres_decimal_expressions_keep_integer_precision(pg_pair):
     stock, _ = pg_pair
 

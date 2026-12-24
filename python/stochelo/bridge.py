@@ -1125,9 +1125,9 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
     if coerce_kind == "decimal":
         if isinstance(val, Decimal):
             return val
-        if isinstance(val, int) and (not is_sqlite or _DJANGO_61):
-            return Decimal(val)
         if isinstance(val, (int, float)):
+            if not is_sqlite or (_DJANGO_61 and isinstance(val, int)):
+                return Decimal(val)
             return _SQLITE_DECIMAL_CTX.create_decimal_from_float(val)
         return Decimal(str(val))
     if coerce_kind == "date":
