@@ -844,6 +844,50 @@ def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
                 connections[alias].close()
 
 
+@pytest.mark.parametrize("threshold", [None, 2])
+def test_pg_result_conversion_never_repeats_writes(pg_pair, threshold):
+    alias = "pg_single_execution"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE events (id serial, mark integer)")
+            for i in range(1, 5):
+                cursor.execute(
+                    "WITH written AS (INSERT INTO events(mark) VALUES (%s) RETURNING id) "
+                    "SELECT id, point(1, 2) AS location FROM written",
+                    (i,),
+                )
+                assert cursor.fetchall() == [(i, "(1,2)")]
+                assert cursor.description[1].type_code == 600
+            cursor.execute("SELECT id, mark FROM events ORDER BY id")
+            assert cursor.fetchall() == [(i, i) for i in range(1, 5)]
+            cursor.execute(
+                "SELECT nextval(pg_get_serial_sequence('events', 'id')), "
+                "CASE WHEN i = 1 THEN point(i, 2) END, ARRAY[int4range(i, i+1)] "
+                "FROM generate_series(1, 2) AS i ORDER BY i"
+            )
+            assert cursor.fetchall() == [
+                (5, "(1,2)", [psycopg.types.range.Range(1, 2)]),
+                (6, None, [psycopg.types.range.Range(2, 3)]),
+            ]
+            cursor.execute("INSERT INTO events(mark) VALUES (7) RETURNING id, point(3, 4)")
+            assert cursor.fetchall() == [(7, "(3,4)")]
+            cursor.execute(
+                "SELECT ROW(point(3, 4), NULL, ARRAY[1]), "
+                "ARRAY[[ROW(1, 'a'::text), NULL], [NULL, ROW(2, 'b'::text)]]"
+            )
+            assert cursor.fetchall() == [
+                (("(3,4)", None, "{1}"), [[("1", "a"), None], [None, ("2", "b")]])
+            ]
+            if threshold is None:
+                cursor.execute("SELECT count(*) FROM pg_prepared_statements")
+                assert cursor.fetchone() == (0,)
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
     stock_alias, unified_alias, _ = pg_pair
     queries = [

@@ -8951,12 +8951,46 @@ mod py_wire_v2 {
 
     fn decode_pg_dbapi_rows<'py>(
         py: Python<'py>,
+        session: &RustPgSession,
         pg_rows: &[PgRow],
         col_meta: Arc<Vec<PgColDesc>>,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
         text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
+        let text_cols: Vec<_> = pg_rows
+            .first()
+            .into_iter()
+            .flat_map(|row| row.columns())
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                (!pg_type_has_native_binary_decoder(col.type_())).then_some(idx)
+            })
+            .collect();
+        let text_rows = if text_cols.is_empty() {
+            Vec::new()
+        } else {
+            py.detach(|| {
+                let mut guard = session.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                let PgSessionCore {
+                    runtime,
+                    client,
+                    in_tx,
+                    tx_aborted,
+                    io_errored,
+                    ..
+                } = &mut *guard;
+                let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                runtime
+                    .block_on(crate::pg_result_text::format_pg_result_columns(
+                        client, pg_rows, &text_cols,
+                    ))
+                    .map_err(|e| record_pg_query_err(e, in_tx, tx_aborted, io_errored))
+            })
+            .map_err(|e| pg_exec_err_to_py(py, e))?
+            .filter(|rows| rows.len() == pg_rows.len())
+            .ok_or_else(|| pg_data_error(py, "cannot format PostgreSQL result columns"))?
+        };
         let col_count = col_meta.len();
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
         if list_ptr.is_null() {
@@ -8969,8 +9003,18 @@ mod py_wire_v2 {
                 return Err(PyErr::fetch(py));
             }
             let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+            let mut text_idx = 0;
             for idx in 0..col_count {
-                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz, text_loader)?;
+                let py_val = if text_cols.get(text_idx) == Some(&idx) {
+                    let value = text_rows[row_idx]
+                        .try_get(text_idx)
+                        .map_err(|e| pg_err_to_py(py, e))?;
+                    text_idx += 1;
+                    let ty = row.columns()[idx].type_();
+                    decode_pg_text_cell(py, value, ty, use_tz, tz, text_loader)?
+                } else {
+                    decode_pg_dbapi_cell(py, row, idx, use_tz, tz, text_loader)?
+                };
                 unsafe {
                     ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
                 }
@@ -11298,35 +11342,6 @@ mod py_wire_v2 {
                                             timezone_name,
                                         );
                                     }
-                                    if !pg_rows.is_empty()
-                                        && !is_dml_keyword(kw)
-                                        && pg_rows[0]
-                                            .columns()
-                                            .iter()
-                                            .any(|c| !pg_type_has_native_binary_decoder(c.type_()))
-                                    {
-                                        let col_meta = Arc::new(super::extract_pg_col_desc(
-                                            pg_rows[0].columns(),
-                                        ));
-                                        let col_types = Arc::new(
-                                            pg_rows[0]
-                                                .columns()
-                                                .iter()
-                                                .map(|c| c.type_().clone())
-                                                .collect::<Vec<_>>(),
-                                        );
-                                        if let Ok(msgs) = runtime.block_on(client.simple_query(sql))
-                                        {
-                                            guard.record_unnamed_hit(
-                                                sql,
-                                                PgSqlMode::RawNoParam,
-                                                &[],
-                                            );
-                                            return Ok(DbapiOutcome::TextRows(
-                                                col_meta, col_types, msgs,
-                                            ));
-                                        }
-                                    }
                                     guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
                                     if !pg_rows.is_empty() {
                                         let col_meta = Arc::new(super::extract_pg_col_desc(
@@ -11604,7 +11619,7 @@ mod py_wire_v2 {
                 return match outcome {
                     DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
+                        decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -11658,7 +11673,6 @@ mod py_wire_v2 {
                 enum UnnamedRetry {
                     UntypedText(postgres::Error),
                     NoBinaryOutput(postgres::Error),
-                    TextRerun(Arc<Vec<PgColDesc>>, Arc<Vec<PgType>>),
                     Fatal(PgExecErr),
                 }
 
@@ -11722,25 +11736,6 @@ mod py_wire_v2 {
                                     timezone_name,
                                 );
                             }
-                            if !pg_rows.is_empty()
-                                && !is_dml_keyword(kw)
-                                && pg_rows[0]
-                                    .columns()
-                                    .iter()
-                                    .any(|c| !pg_type_has_native_binary_decoder(c.type_()))
-                            {
-                                let col_meta =
-                                    Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
-                                let col_types = Arc::new(
-                                    pg_rows[0]
-                                        .columns()
-                                        .iter()
-                                        .map(|c| c.type_().clone())
-                                        .collect::<Vec<_>>(),
-                                );
-                                guard.record_unnamed_hit(sql, PgSqlMode::Django, oids_slice);
-                                return Err(UnnamedRetry::TextRerun(col_meta, col_types));
-                            }
                             guard.record_unnamed_hit(sql, PgSqlMode::Django, oids_slice);
                             if !pg_rows.is_empty() {
                                 let col_meta =
@@ -11769,37 +11764,6 @@ mod py_wire_v2 {
                 let outcome = match first_try {
                     Ok(o) => o,
                     Err(UnnamedRetry::Fatal(e)) => return Err(pg_exec_err_to_py(py, e)),
-                    Err(UnnamedRetry::TextRerun(col_meta, col_types)) => {
-                        let mut literals = Vec::with_capacity(expected_params);
-                        for i in 0..expected_params {
-                            let item = seq.get_item(i)?;
-                            literals.push(format_py_param_sql_literal(py, &item)?);
-                        }
-                        let rendered_sql = render_pg_sql_with_literals(&pg_sql, &literals)
-                            .ok_or_else(|| {
-                                PyValueError::new_err("failed to render SQL parameters")
-                            })?;
-                        py.detach(|| {
-                            let mut guard =
-                                self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                            let PgSessionCore {
-                                runtime,
-                                client,
-                                in_tx,
-                                tx_aborted,
-                                io_errored,
-                                ..
-                            } = &mut *guard;
-                            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                            match runtime.block_on(client.simple_query(&rendered_sql)) {
-                                Ok(msgs) => Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs)),
-                                Err(err) => {
-                                    Err(record_pg_query_err(err, in_tx, tx_aborted, io_errored))
-                                }
-                            }
-                        })
-                        .map_err(|e| pg_exec_err_to_py(py, e))?
-                    }
                     Err(UnnamedRetry::NoBinaryOutput(_orig_err)) => {
                         let mut literals = Vec::with_capacity(expected_params);
                         for i in 0..expected_params {
@@ -11914,7 +11878,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
+                        decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -12102,7 +12066,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(cm, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, cm, use_tz, tz, text_loader)
+                        decode_pg_dbapi_rows(py, self, &pg_rows, cm, use_tz, tz, text_loader)
                     }
                 };
             }
@@ -12310,7 +12274,7 @@ mod py_wire_v2 {
             match outcome {
                 DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                 DbapiOutcome::Rows(col_meta, pg_rows) => {
-                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
+                    decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                 }
                 DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                     decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -15600,7 +15564,7 @@ mod py_wire_v2 {
             }
             let col_meta = Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
             let (rows_list, out_meta, _rc) =
-                decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)?;
+                decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)?;
             Ok((rows_list, out_meta))
         }
 
