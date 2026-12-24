@@ -915,6 +915,72 @@ def test_postgres_integer_literal_binding(pg_numeric_pair, server_binding):
 
 @pytest.mark.parametrize("server_binding", [False, True])
 @pytest.mark.parametrize("threshold", [None, 0])
+def test_postgres_raw_numeric_binding(pg_numeric_pair, server_binding):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified = pg_numeric_pair
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias).order_by("id")
+        results = []
+        for sql, params in (
+            ("%s * %s", (300, 300)),
+            ("3 / %s", (Decimal("2"),)),
+            ("%s * 3", (0.1,)),
+        ):
+            expr = RawSQL(sql, params, output_field=models.FloatField())
+            try:
+                results.append(qs.annotate(n=expr).values_list("n", flat=True).first())
+            except DataError:
+                results.append(DataError)
+        return results
+
+    expected = read(stock)
+    assert expected == ([DataError, 1.5, 0.1 * 3] if server_binding else [90000.0, 1.0, 0.3])
+    for alias in (stock, unified):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            assert read(alias) == expected
+            assert stochelo.get_wire_telemetry().direct_wire_executions > 0
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_postgres_float_literal_binding(pg_numeric_pair, server_binding):
+    stock, unified = pg_numeric_pair
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias).order_by("id")
+        results = []
+        for value in (
+            models.Value(0.1),
+            models.Value("0.1", output_field=models.FloatField()),
+            models.Value(Decimal("0.1"), output_field=models.FloatField()),
+        ):
+            product = value * 3
+            projected = qs.annotate(product=product, added=value + models.Value(0.2))
+            results.append(projected.filter(product=0.3).exists())
+            results.append(projected.filter(added__gt=0.3).count())
+            results.append(projected.values_list("product", "added").first())
+            results.append(qs.aggregate(total=models.Sum(product)))
+            bounds = qs.aggregate(low=models.Min(value), high=models.Max(value))
+            assert all(isinstance(bound, float) for bound in bounds.values())
+            results.append(bounds)
+        return results
+
+    expected = read(stock)
+    assert expected[0] is (not server_binding)
+    for alias in (stock, unified):
+        with stochelo.patch_django():
+            assert read(alias) == expected
+            with stochelo.direct_driver():
+                stochelo.reset_wire_telemetry()
+                assert read(alias) == expected
+                assert stochelo.get_wire_telemetry().direct_wire_executions > 0
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("threshold", [None, 0])
 def test_postgres_decimal_literal_binding(pg_numeric_pair, server_binding):
     stock, unified = pg_numeric_pair
 

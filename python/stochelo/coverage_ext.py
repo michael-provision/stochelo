@@ -577,6 +577,7 @@ _TERMINAL_LOOKUPS = frozenset(
         "iregex",
     }
 )
+_SYNTH_RAW_FIELD = models.Field()
 _SYNTH_INT_FIELD = models.IntegerField()
 _SYNTH_CHAR_FIELD = models.CharField()
 _SYNTH_DATE_FIELD = models.DateField()
@@ -927,17 +928,15 @@ def _prep_raw_sql_param(bridge: Any, val: Any) -> tuple[bool, Any]:
         return False, None
     if val is None or type(val) is bool or type(val) is str or type(val) is bytes:
         return True, val
-    if type(val) is int:
-        if bridge.I64_MIN <= val <= bridge.I64_MAX:
-            return True, val
-        return False, None
-    if type(val) is float:
-        return (True, val) if math.isfinite(val) else (False, None)
+    if type(val) is int and bridge.I64_MIN <= val <= bridge.I64_MAX:
+        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
+    if type(val) is float and math.isfinite(val):
+        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
     if type(val) is bytearray:
         return True, bytes(val)
     if isinstance(val, Decimal):
         if val.is_finite():
-            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "exact")
+            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "lit")
         return False, None
     if type(val) is datetime.datetime:
         return True, bridge.DeferredDbPrep(bridge._SYNTH_DATETIME_FIELD, val, "exact")

@@ -164,6 +164,10 @@ I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
 
 
+def _pg_float_lit(value: float) -> NativeExpr:
+    return NativeExpr.lit(DeferredDbPrep(_SYNTH_FLOAT_FIELD, value, "lit"))
+
+
 def _pg_int_lit(iv: int, field: models.Field | None = None) -> NativeExpr:
     if not I32_MIN <= iv <= I32_MAX or (
         field is not None and isinstance(field, (models.SmallIntegerField, models.BigIntegerField))
@@ -479,6 +483,7 @@ def materialize_annotate_args_kwargs(
 
 _SQLITE_DECIMAL_CTX = DecimalContext(prec=15)
 _SYNTH_INTEGER_FIELD = models.IntegerField()
+_SYNTH_FLOAT_FIELD = models.FloatField()
 _SYNTH_DECIMAL_FIELD = models.DecimalField()
 _SYNTH_DATE_FIELD = models.DateField()
 _SYNTH_DATETIME_FIELD = models.DateTimeField()
@@ -4147,9 +4152,7 @@ def build_native_scalar_expr(
             if explicit_kind == "float":
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.pg_type_cast(
-                            NativeExpr.lit(float(iv)), "double precision"
-                        ),
+                        native_expr=_pg_float_lit(float(iv)),
                         value_kind="float",
                         is_col=False,
                         nullable=False,
@@ -4228,7 +4231,7 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             return (
                 ScalarExprMeta(
-                    native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(val), "double precision"),
+                    native_expr=_pg_float_lit(val),
                     value_kind="float",
                     is_col=False,
                     nullable=False,
@@ -4277,9 +4280,7 @@ def build_native_scalar_expr(
                     return None, "has_annotations_or_expressions"
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.pg_type_cast(
-                            NativeExpr.lit(fv_s), "double precision"
-                        ),
+                        native_expr=_pg_float_lit(fv_s),
                         value_kind="float",
                         is_col=False,
                         nullable=False,
@@ -4339,9 +4340,7 @@ def build_native_scalar_expr(
                     return None, "has_annotations_or_expressions"
                 return (
                     ScalarExprMeta(
-                        native_expr=NativeExpr.pg_type_cast(
-                            NativeExpr.lit(fv_d), "double precision"
-                        ),
+                        native_expr=_pg_float_lit(fv_d),
                         value_kind="float",
                         is_col=False,
                         nullable=False,
@@ -6231,7 +6230,7 @@ def build_native_agg(
             coerce_kind = "bool_sqlite"
         elif out_kind == "json":
             coerce_kind = "json_key"
-        elif out_kind in RICH_VALUE_KINDS:
+        elif out_kind == "float" or out_kind in RICH_VALUE_KINDS:
             coerce_kind = out_kind
         elif explicit_kind is not None and out_kind != src_meta.value_kind:
             coerce_kind = out_kind
