@@ -914,11 +914,13 @@ class _RustPgCopy:
 
     def __enter__(self) -> "_RustPgCopy":
         if not self._is_copy_in:
+            self._cursor._check_open()
             self._chunks = iter(self._cursor._session.dbapi_copy_out(self._statement))
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self._is_copy_in and exc_type is None:
+            self._cursor._check_open()
             self._cursor.rowcount = self._cursor._session.dbapi_copy_in(
                 self._statement, bytes(self._pending)
             )
@@ -967,6 +969,7 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
     def _check_open(self) -> None:
         if self._closed:
             raise psycopg.InterfaceError("the cursor is closed")
+        self.connection._check_open()
 
     def _to_query_text(self, query: Any) -> str:
         if type(query) is str:
@@ -1208,6 +1211,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             and self._col_meta is None
             and self._declared
             and not self._closed
+            and not self.connection._closed
         ):
             use_tz, tz = self._resolve_tz()
             _, col_meta = self._session.fetch_server_cursor(
@@ -1385,7 +1389,8 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._iter_idx = 0
         if self._declared:
             self._declared = False
-            self._session.close_server_cursor(self.name, with_hold=self.withhold)
+            if not self.connection._closed:
+                self._session.close_server_cursor(self.name, with_hold=self.withhold)
 
     def __del__(self) -> None:
         if not self._closed and self._declared:
@@ -1494,6 +1499,10 @@ class _RustPgDbapiConnection:
     def info(self) -> _RustPgConnectionInfo:
         return self._info
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise psycopg.OperationalError("the connection is closed")
+
     def _session_is_closed(self) -> bool:
         try:
             return bool(self._session.is_closed())
@@ -1525,16 +1534,19 @@ class _RustPgDbapiConnection:
 
     @property
     def autocommit(self) -> bool:
+        self._check_open()
         return self._session.autocommit
 
     @autocommit.setter
     def autocommit(self, val: bool) -> None:
+        self._check_open()
         self._session.autocommit = bool(val)
         if val and not self._session.in_transaction:
             self._tx_aborted = False
 
     @property
     def in_transaction(self) -> bool:
+        self._check_open()
         return self._session.in_transaction
 
     def cursor(
@@ -1544,6 +1556,7 @@ class _RustPgDbapiConnection:
         withhold: bool = False,
         **kwargs: Any,
     ) -> _RustPgDbapiCursor | _RustPgServerSideCursor:
+        self._check_open()
         if name:
             return _RustPgServerSideCursor(
                 self,
@@ -1555,10 +1568,12 @@ class _RustPgDbapiConnection:
         return _RustPgDbapiCursor(self, self._wrapper)
 
     def commit(self) -> None:
+        self._check_open()
         self._session.commit()
         self._tx_aborted = False
 
     def rollback(self) -> None:
+        self._check_open()
         self._session.rollback()
         self._tx_aborted = False
 
