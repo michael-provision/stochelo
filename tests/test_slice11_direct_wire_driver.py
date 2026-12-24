@@ -6,7 +6,7 @@ import struct
 import subprocess
 import uuid
 
-from postgres_test_database import POSTGRES_TEST_DATABASE
+from postgres_test_database import get_postgres_test_settings
 import django
 from django.conf import settings
 
@@ -276,15 +276,7 @@ def sqlite_file_db(tmp_path_factory):
 @pytest.fixture(scope="module")
 def pg_db():
     alias = "s11_pg"
-    _register_db_alias(
-        alias,
-        {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": POSTGRES_TEST_DATABASE,
-            "HOST": "localhost",
-            "PORT": "5432",
-        },
-    )
+    _register_db_alias(alias, get_postgres_test_settings())
     conn = connections[alias]
     with conn.cursor() as cur:
         for tbl in S11_TABLES_DROP_ORDER:
