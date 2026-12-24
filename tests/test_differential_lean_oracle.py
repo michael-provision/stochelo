@@ -20,7 +20,7 @@ if not settings.configured:
 
 from django.db import connection, models
 from django.db.models import Q
-from hypothesis import given, settings as hyp_settings, strategies as st
+from hypothesis import example, given, settings as hyp_settings, strategies as st
 import pytest
 
 import stochelo
@@ -74,6 +74,7 @@ def run_lean_oracle(
 ) -> dict:
     payload = {
         "dialect": dialect,
+        "negated_in_matches_null": django.VERSION >= (6, 1),
         "table": DiffRow._meta.db_table,
         "columns": TABLE_COLUMNS,
         "select_cols": ["id", "name", "tag", "score", "active"],
@@ -197,7 +198,19 @@ filter_strategy = st.recursive(
 )
 
 
+NULL_MEMBERSHIP = {"kind": "atom", "col": "tag", "op": "in", "value": ["x", None]}
+NEGATED_NULL_MEMBERSHIP = {"kind": "not", "inner": NULL_MEMBERSHIP}
+
+
 @hyp_settings(max_examples=80, deadline=None)
+@example(filter_ir=NEGATED_NULL_MEMBERSHIP, desc=False, slice_start=0, slice_stop=None)
+@example(filter_ir=NULL_MEMBERSHIP, desc=False, slice_start=0, slice_stop=None)
+@example(
+    filter_ir={"kind": "not", "inner": NEGATED_NULL_MEMBERSHIP},
+    desc=False,
+    slice_start=0,
+    slice_stop=None,
+)
 @given(
     filter_ir=filter_strategy,
     desc=st.booleans(),
@@ -259,6 +272,7 @@ def run_lean_write_oracle(op: str, filter_ir: dict, assignments: dict | None = N
     payload: dict = {
         "op": op,
         "dialect": dialect,
+        "negated_in_matches_null": django.VERSION >= (6, 1),
         "table": DiffRow._meta.db_table,
         "columns": TABLE_COLUMNS,
         "select_cols": ["id", "name", "tag", "score", "active"],
@@ -278,6 +292,7 @@ def run_lean_write_oracle(op: str, filter_ir: dict, assignments: dict | None = N
 
 
 @hyp_settings(max_examples=40, deadline=None)
+@example(filter_ir=NEGATED_NULL_MEMBERSHIP, new_score=42, new_active=True)
 @given(
     filter_ir=filter_strategy,
     new_score=st.sampled_from([-1, 0, 42, None]),
@@ -323,6 +338,7 @@ def test_three_way_differential_update_lean_rust_django(filter_ir, new_score, ne
 
 
 @hyp_settings(max_examples=40, deadline=None)
+@example(filter_ir=NEGATED_NULL_MEMBERSHIP)
 @given(filter_ir=filter_strategy)
 def test_three_way_differential_delete_lean_rust_django(filter_ir):
     lean_out = run_lean_write_oracle("delete", filter_ir, dialect="sqlite")
@@ -483,34 +499,53 @@ def _to_nnf(node: dict, neg: bool = False) -> dict:
     return {"kind": "not", "inner": node} if neg else node
 
 
-def _swap_commutative_branches(node: dict, *, swap_or: bool = True, swap_and: bool = True) -> dict:
+def _commutative_orders(node: dict, *, swap_and: bool = True):
     kind = node["kind"]
-    if kind == "or":
-        left = _swap_commutative_branches(node["left"], swap_or=swap_or, swap_and=swap_and)
-        right = _swap_commutative_branches(node["right"], swap_or=swap_or, swap_and=swap_and)
-        return {"kind": "or", "left": right, "right": left} if swap_or else {"kind": "or", "left": left, "right": right}
-    if kind == "and":
-        left = _swap_commutative_branches(node["left"], swap_or=swap_or, swap_and=swap_and)
-        right = _swap_commutative_branches(node["right"], swap_or=swap_or, swap_and=swap_and)
-        return {"kind": "and", "left": right, "right": left} if swap_and else {"kind": "and", "left": left, "right": right}
     if kind == "not":
-        return {
-            "kind": "not",
-            "inner": _swap_commutative_branches(node["inner"], swap_or=swap_or, swap_and=swap_and),
-        }
-    return node
+        for inner in _commutative_orders(node["inner"], swap_and=swap_and):
+            yield {**node, "inner": inner}
+    elif kind in ("or", "and"):
+        for left in _commutative_orders(node["left"], swap_and=swap_and):
+            for right in _commutative_orders(node["right"], swap_and=swap_and):
+                if (swap_and or kind == "or") and left != right:
+                    yield {**node, "left": right, "right": left}
+                yield {**node, "left": left, "right": right}
+    else:
+        yield node
 
 
 def _swap_or_branches(node: dict) -> dict:
-    return _swap_commutative_branches(node, swap_or=True, swap_and=False)
+    return next(_commutative_orders(node, swap_and=False))
+
+
+JOINED_NAME = {"kind": "atom", "col": "name", "join_idx": 0, "op": "exact", "value": "Ada"}
+MATCHING_BOOK = {
+    "kind": "and",
+    "left": {"kind": "atom", "col": "title", "join_idx": None, "op": "exact", "value": "B1"},
+    "right": JOINED_NAME,
+}
+NESTED_OR = {
+    "kind": "or",
+    "left": {"kind": "not", "inner": JOINED_NAME},
+    "right": MATCHING_BOOK,
+}
 
 
 @hyp_settings(max_examples=60, deadline=None)
+@example(filter_ir={"kind": "or", "left": MATCHING_BOOK, "right": NESTED_OR})
+@example(filter_ir={"kind": "or", "left": NESTED_OR, "right": MATCHING_BOOK})
+@example(
+    filter_ir={
+        "kind": "not",
+        "inner": {"kind": "atom", "col": "country", "join_idx": 0, "op": "in", "value": [None]},
+    }
+)
 @given(filter_ir=join_filter_strategy)
 def test_three_way_differential_join_select_lean_rust_django(filter_ir):
     payload = {
         "op": "join_select",
         "dialect": "sqlite",
+        "negated_in_matches_null": django.VERSION >= (6, 1),
         "table": DiffBook._meta.db_table,
         "columns": [
             {"name": "id", "nullable": False},
@@ -578,25 +613,23 @@ def test_three_way_differential_join_select_lean_rust_django(filter_ir):
     # OR or AND combines a nullable joined condition with a non-null joined
     # equality (branch order determines whether IS NOT NULL is emitted).
     if stock_rows != native_rows:
-        swapped_variants = [
-            _swap_commutative_branches(filter_ir, swap_or=True, swap_and=False),
-            _swap_commutative_branches(filter_ir, swap_or=False, swap_and=True),
-            _swap_commutative_branches(filter_ir, swap_or=True, swap_and=True),
-        ]
-        swapped_results = [
-            [
+        swapped_results = []
+        for variant in _commutative_orders(filter_ir):
+            if variant == filter_ir:
+                continue
+            alternate = DiffBook.objects.filter(join_ir_to_q(variant))
+            rows = [
                 [b.id, b.title, b.author.name if b.author else None]
-                for b in DiffBook.objects.select_related("author")
-                .filter(join_ir_to_q(variant))
-                .order_by("id")
+                for b in alternate.select_related("author").order_by("id")
             ]
-            for variant in swapped_variants
-        ]
-        assert any(res != stock_rows and res == native_rows for res in swapped_results), (
-            f"Unexpected mismatch (not Django commutative branch-order bug): "
-            f"lean={lean_out['rows']} stock={stock_rows} native={native_rows} "
-            f"swapped={swapped_results}"
-        )
+            if rows == native_rows and alternate.count() == native_count:
+                break
+            swapped_results.append(rows)
+        else:
+            raise AssertionError(
+                f"Unexpected branch-order mismatch: lean={lean_out['rows']} "
+                f"stock={stock_rows} native={native_rows} swapped={swapped_results}"
+            )
     else:
         assert lean_out["rows"] == stock_rows == native_rows
         assert lean_out["count"] == stock_count == native_count
@@ -936,6 +969,7 @@ def test_three_way_differential_multihop_lean_rust_django(filter_ir):
     payload = {
         "op": "multihop_select",
         "dialect": "sqlite",
+        "negated_in_matches_null": django.VERSION >= (6, 1),
         "table": DiffVolume._meta.db_table,
         "columns": [
             {"name": "id", "nullable": False},
