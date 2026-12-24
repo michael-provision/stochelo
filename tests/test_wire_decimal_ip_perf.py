@@ -771,12 +771,65 @@ def _assert_duration_wire(stock_alias: str, test_alias: str) -> None:
             )
 
 
+def test_sqlite_decimal_expressions_match_django(sqlite_pair):
+    from django.db.models.functions import Coalesce
+
+    stock, unified = sqlite_pair
+    amount = Decimal("9999999999999999")
+    row = WdiLedger.objects.using(stock).create(slug="exact-integer", amount_40=amount)
+
+    def read(alias):
+        qs = WdiLedger.objects.using(alias)
+        target = qs.filter(pk=row.pk)
+        return (
+            target.aggregate(maximum=models.Max("amount_40"))["maximum"],
+            target.annotate(value=F("id") / models.Value(Decimal("3.0"))).get().value,
+            target.annotate(value=models.Value(Decimal("1")) / F("id")).get().value,
+            target.annotate(value=F("id") / models.Value(3, output_field=models.DecimalField())).get().value,
+            qs.filter(slug="absent").aggregate(
+                default=Coalesce(models.Max("amount_40"), models.Value(amount))
+            )["default"],
+        )
+
+    try:
+        expected = read(stock)
+        if django.VERSION >= (6, 1):
+            assert expected[0] == amount
+            assert expected[2] != 0
+        for alias in (stock, unified):
+            with stochelo.patch_django():
+                assert read(alias) == expected
+                with stochelo.direct_driver():
+                    assert read(alias) == expected
+    finally:
+        WdiLedger.objects.using(stock).filter(pk=row.pk).delete()
+
+
 def test_sqlite_stock_and_unified_high_prec_decimal_ip_duration_direct_wire(sqlite_pair):
     stock_alias, unified_alias = sqlite_pair
     for alias in (stock_alias, unified_alias):
         _assert_high_prec_decimal_wire(stock_alias, alias)
         _assert_ip_wire(stock_alias, alias)
         _assert_duration_wire(stock_alias, alias)
+
+
+def test_postgres_decimal_expressions_keep_integer_precision(pg_pair):
+    stock, _ = pg_pair
+
+    def read():
+        return list(
+            WdiLedger.objects.using(stock)
+            .annotate(
+                total=F("id") + models.Value(Decimal("9999999999999999")),
+                quotient=F("id") / models.Value(Decimal("2")),
+            )
+            .order_by("id")
+            .values_list("total", "quotient")
+        )
+
+    expected = read()
+    with stochelo.patch_django():
+        assert read() == expected
 
 
 def test_postgres_stock_and_unified_high_prec_decimal_ip_duration_direct_wire(pg_pair):

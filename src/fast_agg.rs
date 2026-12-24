@@ -167,6 +167,7 @@ pub mod py_fast_agg {
         pub bool_type_addr: usize,
         pub decimal_type_addr: usize,
         pub decimal_field_type_addr: usize,
+        sqlite_decimal_literal_as_real: bool,
         pub output_field_kind_by_type_addr: HashMap<usize, u8>,
     }
 
@@ -215,6 +216,7 @@ pub mod py_fast_agg {
                 bool_type_addr: py.get_type::<PyBool>().as_ptr() as usize,
                 decimal_type_addr: decimal_cls.as_ptr() as usize,
                 decimal_field_type_addr: decimal_field_cls.as_ptr() as usize,
+                sqlite_decimal_literal_as_real: py.import("django")?.getattr("VERSION")?.ge((6, 1))?,
                 agg_filter_cls: agg_filter_cls.unbind(),
                 decimal_cls: decimal_cls.unbind(),
                 synth_decimal_field: synth_decimal_field.unbind(),
@@ -1103,11 +1105,16 @@ pub mod py_fast_agg {
             return match explicit_kind {
                 None | Some(VAL_KIND_DECIMAL) => {
                     let p = make_decimal_deferred_prep(ctx, agg_types, &val, "lit")?;
-                    Ok(Some((
-                        ScalarExpr::CastNumeric(Box::new(ScalarExpr::Lit(p))),
-                        VAL_KIND_DECIMAL,
-                        val,
-                    )))
+                    let literal = Box::new(ScalarExpr::Lit(p));
+                    let expr = if agg_types.sqlite_decimal_literal_as_real {
+                        ScalarExpr::UnaryFunc {
+                            func: crate::ir::ScalarFunc::SqliteCastReal,
+                            arg: literal,
+                        }
+                    } else {
+                        ScalarExpr::CastNumeric(literal)
+                    };
+                    Ok(Some((expr, VAL_KIND_DECIMAL, val)))
                 }
                 Some(VAL_KIND_FLOAT) => {
                     let fv: f64 = val.extract()?;

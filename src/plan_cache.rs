@@ -414,6 +414,7 @@ fn hash_scalar_func(h: &mut FastHasher, func: ScalarFunc) {
         ScalarFunc::Lower => 1,
         ScalarFunc::Upper => 2,
         ScalarFunc::Length => 3,
+        ScalarFunc::SqliteCastReal => 4,
     });
 }
 

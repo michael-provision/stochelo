@@ -649,6 +649,7 @@ pub(crate) mod py_bindings {
                 "lower" => ScalarFunc::Lower,
                 "upper" => ScalarFunc::Upper,
                 "length" => ScalarFunc::Length,
+                "sqlite_cast_real" => ScalarFunc::SqliteCastReal,
                 other => return Err(PyValueError::new_err(format!("unsupported func: {other}"))),
             };
             let cloned = arg.clone_with_py(py);
