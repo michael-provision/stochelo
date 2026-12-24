@@ -1087,16 +1087,28 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             named_sql = sql_str
             sql_str, _ = _convert_named_pg_params(named_sql, rows[0])
             rows = [_convert_named_pg_params(named_sql, row)[1] for row in rows]
-        if not _uses_server_side_binding(self._wrapper) and any(
-            _has_client_only_params(row) for row in rows
-        ):
-            rowcount = 0
-            for row in rows:
-                rowcount += self.execute(sql_str, row).rowcount
+        owns_transaction = len(rows) > 1 and self._session.suspend_autocommit_for_batch(sql_str)
+        try:
+            if not _uses_server_side_binding(self._wrapper) and any(
+                _has_client_only_params(row) for row in rows
+            ):
+                rowcount = 0
+                for row in rows:
+                    rowcount += self.execute(sql_str, row).rowcount
+                self._reset_result()
+            else:
+                rowcount = self._session.dbapi_executemany(sql_str, rows)
+            if owns_transaction:
+                self._session.commit()
+        except BaseException:
             self._reset_result()
-            self.rowcount = rowcount
-        else:
-            self.rowcount = self._session.dbapi_executemany(sql_str, rows)
+            if owns_transaction:
+                self._session.rollback()
+            raise
+        finally:
+            if owns_transaction:
+                self._session.autocommit = True
+        self.rowcount = rowcount
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str

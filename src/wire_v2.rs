@@ -12318,6 +12318,27 @@ mod py_wire_v2 {
             }
         }
 
+        fn suspend_autocommit_for_batch(&self, py: Python<'_>, sql: &str) -> PyResult<bool> {
+            let kw = first_sql_keyword(sql);
+            if !is_dml_keyword(kw)
+                && !kw.eq_ignore_ascii_case("WITH")
+                && !kw.eq_ignore_ascii_case("MERGE")
+            {
+                return Ok(false);
+            }
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
+            if !guard.autocommit || guard.in_tx {
+                return Ok(false);
+            }
+            guard.autocommit = false;
+            Ok(true)
+        }
+
         fn dbapi_executemany(
             &self,
             py: Python<'_>,
