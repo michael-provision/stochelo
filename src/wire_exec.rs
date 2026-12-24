@@ -750,7 +750,7 @@ pub(crate) fn parse_iso_datetime(s: &str) -> Option<ParsedIsoDateTime> {
     if b.len() < 16 {
         return None;
     }
-    let (year, month, day) = parse_iso_date(&s[0..10])?;
+    let (year, month, day) = parse_iso_date(s.get(..10)?)?;
     if b[10] != b' ' && b[10] != b'T' && b[10] != b't' {
         return None;
     }
@@ -2487,7 +2487,12 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        if *ty == Type::TSTZ_RANGE
+        if matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ)
+            && let WireParam::Str(text) = p
+            && !text.contains('\0')
+        {
+            bound.push(PgBoundParam::TextFmt(text.clone()));
+        } else if *ty == Type::TSTZ_RANGE
             && let Some(text) = p.naive_tstzrange_text()?
         {
             bound.push(PgBoundParam::TextFmt(text));
@@ -6282,6 +6287,7 @@ mod tests {
         assert_eq!(parse_iso_time("24:00:00"), None);
         assert_eq!(parse_iso_time("09:05:03+00:00"), None);
 
+        assert_eq!(parse_iso_datetime("2026-06-1é 12:34:56"), None);
         let dt1 = parse_iso_datetime("2026-05-01 12:30:45.123456").unwrap();
         assert_eq!(
             dt1,
@@ -6409,6 +6415,18 @@ mod tests {
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn pg_timestamp_strings_keep_server_parsing() {
+        for ty in [Type::TIMESTAMP, Type::TIMESTAMPTZ] {
+            for text in ["2025-07-01 00:15:00", "2025-07-01 00:15:00.1234567+00"] {
+                let bound =
+                    bind_pg_params(&[WireParam::Str(text.into())], std::slice::from_ref(&ty))
+                        .unwrap();
+                assert_eq!(bound, vec![PgBoundParam::TextFmt(text.into())]);
+            }
+        }
     }
 
     #[test]
