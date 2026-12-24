@@ -76,7 +76,6 @@ from stochelo._native import (
     ensure_prefetched_caches,
     extract_bulk_insert_columnar,
     extract_bulk_insert_params,
-    extract_bulk_update_batches,
     finalize_bulk_insert_objs,
     get_async_pool_stats as _native_get_async_pool_stats,
     hydrate_models,
@@ -161,9 +160,7 @@ from stochelo.upserts import (
     _build_exact_lookup_plan,
     _build_upsert_lookup_plan,
     _compile_bulk_update_where,
-    _extract_bulk_update_batches_rich,
     _extract_instance_params_any,
-    _get_bulk_update_batch_size,
     _get_exact_lookup_sql,
     _get_pk_update_sql,
     _get_write_meta,
@@ -172,6 +169,7 @@ from stochelo.upserts import (
     _pg_cast_types,
     _prep_upsert_write_scalar,
     _prepare_bulk_create_extended_params,
+    _prepare_bulk_update_batches,
     _prepare_exact_lookup_kwargs,
     _raise_multiple_objects,
     _resolve_upsert_deferred_specs,
@@ -7859,28 +7857,10 @@ async def patched_abulk_update_impl(
     )
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
-    effective_batch = _get_bulk_update_batch_size(
-        conn, max_batch_size, batch_size, len(field_specs), len(extra_where_params), async_wire=True
+    batches_params = _prepare_bulk_update_batches(
+        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params),
+        async_wire=True,
     )
-    if effective_batch < 1:
-        return await _fb("unsupported_filter_or_value")
-
-    field_attnames = tuple(spec.attname for spec in field_specs)
-    field_type_tags = [spec.fast_type_tag for spec in field_specs]
-    batches_params = None
-    if schema.pk_spec.fast_type_tag != 0 and all(t != 0 for t in field_type_tags):
-        batches_params = extract_bulk_update_batches(
-            objs_list,
-            schema.pk_spec.attname,
-            schema.pk_spec.fast_type_tag,
-            field_attnames,
-            field_type_tags,
-            effective_batch,
-        )
-    if batches_params is None:
-        batches_params = _extract_bulk_update_batches_rich(
-            objs_list, schema.pk_spec, field_specs, effective_batch, conn
-        )
     if batches_params is None:
         return await _fb("unsupported_filter_or_value")
 
@@ -7897,11 +7877,8 @@ async def patched_abulk_update_impl(
 
     sql_by_chunk_len: dict[int, str] = {}
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
-    start = 0
-    total = len(objs_list)
     for batch_params in batches_params:
-        end = min(start + effective_batch, total)
-        chunk_len = end - start
+        chunk_len = len(batch_params) // (2 * len(field_specs) + 1)
         sql_str = sql_by_chunk_len.get(chunk_len)
         if sql_str is None:
             sql_str = compile_bulk_update(
@@ -7921,7 +7898,6 @@ async def patched_abulk_update_impl(
         if resolved_chunk is None:
             return await _fb("non_primitive_or_converter")
         statements.append((sql_str, resolved_chunk, None))
-        start = end
 
     batch_results = await _target_exec_write_batch(target, statements, len(statements) > 1)
     if batch_results is None:
