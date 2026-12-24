@@ -7859,7 +7859,9 @@ async def patched_abulk_update_impl(
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     batches_params = _prepare_bulk_update_batches(
         conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params),
+        where_is_empty=where_is_empty,
         async_wire=True,
+        async_tx=target.tx_state,
     )
     if batches_params is None:
         return await _fb("unsupported_filter_or_value")
