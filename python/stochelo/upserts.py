@@ -535,6 +535,8 @@ def try_fast_create_instance_and_params(
     extract_params: bool,
     adding: bool,
 ) -> tuple[Any, tuple[Any, ...] | None, bool, list[tuple[Any, str]] | None] | None:
+    if schema.allowed_db_returning_field_objs:
+        return None
     fc_meta = get_fast_create_meta(schema)
     if fc_meta is None:
         return None
@@ -928,69 +930,82 @@ def _convert_returning_row(
     return out
 
 
-def execute_single_insert_with_now_defaults(
+def build_insert_returning_sql(
     schema: ModelNativeSchema,
     conn: Any,
-    active_insert_specs: tuple[FieldSpec, ...],
-    omitted_now_specs: tuple[FieldSpec, ...],
-    db_params: tuple[Any, ...],
-    returning_pk: bool,
-) -> list[tuple[FieldSpec, Any]]:
+    active_specs: tuple[FieldSpec, ...],
+) -> tuple[str, tuple[FieldSpec, ...]]:
+    cache_key = (conn.alias, type(conn.ops), active_specs)
+    cached = schema.__dict__.get("_insert_returning_sql")
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
     qn = conn.ops.quote_name
     table_q = qn(schema.table)
-    ret_specs: list[FieldSpec] = []
-    if returning_pk:
-        ret_specs.append(schema.pk_spec)
-    ret_specs.extend(omitted_now_specs)
-
-    if active_insert_specs:
-        cols_sql = ", ".join(qn(s.column) for s in active_insert_specs)
-        ph_sql = ", ".join(["%s"] * len(active_insert_specs))
-        sql_str = f"INSERT INTO {table_q} ({cols_sql}) VALUES ({ph_sql})"
-        exec_params = resolve_db_params(db_params, conn)
+    ret_specs = tuple(spec for spec in schema.concrete_fields if spec.field.db_returning)
+    if active_specs:
+        cols_sql = ", ".join(qn(s.column) for s in active_specs)
+        ph_sql = ", ".join(["%s"] * len(active_specs))
+        sql = f"INSERT INTO {table_q} ({cols_sql}) VALUES ({ph_sql})"
     else:
-        sql_str = f"INSERT INTO {table_q} DEFAULT VALUES"
-        exec_params = ()
+        sql = f"INSERT INTO {table_q} DEFAULT VALUES"
+    ret_sql = ", ".join(qn(s.column) for s in ret_specs)
+    result = (f"{sql} RETURNING {ret_sql}", ret_specs)
+    schema.__dict__["_insert_returning_sql"] = (cache_key, result)
+    return result
 
-    if ret_specs:
-        ret_sql = ", ".join(qn(s.column) for s in ret_specs)
-        sql_str = f"{sql_str} RETURNING {ret_sql}"
-        wire_ok, wire_rows = try_execute_wire_write_returning(
-            conn, schema, ret_specs, sql_str, exec_params
+
+def prepare_save_insert(
+    instance: models.Model,
+    insert_specs: tuple[FieldSpec, ...],
+    conn: Any,
+    pending_defaults: list[tuple[str, Any]],
+) -> tuple[tuple[FieldSpec, ...], tuple[Any, ...]] | None:
+    active_specs = tuple(
+        spec for spec in insert_specs
+        if not (
+            (spec.has_const_db_default or spec.has_now_db_default)
+            and isinstance(instance.__dict__.get(spec.attname), DatabaseDefault)
         )
-        if wire_ok and wire_rows is not None:
-            if not wire_rows:
-                raise RuntimeError("INSERT RETURNING did not return expected columns")
-            return list(zip(ret_specs, wire_rows[0]))
-    else:
-        wire_ok, _ = try_execute_wire_write(
-            conn, sql_str, exec_params, returning_single=False
-        )
-        if wire_ok:
-            return []
+    )
+    if not active_specs:
+        return (), ()
+    tags = [s.fast_type_tag for s in active_specs]
+    params = _extract_instance_params_any(
+        instance,
+        active_specs,
+        tuple(s.attname for s in active_specs),
+        tags,
+        conn,
+        all_fast=all(t != 0 for t in tags),
+        load_deferred=True,
+        pending_defaults=pending_defaults,
+    )
+    if params is None:
+        return None
+    return active_specs, params
+
+
+def _execute_insert_returning(
+    schema: ModelNativeSchema,
+    conn: Any,
+    active_specs: tuple[FieldSpec, ...],
+    db_params: tuple[Any, ...],
+) -> list[tuple[FieldSpec, Any]]:
+    sql, ret_specs = build_insert_returning_sql(schema, conn, active_specs)
+    params = resolve_db_params(db_params, conn)
+    wire_ok, wire_rows = try_execute_wire_write_returning(conn, schema, ret_specs, sql, params)
+    if wire_ok and wire_rows is not None:
+        if not wire_rows:
+            raise RuntimeError("INSERT RETURNING did not return expected columns")
+        return list(zip(ret_specs, wire_rows[0]))
 
     with conn.cursor() as cursor:
-        cursor.execute(sql_str, exec_params)
-        if not ret_specs:
-            return []
+        cursor.execute(sql, params)
         row = cursor.fetchone()
         if row is None:
             raise RuntimeError("INSERT RETURNING did not return expected columns")
-
     converted = _convert_returning_row(schema, ret_specs, row, conn)
     return list(zip(ret_specs, converted))
-
-
-def has_now_db_default_in_objs(objs: list[Any], schema: ModelNativeSchema) -> bool:
-    now_fields = schema.now_db_default_fields
-    if not now_fields:
-        return False
-    for obj in objs:
-        obj_dict = obj.__dict__
-        for spec in now_fields:
-            if isinstance(obj_dict.get(spec.attname), DatabaseDefault):
-                return True
-    return False
 
 
 def needs_bulk_returning_plan(schema: ModelNativeSchema, objs_with_pk: list[Any]) -> bool:
@@ -2402,24 +2417,18 @@ def _execute_native_insert(
     all_values: tuple[Any, ...],
     fields_cache: dict[str, Any] | None,
     include_pk: bool,
-    omitted_now_entries: tuple[tuple[int, FieldSpec], ...] = (),
+    omitted_entries: tuple[tuple[int, FieldSpec], ...] = (),
 ) -> Any:
     returning_pk = (not include_pk) and schema.pk_is_auto
 
-    if omitted_now_entries:
+    if schema.allowed_db_returning_field_objs:
         base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
-        omitted_attnames = {s.attname for _, s in omitted_now_entries}
+        omitted_attnames = {s.attname for _, s in omitted_entries}
         active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
-        omitted_specs = tuple(s for _, s in omitted_now_entries)
-        returned_pairs = execute_single_insert_with_now_defaults(
-            schema, conn, active_specs, omitted_specs, db_params, returning_pk
-        )
+        returned_pairs = _execute_insert_returning(schema, conn, active_specs, db_params)
         values_list = list(all_values)
-        idx_by_attname = {spec.attname: idx for idx, spec in omitted_now_entries}
-        if returning_pk:
-            idx_by_attname[schema.pk_spec.attname] = schema.pk_index
-        for rspec, rval in returned_pairs:
-            values_list[idx_by_attname[rspec.attname]] = rval
+        for spec, value in returned_pairs:
+            values_list[schema.col_index_by_column[spec.column]] = value
         final_values = tuple(values_list)
     else:
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
@@ -2540,14 +2549,14 @@ def _create_instance_for_upsert(
             all_values,
             fields_cache,
             include_pk,
-            omitted_now_entries,
+            omitted_entries,
             payload_reason,
         ) = prepare_create_payload(schema, resolved)
         if (
             not ok_payload
             or db_params is None
             or all_values is None
-            or (omitted_now_entries and not conn.features.can_return_columns_from_insert)
+            or (schema.allowed_db_returning_field_objs and not conn.features.can_return_columns_from_insert)
         ):
             record_fallback_execution(payload_reason or "unsupported_filter_or_value")
             with suppress_nested_fallback_telemetry():
@@ -2560,7 +2569,7 @@ def _create_instance_for_upsert(
             all_values,
             fields_cache,
             include_pk,
-            omitted_now_entries,
+            omitted_entries,
         )
         record_native_execution(empty_short_circuit=False)
         if not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
@@ -3353,60 +3362,9 @@ def native_model_save(
                         raise instance.NotUpdated(
                             "Save with update_fields did not affect any rows."
                         )
-                    if schema.auto_now_or_add_fields:
-                        now_dt_i = (
-                            timezone.now() if fast_save_meta.has_auto_now_or_add_dt else None
-                        )
-                        now_date_i = (
-                            datetime.date.today()
-                            if fast_save_meta.has_auto_now_or_add_date
-                            else None
-                        )
-                        now_time_i = (
-                            datetime.datetime.now().time()
-                            if fast_save_meta.has_auto_now_or_add_time
-                            else None
-                        )
-                    else:
-                        now_dt_i = now_date_i = now_time_i = None
-                    fast_ins = fast_save_meta.extract_save_insert_params_fast(
-                        instance,
-                        True,
-                        vendor,
-                        now_dt_i,
-                        now_date_i,
-                        now_time_i,
-                        use_tz,
-                        conn,
-                    )
-                    if fast_ins is not None:
-                        sql_ins, ins_params, _ = fast_ins
-                        try:
-                            wire_ok, wire_res = try_execute_wire_write(
-                                conn, sql_ins, ins_params, returning_single=False
-                            )
-                            if not (wire_ok and wire_res is not None):
-                                with conn.cursor() as cursor:
-                                    cursor.execute(sql_ins, ins_params)
-                        except Exception as exc:
-                            if conn.in_atomic_block:
-                                conn.needs_rollback = True
-                                conn.rollback_exc = exc
-                            raise
-                        instance._state.db = db_alias
-                        instance._state.adding = False
-                        record_native_execution()
-                        if has_post_save:
-                            post_save.send(
-                                sender=origin,
-                                instance=instance,
-                                created=True,
-                                update_fields=None,
-                                raw=False,
-                                using=db_alias,
-                            )
-                        return
-        elif (not pk_set or effective_force_insert) and not force_update and update_fields is None:
+                    effective_force_insert = force_insert = True
+
+        if (not pk_set or effective_force_insert) and not force_update and update_fields is None:
             include_pk = pk_set or (not schema.pk_is_auto)
             returning_pk = (not include_pk) and schema.pk_is_auto
             if schema.auto_now_or_add_fields:
@@ -3434,27 +3392,34 @@ def native_model_save(
             if fast_ins is not None:
                 sql_ins, ins_params, _ = fast_ins
                 try:
-                    wire_ok, wire_res = try_execute_wire_write(
-                        conn, sql_ins, ins_params, returning_single=returning_pk
-                    )
-                    if wire_ok and wire_res is not None:
-                        if returning_pk:
-                            _, ret_val = wire_res
-                            if ret_val is None:
-                                raise RuntimeError(
-                                    "INSERT RETURNING did not return generated primary key"
-                                )
-                            inst_dict[pk_attname] = ret_val
+                    if schema.allowed_db_returning_field_objs:
+                        specs = (
+                            schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+                        )
+                        for spec, value in _execute_insert_returning(schema, conn, specs, ins_params):
+                            setattr(instance, spec.attname, value)
                     else:
-                        with conn.cursor() as cursor:
-                            cursor.execute(sql_ins, ins_params)
+                        wire_ok, wire_res = try_execute_wire_write(
+                            conn, sql_ins, ins_params, returning_single=returning_pk
+                        )
+                        if wire_ok and wire_res is not None:
                             if returning_pk:
-                                row = cursor.fetchone()
-                                if row is None:
+                                _, ret_val = wire_res
+                                if ret_val is None:
                                     raise RuntimeError(
                                         "INSERT RETURNING did not return generated primary key"
                                     )
-                                inst_dict[pk_attname] = row[0]
+                                inst_dict[pk_attname] = ret_val
+                        else:
+                            with conn.cursor() as cursor:
+                                cursor.execute(sql_ins, ins_params)
+                                if returning_pk:
+                                    row = cursor.fetchone()
+                                    if row is None:
+                                        raise RuntimeError(
+                                            "INSERT RETURNING did not return generated primary key"
+                                        )
+                                    inst_dict[pk_attname] = row[0]
                 except Exception as exc:
                     if conn.in_atomic_block:
                         conn.needs_rollback = True
@@ -3853,53 +3818,19 @@ def native_model_save(
         if schema.file_fields:
             commit_uncommitted_file_fields(instance, insert_specs, add=True)
 
-        omitted_now_specs: tuple[FieldSpec, ...] = ()
-        if schema.now_db_default_fields:
-            inst_dict = instance.__dict__
-            omitted_now_specs = tuple(
-                s
-                for s in insert_specs
-                if s.has_now_db_default and isinstance(inst_dict.get(s.attname), DatabaseDefault)
-            )
-
         pending_ins_defaults: list[tuple[str, Any]] = []
-        if omitted_now_specs or schema.generated_fields:
+        if schema.allowed_db_returning_field_objs:
             if not conn.features.can_return_columns_from_insert:
                 return _fallback_after_pre_save("unsupported_vendor")
-            omitted_attnames = {s.attname for s in omitted_now_specs}
-            active_insert_specs = tuple(s for s in insert_specs if s.attname not in omitted_attnames)
-            ret_extra_specs = omitted_now_specs + schema.generated_fields
-            if active_insert_specs:
-                active_attnames = tuple(s.attname for s in active_insert_specs)
-                active_tags = [s.fast_type_tag for s in active_insert_specs]
-                ins_params = _extract_instance_params_any(
-                    instance,
-                    active_insert_specs,
-                    active_attnames,
-                    active_tags,
-                    conn,
-                    all_fast=all(t != 0 for t in active_tags),
-                    load_deferred=True,
-                    pending_defaults=pending_ins_defaults,
-                )
-                if ins_params is None:
-                    return _fallback_after_pre_save("unsupported_filter_or_value")
-            else:
-                ins_params = ()
-
+            prepared = prepare_save_insert(instance, insert_specs, conn, pending_ins_defaults)
+            if prepared is None:
+                return _fallback_after_pre_save("unsupported_filter_or_value")
             with transaction.mark_for_rollback_on_error(using=db_alias):
-                returned_pairs = execute_single_insert_with_now_defaults(
-                    schema, conn, active_insert_specs, ret_extra_specs, ins_params, returning_pk
-                )
-                for rspec, rval in returned_pairs:
-                    instance.__dict__[rspec.attname] = rval
+                returned = _execute_insert_returning(schema, conn, *prepared)
                 for att, val in pending_ins_defaults:
                     instance.__dict__[att] = val
-                if not returning_pk and schema.pk_is_auto and type(instance.__dict__.get(pk_attname)) is str:
-                    for active_idx, active_spec in enumerate(active_insert_specs):
-                        if active_spec.attname == pk_attname:
-                            instance.__dict__[pk_attname] = ins_params[active_idx]
-                            break
+                for spec, value in returned:
+                    setattr(instance, spec.attname, value)
         else:
             insert_attnames = (
                 schema.insert_attnames_with_pk if include_pk else schema.insert_attnames_without_pk

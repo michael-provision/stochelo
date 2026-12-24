@@ -10826,7 +10826,7 @@ def prepare_create_payload(
 
     provided_py_by_attname: dict[str, Any] = {}
     provided_db_by_attname: dict[str, Any] = {}
-    explicit_now_default_attnames: set[str] = set()
+    explicit_db_default_attnames: set[str] = set()
     fo_set_attnames: set[str] = set()
     fields_cache: dict[str, Any] = {}
 
@@ -10835,7 +10835,7 @@ def prepare_create_payload(
             if not isinstance(val, (tuple, list)) or len(val) != len(schema.pk_specs):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             for pks, pk_v in zip(schema.pk_specs, val):
-                if pks.attname in provided_py_by_attname or pks.attname in explicit_now_default_attnames:
+                if pks.attname in provided_py_by_attname or pks.attname in explicit_db_default_attnames:
                     return False, None, None, None, False, (), "unsupported_filter_or_value"
                 ok_p, db_p, py_v = _prep_write_scalar(pks, pk_v)
                 if not ok_p:
@@ -10849,24 +10849,21 @@ def prepare_create_payload(
                 spec is None
                 or spec.is_generated
                 or spec.attname in provided_py_by_attname
-                or spec.attname in explicit_now_default_attnames
+                or spec.attname in explicit_db_default_attnames
             ):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             if spec.auto_now or spec.auto_now_add:
                 provided_py_by_attname[spec.attname] = val
                 provided_db_by_attname[spec.attname] = None
                 continue
-            if spec.has_now_db_default:
-                explicit_now_default_attnames.add(spec.attname)
-                continue
-            if (
+            if spec.has_now_db_default or (
                 spec.has_const_db_default
                 and spec.field.has_db_default()
                 and getattr(val, "expression", None) == spec.field._db_default_expression
             ):
-                val = resolve_const_db_default(spec)
-            else:
-                return False, None, None, None, False, (), "custom_field_presave_or_default"
+                explicit_db_default_attnames.add(spec.attname)
+                continue
+            return False, None, None, None, False, (), "custom_field_presave_or_default"
         spec = schema.fields_by_lookup_name.get(key)
         if spec is None and key in schema.forward_foreign_objects_by_name:
             fo_spec = schema.forward_foreign_objects_by_name[key]
@@ -10877,7 +10874,7 @@ def prepare_create_payload(
             ):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             for from_sp, to_att in zip(fo_spec.from_specs, fo_spec.to_attnames):
-                if from_sp.is_generated or from_sp.attname in explicit_now_default_attnames:
+                if from_sp.is_generated or from_sp.attname in explicit_db_default_attnames:
                     return False, None, None, None, False, (), "unsupported_filter_or_value"
                 raw_fo_v = getattr(val, to_att)
                 if raw_fo_v is None and not from_sp.nullable:
@@ -10903,7 +10900,7 @@ def prepare_create_payload(
         already_from_fo = spec.attname in fo_set_attnames
         if (
             (spec.attname in provided_py_by_attname and not already_from_fo)
-            or spec.attname in explicit_now_default_attnames
+            or spec.attname in explicit_db_default_attnames
         ):
             return False, None, None, None, False, (), "unsupported_filter_or_value"
 
@@ -10979,12 +10976,12 @@ def prepare_create_payload(
     insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
     db_params: list[Any] = []
     all_values: list[Any] = []
-    omitted_now_entries: list[tuple[int, FieldSpec]] = []
+    omitted_entries: list[tuple[int, FieldSpec]] = []
     omitted_non_gen_count = 0
 
     for col_idx, spec in enumerate(schema.concrete_fields):
         if spec.is_generated:
-            omitted_now_entries.append((col_idx, spec))
+            omitted_entries.append((col_idx, spec))
             all_values.append(None)
             continue
         if spec.auto_now or spec.auto_now_add:
@@ -10992,8 +10989,8 @@ def prepare_create_payload(
             ok, db_val, py_val = _prep_write_scalar(spec, auto_val)
             if not ok:
                 return False, None, None, None, False, (), "custom_field_presave_or_default"
-        elif spec.attname in explicit_now_default_attnames:
-            omitted_now_entries.append((col_idx, spec))
+        elif spec.attname in explicit_db_default_attnames:
+            omitted_entries.append((col_idx, spec))
             omitted_non_gen_count += 1
             all_values.append(None)
             continue
@@ -11006,14 +11003,12 @@ def prepare_create_payload(
         else:
             def_val = spec.field.get_default()
             if isinstance(def_val, DatabaseDefault):
-                if spec.has_now_db_default:
-                    omitted_now_entries.append((col_idx, spec))
-                    omitted_non_gen_count += 1
-                    all_values.append(None)
-                    continue
-                if not spec.has_const_db_default:
+                if not (spec.has_now_db_default or spec.has_const_db_default):
                     return False, None, None, None, False, (), "custom_field_presave_or_default"
-                def_val = resolve_const_db_default(spec)
+                omitted_entries.append((col_idx, spec))
+                omitted_non_gen_count += 1
+                all_values.append(None)
+                continue
             if def_val is not None or spec.is_file or spec.is_custom_presave_ok:
                 ok, db_val, py_val = _prep_write_scalar(spec, def_val)
                 if not ok:
@@ -11028,7 +11023,7 @@ def prepare_create_payload(
     if len(db_params) != len(insert_fields) - omitted_non_gen_count:
         return False, None, None, None, False, (), "unsupported_filter_or_value"
 
-    return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_now_entries), None
+    return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_entries), None
 
 
 def _expr_references_mti_parent(schema: ModelNativeSchema, node: Any) -> bool:

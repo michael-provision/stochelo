@@ -237,6 +237,17 @@ class W11NowRecord(models.Model):
         ordering = ["id"]
 
 
+class W11Defaults(models.Model):
+    code = models.CharField(max_length=32, unique=True)
+    count = models.IntegerField(db_default=3)
+    amount = models.DecimalField(max_digits=7, decimal_places=2, db_default=Decimal("1.50"))
+    details = models.JSONField(db_default={"source": "db"})
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_defaults"
+
+
 class W11SimpleAccount(models.Model):
     code = models.CharField(max_length=64, unique=True)
     balance = models.IntegerField(default=0)
@@ -261,6 +272,7 @@ _ALL_MODELS = [
     W11RichItem,
     W11UuidRecord,
     W11NowRecord,
+    W11Defaults,
     W11SimpleAccount,
 ]
 
@@ -476,6 +488,70 @@ def test_bulk_upsert_restores_explicit_timestamp_from_database(unified_alias):
     with stochelo.patch_django(), stochelo.direct_driver():
         rows.bulk_create([obj], update_conflicts=True, unique_fields=["slug"], update_fields=["score"])
     assert obj.created_at == saved.created_at
+
+
+@pytest.mark.parametrize("operation", ["create", "get_or_create", "update_or_create", "save"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_insert_returns_coerced_database_defaults(unified_alias, operation, use_async):
+    alias, vendor = unified_alias
+    rows = W11Defaults.objects.db_manager(alias)
+    fields = {"count": "17", "amount": Decimal("2.319")}
+
+    async def insert():
+        if operation == "save":
+            obj = W11Defaults(pk=-1, code="new", **fields)
+            await obj.asave(using=alias, force_insert=True)
+            return obj
+        if operation == "create":
+            return await rows.acreate(code="new", **fields)
+        obj, created = await getattr(rows, "a" + operation)(code="new", defaults=fields)
+        assert created
+        return obj
+
+    async def create_in_transaction():
+        async with stochelo.aatomic(using=alias):
+            return await insert()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            obj = asyncio.run(create_in_transaction() if vendor == "postgresql" else insert())
+        elif operation == "save":
+            obj = W11Defaults(pk=-1, code="new", **fields)
+            obj.save(using=alias, force_insert=True)
+        elif operation == "create":
+            obj = rows.create(code="new", **fields)
+        else:
+            obj, created = getattr(rows, operation)(code="new", defaults=fields)
+            assert created
+    assert obj.count == 17
+    assert obj.amount == Decimal("2.32")
+    assert obj.details == {"source": "db"}
+    assert obj.pk == rows.get(code="new").pk
+    assert not obj._state.adding and obj._state.db == alias
+
+
+def test_save_missing_key_returns_defaults_before_post_save(unified_alias):
+    alias, _ = unified_alias
+    obj = W11Defaults(pk=-23, code="new", count="18", amount=Decimal("4.219"), details={})
+    seen = []
+
+    def saved(sender, instance, created, **kwargs):
+        seen.append((created, instance.count, instance.amount))
+
+    post_save.connect(saved, sender=W11Defaults)
+    try:
+        with (
+            stochelo.patch_django(),
+            stochelo.direct_driver(),
+            CaptureQueriesContext(connections[alias]) as queries,
+        ):
+            obj.save(using=alias)
+    finally:
+        post_save.disconnect(saved, sender=W11Defaults)
+
+    assert seen == [(True, 18, Decimal("4.22"))]
+    assert [query["sql"].split()[0] for query in queries] == ["UPDATE", "INSERT"]
+    assert W11Defaults.objects.using(alias).get(pk=-23).amount == obj.amount
 
 
 def test_bulk_update_preserves_database_default_expressions(unified_alias):
