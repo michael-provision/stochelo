@@ -8570,13 +8570,12 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         raise TypeError("Cannot use 'limit' or 'offset' with delete().")
     if self._native_distinct_fields:
         raise TypeError("Cannot call delete() after .distinct(*fields).")
-    if plan.is_distinct():
-        raise TypeError("Cannot call delete() after .distinct().")
     if self._fields is not None:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
     if (
         schema.is_mti
+        or plan.is_distinct()
         or plan.has_group_by()
         or self._native_annotations
         or self._native_has_outer_ref
