@@ -450,6 +450,10 @@ class _AsyncTxState:
         default_factory=lambda: contextvars.ContextVar("stochelo_savepoint", default=None)
     )
 
+    @property
+    def requires_rollback(self) -> bool:
+        return self.needs_rollback or self.tx.tx_aborted
+
     def restore_scope(self, token: contextvars.Token) -> None:
         self.local_scope.reset(token)
         self.active_scope = self.local_scope.get()
@@ -551,7 +555,7 @@ class AsyncAtomic:
             existing.active_scope = object()
             token = existing.local_scope.set(existing.active_scope)
             try:
-                if self.savepoint and not existing.needs_rollback:
+                if self.savepoint and not existing.requires_rollback:
                     existing.savepoint_seq += 1
                     sid = f"stochelo_sp_{existing.savepoint_seq}"
                     with existing.conn.wrap_database_errors:
@@ -619,8 +623,7 @@ class AsyncAtomic:
             should_commit = (
                 not invalid_scope
                 and exc_type is None
-                and not tx_state.needs_rollback
-                and not tx_state.tx.tx_aborted
+                and not tx_state.requires_rollback
                 and not tx_state.tx.is_broken
             )
             if should_commit:
@@ -665,7 +668,7 @@ class AsyncAtomic:
         sid: str | None,
         exc_type: type[BaseException] | None,
     ) -> bool:
-        if exc_type is None and not tx_state.needs_rollback:
+        if exc_type is None and not tx_state.requires_rollback:
             if sid is not None:
                 try:
                     with tx_state.conn.wrap_database_errors:
@@ -1572,7 +1575,7 @@ async def _resolve_async_pg_target_for_db(
             return None, "shadow_mode_enabled"
         if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
             return None, "cross_db_subquery"
-        if active_tx.needs_rollback:
+        if active_tx.requires_rollback:
             raise TransactionManagementError(
                 "An error occurred in the current transaction. You can't "
                 "execute queries until the end of the 'atomic' block."
