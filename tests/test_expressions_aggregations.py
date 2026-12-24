@@ -17,7 +17,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.core.exceptions import FieldError
+from django.core.exceptions import FieldError, ValidationError
 from django.db import connection, models, transaction
 from django.db.models import Avg, Case, Count, F, Max, Min, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.expressions import OutputFieldIsNoneError
@@ -161,6 +161,23 @@ def create_expr_agg_tables():
             OptInMetric(tag="y", score=None, base=5),
         ]
     )
+
+
+def test_boolean_value_rejects_invalid_integers_on_evaluation():
+    with stochelo.patch_django():
+        invalid = Value(-1, output_field=models.BooleanField())
+        rows = Metric.objects.annotate(flag=invalid).values_list("flag", flat=True)
+        with pytest.raises(ValidationError):
+            list(rows)
+
+
+def test_boolean_bulk_update_rejects_invalid_integers():
+    item = Metric.objects.filter(active=False).first()
+    item.active = 2
+    with stochelo.patch_django(), pytest.raises(ValidationError), transaction.atomic():
+        Metric.objects.bulk_update([item], ["active"])
+    item.refresh_from_db()
+    assert item.active is False
 
 
 def test_f_value_arithmetic_and_coalesce_filters_and_excludes():
