@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 import weakref
 
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -640,6 +641,47 @@ def test_sqlite_write_keyword_boundaries_preserve_rollback(tmp_path, sql):
         assert session.dbapi_execute("SELECT x FROM t", None)[0] != [(1,)]
         session.rollback()
         assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("method", ["execute", "executemany", "generator"])
+@pytest.mark.parametrize(
+    "markers, params",
+    [
+        (":x, :x", (7,)),
+        ("$x, @y", [7, 8]),
+        ("?1, :x", range(2)),
+        ("?1, ?2", (7, 8)),
+        (":x, @y", {"x": 7, "y": 8}),
+        (":x, :y", (7,)),
+    ],
+)
+def test_sqlite_named_sequence_bindings(method, markers, params):
+    from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
+
+    def run(conn, action):
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (x, y)")
+        sql = f"INSERT INTO t VALUES ({markers})"
+        error = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter(action, DeprecationWarning)
+            try:
+                if method == "execute":
+                    cur.execute(sql, params)
+                else:
+                    rows = [params, params]
+                    cur.executemany(sql, iter(rows) if method == "generator" else rows)
+            except (sqlite3.ProgrammingError, DeprecationWarning) as exc:
+                error = type(exc), str(exc)
+        rows = conn.execute("SELECT x, y FROM t ORDER BY rowid").fetchall()
+        return error, [(w.category, str(w.message)) for w in caught], rows, conn.in_transaction
+
+    for action in ("always", "error"):
+        with (
+            closing(sqlite3.connect(":memory:")) as stock,
+            closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+        ):
+            assert run(native, action) == run(stock, action)
 
 
 @pytest.mark.parametrize("isolation", ["IMMEDIATE", None])
