@@ -174,7 +174,11 @@ from stochelo.upserts import (
     _raise_multiple_objects,
     _resolve_upsert_deferred_specs,
     _upsert_returns_supplied_pk,
+    apply_bulk_create_results,
     has_now_db_default_in_objs,
+    iter_bulk_create_statements,
+    needs_bulk_returning_plan,
+    prepare_bulk_create_returning_group,
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
@@ -7461,9 +7465,6 @@ async def patched_abulk_create_impl(
         if type(obj) is not model_cls:
             return await _fb("unsupported_filter_or_value")
 
-    if has_now_db_default_in_objs(objs_list, schema):
-        return await _fb("now_db_default")
-
     prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
 
     objs_with_pk: list[Any] = []
@@ -7486,6 +7487,57 @@ async def patched_abulk_create_impl(
     if objs_without_pk and not schema.insert_columns_without_pk:
         return await _fb("unsupported_write_option")
 
+    unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
+    update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
+
+    if needs_bulk_returning_plan(schema, objs_with_pk):
+        statements = []
+        groups = []
+        for group, specs, with_pk in (
+            (objs_with_pk, schema.insert_fields_with_pk, True),
+            (objs_without_pk, schema.insert_fields_without_pk, False),
+        ):
+            if not group:
+                continue
+            plan = prepare_bulk_create_returning_group(
+                schema,
+                group,
+                specs,
+                conn,
+                is_with_pk=with_pk,
+                on_conflict=on_conflict,
+                can_return=True,
+            )
+            if plan is None:
+                return await _fb("unsupported_filter_or_value")
+            fields = [spec.field for spec in plan.active_specs] or [schema.pk_spec.field]
+            max_batch = conn.ops.bulk_batch_size(fields, group)
+            step = max(min(batch_size, max_batch) if batch_size else max_batch, 1)
+            ret_specs = plan.ret_specs
+            meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
+            if ret_specs and meta is None:
+                return await _fb("non_primitive_or_converter")
+            start = len(statements)
+            for sql, params in iter_bulk_create_statements(
+                schema, plan, conn, step, on_conflict, unique_cols, update_cols
+            ):
+                resolved = _resolve_wire_params(params, conn)
+                if resolved is None:
+                    return await _fb("non_primitive_or_converter")
+                statements.append((sql, resolved, meta[0] if meta else None))
+            groups.append((group, with_pk, ret_specs, meta, start, len(statements)))
+
+        results = await _target_exec_write_batch(target, statements, len(statements) > 1)
+        if results is None:
+            return await _fb("async_wire_exec_fallback")
+        for group, with_pk, ret_specs, meta, start, end in groups:
+            rows = [row for _, part in results[start:end] if part for row in part]
+            if meta and meta[1]:
+                rows = apply_row_converters(rows, list(meta[1]), conn)
+            apply_bulk_create_results(group, db_alias, with_pk, ret_specs, rows)
+        _record_target_wire_execution(target)
+        return objs_list
+
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
         for s in schema.concrete_fields
@@ -7494,17 +7546,11 @@ async def patched_abulk_create_impl(
 
     want_returning_with_pk = _upsert_returns_supplied_pk(schema, on_conflict)
     want_returning_without_pk = on_conflict is None or on_conflict == OnConflict.UPDATE
-    apply_const_defaults_after = on_conflict is None or on_conflict == OnConflict.UPDATE
     conflict_mode = (
         "ignore"
         if on_conflict == OnConflict.IGNORE
         else ("update" if on_conflict == OnConflict.UPDATE else "")
     )
-    unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
-    update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
-
-    pending_const_defaults_with: list[tuple[Any, str, Any]] = []
-    pending_const_defaults_without: list[tuple[Any, str, Any]] = []
 
     params_with_pk = None
     if objs_with_pk:
@@ -7518,23 +7564,19 @@ async def patched_abulk_create_impl(
                 False,
             )
         if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-            pending_const_defaults_with.clear()
             params_with_pk = prepare_bulk_create_rich_params(
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
                 columnar=want_columnar,
                 check_empty_fields_cache=False,
-                pending_defaults=pending_const_defaults_with,
             )
         if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-            pending_const_defaults_with.clear()
             params_with_pk = _prepare_bulk_create_extended_params(
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
                 columnar=want_columnar,
-                pending_defaults=pending_const_defaults_with,
             )
         if params_with_pk is None:
             return await _fb("unsupported_filter_or_value")
@@ -7551,23 +7593,19 @@ async def patched_abulk_create_impl(
                 False,
             )
         if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-            pending_const_defaults_without.clear()
             params_without_pk = prepare_bulk_create_rich_params(
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
                 columnar=want_columnar,
                 check_empty_fields_cache=False,
-                pending_defaults=pending_const_defaults_without,
             )
         if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-            pending_const_defaults_without.clear()
             params_without_pk = _prepare_bulk_create_extended_params(
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
                 columnar=want_columnar,
-                pending_defaults=pending_const_defaults_without,
             )
         if params_without_pk is None:
             return await _fb("unsupported_filter_or_value")
@@ -7731,11 +7769,6 @@ async def patched_abulk_create_impl(
                     rows_part = apply_row_converters(rows_part, list(ret_pk_converters), conn)
                 returned_rows.extend(rows_part)
         finalize_bulk_insert_objs(group, pk_attname, db_alias, returned_rows)
-    if apply_const_defaults_after:
-        for obj, att, val in pending_const_defaults_with:
-            obj.__dict__[att] = val
-        for obj, att, val in pending_const_defaults_without:
-            obj.__dict__[att] = val
 
     _record_target_wire_execution(target)
     return objs_list

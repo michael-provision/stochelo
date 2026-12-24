@@ -6,7 +6,7 @@ from itertools import batched
 import math
 import operator
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 import django
 from django.conf import settings
@@ -29,6 +29,7 @@ from stochelo._native import (
     compile_bulk_update,
     compile_exact_lookup,
     compile_multi_pk_update,
+    compile_pg_unnest_insert,
     compile_pg_unnest_upsert,
     compile_pk_update,
     compile_upsert,
@@ -564,7 +565,7 @@ def try_fast_create_instance_and_params(
         now_time,
     )
 
-_NOW_DEFAULT_MARKER = object()
+_BULK_DEFAULT_MARKER = object()
 _SQLITE_NOW_DEFAULT_SQL = "STRFTIME('%%Y-%%m-%%d %%H:%%M:%%f', 'NOW')"
 _SQLITE_NOW_DEFAULT_WIRE_SQL = "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')"
 
@@ -877,7 +878,6 @@ def _prepare_bulk_create_extended_params(
     conn: Any,
     *,
     columnar: bool,
-    pending_defaults: list[tuple[Any, str, Any]] | None = None,
 ) -> tuple[Any, ...] | None:
     col_count = len(specs)
     if columnar:
@@ -891,17 +891,7 @@ def _prepare_bulk_create_extended_params(
                 return None
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
-                if (
-                    not spec.has_const_db_default
-                    or not spec.field.has_db_default()
-                    or getattr(raw_val, "expression", None) != spec.field._db_default_expression
-                ):
-                    return None
-                raw_val = resolve_const_db_default(spec)
-                if pending_defaults is not None:
-                    pending_defaults.append((obj, spec.attname, raw_val))
-                else:
-                    obj_dict[spec.attname] = raw_val
+                return None
             ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
             if not ok:
                 return None
@@ -1003,42 +993,47 @@ def has_now_db_default_in_objs(objs: list[Any], schema: ModelNativeSchema) -> bo
     return False
 
 
-def prepare_bulk_create_now_group(
+def needs_bulk_returning_plan(schema: ModelNativeSchema, objs_with_pk: list[Any]) -> bool:
+    if schema.allowed_db_returning_field_objs:
+        return True
+    if not objs_with_pk or django.VERSION < (6, 1) or not schema.pk_is_auto:
+        return False
+    attname = schema.pk_spec.attname
+    return any(type(obj.__dict__[attname]) is not int for obj in objs_with_pk)
+
+
+class _BulkCreatePlan(NamedTuple):
+    active_specs: tuple[FieldSpec, ...]
+    mixed_col_indices: frozenset[int]
+    ret_specs: tuple[FieldSpec, ...]
+    row_values: list[list[Any]]
+
+
+def prepare_bulk_create_returning_group(
     schema: ModelNativeSchema,
     objs: list[Any],
     base_specs: tuple[FieldSpec, ...],
     conn: Any,
     *,
-    want_pk_returning: bool,
+    is_with_pk: bool,
     on_conflict: Any,
     can_return: bool,
-    pending_defaults: list[tuple[Any, str, Any]] | None = None,
-) -> tuple[
-    tuple[FieldSpec, ...],
-    frozenset[int],
-    tuple[FieldSpec, ...],
-    list[list[Any]],
-] | None:
+) -> _BulkCreatePlan | None:
     if not objs:
         return None
-    want_now_returning = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
+    can_return_fields = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
     active_specs_list: list[FieldSpec] = []
     mixed_col_indices: set[int] = set()
-    returning_now_specs: list[FieldSpec] = []
 
     for spec in base_specs:
-        if spec.has_now_db_default:
+        if spec.has_now_db_default or spec.has_const_db_default:
             default_count = sum(
                 1 for obj in objs if isinstance(obj.__dict__.get(spec.attname), DatabaseDefault)
             )
             if default_count == len(objs):
-                returning_now_specs.append(spec)
                 continue
-            if default_count > 0:
+            if default_count and (spec.has_now_db_default or conn.vendor == "postgresql"):
                 mixed_col_indices.add(len(active_specs_list))
-                returning_now_specs.append(spec)
-                active_specs_list.append(spec)
-                continue
         active_specs_list.append(spec)
 
     active_specs = tuple(active_specs_list)
@@ -1052,7 +1047,7 @@ def prepare_bulk_create_now_group(
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
                 if col_idx in mixed_col_indices:
-                    rvals.append(_NOW_DEFAULT_MARKER)
+                    rvals.append(_BULK_DEFAULT_MARKER)
                     continue
                 if (
                     not spec.has_const_db_default
@@ -1061,45 +1056,31 @@ def prepare_bulk_create_now_group(
                 ):
                     return None
                 raw_val = resolve_const_db_default(spec)
-                if pending_defaults is not None:
-                    pending_defaults.append((obj, spec.attname, raw_val))
-                else:
-                    obj_dict[spec.attname] = raw_val
             ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
             if not ok:
                 return None
             rvals.append(prepped)
         row_values.append(rvals)
 
-    ret_specs_list: list[FieldSpec] = []
-    if want_pk_returning and want_now_returning and schema.pk_spec not in returning_now_specs:
-        ret_specs_list.append(schema.pk_spec)
-    if want_now_returning:
-        ret_specs_list.extend(returning_now_specs)
-        if schema.generated_fields:
-            ret_specs_list.extend(schema.generated_fields)
+    ret_specs = ()
+    if can_return_fields:
+        return_pk = not is_with_pk or django.VERSION >= (6, 1)
+        ret_specs = tuple(
+            spec for spec in schema.concrete_fields
+            if spec.field.db_returning and (return_pk or spec is not schema.pk_spec)
+        )
+    return _BulkCreatePlan(active_specs, frozenset(mixed_col_indices), ret_specs, row_values)
 
-    return active_specs, frozenset(mixed_col_indices), tuple(ret_specs_list), row_values
 
-
-def execute_bulk_create_now_group(
+def iter_bulk_create_statements(
     schema: ModelNativeSchema,
-    objs: list[Any],
-    plan: tuple[
-        tuple[FieldSpec, ...],
-        frozenset[int],
-        tuple[FieldSpec, ...],
-        list[list[Any]],
-    ],
+    plan: _BulkCreatePlan,
     conn: Any,
-    db_alias: str,
     step: int,
-    *,
-    is_with_pk: bool,
     on_conflict: Any,
     unique_cols: list[str],
     update_cols: list[str],
-) -> None:
+) -> Iterator[tuple[str, list[Any]]]:
     active_specs, mixed_col_indices, ret_specs, row_values = plan
     qn = conn.ops.quote_name
     table_q = qn(schema.table)
@@ -1111,6 +1092,31 @@ def execute_bulk_create_now_group(
         else ""
     )
     ret_sql = f" RETURNING {', '.join(qn(s.column) for s in ret_specs)}" if ret_specs else ""
+    if (
+        conn.vendor == "postgresql"
+        and len(row_values) > 1
+        and active_specs
+        and not mixed_col_indices
+        and not any(
+            s.is_json or s.is_binary or s.is_pg_array or s.is_pg_range or s.is_pg_hstore
+            or s.is_pg_search_vector or s.is_custom_presave_ok
+            for s in active_specs
+        )
+    ):
+        sql = compile_pg_unnest_insert(
+            schema.table,
+            [s.column for s in active_specs],
+            _pg_cast_types(active_specs, conn),
+            None,
+            False,
+        )
+        if conflict_suffix:
+            sql += " " + conflict_suffix
+        for start in range(0, len(row_values), step):
+            block = row_values[start : start + step]
+            yield sql + ret_sql, [list(col) for col in zip(*block)]
+        return
+
     sqlite_mixed_sql_by_col: dict[int, str] = {}
     if mixed_col_indices and conn.vendor == "sqlite":
         for ci in mixed_col_indices:
@@ -1124,49 +1130,88 @@ def execute_bulk_create_now_group(
             else:
                 sqlite_mixed_sql_by_col[ci] = _SQLITE_NOW_DEFAULT_SQL
 
+    for start in range(0, len(row_values), step):
+        end = min(start + step, len(row_values))
+        chunk_rows = row_values[start:end]
+        if not active_specs:
+            pk_def = conn.ops.pk_default_value()
+            cols_sql = qn(schema.pk_column)
+            values_sql = ", ".join(f"({pk_def})" for _ in chunk_rows)
+            chunk_params: list[Any] = []
+        else:
+            cols_sql = ", ".join(qn(s.column) for s in active_specs)
+            chunk_params = []
+            if not mixed_col_indices:
+                single_row_ph = f"({', '.join(['%s'] * len(active_specs))})"
+                values_sql = ", ".join([single_row_ph] * len(chunk_rows))
+                for rvals in chunk_rows:
+                    chunk_params.extend(rvals)
+            else:
+                row_ph_strs: list[str] = []
+                for rvals in chunk_rows:
+                    phs: list[str] = []
+                    for col_i, val in enumerate(rvals):
+                        if val is _BULK_DEFAULT_MARKER:
+                            phs.append(
+                                "DEFAULT"
+                                if conn.vendor == "postgresql"
+                                else sqlite_mixed_sql_by_col[col_i]
+                            )
+                        else:
+                            phs.append("%s")
+                            chunk_params.append(val)
+                    row_ph_strs.append(f"({', '.join(phs)})")
+                values_sql = ", ".join(row_ph_strs)
+
+        parts = [f"{insert_stmt} {table_q} ({cols_sql}) VALUES {values_sql}"]
+        if conflict_suffix:
+            parts.append(conflict_suffix)
+        yield " ".join(parts) + ret_sql, chunk_params
+
+
+def apply_bulk_create_results(
+    objs: list[Any],
+    db_alias: str,
+    is_with_pk: bool,
+    ret_specs: tuple[FieldSpec, ...],
+    rows: list[Any],
+) -> None:
+    if ret_specs:
+        for obj, row in zip(objs, rows):
+            for spec, value in zip(ret_specs, row):
+                setattr(obj, spec.attname, value)
+            obj._state.adding = False
+            obj._state.db = db_alias
+    elif is_with_pk:
+        for obj in objs:
+            obj._state.adding = False
+            obj._state.db = db_alias
+
+
+def execute_bulk_create_returning_group(
+    schema: ModelNativeSchema,
+    objs: list[Any],
+    plan: _BulkCreatePlan,
+    conn: Any,
+    db_alias: str,
+    step: int,
+    *,
+    is_with_pk: bool,
+    on_conflict: Any,
+    unique_cols: list[str],
+    update_cols: list[str],
+) -> None:
+    ret_specs = plan.ret_specs
     converted_returned_rows: list[Any] = []
     resolved_convs: list[Any] | None = None
+    statements = iter_bulk_create_statements(
+        schema, plan, conn, step, on_conflict, unique_cols, update_cols
+    )
     with LazyCursor(conn) as lazy_cur:
-        for start in range(0, len(objs), step):
-            end = min(start + step, len(objs))
-            chunk_rows = row_values[start:end]
-            if not active_specs:
-                pk_def = conn.ops.pk_default_value()
-                cols_sql = qn(schema.pk_column)
-                values_sql = ", ".join(f"({pk_def})" for _ in chunk_rows)
-                chunk_params: list[Any] = []
-            else:
-                cols_sql = ", ".join(qn(s.column) for s in active_specs)
-                chunk_params = []
-                if not mixed_col_indices:
-                    single_row_ph = f"({', '.join(['%s'] * len(active_specs))})"
-                    values_sql = ", ".join([single_row_ph] * len(chunk_rows))
-                    for rvals in chunk_rows:
-                        chunk_params.extend(rvals)
-                else:
-                    row_ph_strs: list[str] = []
-                    for rvals in chunk_rows:
-                        phs: list[str] = []
-                        for col_i, val in enumerate(rvals):
-                            if val is _NOW_DEFAULT_MARKER:
-                                phs.append(
-                                    "DEFAULT"
-                                    if conn.vendor == "postgresql"
-                                    else sqlite_mixed_sql_by_col[col_i]
-                                )
-                            else:
-                                phs.append("%s")
-                                chunk_params.append(val)
-                        row_ph_strs.append(f"({', '.join(phs)})")
-                    values_sql = ", ".join(row_ph_strs)
-
-            parts = [f"{insert_stmt} {table_q} ({cols_sql}) VALUES {values_sql}"]
-            if conflict_suffix:
-                parts.append(conflict_suffix)
-            sql_str = " ".join(parts) + ret_sql
+        for sql_str, chunk_params in statements:
             wire_sql_str = (
                 sql_str.replace(_SQLITE_NOW_DEFAULT_SQL, _SQLITE_NOW_DEFAULT_WIRE_SQL)
-                if (mixed_col_indices and conn.vendor == "sqlite")
+                if (plan.mixed_col_indices and conn.vendor == "sqlite")
                 else sql_str
             )
             if ret_specs:
@@ -1190,17 +1235,7 @@ def execute_bulk_create_now_group(
                     cur = lazy_cur.get()
                     cur.execute(sql_str, chunk_params)
 
-    if ret_specs:
-        for obj, converted in zip(objs, converted_returned_rows):
-            obj_dict = obj.__dict__
-            for rspec, rval in zip(ret_specs, converted):
-                obj_dict[rspec.attname] = rval
-            obj._state.adding = False
-            obj._state.db = db_alias
-    elif is_with_pk:
-        for obj in objs:
-            obj._state.adding = False
-            obj._state.db = db_alias
+    apply_bulk_create_results(objs, db_alias, is_with_pk, ret_specs, converted_returned_rows)
 
 
 def _pg_cast_types(specs: tuple[FieldSpec, ...] | list[FieldSpec], conn: Any) -> list[str]:
@@ -1945,25 +1980,20 @@ def native_bulk_create_with_conflicts(
     want_returning_without_pk = (
         can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
     )
-    apply_const_defaults_after = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
-    pending_const_defaults_with: list[tuple[Any, str, Any]] = []
-    pending_const_defaults_without: list[tuple[Any, str, Any]] = []
-
-    now_plan_with = None
+    returning_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if has_now_db_default_in_objs(objs_with_pk, schema) or schema.generated_fields:
-            now_plan_with = prepare_bulk_create_now_group(
+        if schema.allowed_db_returning_field_objs:
+            returning_plan_with = prepare_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
-                want_pk_returning=want_returning_with_pk,
+                is_with_pk=True,
                 on_conflict=on_conflict,
                 can_return=can_return,
-                pending_defaults=pending_const_defaults_with,
             )
-            if now_plan_with is None:
+            if returning_plan_with is None:
                 return _fallback("unsupported_filter_or_value")
         else:
             want_columnar = use_pg_unnest and len(objs_with_pk) > 1
@@ -1976,42 +2006,37 @@ def native_bulk_create_with_conflicts(
                     False,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-                pending_const_defaults_with.clear()
                 params_with_pk = prepare_bulk_create_rich_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
-                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-                pending_const_defaults_with.clear()
                 params_with_pk = _prepare_bulk_create_extended_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
-                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None:
                 return _fallback("unsupported_filter_or_value")
 
-    now_plan_without = None
+    returning_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if has_now_db_default_in_objs(objs_without_pk, schema) or schema.generated_fields:
-            now_plan_without = prepare_bulk_create_now_group(
+        if schema.allowed_db_returning_field_objs:
+            returning_plan_without = prepare_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
-                want_pk_returning=want_returning_without_pk,
+                is_with_pk=False,
                 on_conflict=on_conflict,
                 can_return=can_return,
-                pending_defaults=pending_const_defaults_without,
             )
-            if now_plan_without is None:
+            if returning_plan_without is None:
                 return _fallback("unsupported_filter_or_value")
         else:
             want_columnar = use_pg_unnest and len(objs_without_pk) > 1
@@ -2024,23 +2049,19 @@ def native_bulk_create_with_conflicts(
                     False,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-                pending_const_defaults_without.clear()
                 params_without_pk = prepare_bulk_create_rich_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
-                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-                pending_const_defaults_without.clear()
                 params_without_pk = _prepare_bulk_create_extended_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
-                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None:
                 return _fallback("unsupported_filter_or_value")
@@ -2055,8 +2076,8 @@ def native_bulk_create_with_conflicts(
     step_with_pk = 1
     if objs_with_pk:
         batch_fields_with = (
-            ([s.field for s in now_plan_with[0]] or [schema.pk_spec.field])
-            if now_plan_with is not None
+            ([s.field for s in returning_plan_with.active_specs] or [schema.pk_spec.field])
+            if returning_plan_with is not None
             else [s.field for s in schema.insert_fields_with_pk]
         )
         max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
@@ -2065,8 +2086,8 @@ def native_bulk_create_with_conflicts(
     step_without_pk = 1
     if objs_without_pk:
         batch_fields_without = (
-            ([s.field for s in now_plan_without[0]] or [schema.pk_spec.field])
-            if now_plan_without is not None
+            ([s.field for s in returning_plan_without.active_specs] or [schema.pk_spec.field])
+            if returning_plan_without is not None
             else [s.field for s in schema.insert_fields_without_pk]
         )
         max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
@@ -2087,11 +2108,11 @@ def native_bulk_create_with_conflicts(
     )
 
     with outer_ctx:
-        if objs_with_pk and now_plan_with is not None:
-            execute_bulk_create_now_group(
+        if objs_with_pk and returning_plan_with is not None:
+            execute_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
-                now_plan_with,
+                returning_plan_with,
                 conn,
                 db_alias,
                 step_with_pk,
@@ -2158,11 +2179,11 @@ def native_bulk_create_with_conflicts(
                         cur.execute(exec_sql, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, returned_with_pk)
 
-        if objs_without_pk and now_plan_without is not None:
-            execute_bulk_create_now_group(
+        if objs_without_pk and returning_plan_without is not None:
+            execute_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
-                now_plan_without,
+                returning_plan_without,
                 conn,
                 db_alias,
                 step_without_pk,
@@ -2230,12 +2251,6 @@ def native_bulk_create_with_conflicts(
                             cur.execute(exec_sql, chunk_params)
             if want_returning_without_pk:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
-
-        if apply_const_defaults_after:
-            for obj, att, val in pending_const_defaults_with:
-                obj.__dict__[att] = val
-            for obj, att, val in pending_const_defaults_without:
-                obj.__dict__[att] = val
 
     record_native_execution(empty_short_circuit=False)
     return objs_list

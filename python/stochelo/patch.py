@@ -234,16 +234,16 @@ from stochelo.telemetry import (
 )
 from stochelo.upserts import (
     _is_nested_fallback,
-    execute_bulk_create_now_group,
+    execute_bulk_create_returning_group,
     execute_single_insert_with_now_defaults,
-    has_now_db_default_in_objs,
     native_bulk_create_with_conflicts,
     native_bulk_update,
     native_get_or_create,
     native_model_refresh_from_db,
     native_model_save,
     native_update_or_create,
-    prepare_bulk_create_now_group,
+    needs_bulk_returning_plan,
+    prepare_bulk_create_returning_group,
     suppress_nested_fallback_telemetry,
     try_fast_create_instance_and_params,
     try_pg_copy_bulk_group,
@@ -8471,14 +8471,15 @@ def _patched_bulk_create(
         for obj in objs_list:
             commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
 
-    if not ignore_conflicts and conn.vendor == "postgresql" and not schema.file_fields:
-        if objs_with_pk and not objs_without_pk and not has_now_db_default_in_objs(objs_with_pk, schema):
+    needs_returning = needs_bulk_returning_plan(schema, objs_with_pk)
+    if conn.vendor == "postgresql" and not schema.file_fields and not needs_returning:
+        if objs_with_pk and not objs_without_pk:
             step_single = batch_size if batch_size is not None else len(objs_with_pk)
             with transaction.mark_for_rollback_on_error(using=db_alias):
                 if try_pg_copy_bulk_group(conn, schema, objs_with_pk, db_alias, step_single):
                     record_native_execution(empty_short_circuit=False)
                     return objs_list
-        elif objs_without_pk and not objs_with_pk and not has_now_db_default_in_objs(objs_without_pk, schema):
+        elif objs_without_pk and not objs_with_pk:
             step_single = batch_size if batch_size is not None else len(objs_without_pk)
             with transaction.mark_for_rollback_on_error(using=db_alias):
                 if try_pg_unnest_bulk_group(conn, schema, objs_without_pk, db_alias, step_single):
@@ -8508,24 +8509,20 @@ def _patched_bulk_create(
             types.append(raw_ct)
         return types
 
-    pending_const_defaults_with: list[tuple[Any, str, Any]] = []
-    pending_const_defaults_without: list[tuple[Any, str, Any]] = []
-
-    now_plan_with = None
+    returning_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if has_now_db_default_in_objs(objs_with_pk, schema) or schema.generated_fields:
-            now_plan_with = prepare_bulk_create_now_group(
+        if needs_returning:
+            returning_plan_with = prepare_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
-                want_pk_returning=False,
+                is_with_pk=True,
                 on_conflict=None,
                 can_return=True,
-                pending_defaults=pending_const_defaults_with,
             )
-            if now_plan_with is None:
+            if returning_plan_with is None:
                 record_fallback_execution("unsupported_filter_or_value")
                 return _ORIG_METHODS["bulk_create"](
                     self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
@@ -8541,14 +8538,12 @@ def _patched_bulk_create(
                     False,
                 )
             if params_with_pk is None and schema.all_fields_with_pk_rich_ok:
-                pending_const_defaults_with.clear()
                 params_with_pk = prepare_bulk_create_rich_params(
                     objs_with_pk,
                     schema.insert_fields_with_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
-                    pending_defaults=pending_const_defaults_with,
                 )
             if params_with_pk is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -8556,21 +8551,20 @@ def _patched_bulk_create(
                     self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
                 )
 
-    now_plan_without = None
+    returning_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if has_now_db_default_in_objs(objs_without_pk, schema) or schema.generated_fields:
-            now_plan_without = prepare_bulk_create_now_group(
+        if schema.allowed_db_returning_field_objs:
+            returning_plan_without = prepare_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
                 schema.insert_fields_without_pk,
                 conn,
-                want_pk_returning=True,
+                is_with_pk=False,
                 on_conflict=None,
                 can_return=True,
-                pending_defaults=pending_const_defaults_without,
             )
-            if now_plan_without is None:
+            if returning_plan_without is None:
                 record_fallback_execution("unsupported_filter_or_value")
                 return _ORIG_METHODS["bulk_create"](
                     self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
@@ -8586,14 +8580,12 @@ def _patched_bulk_create(
                     False,
                 )
             if params_without_pk is None and schema.all_fields_without_pk_rich_ok:
-                pending_const_defaults_without.clear()
                 params_without_pk = prepare_bulk_create_rich_params(
                     objs_without_pk,
                     schema.insert_fields_without_pk,
                     conn,
                     columnar=want_columnar,
                     check_empty_fields_cache=False,
-                    pending_defaults=pending_const_defaults_without,
                 )
             if params_without_pk is None:
                 record_fallback_execution("unsupported_filter_or_value")
@@ -8604,8 +8596,8 @@ def _patched_bulk_create(
     step_with_pk = 1
     if objs_with_pk:
         batch_fields_with = (
-            ([s.field for s in now_plan_with[0]] or [schema.pk_spec.field])
-            if now_plan_with is not None
+            ([s.field for s in returning_plan_with.active_specs] or [schema.pk_spec.field])
+            if returning_plan_with is not None
             else [s.field for s in schema.insert_fields_with_pk]
         )
         max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
@@ -8614,8 +8606,8 @@ def _patched_bulk_create(
     step_without_pk = 1
     if objs_without_pk:
         batch_fields_without = (
-            ([s.field for s in now_plan_without[0]] or [schema.pk_spec.field])
-            if now_plan_without is not None
+            ([s.field for s in returning_plan_without.active_specs] or [schema.pk_spec.field])
+            if returning_plan_without is not None
             else [s.field for s in schema.insert_fields_without_pk]
         )
         max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
@@ -8636,11 +8628,11 @@ def _patched_bulk_create(
     )
 
     with outer_ctx:
-        if objs_with_pk and now_plan_with is not None:
-            execute_bulk_create_now_group(
+        if objs_with_pk and returning_plan_with is not None:
+            execute_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
-                now_plan_with,
+                returning_plan_with,
                 conn,
                 db_alias,
                 step_with_pk,
@@ -8690,11 +8682,11 @@ def _patched_bulk_create(
                         cur.execute(exec_sql, chunk_params)
             finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
 
-        if objs_without_pk and now_plan_without is not None:
-            execute_bulk_create_now_group(
+        if objs_without_pk and returning_plan_without is not None:
+            execute_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
-                now_plan_without,
+                returning_plan_without,
                 conn,
                 db_alias,
                 step_without_pk,
@@ -8758,12 +8750,6 @@ def _patched_bulk_create(
                             cur.execute(exec_sql, chunk_params)
             if not ignore_conflicts:
                 finalize_bulk_insert_objs(objs_without_pk, pk_attname, db_alias, returned_rows)
-
-        if not ignore_conflicts:
-            for obj, att, val in pending_const_defaults_with:
-                obj.__dict__[att] = val
-            for obj, att, val in pending_const_defaults_without:
-                obj.__dict__[att] = val
 
     record_native_execution(empty_short_circuit=False)
     return objs_list

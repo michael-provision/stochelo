@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from decimal import Decimal
 import os
@@ -400,6 +401,81 @@ def unified_alias(request):
 
 def _cursor_cls_for(vendor: str):
     return _RustSqliteDbapiCursor if vendor == "sqlite" else _RustPgDbapiCursor
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_bulk_upsert_keeps_stored_database_defaults(unified_alias, use_async):
+    alias, vendor = unified_alias
+    rows = W11RichItem.objects.using(alias)
+    rows.create(slug="old", const_db=17)
+    rows.create(slug="offered", const_db=21)
+    objects = [
+        W11RichItem(slug="old", serial=5),
+        W11RichItem(pk=-1, slug="offered", serial=6, const_db=55),
+        W11RichItem(slug="new", serial=7),
+    ]
+    options = dict(update_conflicts=True, unique_fields=["slug"], update_fields=["serial"])
+
+    async def upsert():
+        if vendor == "postgresql":
+            async with stochelo.aatomic(using=alias):
+                return await rows.abulk_create(objects, **options)
+        return await rows.abulk_create(objects, **options)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        result = asyncio.run(upsert()) if use_async else rows.bulk_create(objects, **options)
+    assert [obj.const_db for obj in result] == [17, 21, 42]
+    assert list(rows.order_by("serial").values_list("serial", "const_db")) == [
+        (5, 17), (6, 21), (7, 42)
+    ]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_bulk_create_applies_returned_auto_field(unified_alias, use_async):
+    alias, _ = unified_alias
+    rows = W11SimpleAccount.objects.using(alias)
+    objs = [W11SimpleAccount(pk="-23", code="explicit"), W11SimpleAccount(code="auto")]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(rows.abulk_create(objs))
+        else:
+            rows.bulk_create(objs)
+    assert objs[0].pk == (-23 if django.VERSION >= (6, 1) else "-23")
+    assert objs[1].pk == rows.get(code="auto").pk
+
+
+def test_bulk_create_returns_mixed_explicit_and_default_values(unified_alias):
+    alias, _ = unified_alias
+    rows = W11RichItem.objects.using(alias)
+    objs = [W11RichItem(slug="default"), W11RichItem(slug="explicit", const_db="13")]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        result = rows.bulk_create(objs)
+    assert [obj.const_db for obj in result] == [42, 13]
+    assert list(rows.order_by("pk").values_list("const_db", flat=True)) == [42, 13]
+
+
+def test_bulk_create_returns_defaults_before_a_later_group_fails(unified_alias):
+    alias, _ = unified_alias
+    rows = W11RichItem.objects.using(alias)
+    rows.create(slug="taken")
+    first = W11RichItem(pk=-1, slug="first")
+    second = W11RichItem(slug="taken")
+    pending = second.const_db
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(IntegrityError):
+        rows.bulk_create([first, second])
+    assert first.const_db == 42 and not first._state.adding
+    assert second.const_db is pending and second._state.adding
+    assert not rows.filter(slug="first").exists()
+
+
+def test_bulk_upsert_restores_explicit_timestamp_from_database(unified_alias):
+    alias, _ = unified_alias
+    rows = W11NowRecord.objects.using(alias)
+    saved = rows.create(slug="old")
+    obj = W11NowRecord(slug="old", score=9, created_at=saved.created_at - datetime.timedelta(days=1))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows.bulk_create([obj], update_conflicts=True, unique_fields=["slug"], update_fields=["score"])
+    assert obj.created_at == saved.created_at
 
 
 def test_bulk_update_preserves_database_default_expressions(unified_alias):
