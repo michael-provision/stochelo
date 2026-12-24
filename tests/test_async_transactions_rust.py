@@ -640,6 +640,53 @@ def test_aatomic_nested_savepoint_true_and_false(pg_aliases):
     asyncio.run(_run())
 
 
+def test_aatomic_caught_integrity_error_preserves_outer_writes(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await categories.acreate(slug="before", title="keep")
+            async with stochelo.aatomic(using=alias):
+                await categories.acreate(slug="inner", title="discard")
+                with pytest.raises(IntegrityError):
+                    await categories.acreate(slug="before", title="duplicate")
+            await categories.acreate(slug="after", title="keep")
+        assert await stochelo.alist(categories.order_by("slug").values_list("slug", flat=True)) == [
+            "after", "before"
+        ]
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("savepoint", [True, False])
+def test_aatomic_caught_database_error_blocks_queries_until_rollback(pg_aliases, savepoint):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await categories.acreate(slug="outer", title="outer")
+            async with stochelo.aatomic(using=alias, savepoint=savepoint):
+                with pytest.raises(IntegrityError):
+                    await categories.acreate(slug="outer", title="duplicate")
+                with pytest.raises(TransactionManagementError):
+                    await categories.acount()
+                async with stochelo.aatomic(using=alias):
+                    with pytest.raises(TransactionManagementError):
+                        await categories.acreate(slug="invalid", title="invalid")
+            if savepoint:
+                assert await categories.acount() == 1
+            else:
+                with pytest.raises(TransactionManagementError):
+                    await categories.acount()
+        assert await categories.acount() == int(savepoint)
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
 def test_aatomic_decorator_forms(pg_aliases):
     alias = pg_aliases["uni"]
 
