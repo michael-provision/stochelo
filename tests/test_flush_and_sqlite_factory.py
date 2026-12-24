@@ -914,6 +914,87 @@ def test_sqlite_invalid_bindings_never_write_partial_rows(placeholders, params):
         assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, None)]
 
 
+def test_sqlite_registered_adapters_preserve_storage_types(monkeypatch):
+    class Amount:
+        def __str__(self):
+            return "display only"
+
+    class Code(int):
+        pass
+
+    class Payload:
+        def __conform__(self, protocol):
+            if protocol is sqlite3.PrepareProtocol:
+                return b"payload"
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (amount, code, data)")
+        monkeypatch.setitem(sqlite3.adapters, (Amount, sqlite3.PrepareProtocol), lambda v: 1275)
+        monkeypatch.setitem(sqlite3.adapters, (Code, sqlite3.PrepareProtocol), lambda v: v * 100)
+        session.dbapi_execute("INSERT INTO t VALUES (?, ?, ?)", (Amount(), Code(3), Payload()))
+        session.dbapi_executemany(
+            "INSERT INTO t VALUES (:a, :c, :p)",
+            [{"a": Amount(), "c": Code(4), "p": Payload(), "unused": object()}],
+        )
+        assert session.dbapi_execute("SELECT * FROM t ORDER BY code")[0] == [
+            (1275, 300, b"payload"),
+            (1275, 400, b"payload"),
+        ]
+
+
+@pytest.mark.parametrize("value", [object(), {"field": 42}, [42]])
+def test_sqlite_unsupported_parameters_never_become_display_text(value):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x)")
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_execute("INSERT INTO t VALUES (?)", (value,))
+        assert session.in_transaction
+        assert session.dbapi_execute("SELECT * FROM t")[0] == []
+        session.rollback()
+
+
+def test_sqlite_adapter_failure_preserves_batch_rollback():
+    class Broken:
+        def __conform__(self, protocol):
+            raise ValueError("cannot adapt")
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x)")
+        with pytest.raises(sqlite3.OperationalError):
+            session.dbapi_execute("INSERT INTO absent VALUES (?)", (Broken(),))
+        assert not session.in_transaction
+        with pytest.raises(ValueError, match="cannot adapt"):
+            session.dbapi_executemany("INSERT INTO t VALUES (?)", [(1,), (Broken(),), (3,)])
+        assert session.dbapi_execute("SELECT * FROM t")[0] == [(1,)]
+        session.rollback()
+        assert session.dbapi_execute("SELECT * FROM t")[0] == []
+
+
+def test_sqlite_adapters_can_query_the_same_connection():
+    script = """
+import sqlite3
+from stochelo._native import RustSqliteSession
+
+db = RustSqliteSession(":memory:")
+db.dbapi_execute("CREATE TABLE t (x)")
+sqlite3.register_adapter(int, lambda n: db.dbapi_execute("SELECT count(*) FROM t")[0][0][0] + n)
+db.dbapi_execute("INSERT INTO t VALUES (?)", (5,))
+db.dbapi_executemany("INSERT INTO t VALUES (?)", [(5,), (5,)])
+assert db.dbapi_execute("SELECT * FROM t ORDER BY x")[0] == [(5,), (6,), (7,)]
+
+def adapt_after_rollback(n):
+    db.rollback()
+    return n
+
+sqlite3.register_adapter(int, adapt_after_rollback)
+db.dbapi_executemany("INSERT INTO t VALUES (?)", [(8,), (9,)])
+assert not db.in_transaction
+assert db.dbapi_execute("SELECT * FROM t ORDER BY x")[0] == [(8,), (9,)]
+db.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
 def test_sqlite_named_bindings_use_statement_parameters():
     with closing(RustSqliteSession(":memory:")) as session:
         sql = "SELECT :x, :x, @y, $y, ?4"
