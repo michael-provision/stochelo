@@ -63,7 +63,55 @@ pub enum SqlExpr {
     ConstFalse,
 }
 
+fn is_prequoted_identifier(identifier: &str) -> bool {
+    let bytes = identifier.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            return false;
+        }
+        i += 1;
+        let content_start = i;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if i == content_start {
+                    return false;
+                }
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+        if i < bytes.len() {
+            if bytes[i] != b'.' {
+                return false;
+            }
+            i += 1;
+            if i == bytes.len() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn quote_identifier(out: &mut String, identifier: &str) {
+    if is_prequoted_identifier(identifier) {
+        out.push_str(identifier);
+        return;
+    }
     out.push('"');
     if !identifier.as_bytes().contains(&b'"') {
         out.push_str(identifier);
@@ -1403,6 +1451,51 @@ pub(crate) fn render_agg_expr_ctx(
         }
         AggFunc::BoolOr(expr) => {
             out.push_str("BOOL_OR(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BitAnd(expr) => {
+            out.push_str("BIT_AND(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BitOr(expr) => {
+            out.push_str("BIT_OR(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BitXor(expr) => {
+            out.push_str("BIT_XOR(");
             render_scalar_expr_ctx(
                 out,
                 params,
@@ -6894,7 +6987,7 @@ mod tests {
             ]
         );
 
-        // 3. Negated HAVING on nullable Sum omits IS NOT NULL guard (matches Django 6.0.11 3VL).
+        // 3. Negated HAVING on nullable Sum omits IS NOT NULL guard (matches Django 3VL).
         let sum_agg = AggSpec {
             alias: "s".to_string(),
             func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
@@ -7048,7 +7141,7 @@ mod tests {
     }
 
     #[test]
-    fn pr21_expr_aggregates_clause_param_ordering() {
+    fn expr_aggregates_clause_param_ordering() {
         let mut parent_nulls = HashMap::new();
         parent_nulls.insert("id".to_string(), false);
         parent_nulls.insert("text".to_string(), true);
@@ -7280,7 +7373,7 @@ mod tests {
     }
 
     #[test]
-    fn pr21_json_extract_and_bool_filter_sqlite_and_pg() {
+    fn json_extract_and_bool_filter_sqlite_and_pg() {
         let mut parent_nulls = HashMap::new();
         parent_nulls.insert("id".to_string(), false);
         parent_nulls.insert("metadata".to_string(), true);
@@ -7446,7 +7539,7 @@ mod tests {
     }
 
     #[test]
-    fn pr25_distinct_on_alias_count_and_case_with_agg_cond() {
+    fn distinct_on_alias_count_and_case_with_agg_cond() {
         let schema = sample_schema();
         let s2_expr = ScalarExpr::BinOp {
             op: ArithOp::Add,
@@ -7541,7 +7634,7 @@ mod tests {
     }
 
     #[test]
-    fn pr29_outer_expr_scoping_distinct_extra_order_and_nulls_order() {
+    fn outer_expr_scoping_distinct_extra_order_and_nulls_order() {
         let schema = sample_schema();
         let child_schema = TableSchema {
             table: "children".to_string(),
@@ -7771,7 +7864,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave10_json_object_sqlite_and_postgres() {
+    fn json_object_sqlite_and_postgres() {
         let mut nullable = HashMap::new();
         nullable.insert("id".to_string(), false);
         nullable.insert("name".to_string(), false);
@@ -8035,6 +8128,40 @@ mod tests {
         assert_eq!(
             pg.sql,
             "SELECT \"books\".\"id\", \"j1\".\"name\" FROM \"books\" LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"books\".\"author_id\" = \"j1\".\"id\") ORDER BY \"books\".\"id\" ASC FOR NO KEY UPDATE OF \"books\" SKIP LOCKED"
+        );
+    }
+
+    #[test]
+    fn quote_identifier_preserves_prequoted_and_escapes_embedded_quotes() {
+        let quote = |s: &str| {
+            let mut out = String::new();
+            quote_identifier(&mut out, s);
+            out
+        };
+        assert_eq!(quote("items"), "\"items\"");
+        assert_eq!(quote("\"foo\""), "\"foo\"");
+        assert_eq!(quote("\"quoted_id\""), "\"quoted_id\"");
+        assert_eq!(quote("\"myschema\".\"mytable\""), "\"myschema\".\"mytable\"");
+        assert_eq!(quote("\"my\"\"tbl\""), "\"my\"\"tbl\"");
+        assert_eq!(quote("my\"tbl"), "\"my\"\"tbl\"");
+        assert_eq!(quote("\"foo\"bar"), "\"\"\"foo\"\"bar\"");
+        assert_eq!(quote("foo\"bar\""), "\"foo\"\"bar\"\"\"");
+        assert_eq!(quote("\"\""), "\"\"\"\"\"\"");
+        assert_eq!(quote("\""), "\"\"\"\"");
+        assert_eq!(
+            quote("\"a\"; DROP TABLE x; --\""),
+            "\"\"\"a\"\"; DROP TABLE x; --\"\"\""
+        );
+
+        let ins_col = compile_insert_sql("schema_foo", &[], 1, Some("\"quoted_id\""), false);
+        assert_eq!(
+            ins_col,
+            "INSERT INTO \"schema_foo\" DEFAULT VALUES RETURNING \"schema_foo\".\"quoted_id\""
+        );
+        let ins_tbl = compile_insert_sql("\"foo\"", &[], 1, Some("id"), false);
+        assert_eq!(
+            ins_tbl,
+            "INSERT INTO \"foo\" DEFAULT VALUES RETURNING \"foo\".\"id\""
         );
     }
 }

@@ -249,7 +249,7 @@ def test_postgres_transaction_atomic_rollback():
         assert PgItem.objects.filter(tag="tx").exists() is False
 
 
-def test_postgres_slice2_native_writes_and_lean_oracle():
+def test_postgres_native_writes_and_lean_oracle():
     with stochelo.patch_django():
         try:
             with transaction.atomic():
@@ -284,7 +284,7 @@ def test_postgres_slice2_native_writes_and_lean_oracle():
         assert PgItem.objects.filter(name__startswith="Pg").count() == 0
 
 
-def test_postgres_slice3_single_hop_joins_and_select_related():
+def test_postgres_single_hop_joins_and_select_related():
     stock_excl = [b.title for b in PgBook.objects.exclude(author__name="Ada").order_by("id")]
     stock_or = [
         b.title for b in PgBook.objects.filter(Q(author__name="Ada") | Q(title="B3")).order_by("id")
@@ -320,7 +320,7 @@ def test_postgres_slice3_single_hop_joins_and_select_related():
     assert nat_vals == stock_vals
 
 
-def test_postgres_slice4_expressions_aggregations_and_group_by():
+def test_postgres_expressions_aggregations_and_group_by():
     from django.db.models import Avg, Count, F, Max, Min, Sum, Value
     from django.db.models.functions import Coalesce
     from django.test.utils import CaptureQueriesContext
@@ -393,7 +393,7 @@ def test_postgres_slice4_expressions_aggregations_and_group_by():
                 assert vals == [15, 35]
                 assert stochelo.get_telemetry().native_executions == 2
                 assert stochelo.get_telemetry().fallback_executions == 0
-                raise RuntimeError("rollback_pg_slice4")
+                raise RuntimeError("rollback_pg_expr_agg")
         except RuntimeError:
             pass
 
@@ -409,7 +409,7 @@ def test_postgres_slice4_expressions_aggregations_and_group_by():
     assert snap.fallback_executions == 0
 
 
-def test_postgres_slice5_multihop_reverse_fk_and_prefetch():
+def test_postgres_multihop_reverse_fk_and_prefetch():
     from django.db.models import Count, Prefetch
     from django.test.utils import CaptureQueriesContext
 
@@ -459,7 +459,7 @@ def test_postgres_slice5_multihop_reverse_fk_and_prefetch():
     assert snap.fallback_executions == 0
 
 
-def test_postgres_slice6_advanced_exprs_and_subqueries():
+def test_postgres_advanced_exprs_and_subqueries():
     from django.db.models import (
         Case,
         Exists,
@@ -554,7 +554,7 @@ def test_postgres_slice6_advanced_exprs_and_subqueries():
                 assert scores == [10, 120, None, 130]
                 assert stochelo.get_telemetry().native_executions == 2
                 assert stochelo.get_telemetry().fallback_executions == 0
-                raise RuntimeError("rollback_pg_slice6")
+                raise RuntimeError("rollback_pg_adv_expr")
         except RuntimeError:
             pass
 

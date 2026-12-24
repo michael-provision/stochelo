@@ -7,7 +7,7 @@ open Stochelo
 open Stochelo.NegatedAnnotation3VL
 
 /-!
-# PR 17 Formal Semantics: Iterable `__in` Materialization, Negated `IN` Subqueries,
+# Formal Semantics: Iterable `__in` Materialization, Negated `IN` Subqueries,
 # Multi-Valued Aggregate `FILTER` Negation, Negated Compound `HAVING`, and Window `QUALIFY`
 
 Executable relational and 3VL semantics for:

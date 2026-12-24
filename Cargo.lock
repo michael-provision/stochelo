@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "stochelo"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "futures-util",
  "postgres",

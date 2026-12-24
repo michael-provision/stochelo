@@ -3,8 +3,8 @@ import Stochelo.WireV2
 
 namespace Stochelo
 
-/-- Extended PR18 wire coercion tags adding `duration` alongside existing tags. -/
-inductive Pr18WireTag where
+/-- Extended wire coercion tags including `duration`, decimal quantization, and rich types. -/
+inductive DecimalIpWireTag where
   | none
   | bool
   | int
@@ -23,8 +23,8 @@ inductive Pr18WireTag where
   | duration
   deriving DecidableEq, Repr
 
-/-- Standard Django fields covered by PR18 direct and hybrid wire routing. -/
-inductive Pr18FieldKind where
+/-- Standard Django fields covered by decimal, IP address, and duration wire routing. -/
+inductive DecimalIpFieldKind where
   | decimal (maxDigits : Nat) (decimalPlaces : Nat)
   | genericIp
   | duration
@@ -33,15 +33,15 @@ inductive Pr18FieldKind where
 /-- Execution plan produced by `_field_hybrid_wire_coercion`: either pure Rust wire
 coercion with zero Python converters, or hybrid wire execution that runs SQL and row
 fetching over direct Rust wire and applies Django's exact field/ops converter. -/
-inductive Pr18WirePlan where
-  | direct (tag : Pr18WireTag)
+inductive DecimalIpWirePlan where
+  | direct (tag : DecimalIpWireTag)
   | hybridSqliteDecimal (maxDigits : Nat) (decimalPlaces : Nat)
   deriving DecidableEq, Repr
 
-/-- Select the direct or hybrid wire plan for PR18 field kinds.
+/-- Select the direct or hybrid wire plan for decimal, IP address, and duration field kinds.
 Valid `DecimalField(max_digits > 0, decimal_places >= 0)`, `GenericIPAddressField`,
 and `DurationField` never fall back out of direct wire on SQLite or PostgreSQL. -/
-def selectPr18WirePlan (d : WireDialect) (fk : Pr18FieldKind) : Option Pr18WirePlan :=
+def selectDecimalIpWirePlan (d : WireDialect) (fk : DecimalIpFieldKind) : Option DecimalIpWirePlan :=
   match fk with
   | .decimal maxDigits dp =>
     match d with
@@ -79,11 +79,11 @@ def djangoSqliteDecimalConvert (maxDigits dp : Nat) (cell : SqliteDecimalCell) :
   | .null => .null
   | _ => .quantized cell maxDigits dp
 
-/-- Evaluate a PR18 SQLite decimal wire plan against a raw SQLite cell.
+/-- Evaluate a SQLite decimal wire plan against a raw SQLite cell.
 Both the fast direct Rust quantization path (`dp <= 30 ∧ maxDigits <= 38`, given exact
 precision agreement) and the high-precision hybrid wire path preserve Django's converter. -/
 def evalSqliteDecimalPlan
-    (plan : Pr18WirePlan) (maxDigits : Nat) (cell : SqliteDecimalCell) :
+    (plan : DecimalIpWirePlan) (maxDigits : Nat) (cell : SqliteDecimalCell) :
     Option QuantizedDecimal :=
   match plan with
   | .direct (.decimalQuantized dp) =>

@@ -1,6 +1,7 @@
 import _thread
+import codecs
 from collections import namedtuple
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import datetime
 from decimal import Decimal
 import getpass
@@ -11,6 +12,7 @@ from typing import Any
 import uuid
 import zoneinfo
 
+import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import NO_DB_ALIAS, BaseDatabaseWrapper
@@ -95,7 +97,7 @@ def _resolve_session_zoneinfo(tz_name: str | None) -> zoneinfo.ZoneInfo | None:
     _ZONEINFO_CACHE[tz_name] = zi
     return zi
 
-Column = namedtuple(
+_ColumnBase = namedtuple(
     "Column",
     (
         "name",
@@ -107,6 +109,45 @@ Column = namedtuple(
         "null_ok",
     ),
 )
+
+
+def _resolve_pg_type_display(conn: Any, oid: Any) -> str:
+    adapters = getattr(conn, "adapters", None)
+    types_map = getattr(adapters, "types", None)
+    if types_map is not None:
+        getter = getattr(types_map, "get", None)
+        if callable(getter):
+            tinfo = getter(oid)
+            if tinfo is not None:
+                tname = getattr(tinfo, "name", None)
+                if tname:
+                    return str(tname)
+    return str(oid)
+
+
+class Column(_ColumnBase):
+    def __new__(
+        cls,
+        name: Any,
+        type_code: Any,
+        display_size: Any,
+        internal_size: Any,
+        precision: Any,
+        scale: Any,
+        null_ok: Any,
+        type_display: str | None = None,
+    ) -> "Column":
+        obj = _ColumnBase.__new__(
+            cls, name, type_code, display_size, internal_size, precision, scale, null_ok
+        )
+        obj._type_display = type_display
+        return obj
+
+    @property
+    def type_display(self) -> str:
+        if self._type_display is not None:
+            return self._type_display
+        return str(self.type_code)
 
 _ISOLATION_LEVEL_SQL = {
     IsolationLevel.READ_UNCOMMITTED: "READ UNCOMMITTED",
@@ -356,8 +397,16 @@ def _is_standalone_setval_sql(sql: str) -> bool:
     return True
 
 
-def _resolve_wrapper_tz(wrapper: "DatabaseWrapper") -> tuple[bool, Any]:
+def _resolve_wrapper_tz(wrapper: "DatabaseWrapper | None") -> tuple[bool, Any]:
     wrapped = _OBJ_GETATTR(settings, "_wrapped")
+    if wrapper is None:
+        if wrapped is _EMPTY_SETTING:
+            return False, None
+        use_tz = bool(getattr(wrapped, "USE_TZ", False))
+        if use_tz:
+            return True, datetime.timezone.utc
+        tz_name = getattr(wrapped, "TIME_ZONE", None)
+        return False, _resolve_session_zoneinfo(tz_name)
     use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
     wdict = wrapper.__dict__
     if use_tz:
@@ -650,6 +699,7 @@ class RustPgIntrospection(DjangoPgDatabaseIntrospection):
                     table_name,
                     self.index_default_access_method,
                     DjangoIndex.suffix,
+                    django.VERSION >= (6, 1),
                 )
         return super().get_constraints(cursor, table_name)
 
@@ -678,16 +728,128 @@ class RustPgSchemaEditor(DjangoPgDatabaseSchemaEditor):
         return _quote_pg_literal(value)
 
 
-class _RustPgConnInfo:
-    def __init__(self, session: RustPgSession) -> None:
+try:
+    from psycopg.pq import (
+        ConnStatus as _PQConnStatus,
+        TransactionStatus as _PQTransactionStatus,
+    )
+except Exception:
+    _PQConnStatus = None
+    _PQTransactionStatus = None
+
+_CONN_STATUS_OK: Any = _PQConnStatus.OK if _PQConnStatus is not None else 0
+_CONN_STATUS_BAD: Any = _PQConnStatus.BAD if _PQConnStatus is not None else 1
+_TX_STATUS_IDLE: Any = _PQTransactionStatus.IDLE if _PQTransactionStatus is not None else 0
+_TX_STATUS_INTRANS: Any = (
+    _PQTransactionStatus.INTRANS if _PQTransactionStatus is not None else 2
+)
+_TX_STATUS_INERROR: Any = (
+    _PQTransactionStatus.INERROR if _PQTransactionStatus is not None else 3
+)
+_TX_STATUS_UNKNOWN: Any = (
+    _PQTransactionStatus.UNKNOWN if _PQTransactionStatus is not None else 4
+)
+
+
+class _RustPgConnectionInfo:
+    def __init__(
+        self,
+        session: RustPgSession,
+        conn: "_RustPgDbapiConnection | None" = None,
+    ) -> None:
         self._session = session
+        self._conn = conn
+        try:
+            self._server_version_cache: int | None = int(session.server_version)
+        except Exception:
+            self._server_version_cache = None
+        self._backend_pid_cache: int | None = None
+
+    def _is_dead(self) -> bool:
+        if self._conn is not None and (self._conn._closed or self._conn._broken):
+            return True
+        try:
+            return bool(self._session.is_closed())
+        except Exception:
+            return True
+
+    @property
+    def status(self) -> Any:
+        return _CONN_STATUS_BAD if self._is_dead() else _CONN_STATUS_OK
+
+    @property
+    def transaction_status(self) -> Any:
+        if self._is_dead():
+            return _TX_STATUS_UNKNOWN
+        if self._conn is not None and self._conn._tx_aborted:
+            return _TX_STATUS_INERROR
+        try:
+            if self._session.in_transaction:
+                return _TX_STATUS_INTRANS
+        except Exception:
+            return _TX_STATUS_UNKNOWN
+        return _TX_STATUS_IDLE
+
+    @property
+    def encoding(self) -> str:
+        raw: str | None = None
+        try:
+            raw = self._session.parameter_status("client_encoding")
+        except Exception:
+            raw = None
+        enc = raw or "UTF8"
+        try:
+            return codecs.lookup(enc).name
+        except LookupError:
+            return enc
+
+    @property
+    def vendor(self) -> str:
+        return "PostgreSQL"
 
     @property
     def server_version(self) -> int:
-        return self._session.server_version
+        if self._server_version_cache is not None:
+            return self._server_version_cache
+        ver = int(self._session.server_version)
+        self._server_version_cache = ver
+        return ver
+
+    @property
+    def backend_pid(self) -> int:
+        if self._backend_pid_cache is not None:
+            return self._backend_pid_cache
+        if self._is_dead():
+            return 0
+        if self._conn is not None and self._conn._tx_aborted:
+            return 0
+        toggled = False
+        was_ac = True
+        try:
+            if not self._session.autocommit and not self._session.in_transaction:
+                was_ac = False
+                self._session.autocommit = True
+                toggled = True
+            rows, _, _ = self._session.dbapi_execute("SELECT pg_backend_pid()", None)
+            if rows and rows[0]:
+                pid = int(rows[0][0])
+                self._backend_pid_cache = pid
+                return pid
+        except Exception:
+            return 0
+        finally:
+            if toggled:
+                try:
+                    self._session.autocommit = was_ac
+                except Exception:
+                    pass
+        return 0
 
     def parameter_status(self, name: str) -> str | None:
         return self._session.parameter_status(name)
+
+
+_RustPgConnInfo = _RustPgConnectionInfo
 
 
 class _RustPgDbapiCursor:
@@ -696,7 +858,7 @@ class _RustPgDbapiCursor:
     def __init__(
         self,
         conn: "_RustPgDbapiConnection",
-        wrapper: "DatabaseWrapper",
+        wrapper: "DatabaseWrapper | None",
     ) -> None:
         self.connection = conn
         self._session: RustPgSession = conn._session
@@ -712,10 +874,23 @@ class _RustPgDbapiCursor:
         self._closed: bool = False
 
     @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
     def description(self) -> tuple[Column, ...] | None:
         if self._description_cache is None and self._col_meta is not None:
             self._description_cache = tuple(
-                Column(name, oid, dsize, isize, prec, scale, None)
+                Column(
+                    name,
+                    oid,
+                    dsize,
+                    isize,
+                    prec,
+                    scale,
+                    None,
+                    _resolve_pg_type_display(self.connection, oid),
+                )
                 for name, oid, dsize, isize, prec, scale in self._col_meta
             )
         return self._description_cache
@@ -748,7 +923,11 @@ class _RustPgDbapiCursor:
             )
             self._last_query_cache = None
             if exec_params:
-                opts = self._wrapper.settings_dict.get("OPTIONS")
+                opts = (
+                    self._wrapper.settings_dict.get("OPTIONS")
+                    if self._wrapper is not None
+                    else None
+                )
                 if (
                     not (opts and opts.get("server_side_binding") is True)
                     and _needs_pg_client_side_binding(sql_str)
@@ -761,12 +940,21 @@ class _RustPgDbapiCursor:
             self._last_query_cache = None
 
         use_tz, tz = _resolve_wrapper_tz(self._wrapper)
-        rows, col_meta, rowcount = self._session.dbapi_execute(
-            sql_str,
-            exec_params,
-            use_tz=use_tz,
-            tz=tz,
-        )
+        try:
+            rows, col_meta, rowcount = self._session.dbapi_execute(
+                sql_str,
+                exec_params,
+                use_tz=use_tz,
+                tz=tz,
+            )
+        except Exception:
+            try:
+                if not self._session.is_closed() and self._session.in_transaction:
+                    self.connection._tx_aborted = True
+            except Exception:
+                pass
+            raise
+        self.connection._tx_aborted = False
         self.rowcount = rowcount
         self._idx = 0
         self._description_cache = None
@@ -783,7 +971,16 @@ class _RustPgDbapiCursor:
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str
-        self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
+        try:
+            self.rowcount = self._session.dbapi_executemany(sql_str, param_list)
+        except Exception:
+            try:
+                if not self._session.is_closed() and self._session.in_transaction:
+                    self.connection._tx_aborted = True
+            except Exception:
+                pass
+            raise
+        self.connection._tx_aborted = False
         self._col_meta = None
         self._description_cache = None
         self._rows = []
@@ -840,7 +1037,7 @@ class _RustPgServerSideCursor:
     def __init__(
         self,
         conn: "_RustPgDbapiConnection",
-        wrapper: "DatabaseWrapper",
+        wrapper: "DatabaseWrapper | None",
         *,
         name: str,
         scrollable: bool | None = None,
@@ -849,6 +1046,7 @@ class _RustPgServerSideCursor:
         self.connection = conn
         self._session: RustPgSession = conn._session
         self._wrapper = wrapper
+        self._owner_thread_ident = _thread.get_ident()
         self.name: str = name
         self.scrollable: bool | None = scrollable
         self.withhold: bool = bool(withhold)
@@ -865,6 +1063,10 @@ class _RustPgServerSideCursor:
         self._closed: bool = False
         self._iter_buf: list[tuple[Any, ...]] = []
         self._iter_idx: int = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def _check_open(self) -> None:
         if self._closed:
@@ -890,7 +1092,16 @@ class _RustPgServerSideCursor:
             self._col_meta = col_meta
         if self._description_cache is None and self._col_meta is not None:
             self._description_cache = tuple(
-                Column(name, oid, dsize, isize, prec, scale, None)
+                Column(
+                    name,
+                    oid,
+                    dsize,
+                    isize,
+                    prec,
+                    scale,
+                    None,
+                    _resolve_pg_type_display(self.connection, oid),
+                )
                 for name, oid, dsize, isize, prec, scale in self._col_meta
             )
         return self._description_cache
@@ -931,16 +1142,35 @@ class _RustPgServerSideCursor:
         self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
         self._last_query_cache = None
 
+        if exec_params:
+            opts = (
+                self._wrapper.settings_dict.get("OPTIONS")
+                if self._wrapper is not None
+                else None
+            )
+            if not (opts and opts.get("server_side_binding") is True):
+                sql_str = _compose_pg_client_sql(sql_str, exec_params)
+                exec_params = None
+
         _, tz = self._resolve_tz()
-        self._session.declare_server_cursor(
-            self.name,
-            sql_str,
-            exec_params,
-            None,
-            tz,
-            with_hold=self.withhold,
-            scrollable=self.scrollable,
-        )
+        try:
+            self._session.declare_server_cursor(
+                self.name,
+                sql_str,
+                exec_params,
+                None,
+                tz,
+                with_hold=self.withhold,
+                scrollable=self.scrollable,
+            )
+        except Exception:
+            try:
+                if not self._session.is_closed() and self._session.in_transaction:
+                    self.connection._tx_aborted = True
+            except Exception:
+                pass
+            raise
+        self.connection._tx_aborted = False
         self._declared = True
         self.rowcount = -1
         return self
@@ -1043,7 +1273,12 @@ class _RustPgServerSideCursor:
     def __del__(self) -> None:
         if not self._closed and self._declared:
             try:
-                if self._wrapper._thread_ident == _thread.get_ident():
+                owner_tid = (
+                    self._wrapper._thread_ident
+                    if self._wrapper is not None
+                    else self._owner_thread_ident
+                )
+                if owner_tid == _thread.get_ident():
                     self.close()
             except Exception:
                 pass
@@ -1107,17 +1342,23 @@ class _RustPgDbapiConnection:
     def __init__(
         self,
         session: RustPgSession,
-        wrapper: "DatabaseWrapper",
+        wrapper: "DatabaseWrapper | None" = None,
         *,
         pool: SyncPgPool | None = None,
+        isolation_level: IsolationLevel | None = None,
+        cursor_factory: Any = None,
     ) -> None:
         self._session = session
         self._wrapper = wrapper
         self._pool = pool
         self._pooled = pool is not None
         self._closed = False
+        self._broken = False
+        self._tx_aborted = False
+        self._isolation_level = isolation_level
+        self.cursor_factory = cursor_factory
         self._owner_pid = os.getpid()
-        self.info = _RustPgConnInfo(session)
+        self._info = _RustPgConnectionInfo(session, self)
         try:
             from psycopg import adapt as _pg_adapt, adapters as _pg_adapters
 
@@ -1126,13 +1367,37 @@ class _RustPgDbapiConnection:
             self.adapters = _NoopAdapters()
 
     @property
-    def closed(self) -> bool:
-        if self._closed:
-            return True
+    def info(self) -> _RustPgConnectionInfo:
+        return self._info
+
+    def _session_is_closed(self) -> bool:
         try:
             return bool(self._session.is_closed())
         except Exception:
             return True
+
+    @property
+    def closed(self) -> bool:
+        if self._closed:
+            return True
+        return self._session_is_closed()
+
+    @property
+    def broken(self) -> bool:
+        if self._broken or self._closed:
+            return True
+        return self._session_is_closed()
+
+    @property
+    def isolation_level(self) -> IsolationLevel | None:
+        return self._isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, val: IsolationLevel | None) -> None:
+        if val is None:
+            self._isolation_level = None
+        else:
+            self._isolation_level = IsolationLevel(val)
 
     @property
     def autocommit(self) -> bool:
@@ -1141,6 +1406,8 @@ class _RustPgDbapiConnection:
     @autocommit.setter
     def autocommit(self, val: bool) -> None:
         self._session.autocommit = bool(val)
+        if val and not self._session.in_transaction:
+            self._tx_aborted = False
 
     @property
     def in_transaction(self) -> bool:
@@ -1165,16 +1432,19 @@ class _RustPgDbapiConnection:
 
     def commit(self) -> None:
         self._session.commit()
+        self._tx_aborted = False
 
     def rollback(self) -> None:
         self._session.rollback()
+        self._tx_aborted = False
 
     def close(self, *, discard: bool = False) -> None:
         if self._closed:
             return
+        effective_discard = bool(discard or self._broken or self._session_is_closed())
         self._closed = True
         if self._pool is not None:
-            self._pool.release(self._session, discard=discard)
+            self._pool.release(self._session, discard=effective_discard)
         else:
             self._session.close()
 
@@ -1185,6 +1455,22 @@ class _RustPgDbapiConnection:
                     self.close(discard=True)
             except Exception:
                 pass
+
+
+def _make_pool_connection_factory(
+    isolation_level: IsolationLevel | None,
+    cursor_factory: Any,
+) -> Callable[[RustPgSession, SyncPgPool], _RustPgDbapiConnection]:
+    def _factory(session: RustPgSession, pool: SyncPgPool) -> _RustPgDbapiConnection:
+        return _RustPgDbapiConnection(
+            session,
+            None,
+            pool=pool,
+            isolation_level=isolation_level,
+            cursor_factory=cursor_factory,
+        )
+
+    return _factory
 
 
 class DatabaseWrapper(DjangoPgDatabaseWrapper):
@@ -1201,6 +1487,9 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
     @async_unsafe
     def connect(self):
         super().connect()
+        if isinstance(self.connection, _RustPgDbapiConnection):
+            self.connection._wrapper = self
+            self._stochelo_rust_session = self.connection._session
         send_parent_connection_created(self, DjangoPgDatabaseWrapper)
 
     def _resolve_isolation_level(self, options: Mapping[str, Any]) -> str | None:
@@ -1250,6 +1539,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         if pool_cfg is None:
             return None
         iso_sql = self._resolve_isolation_level(options)
+        explicit_iso = self.isolation_level if iso_sql is not None else None
         prepare_threshold = _resolve_pg_prepare_threshold(options)
         conn_params = self.get_connection_params()
         dsn = self._build_rust_pg_dsn(conn_params)
@@ -1259,6 +1549,15 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             isolation_level=iso_sql,
             prepare_threshold=prepare_threshold,
             config=pool_cfg,
+            connection_factory=_make_pool_connection_factory(
+                explicit_iso,
+                conn_params.get("cursor_factory"),
+            ),
+            check=(
+                SyncPgPool.check_connection
+                if self.settings_dict.get("CONN_HEALTH_CHECKS")
+                else None
+            ),
         )
         self._stochelo_sync_pool = pool
         return pool
@@ -1268,6 +1567,9 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         close_sync_pools(alias=self.alias)
 
     def init_connection_state(self):
+        if isinstance(self.connection, _RustPgDbapiConnection):
+            self.connection._wrapper = self
+            self._stochelo_rust_session = self.connection._session
         BaseDatabaseWrapper.init_connection_state(self)
         if self.connection is not None:
             commit = self._configure_connection(self.connection)
@@ -1308,6 +1610,8 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
     def get_new_connection(self, conn_params):
         options = self.settings_dict.get("OPTIONS") or {}
         iso_sql = self._resolve_isolation_level(options)
+        explicit_iso = self.isolation_level if iso_sql is not None else None
+        cursor_factory = conn_params.get("cursor_factory")
         prepare_threshold = _resolve_pg_prepare_threshold(options)
         default_max_prepared = (
             parse_max_prepared_statements(options["max_prepared_statements"])
@@ -1334,11 +1638,26 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 isolation_level=iso_sql,
                 prepare_threshold=prepare_threshold,
                 config=pool_cfg,
+                connection_factory=_make_pool_connection_factory(
+                    explicit_iso,
+                    cursor_factory,
+                ),
+                check=(
+                    SyncPgPool.check_connection
+                    if self.settings_dict.get("CONN_HEALTH_CHECKS")
+                    else None
+                ),
             )
             self._stochelo_sync_pool = pool
             session = pool.acquire()
             self._stochelo_rust_session = session
-            return _RustPgDbapiConnection(session, self, pool=pool)
+            return _RustPgDbapiConnection(
+                session,
+                self,
+                pool=pool,
+                isolation_level=explicit_iso,
+                cursor_factory=cursor_factory,
+            )
 
         self._stochelo_sync_pool = None
         session = RustPgSession(
@@ -1348,10 +1667,20 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             max_prepared_statements=default_max_prepared,
         )
         self._stochelo_rust_session = session
-        return _RustPgDbapiConnection(session, self)
+        return _RustPgDbapiConnection(
+            session,
+            self,
+            isolation_level=explicit_iso,
+            cursor_factory=cursor_factory,
+        )
 
     @async_unsafe
     def create_cursor(self, name=None):
+        if isinstance(self.connection, _RustPgDbapiConnection):
+            if self.connection._wrapper is None:
+                self.connection._wrapper = self
+            if self._stochelo_rust_session is None:
+                self._stochelo_rust_session = self.connection._session
         if (
             self._stochelo_rust_session is not None
             and (self.execute_wrappers or _is_debug_or_logged(self))
@@ -1396,8 +1725,12 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         if session is not None:
             with self.wrap_database_errors:
                 session.exec_savepoint_rollback(sid)
+            if isinstance(self.connection, _RustPgDbapiConnection):
+                self.connection._tx_aborted = False
             return
         super()._savepoint_rollback(sid)
+        if isinstance(self.connection, _RustPgDbapiConnection):
+            self.connection._tx_aborted = False
 
     def _savepoint_commit(self, sid):
         session = self._fast_control_session()
@@ -1406,6 +1739,14 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 session.queue_savepoint_commit(sid)
             return
         super()._savepoint_commit(sid)
+
+    @async_unsafe
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self.connection is None or self.closed_in_transaction:
+                self._stochelo_rust_session = None
 
     def _close(self):
         try:
@@ -1418,14 +1759,19 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
     def is_usable(self):
         if (
             self.connection is None
-            or self._stochelo_rust_session is None
             or getattr(self.connection, "_closed", False)
+            or getattr(self.connection, "broken", False)
         ):
             return False
+        session = self._stochelo_rust_session
+        if session is None and isinstance(self.connection, _RustPgDbapiConnection):
+            session = self.connection._session
+        if session is None:
+            return False
         try:
-            if self._stochelo_rust_session.is_closed():
+            if session.is_closed():
                 return False
-            return bool(self._stochelo_rust_session.is_usable())
+            return bool(session.is_usable())
         except Exception:
             return False
 

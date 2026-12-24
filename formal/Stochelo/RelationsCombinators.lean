@@ -105,9 +105,9 @@ def evalProxyQuery (spec : ProxyModelSpec) (filter : FilterNode) (tableRows : Li
   (tableRows.filter (evalFilterDjango filter)).map (fun r =>
     { modelTag := spec.proxyName, data := r })
 
-/-- Slice 9 strangler routing request for M2M joins, anti-join `NOT EXISTS`,
+/-- Routing request for M2M joins, anti-join `NOT EXISTS`,
 proxy models, and SQL query combinators. -/
-structure Slice9RouteRequest where
+structure RelationsCombinatorsRouteRequest where
   supportedVendor : Bool
   concreteOrSingleTableProxyModel : Bool
   validMultiHopOrM2mPaths : Bool
@@ -116,12 +116,12 @@ structure Slice9RouteRequest where
   standardHydration : Bool
   deriving DecidableEq, Repr
 
-inductive Slice9RouteDecision where
+inductive RelationsCombinatorsRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice9Query (req : Slice9RouteRequest) : Slice9RouteDecision :=
+def routeRelationsCombinatorsQuery (req : RelationsCombinatorsRouteRequest) : RelationsCombinatorsRouteDecision :=
   if req.supportedVendor &&
      req.concreteOrSingleTableProxyModel &&
      req.validMultiHopOrM2mPaths &&

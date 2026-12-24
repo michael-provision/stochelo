@@ -1,7 +1,12 @@
 [package]
 name = "stochelo"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2024"
+description = "A faster, drop-in Rust engine for the Django ORM."
+license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/michael-provision/stochelo"
+repository = "https://github.com/michael-provision/stochelo"
 
 [lib]
 name = "stochelo_native"

@@ -5,7 +5,7 @@ import Stochelo.Upserts
 namespace Stochelo
 
 /-!
-# PR 16 Formal Semantics: Cascade PK Coercion/Normalization, Filtered Upserts & Bulk Update,
+# Formal Semantics: Cascade PK Coercion/Normalization, Filtered Upserts & Bulk Update,
 and Per-Model Own-Dict Cache Isolation
 
 Executable specifications for:

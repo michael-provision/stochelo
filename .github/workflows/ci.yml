@@ -50,7 +50,7 @@ jobs:
           path: formal/.lake/build/bin/stochelo_oracle
 
   rust-and-sqlite:
-    name: Rust Core, SQLite & Official Django ORM (46 Suites)
+    name: Rust Core, SQLite & Official Django ORM
     runs-on: ubuntu-latest
     needs: [lean-proofs]
     steps:
@@ -93,79 +93,81 @@ jobs:
       - name: Run SQLite, Lean oracle, and production readiness pytest suites
         run: |
           for suite in \
-            tests/test_slice1_equivalence.py \
-            tests/test_slice2_writes.py \
-            tests/test_slice3_joins.py \
-            tests/test_slice4_expressions_aggregations.py \
-            tests/test_slice5_multihop_prefetch.py \
-            tests/test_slice6_advanced_exprs_subqueries.py \
-            tests/test_slice7_rich_types_locking_defer.py \
-            tests/test_slice8_upserts_instance_writes.py \
-            tests/test_slice9_m2m_antijoin_combinators.py \
-            tests/test_slice10_windows_funcs_cascade.py \
-            tests/test_slice12_coverage_ext.py \
-            tests/test_slice13_wire_v2_backends_async.py \
+            tests/test_core_equivalence.py \
+            tests/test_writes.py \
+            tests/test_joins.py \
+            tests/test_expressions_aggregations.py \
+            tests/test_multihop_prefetch.py \
+            tests/test_advanced_exprs_subqueries.py \
+            tests/test_rich_types_locking_defer.py \
+            tests/test_upserts_instance_writes.py \
+            tests/test_m2m_antijoin_combinators.py \
+            tests/test_windows_funcs_cascade.py \
+            tests/test_coverage_ext.py \
+            tests/test_wire_v2_backends_async.py \
             tests/test_auto_now_db_default_coercion.py \
-            tests/test_pr1_wire_rich_types.py \
-            tests/test_pr2_relfilters_delete.py \
-            tests/test_pr3_subqueries_cast_replace.py \
-            tests/test_pr4_custom_models_signals.py \
-            tests/test_pr5_rich_writes_bulk.py \
-            tests/test_pr6_subquery_using_agg_values.py \
-            tests/test_pr7_expr_wrapped_aggs.py \
-            tests/test_pr8_db_default_now_filefield.py \
-            tests/test_pr9_negated_annotation_wire_regexp.py \
-            tests/test_pr10_prefetch_custom_fields_generic_rel.py \
-            tests/test_pr11_joined_ordering_expr_groupby_m2m_values.py \
-            tests/test_pr12_hotpath_perf_pg_gil.py \
-            tests/test_pr13_transforms_json_keys_exprs.py \
-            tests/test_pr14_filtered_rel_joined_update_combinators.py \
-            tests/test_pr15_nested_json_rich_writes_wire_cache.py \
-            tests/test_pr16_cascade_pk_filtered_upserts.py \
-            tests/test_pr17_in_iterables_neg_subq_having.py \
-            tests/test_pr18_wire_decimal_ip_perf.py \
-            tests/test_pr19_pg_dbapi_typed_introspection.py \
-            tests/test_pr20_deferred_upserts_joined_iterator.py \
-            tests/test_pr21_expr_agg_json_key_q_ann.py \
-            tests/test_pr25_related_defer_aggref_distinct_count.py \
-            tests/test_pr26_pg_array_prefetch.py \
-            tests/test_pr27_hotpath_perf_debug_aliases.py \
-            tests/test_wave9_hotpath_wire_writes.py \
-            tests/test_wave9_query_plans.py \
-            tests/test_wave9_recovery_and_sr.py \
-            tests/test_wave10_expr_joins.py \
-            tests/test_wave10_recovery_prefetch.py \
-            tests/test_wave10_wire_perf.py \
-            tests/test_wave11_direct_plan_exec.py \
-            tests/test_wave11_rust_filter_builder.py \
-            tests/test_wave11_wire_writes_pipeline.py \
-            tests/test_wave12_fast_filter_ext.py \
-            tests/test_wave12_wire_agg_fast_path.py \
-            tests/test_wave12_schema_clone_json.py \
-            tests/test_wave13_fast_agg_filter_decouple.py \
-            tests/test_wave13_fallback_coverage.py \
-            tests/test_wave13_json_func_mti.py \
-            tests/test_wave14_query_proxy_bitwise_union.py \
-            tests/test_wave14_temporal_kt_sliced.py \
-            tests/test_wave14_mti_joins_recursive_m2m.py \
-            tests/test_wave15_async_and_pipelined_prefetch.py \
-            tests/test_wave15_fast_save_plan_cache.py \
-            tests/test_wave16_fork_pool_async.py \
-            tests/test_wave16_fast_prefetch.py \
-            tests/test_wave16_streaming_copy.py \
-            tests/test_wave16_pg_contrib_django6.py \
-            tests/test_wave17_execute_wrappers.py \
-            tests/test_wave17_async_coverage.py \
-            tests/test_wave17_generic_fk_prefetch.py \
-            tests/test_wave18_prod_fixes.py \
-            tests/test_wave19_wire_flush_bridge.py \
-            tests/test_wave19_migrations_accel.py \
-            tests/test_wave19_post_migrate_and_sql_parity.py \
-            tests/test_wave20_migrations_accel.py \
-            tests/test_wave20_flush_and_sqlite_factory.py \
-            tests/test_wave21_compat_hooks.py \
-            tests/test_wave22_fail_open_and_toggles.py \
-            tests/test_wave22_apm_observability.py \
+            tests/test_wire_rich_types.py \
+            tests/test_relfilters_delete.py \
+            tests/test_subqueries_cast_replace.py \
+            tests/test_custom_models_signals.py \
+            tests/test_rich_writes_bulk.py \
+            tests/test_subquery_using_agg_values.py \
+            tests/test_expr_wrapped_aggs.py \
+            tests/test_db_default_now_filefield.py \
+            tests/test_negated_annotation_wire_regexp.py \
+            tests/test_prefetch_custom_fields_generic_rel.py \
+            tests/test_joined_ordering_expr_groupby_m2m_values.py \
+            tests/test_hotpath_perf_pg_gil.py \
+            tests/test_transforms_json_keys_exprs.py \
+            tests/test_filtered_rel_joined_update_combinators.py \
+            tests/test_nested_json_rich_writes_wire_cache.py \
+            tests/test_cascade_pk_filtered_upserts.py \
+            tests/test_in_iterables_neg_subq_having.py \
+            tests/test_wire_decimal_ip_perf.py \
+            tests/test_pg_dbapi_typed_introspection.py \
+            tests/test_deferred_upserts_joined_iterator.py \
+            tests/test_expr_agg_json_key_q_ann.py \
+            tests/test_related_defer_aggref_distinct_count.py \
+            tests/test_pg_array_prefetch.py \
+            tests/test_hotpath_perf_debug_aliases.py \
+            tests/test_hotpath_wire_writes.py \
+            tests/test_query_plans.py \
+            tests/test_recovery_and_select_related.py \
+            tests/test_expr_joins.py \
+            tests/test_recovery_prefetch.py \
+            tests/test_wire_perf.py \
+            tests/test_direct_plan_exec.py \
+            tests/test_rust_filter_builder.py \
+            tests/test_wire_writes_pipeline.py \
+            tests/test_fast_filter_ext.py \
+            tests/test_wire_agg_fast_path.py \
+            tests/test_schema_clone_json.py \
+            tests/test_fast_agg_filter_decouple.py \
+            tests/test_fallback_coverage.py \
+            tests/test_json_func_mti.py \
+            tests/test_query_proxy_bitwise_union.py \
+            tests/test_temporal_kt_sliced.py \
+            tests/test_mti_joins_recursive_m2m.py \
+            tests/test_async_and_pipelined_prefetch.py \
+            tests/test_fast_save_plan_cache.py \
+            tests/test_fork_pool_async.py \
+            tests/test_fast_prefetch.py \
+            tests/test_streaming_copy.py \
+            tests/test_pg_contrib_django6.py \
+            tests/test_execute_wrappers.py \
+            tests/test_async_coverage.py \
+            tests/test_generic_fk_prefetch.py \
+            tests/test_prod_fixes.py \
+            tests/test_wire_flush_bridge.py \
+            tests/test_migrations_accel.py \
+            tests/test_post_migrate_and_sql_parity.py \
+            tests/test_migrations_accel_state_flush.py \
+            tests/test_flush_and_sqlite_factory.py \
+            tests/test_compat_hooks.py \
+            tests/test_fail_open_and_toggles.py \
+            tests/test_apm_observability.py \
+            tests/test_official_django_parity.py \
+            tests/test_django61_orm_parity.py \
             tests/test_differential_lean_oracle.py \
             tests/test_production_readiness.py
           do
@@ -173,12 +175,12 @@ jobs:
             .venv/bin/pytest -q "$suite"
           done
 
-      - name: Clone official Django 6.0.11 test suite
+      - name: Clone official Django test suite
         run: |
-          git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
+          git clone --depth 1 -b 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
           git -C vendor/django sparse-checkout set tests django
 
-      - name: Run 46 official Django 6.0.11 ORM suites (SQLite)
+      - name: Run official Django ORM suites (SQLite)
         run: |
           .venv/bin/python tests/run_django_official_tests.py \
             select_related select_related_onetoone select_related_regress \
@@ -192,7 +194,9 @@ jobs:
             select_for_update distinct_on_fields model_fields many_to_many \
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
             proxy_models proxy_model_inheritance filtered_relation composite_pk \
-            contenttypes_tests
+            contenttypes_tests schema from_db_value custom_lookups \
+            field_subclassing force_insert_update m2m_signals m2m_multiple \
+            m2m_through_regress raw_query extra_regress
 
   postgres-18:
     name: PostgreSQL 18 Live Equivalence, Direct Wire & Official Django ORM
@@ -251,82 +255,87 @@ jobs:
         run: |
           for suite in \
             tests/test_postgres_equivalence.py \
-            tests/test_slice7_postgres.py \
-            tests/test_slice8_postgres.py \
-            tests/test_slice9_postgres.py \
-            tests/test_slice10_postgres.py \
-            tests/test_slice11_direct_wire_driver.py \
-            tests/test_slice12_postgres.py \
-            tests/test_slice13_wire_v2_backends_async.py \
-            tests/test_pr1_wire_rich_types.py \
-            tests/test_pr6_subquery_using_agg_values.py \
-            tests/test_pr7_expr_wrapped_aggs.py \
-            tests/test_pr8_db_default_now_filefield.py \
-            tests/test_pr9_negated_annotation_wire_regexp.py \
-            tests/test_pr10_prefetch_custom_fields_generic_rel.py \
-            tests/test_pr11_joined_ordering_expr_groupby_m2m_values.py \
-            tests/test_pr12_hotpath_perf_pg_gil.py \
-            tests/test_pr13_transforms_json_keys_exprs.py \
-            tests/test_pr14_filtered_rel_joined_update_combinators.py \
-            tests/test_pr15_nested_json_rich_writes_wire_cache.py \
-            tests/test_pr16_cascade_pk_filtered_upserts.py \
-            tests/test_pr17_in_iterables_neg_subq_having.py \
-            tests/test_pr18_wire_decimal_ip_perf.py \
-            tests/test_pr19_pg_dbapi_typed_introspection.py \
-            tests/test_pr20_deferred_upserts_joined_iterator.py \
-            tests/test_pr21_expr_agg_json_key_q_ann.py \
-            tests/test_pr23_pg_error_diagnostics.py \
-            tests/test_pr25_related_defer_aggref_distinct_count.py \
-            tests/test_pr26_pg_array_prefetch.py \
-            tests/test_pr27_hotpath_perf_debug_aliases.py \
-            tests/test_wave9_hotpath_wire_writes.py \
-            tests/test_wave9_query_plans.py \
-            tests/test_wave9_recovery_and_sr.py \
-            tests/test_wave10_expr_joins.py \
-            tests/test_wave10_recovery_prefetch.py \
-            tests/test_wave10_wire_perf.py \
-            tests/test_wave11_direct_plan_exec.py \
-            tests/test_wave11_rust_filter_builder.py \
-            tests/test_wave11_wire_writes_pipeline.py \
-            tests/test_wave12_fast_filter_ext.py \
-            tests/test_wave12_wire_agg_fast_path.py \
-            tests/test_wave12_schema_clone_json.py \
-            tests/test_wave13_fast_agg_filter_decouple.py \
-            tests/test_wave13_fallback_coverage.py \
-            tests/test_wave13_json_func_mti.py \
-            tests/test_wave14_query_proxy_bitwise_union.py \
-            tests/test_wave14_temporal_kt_sliced.py \
-            tests/test_wave14_mti_joins_recursive_m2m.py \
-            tests/test_wave15_pg_prod_hardening.py \
-            tests/test_wave15_async_and_pipelined_prefetch.py \
-            tests/test_wave15_fast_save_plan_cache.py \
-            tests/test_wave16_fork_pool_async.py \
-            tests/test_wave16_fast_prefetch.py \
-            tests/test_wave16_streaming_copy.py \
-            tests/test_wave16_pg_contrib_django6.py \
-            tests/test_wave17_execute_wrappers.py \
-            tests/test_wave17_async_coverage.py \
-            tests/test_wave17_generic_fk_prefetch.py \
-            tests/test_wave18_prod_fixes.py \
-            tests/test_wave19_wire_flush_bridge.py \
-            tests/test_wave19_migrations_accel.py \
-            tests/test_wave19_post_migrate_and_sql_parity.py \
-            tests/test_wave21_compat_hooks.py \
-            tests/test_wave22_sync_pool_and_hardening.py \
-            tests/test_wave22_fail_open_and_toggles.py \
-            tests/test_wave22_apm_observability.py \
+            tests/test_rich_types_locking_defer_postgres.py \
+            tests/test_upserts_instance_writes_postgres.py \
+            tests/test_m2m_antijoin_combinators_postgres.py \
+            tests/test_windows_funcs_cascade_postgres.py \
+            tests/test_direct_wire_driver.py \
+            tests/test_coverage_ext_postgres.py \
+            tests/test_wire_v2_backends_async.py \
+            tests/test_wire_rich_types.py \
+            tests/test_subquery_using_agg_values.py \
+            tests/test_expr_wrapped_aggs.py \
+            tests/test_db_default_now_filefield.py \
+            tests/test_negated_annotation_wire_regexp.py \
+            tests/test_prefetch_custom_fields_generic_rel.py \
+            tests/test_joined_ordering_expr_groupby_m2m_values.py \
+            tests/test_hotpath_perf_pg_gil.py \
+            tests/test_transforms_json_keys_exprs.py \
+            tests/test_filtered_rel_joined_update_combinators.py \
+            tests/test_nested_json_rich_writes_wire_cache.py \
+            tests/test_cascade_pk_filtered_upserts.py \
+            tests/test_in_iterables_neg_subq_having.py \
+            tests/test_wire_decimal_ip_perf.py \
+            tests/test_pg_dbapi_typed_introspection.py \
+            tests/test_deferred_upserts_joined_iterator.py \
+            tests/test_expr_agg_json_key_q_ann.py \
+            tests/test_pg_error_diagnostics.py \
+            tests/test_related_defer_aggref_distinct_count.py \
+            tests/test_pg_array_prefetch.py \
+            tests/test_hotpath_perf_debug_aliases.py \
+            tests/test_hotpath_wire_writes.py \
+            tests/test_query_plans.py \
+            tests/test_recovery_and_select_related.py \
+            tests/test_expr_joins.py \
+            tests/test_recovery_prefetch.py \
+            tests/test_wire_perf.py \
+            tests/test_direct_plan_exec.py \
+            tests/test_rust_filter_builder.py \
+            tests/test_wire_writes_pipeline.py \
+            tests/test_fast_filter_ext.py \
+            tests/test_wire_agg_fast_path.py \
+            tests/test_schema_clone_json.py \
+            tests/test_fast_agg_filter_decouple.py \
+            tests/test_fallback_coverage.py \
+            tests/test_json_func_mti.py \
+            tests/test_query_proxy_bitwise_union.py \
+            tests/test_temporal_kt_sliced.py \
+            tests/test_mti_joins_recursive_m2m.py \
+            tests/test_pg_prod_hardening.py \
+            tests/test_async_and_pipelined_prefetch.py \
+            tests/test_fast_save_plan_cache.py \
+            tests/test_fork_pool_async.py \
+            tests/test_fast_prefetch.py \
+            tests/test_streaming_copy.py \
+            tests/test_pg_contrib_django6.py \
+            tests/test_execute_wrappers.py \
+            tests/test_async_coverage.py \
+            tests/test_generic_fk_prefetch.py \
+            tests/test_prod_fixes.py \
+            tests/test_wire_flush_bridge.py \
+            tests/test_migrations_accel.py \
+            tests/test_post_migrate_and_sql_parity.py \
+            tests/test_flush_and_sqlite_factory.py \
+            tests/test_compat_hooks.py \
+            tests/test_sync_pool_and_hardening.py \
+            tests/test_fail_open_and_toggles.py \
+            tests/test_apm_observability.py \
+            tests/test_psycopg_pool_compat.py \
+            tests/test_converters_and_async_parity.py \
+            tests/test_official_django_parity.py \
+            tests/test_django61_orm_parity.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
             .venv/bin/pytest -q "$suite"
           done
 
-      - name: Clone official Django 6.0.11 test suite
+      - name: Clone official Django test suite
         run: |
-          git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
+          git clone --depth 1 -b 6.0.11 --filter=blob:none --sparse https://github.com/django/django.git vendor/django
           git -C vendor/django sparse-checkout set tests django
 
-      - name: Run official Django 6.0.11 ORM suites on live PostgreSQL 18
+      - name: Run official Django ORM suites on live PostgreSQL 18
         run: |
           .venv/bin/python tests/run_django_official_tests_postgres.py \
             basic lookup ordering null_queries or_lookups \
@@ -335,4 +344,6 @@ jobs:
             expressions_case expressions_window defer select_for_update \
             distinct_on_fields many_to_many proxy_models transactions \
             filtered_relation async composite_pk model_fields queries \
-            contenttypes_tests
+            contenttypes_tests migrations postgres_tests from_db_value \
+            custom_lookups field_subclassing force_insert_update m2m_signals \
+            m2m_multiple m2m_through_regress raw_query extra_regress

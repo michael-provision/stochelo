@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import os
@@ -24,7 +25,7 @@ DEFAULT_POOL_MAX_WAITING = 0
 DEFAULT_MAX_PREPARED_STATEMENTS = 256
 
 _IGNORED_POOL_OPTIONS = frozenset(
-    {"num_workers", "open", "name", "reconnect_timeout"}
+    {"num_workers", "open", "reconnect_timeout"}
 )
 _SUPPORTED_POOL_OPTIONS = frozenset(
     {
@@ -35,6 +36,7 @@ _SUPPORTED_POOL_OPTIONS = frozenset(
         "max_idle",
         "max_waiting",
         "max_prepared_statements",
+        "name",
     }
     | _IGNORED_POOL_OPTIONS
 )
@@ -43,10 +45,21 @@ _SUPPORTED_POOL_OPTIONS = frozenset(
 def _raise_pool_operational_error(msg: str) -> NoReturn:
     try:
         import psycopg
-
-        raise psycopg.OperationalError(msg)
     except ImportError:
         raise RuntimeError(msg) from None
+    raise psycopg.OperationalError(msg)
+
+
+def _raise_pool_timeout_error(msg: str) -> NoReturn:
+    try:
+        import psycopg_pool
+    except ImportError:
+        pool_timeout_cls = None
+    else:
+        pool_timeout_cls = getattr(psycopg_pool, "PoolTimeout", None)
+    if pool_timeout_cls is not None:
+        raise pool_timeout_cls(msg)
+    _raise_pool_operational_error(msg)
 
 
 def _parse_non_negative_int(name: str, val: Any) -> int:
@@ -98,6 +111,7 @@ class SyncPoolConfig:
     max_idle: float | None = DEFAULT_POOL_MAX_IDLE
     max_waiting: int = DEFAULT_POOL_MAX_WAITING
     max_prepared_statements: int = DEFAULT_MAX_PREPARED_STATEMENTS
+    name: str | None = None
 
     def cache_key(self) -> tuple[Any, ...]:
         return (
@@ -108,6 +122,7 @@ class SyncPoolConfig:
             self.max_idle,
             self.max_waiting,
             self.max_prepared_statements,
+            self.name,
         )
 
 
@@ -181,6 +196,15 @@ def parse_sync_pool_config(
     else:
         max_prepared = default_max_prepared_statements
 
+    pool_name: str | None = None
+    if "name" in raw_pool and raw_pool["name"] is not None:
+        raw_name = raw_pool["name"]
+        if not isinstance(raw_name, str):
+            raise ImproperlyConfigured(
+                f"Invalid pool option 'name'={raw_name!r}: expected a string."
+            )
+        pool_name = raw_name
+
     return SyncPoolConfig(
         min_size=min_size,
         max_size=max_size,
@@ -189,6 +213,7 @@ def parse_sync_pool_config(
         max_idle=max_idle,
         max_waiting=max_waiting,
         max_prepared_statements=max_prepared,
+        name=pool_name,
     )
 
 
@@ -209,12 +234,22 @@ class SyncPgPool:
         isolation_level: str | None,
         prepare_threshold: int | None,
         config: SyncPoolConfig,
+        connection_factory: Callable[[RustPgSession, "SyncPgPool"], Any] | None = None,
+        check: Callable[[Any], None] | None = None,
+        name: str | None = None,
     ) -> None:
         self.alias = alias
         self.dsn = dsn
         self.isolation_level = isolation_level
         self.prepare_threshold = prepare_threshold
         self.config = config
+        self._connection_factory = connection_factory
+        self._check = check
+        self._name = (
+            name
+            if name is not None
+            else (config.name if config.name is not None else f"stochelo-pool-{alias}")
+        )
         self._owner_pid = os.getpid()
         self._cond = threading.Condition(threading.Lock())
         self._idle: deque[_PooledEntry] = deque()
@@ -222,11 +257,21 @@ class SyncPgPool:
         self._active = 0
         self._waiters = 0
         self._closed = False
+        self._opened = False
         self._acquires = 0
         self._releases = 0
         self._creates = 0
         self._discards = 0
         self._timeouts = 0
+        self._requests_num = 0
+        self._requests_queued = 0
+        self._requests_errors = 0
+        self._connections_num = 0
+        self._connections_errors = 0
+
+    @property
+    def timeout(self) -> float:
+        return self.config.timeout
 
     @property
     def min_size(self) -> int:
@@ -237,13 +282,121 @@ class SyncPgPool:
         return self.config.max_size
 
     @property
+    def max_lifetime(self) -> float | None:
+        return self.config.max_lifetime
+
+    @property
+    def max_idle(self) -> float | None:
+        return self.config.max_idle
+
+    @property
+    def max_waiting(self) -> int:
+        return self.config.max_waiting
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
     def closed(self) -> bool:
         return self._closed
 
-    def open(self) -> None:
+    @staticmethod
+    def check_connection(conn: Any) -> None:
+        if isinstance(conn, RustPgSession):
+            ok = False
+            try:
+                ok = (not conn.is_closed()) and bool(conn.is_usable())
+            except Exception:
+                ok = False
+            if not ok:
+                _raise_pool_operational_error("connection health check failed")
+            return
+        if getattr(conn, "broken", False) or getattr(conn, "closed", False):
+            _raise_pool_operational_error("connection health check failed")
+        session = getattr(conn, "_session", None)
+        if isinstance(session, RustPgSession):
+            ok = False
+            try:
+                ok = (not session.is_closed()) and bool(session.is_usable())
+            except Exception:
+                ok = False
+            if not ok:
+                _raise_pool_operational_error("connection health check failed")
+
+    def _warm_to_min_size(
+        self,
+        *,
+        deadline: float | None,
+        raise_on_error: bool,
+    ) -> None:
+        target = min(self.config.min_size, self.config.max_size)
+        if target <= 0:
+            return
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                if raise_on_error:
+                    _raise_pool_timeout_error(
+                        f"connection pool open timed out waiting for {target} connections"
+                    )
+                return
+            with self._cond:
+                if self._closed:
+                    if raise_on_error:
+                        _raise_pool_operational_error("connection pool is closed")
+                    return
+                total = self._active + len(self._idle)
+                if total >= target or total >= self.config.max_size:
+                    return
+                self._active += 1
+                self._connections_num += 1
+            try:
+                session = self._create_session()
+            except Exception:
+                with self._cond:
+                    self._active -= 1
+                    self._connections_errors += 1
+                    self._cond.notify()
+                if raise_on_error:
+                    raise
+                return
+
+            now = time.monotonic()
+            entry = _PooledEntry(
+                session=session,
+                created_at=now,
+                expires_at=self._compute_expires_at(now),
+                last_used_at=now,
+            )
+            close_after = False
+            with self._cond:
+                if self._closed:
+                    self._active -= 1
+                    self._discards += 1
+                    self._cond.notify_all()
+                    close_after = True
+                else:
+                    self._idle.append(entry)
+                    self._active -= 1
+                    self._creates += 1
+                    self._cond.notify()
+            if close_after:
+                self._close_sessions_safely([session], self._owner_pid)
+                if raise_on_error:
+                    _raise_pool_operational_error("connection pool is closed")
+                return
+
+    def open(self, wait: bool = False, timeout: float = 30.0) -> None:
+        if os.getpid() != self._owner_pid:
+            _raise_pool_operational_error(
+                f"SyncPgPool created in PID {self._owner_pid} cannot be used in PID {os.getpid()}"
+            )
         with self._cond:
             if self._closed:
                 _raise_pool_operational_error("connection pool is closed")
+            self._opened = True
+        deadline = time.monotonic() + float(timeout) if timeout is not None else None
+        self._warm_to_min_size(deadline=deadline, raise_on_error=bool(wait))
 
     def _compute_expires_at(self, now: float) -> float | None:
         if self.config.max_lifetime is None:
@@ -259,12 +412,23 @@ class SyncPgPool:
         return False
 
     def _create_session(self) -> RustPgSession:
-        return RustPgSession(
+        session = RustPgSession(
             self.dsn,
             isolation_level=self.isolation_level,
             prepare_threshold=self.prepare_threshold,
             max_prepared_statements=self.config.max_prepared_statements,
         )
+        session.autocommit = True
+        return session
+
+    def _wrap_session(self, session: RustPgSession) -> Any:
+        if self._connection_factory is not None:
+            return self._connection_factory(session, self)
+        try:
+            from stochelo.backends.postgresql.base import _RustPgDbapiConnection
+        except Exception:
+            return session
+        return _RustPgDbapiConnection(session, None, pool=self)
 
     @staticmethod
     def _close_sessions_safely(sessions: list[RustPgSession], owner_pid: int) -> None:
@@ -285,6 +449,8 @@ class SyncPgPool:
             )
         eff_timeout = self.config.timeout if timeout is None else float(timeout)
         deadline = time.monotonic() + eff_timeout
+        counted_request = False
+        counted_queued = False
 
         while True:
             candidate: _PooledEntry | None = None
@@ -292,7 +458,12 @@ class SyncPgPool:
             to_close: list[RustPgSession] = []
 
             with self._cond:
+                if not counted_request:
+                    self._requests_num += 1
+                    counted_request = True
+
                 if self._closed:
+                    self._requests_errors += 1
                     _raise_pool_operational_error("connection pool is closed")
 
                 now = time.monotonic()
@@ -309,6 +480,7 @@ class SyncPgPool:
                 if candidate is None:
                     if self._active < self.config.max_size:
                         self._active += 1
+                        self._connections_num += 1
                         should_create = True
                     else:
                         if (
@@ -316,6 +488,7 @@ class SyncPgPool:
                             and self._waiters >= self.config.max_waiting
                         ):
                             self._timeouts += 1
+                            self._requests_errors += 1
                             _raise_pool_operational_error(
                                 "connection pool wait queue full "
                                 f"(max_waiting={self.config.max_waiting})"
@@ -323,10 +496,14 @@ class SyncPgPool:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0.0:
                             self._timeouts += 1
-                            _raise_pool_operational_error(
+                            self._requests_errors += 1
+                            _raise_pool_timeout_error(
                                 f"connection pool acquire timed out after {eff_timeout:.3f}s "
                                 f"(max_size={self.config.max_size})"
                             )
+                        if not counted_queued:
+                            self._requests_queued += 1
+                            counted_queued = True
                         self._waiters += 1
                         try:
                             self._cond.wait(timeout=remaining)
@@ -351,6 +528,7 @@ class SyncPgPool:
                         if self._closed:
                             self._active -= 1
                             self._discards += 1
+                            self._requests_errors += 1
                             self._cond.notify_all()
                             close_after = True
                         else:
@@ -375,6 +553,8 @@ class SyncPgPool:
                 except Exception:
                     with self._cond:
                         self._active -= 1
+                        self._connections_errors += 1
+                        self._requests_errors += 1
                         self._cond.notify()
                     raise
 
@@ -390,6 +570,7 @@ class SyncPgPool:
                     if self._closed:
                         self._active -= 1
                         self._discards += 1
+                        self._requests_errors += 1
                         self._cond.notify_all()
                         close_after = True
                     else:
@@ -400,6 +581,102 @@ class SyncPgPool:
                     self._close_sessions_safely([session], self._owner_pid)
                     _raise_pool_operational_error("connection pool is closed")
                 return session
+
+    def getconn(self, timeout: float | None = None) -> Any:
+        session = self.acquire(timeout=timeout)
+        try:
+            return self._wrap_session(session)
+        except Exception:
+            self.release(session, discard=True)
+            raise
+
+    def putconn(self, conn: Any) -> None:
+        if conn is None:
+            return
+        if isinstance(conn, RustPgSession):
+            try:
+                discard = bool(conn.is_closed())
+            except Exception:
+                discard = True
+            self.release(conn, discard=discard)
+            return
+
+        session = getattr(conn, "_session", None)
+        if not isinstance(session, RustPgSession):
+            raise TypeError(
+                f"Expected a pooled connection or RustPgSession, got {type(conn).__name__}"
+            )
+        owning_pool = getattr(conn, "_pool", None)
+        if owning_pool is not None and owning_pool is not self:
+            raise ValueError("connection does not belong to this pool")
+        if getattr(conn, "_closed", False):
+            return
+        try:
+            discard = bool(getattr(conn, "broken", False) or getattr(conn, "closed", False))
+        except Exception:
+            discard = True
+        conn._closed = True
+        self.release(session, discard=discard)
+
+    @contextmanager
+    def connection(self, timeout: float | None = None) -> Iterator[Any]:
+        conn = self.getconn(timeout=timeout)
+        try:
+            yield conn
+        finally:
+            self.putconn(conn)
+
+    def check(self) -> None:
+        if os.getpid() != self._owner_pid:
+            _raise_pool_operational_error(
+                f"SyncPgPool created in PID {self._owner_pid} cannot be used in PID {os.getpid()}"
+            )
+        with self._cond:
+            if self._closed:
+                _raise_pool_operational_error("connection pool is closed")
+            to_check = list(self._idle)
+            self._idle.clear()
+            self._active += len(to_check)
+
+        now = time.monotonic()
+        survivors: list[_PooledEntry] = []
+        dead_sessions: list[RustPgSession] = []
+        for entry in to_check:
+            if self._is_entry_expired(entry, now):
+                dead_sessions.append(entry.session)
+                continue
+            alive = False
+            try:
+                if not entry.session.is_closed() and entry.session.is_usable():
+                    alive = True
+            except Exception:
+                alive = False
+            if alive:
+                survivors.append(entry)
+            else:
+                dead_sessions.append(entry.session)
+
+        if dead_sessions:
+            self._close_sessions_safely(dead_sessions, self._owner_pid)
+
+        close_survivors = False
+        with self._cond:
+            self._active -= len(to_check)
+            self._discards += len(dead_sessions)
+            if self._closed:
+                self._discards += len(survivors)
+                close_survivors = True
+            else:
+                for entry in survivors:
+                    self._idle.append(entry)
+            self._cond.notify_all()
+
+        if close_survivors:
+            if survivors:
+                self._close_sessions_safely([e.session for e in survivors], self._owner_pid)
+            return
+
+        self._warm_to_min_size(deadline=None, raise_on_error=False)
 
     def release(self, session: RustPgSession, *, discard: bool = False) -> None:
         if os.getpid() != self._owner_pid:
@@ -475,22 +752,57 @@ class SyncPgPool:
             except Exception:
                 pass
 
+    def __enter__(self) -> "SyncPgPool":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _build_stats_locked(self) -> dict[str, int]:
+        active = self._active
+        idle = len(self._idle)
+        total = active + idle
+        return {
+            "active": active,
+            "idle": idle,
+            "total": total,
+            "acquires": self._acquires,
+            "releases": self._releases,
+            "creates": self._creates,
+            "discards": self._discards,
+            "timeouts": self._timeouts,
+            "waiters": self._waiters,
+            "pid": os.getpid(),
+            "pool_min": self.config.min_size,
+            "pool_max": self.config.max_size,
+            "pool_size": total,
+            "pool_available": idle,
+            "requests_waiting": self._waiters,
+            "requests_num": self._requests_num,
+            "requests_queued": self._requests_queued,
+            "requests_errors": self._requests_errors,
+            "connections_num": self._connections_num,
+            "connections_errors": self._connections_errors,
+        }
+
     def get_stats(self) -> dict[str, int]:
         with self._cond:
-            active = self._active
-            idle = len(self._idle)
-            return {
-                "active": active,
-                "idle": idle,
-                "total": active + idle,
-                "acquires": self._acquires,
-                "releases": self._releases,
-                "creates": self._creates,
-                "discards": self._discards,
-                "timeouts": self._timeouts,
-                "waiters": self._waiters,
-                "pid": os.getpid(),
-            }
+            return self._build_stats_locked()
+
+    def pop_stats(self) -> dict[str, int]:
+        with self._cond:
+            snap = self._build_stats_locked()
+            self._acquires = 0
+            self._releases = 0
+            self._creates = 0
+            self._discards = 0
+            self._timeouts = 0
+            self._requests_num = 0
+            self._requests_queued = 0
+            self._requests_errors = 0
+            self._connections_num = 0
+            self._connections_errors = 0
+            return snap
 
 
 _REGISTRY_LOCK = threading.Lock()
@@ -548,6 +860,9 @@ def get_or_create_sync_pool(
     isolation_level: str | None,
     prepare_threshold: int | None,
     config: SyncPoolConfig,
+    connection_factory: Callable[[RustPgSession, SyncPgPool], Any] | None = None,
+    check: Callable[[Any], None] | None = None,
+    name: str | None = None,
 ) -> SyncPgPool:
     pid = os.getpid()
     pool_key = (
@@ -556,11 +871,14 @@ def get_or_create_sync_pool(
         isolation_level,
         prepare_threshold,
         config.cache_key(),
+        check is not None,
     )
     full_key = (pid, pool_key)
     with _REGISTRY_LOCK:
         pool = _POOLS.get(full_key)
         if pool is not None and not pool.closed:
+            if connection_factory is not None and pool._connection_factory is None:
+                pool._connection_factory = connection_factory
             return pool
         pool = SyncPgPool(
             alias=alias,
@@ -568,6 +886,9 @@ def get_or_create_sync_pool(
             isolation_level=isolation_level,
             prepare_threshold=prepare_threshold,
             config=config,
+            connection_factory=connection_factory,
+            check=check,
+            name=name,
         )
         _POOLS[full_key] = pool
         return pool
@@ -652,6 +973,11 @@ def reset_sync_pool_stats() -> None:
             pool._creates = 0
             pool._discards = 0
             pool._timeouts = 0
+            pool._requests_num = 0
+            pool._requests_queued = 0
+            pool._requests_errors = 0
+            pool._connections_num = 0
+            pool._connections_errors = 0
 
 
 atexit.register(close_sync_pools)

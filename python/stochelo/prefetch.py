@@ -51,11 +51,14 @@ from stochelo.bridge import (
 )
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
     FieldSpec,
     ForwardFkSpec,
+    HAS_FETCH_MODES,
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
+    apply_fetch_mode_to_models,
     can_hydrate_model_natively,
     get_m2m_rels_by_accessor,
     get_native_schema,
@@ -342,6 +345,7 @@ def _execute_rich_prefetch_qs(
     *,
     clear_ordering: bool = False,
     required_attname: str | None = None,
+    fetch_mode: Any = None,
 ) -> tuple[bool, list[Model]]:
     from stochelo.patch import _can_execute_plan, _clone_native_queryset
 
@@ -349,6 +353,8 @@ def _execute_rich_prefetch_qs(
     exec_qs._db = db_alias
     exec_qs._prefetch_related_lookups = ()
     exec_qs._prefetch_done = True
+    if HAS_FETCH_MODES and fetch_mode is not None:
+        exec_qs._fetch_mode = fetch_mode
     if clear_ordering:
         exec_qs._native_order_explicit = True
         exec_qs._native_has_expr_order = False
@@ -437,6 +443,8 @@ def _build_prefetch_qs_template_dict(
         d["_prefetch_done"] = True
         d["_defer_next_filter"] = False
         d["_deferred_filter"] = None
+        if HAS_FETCH_MODES:
+            d["_cloning_enabled"] = True
         d.pop("_native_fallback_reason", None)
         mask = d.get("_native_state_mask", 0)
         if mask & (_MASK_STICKY_FILTER | _MASK_STICKY_MV):
@@ -461,6 +469,8 @@ def _build_prefetch_qs_template_dict(
         d = base_qs_dict.copy()
         d["_db"] = db_alias
         d["_prefetch_done"] = True
+        if HAS_FETCH_MODES and source_qs is not None:
+            d["_fetch_mode"] = getattr(source_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         if order_explicit:
             d["_native_order_explicit"] = True
         return d, False
@@ -487,6 +497,13 @@ def _build_prefetch_qs_template_dict(
         "_native_select_refs": target_schema.select_refs,
         "_native_select_items": target_schema.default_select_items,
     }
+    if HAS_FETCH_MODES:
+        d["_fetch_mode"] = (
+            getattr(source_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+            if source_qs is not None
+            else DEFAULT_FETCH_MODE
+        )
+        d["_cloning_enabled"] = True
     copy_mutable = False
     if target_schema.parent_joins:
         from stochelo.patch import _MASK_JOINS
@@ -512,6 +529,11 @@ def _get_generic_fk_cls() -> type | None:
     return getattr(mod, "GenericForeignKey", None) if mod is not None else None
 
 
+def _get_generic_fk_desc_cls() -> type | None:
+    mod = sys.modules.get("django.contrib.contenttypes.fields")
+    return getattr(mod, "GenericForeignKeyDescriptor", None) if mod is not None else None
+
+
 def _get_generic_prefetch_cls() -> type | None:
     mod = sys.modules.get("django.contrib.contenttypes.prefetch")
     return getattr(mod, "GenericPrefetch", None) if mod is not None else None
@@ -532,9 +554,25 @@ def _resolve_standard_gfk(cur_model: type[Model], attr_name: str) -> Any | None:
     if gfk_cls is None:
         return None
     desc = getattr(cur_model, attr_name, None)
+    if desc is None:
+        return None
+    desc_cls = _get_generic_fk_desc_cls()
+    if desc_cls is not None and isinstance(desc, desc_cls):
+        field = getattr(desc, "field", None)
+        if (
+            field is None
+            or not isinstance(field, gfk_cls)
+            or type(desc).get_prefetch_querysets is not desc_cls.get_prefetch_querysets
+            or type(desc).is_cached is not desc_cls.is_cached
+            or type(field).get_content_type is not gfk_cls.get_content_type
+            or type(field).is_cached is not gfk_cls.is_cached
+            or type(field).get_cached_value is not gfk_cls.get_cached_value
+            or type(field).set_cached_value is not gfk_cls.set_cached_value
+        ):
+            return None
+        return field
     if (
-        desc is None
-        or not isinstance(desc, gfk_cls)
+        not isinstance(desc, gfk_cls)
         or type(desc).get_prefetch_querysets is not gfk_cls.get_prefetch_querysets
         or type(desc).get_content_type is not gfk_cls.get_content_type
         or type(desc).is_cached is not gfk_cls.is_cached
@@ -769,6 +807,9 @@ def _prepare_gfk_ct_tasks(
                 "valid_raw_pks": valid_raw_pks,
                 "exec_plan": exec_plan,
                 "match_class_ok": target_model is ct_model_cls,
+                "fetch_mode": getattr(uncached[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+                if HAS_FETCH_MODES
+                else None,
             }
         )
 
@@ -819,14 +860,16 @@ def _hydrate_pipelined_model_output(
     target_conn: Any,
     can_native: bool,
     custom_converters: tuple[Any, ...],
+    fetch_mode: Any = None,
 ) -> list[Model]:
     if wire_mode == 0:
+        apply_fetch_mode_to_models(raw_out, fetch_mode)
         return raw_out
     rows = raw_out
     if custom_converters and rows:
         rows = apply_row_converters(rows, list(custom_converters), target_conn)
     if can_native:
-        return hydrate_models(
+        objs = hydrate_models(
             target_schema.model,
             ModelState,
             target_db,
@@ -834,8 +877,16 @@ def _hydrate_pipelined_model_output(
             [False] * len(target_schema.attnames),
             rows,
         )
+        apply_fetch_mode_to_models(objs, fetch_mode)
+        return objs
     return _hydrate_wire_rows_from_db(
-        target_schema.model, target_db, target_schema.attnames, (), [], rows
+        target_schema.model,
+        target_db,
+        target_schema.attnames,
+        (),
+        [],
+        rows,
+        fetch_mode=fetch_mode,
     )
 
 
@@ -850,6 +901,7 @@ def _execute_single_gfk_ct_task(task: dict[str, Any]) -> tuple[bool, list[Model]
     target_pk_spec: FieldSpec = task["target_pk_spec"]
     target_db: str = task["target_db"]
     target_conn = task["target_conn"]
+    task_fetch_mode = task.get("fetch_mode")
     if task["needs_rich"]:
         source_qs = task["source_qs"]
         assert source_qs is not None
@@ -865,10 +917,11 @@ def _execute_single_gfk_ct_task(task: dict[str, Any]) -> tuple[bool, list[Model]
             target_db,
             clear_ordering=False,
             required_attname=target_pk_spec.attname,
+            fetch_mode=task_fetch_mode,
         )
 
     wire_ok, wire_objs = try_execute_wire_plan_models(
-        target_conn, target_schema, target_db, exec_plan
+        target_conn, target_schema, target_db, exec_plan, fetch_mode=task_fetch_mode
     )
     if wire_ok and wire_objs is not None:
         record_native_execution(
@@ -902,6 +955,7 @@ def _execute_single_gfk_ct_task(task: dict[str, Any]) -> tuple[bool, list[Model]
             list(bool_mask),
             rows,
         )
+        apply_fetch_mode_to_models(objs, task_fetch_mode)
     else:
         objs = hydrate_models_from_db(
             target_schema.model,
@@ -909,6 +963,7 @@ def _execute_single_gfk_ct_task(task: dict[str, Any]) -> tuple[bool, list[Model]
             target_schema.attnames,
             list(bool_mask),
             rows,
+            fetch_mode=task_fetch_mode,
         )
     record_native_execution(empty_short_circuit=False)
     return True, objs
@@ -970,6 +1025,7 @@ def _prefetch_generic_fk(
                     task["target_conn"],
                     can_native,
                     custom_converters,
+                    fetch_mode=task.get("fetch_mode"),
                 )
                 results_by_task_idx[task_idx] = hydrated
                 record_native_execution(
@@ -1112,6 +1168,11 @@ def _prefetch_forward_fk(
                 "order_by",
                 (),
             )
+            eff_fm = (
+                getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                if custom_qs is not None
+                else getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+            ) if HAS_FETCH_MODES else None
             ok_rich, hydrated_objs = _execute_rich_prefetch_qs(
                 source_qs,
                 exec_plan,
@@ -1119,12 +1180,18 @@ def _prefetch_forward_fk(
                 db_alias,
                 clear_ordering=True,
                 required_attname=fk.target_attname,
+                fetch_mode=eff_fm,
             )
             if not ok_rich:
                 return False, [], ()
         else:
+            eff_fm = (
+                getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                if custom_qs is not None
+                else getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+            ) if HAS_FETCH_MODES else None
             wire_ok, wire_objs = try_execute_wire_plan_models(
-                conn, target_schema, db_alias, exec_plan
+                conn, target_schema, db_alias, exec_plan, fetch_mode=eff_fm
             )
             if wire_ok and wire_objs is not None:
                 hydrated_objs = wire_objs
@@ -1135,7 +1202,7 @@ def _prefetch_forward_fk(
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
                     wire_ok, wire_objs = try_execute_wire_model_select(
-                        conn, target_schema, db_alias, sql_str, params
+                        conn, target_schema, db_alias, sql_str, params, fetch_mode=eff_fm
                     )
                     if wire_ok and wire_objs is not None:
                         hydrated_objs = wire_objs
@@ -1162,6 +1229,7 @@ def _prefetch_forward_fk(
                                 list(bool_mask),
                                 rows,
                             )
+                            apply_fetch_mode_to_models(hydrated_objs, eff_fm)
                         else:
                             hydrated_objs = hydrate_models_from_db(
                                 target_schema.model,
@@ -1169,6 +1237,7 @@ def _prefetch_forward_fk(
                                 target_schema.attnames,
                                 list(bool_mask),
                                 rows,
+                                fetch_mode=eff_fm,
                             )
                         record_native_execution(empty_short_circuit=False)
                 else:
@@ -1287,6 +1356,11 @@ def _prefetch_reverse_o2o(
                 "order_by",
                 (),
             )
+            eff_fm = (
+                getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                if custom_qs is not None
+                else getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+            ) if HAS_FETCH_MODES else None
             ok_rich, hydrated_objs = _execute_rich_prefetch_qs(
                 source_qs,
                 exec_plan,
@@ -1294,12 +1368,18 @@ def _prefetch_reverse_o2o(
                 db_alias,
                 clear_ordering=True,
                 required_attname=rev.target_fk_attname,
+                fetch_mode=eff_fm,
             )
             if not ok_rich:
                 return False, [], ()
         else:
+            eff_fm = (
+                getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                if custom_qs is not None
+                else getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+            ) if HAS_FETCH_MODES else None
             wire_ok, wire_objs = try_execute_wire_plan_models(
-                conn, target_schema, db_alias, exec_plan
+                conn, target_schema, db_alias, exec_plan, fetch_mode=eff_fm
             )
             if wire_ok and wire_objs is not None:
                 hydrated_objs = wire_objs
@@ -1310,7 +1390,7 @@ def _prefetch_reverse_o2o(
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
                     wire_ok, wire_objs = try_execute_wire_model_select(
-                        conn, target_schema, db_alias, sql_str, params
+                        conn, target_schema, db_alias, sql_str, params, fetch_mode=eff_fm
                     )
                     if wire_ok and wire_objs is not None:
                         hydrated_objs = wire_objs
@@ -1337,6 +1417,7 @@ def _prefetch_reverse_o2o(
                                 list(bool_mask),
                                 rows,
                             )
+                            apply_fetch_mode_to_models(hydrated_objs, eff_fm)
                         else:
                             hydrated_objs = hydrate_models_from_db(
                                 target_schema.model,
@@ -1344,6 +1425,7 @@ def _prefetch_reverse_o2o(
                                 target_schema.attnames,
                                 list(bool_mask),
                                 rows,
+                                fetch_mode=eff_fm,
                             )
                         record_native_execution(empty_short_circuit=False)
                 else:
@@ -1494,8 +1576,13 @@ def _prefetch_reverse_fk(
                 bool(order_explicit),
                 getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
+            eff_fm = (
+                getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                if (HAS_FETCH_MODES and custom_qs is not None)
+                else None
+            )
             wire_ok, wire_children = try_execute_wire_plan_models(
-                conn, target_schema, db_alias, exec_plan
+                conn, target_schema, db_alias, exec_plan, fetch_mode=eff_fm
             )
             if wire_ok and wire_children is not None:
                 all_children = wire_children
@@ -1506,7 +1593,7 @@ def _prefetch_reverse_fk(
                 is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
                 if not is_empty:
                     wire_ok, wire_children = try_execute_wire_model_select(
-                        conn, target_schema, db_alias, sql_str, params
+                        conn, target_schema, db_alias, sql_str, params, fetch_mode=eff_fm
                     )
                     if wire_ok and wire_children is not None:
                         all_children = wire_children
@@ -1533,6 +1620,7 @@ def _prefetch_reverse_fk(
                                 list(bool_mask),
                                 rows,
                             )
+                            apply_fetch_mode_to_models(all_children, eff_fm)
                         else:
                             all_children = hydrate_models_from_db(
                                 target_schema.model,
@@ -1540,6 +1628,7 @@ def _prefetch_reverse_fk(
                                 target_schema.attnames,
                                 list(bool_mask),
                                 rows,
+                                fetch_mode=eff_fm,
                             )
                         record_native_execution(empty_short_circuit=False)
                 else:
@@ -1894,6 +1983,11 @@ def _prefetch_m2m(
                         for jk in select_related_keys
                     )
                 )
+                m2m_fm = (
+                    getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                    if (HAS_FETCH_MODES and custom_qs is not None)
+                    else None
+                )
                 if not use_rust_hydrate:
                     all_targets = hydrate_models_from_db(
                         target_schema.model,
@@ -1903,6 +1997,7 @@ def _prefetch_m2m(
                         rows,
                         ann_aliases=ann_aliases,
                         rel_payload=rel_payload if rel_payload else None,
+                        fetch_mode=m2m_fm,
                     )
                 elif rel_payload:
                     all_targets = hydrate_models_with_relations(
@@ -1914,6 +2009,11 @@ def _prefetch_m2m(
                         rel_payload,
                         rows,
                     )
+                    apply_fetch_mode_to_models(
+                        all_targets,
+                        m2m_fm,
+                        tuple((rp[0], rp[7]) for rp in rel_payload),
+                    )
                 else:
                     all_targets = hydrate_models(
                         target_schema.model,
@@ -1923,6 +2023,7 @@ def _prefetch_m2m(
                         bool_mask,
                         rows,
                     )
+                    apply_fetch_mode_to_models(all_targets, m2m_fm)
                 m2m_rows = rows
                 m2m_key_col_idx = key_col_idx
                 record_native_execution(empty_short_circuit=False)
@@ -2005,6 +2106,11 @@ def _prefetch_m2m(
                             wire_used, wire_rows_out, wire_dbapi_fb = (
                                 try_execute_wire_coerced_rows(conn, full_c_b, sql_str, params)
                             )
+                m2m_fm = (
+                    getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                    if (HAS_FETCH_MODES and custom_qs is not None)
+                    else None
+                )
                 if wire_used and wire_rows_out is not None and not wire_dbapi_fb:
                     rows = wire_rows_out
                     if wire_hybrid_convs and rows:
@@ -2018,9 +2124,16 @@ def _prefetch_m2m(
                             [False] * len(target_attnames),
                             rows,
                         )
+                        apply_fetch_mode_to_models(all_targets, m2m_fm)
                     else:
                         all_targets = _hydrate_wire_rows_from_db(
-                            target_schema.model, db_alias, target_attnames, (), [], rows
+                            target_schema.model,
+                            db_alias,
+                            target_attnames,
+                            (),
+                            [],
+                            rows,
+                            fetch_mode=m2m_fm,
                         )
                 else:
                     if wire_used and wire_rows_out is not None:
@@ -2059,6 +2172,7 @@ def _prefetch_m2m(
                             list(bool_mask),
                             rows,
                         )
+                        apply_fetch_mode_to_models(all_targets, m2m_fm)
                     else:
                         all_targets = hydrate_models_from_db(
                             target_schema.model,
@@ -2066,6 +2180,7 @@ def _prefetch_m2m(
                             target_attnames,
                             list(bool_mask),
                             rows,
+                            fetch_mode=m2m_fm,
                         )
                 m2m_rows = rows
                 m2m_key_col_idx = key_col_idx
@@ -3093,6 +3208,21 @@ def _try_run_pipelined_top_level_prefetch(
             continue
 
         spec["explicit_qs"] = cur_custom_qs
+        if HAS_FETCH_MODES:
+            if spec["kind"] in ("forward_fk", "reverse_o2o"):
+                spec["fetch_mode"] = (
+                    getattr(cur_custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                    if cur_custom_qs is not None
+                    else getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+                )
+            elif spec["kind"] == "generic_fk":
+                spec["fetch_mode"] = getattr(instances[0]._state, "fetch_mode", DEFAULT_FETCH_MODE)
+            else:
+                spec["fetch_mode"] = (
+                    getattr(cur_custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+                    if cur_custom_qs is not None
+                    else DEFAULT_FETCH_MODE
+                )
         seen_full_to.add(cur_full_to)
         if cur_to_attr is not None:
             seen_to_attrs.add(cur_to_attr)
@@ -3153,6 +3283,7 @@ def _try_run_pipelined_top_level_prefetch(
                     task["target_conn"],
                     can_native,
                     custom_converters,
+                    fetch_mode=task.get("fetch_mode"),
                 )
                 results_by_task_idx[task_idx] = hydrated
                 record_native_execution(
@@ -3209,10 +3340,12 @@ def _try_run_pipelined_top_level_prefetch(
         can_native = cand["can_native"]
         exec_plan = cand["exec_plan"]
 
+        cand_fm = cand.get("fetch_mode")
         if kind == "forward_fk":
             fk: ForwardFkSpec = cand["fk"]
             if cand["wire_mode"] == 0:
                 hydrated_objs: list[Model] = raw_out
+                apply_fetch_mode_to_models(hydrated_objs, cand_fm)
             else:
                 rows = raw_out
                 if custom_converters and rows:
@@ -3226,9 +3359,16 @@ def _try_run_pipelined_top_level_prefetch(
                         [False] * len(target_schema.attnames),
                         rows,
                     )
+                    apply_fetch_mode_to_models(hydrated_objs, cand_fm)
                 else:
                     hydrated_objs = _hydrate_wire_rows_from_db(
-                        target_schema.model, db_alias, target_schema.attnames, (), [], rows
+                        target_schema.model,
+                        db_alias,
+                        target_schema.attnames,
+                        (),
+                        [],
+                        rows,
+                        fetch_mode=cand_fm,
                     )
             attach_prefetch_forward_fk(
                 uncached,
@@ -3248,6 +3388,7 @@ def _try_run_pipelined_top_level_prefetch(
             rev: ReverseRelSpec = cand["rev"]
             if cand["wire_mode"] == 0:
                 hydrated_objs = raw_out
+                apply_fetch_mode_to_models(hydrated_objs, cand_fm)
             else:
                 rows = raw_out
                 if custom_converters and rows:
@@ -3261,9 +3402,16 @@ def _try_run_pipelined_top_level_prefetch(
                         [False] * len(target_schema.attnames),
                         rows,
                     )
+                    apply_fetch_mode_to_models(hydrated_objs, cand_fm)
                 else:
                     hydrated_objs = _hydrate_wire_rows_from_db(
-                        target_schema.model, db_alias, target_schema.attnames, (), [], rows
+                        target_schema.model,
+                        db_alias,
+                        target_schema.attnames,
+                        (),
+                        [],
+                        rows,
+                        fetch_mode=cand_fm,
                     )
             attach_prefetch_reverse_o2o(
                 uncached,
@@ -3283,6 +3431,7 @@ def _try_run_pipelined_top_level_prefetch(
             rev = cand["rev"]
             if cand["wire_mode"] == 0:
                 all_children: list[Model] = raw_out
+                apply_fetch_mode_to_models(all_children, cand_fm)
             else:
                 rows = raw_out
                 if custom_converters and rows:
@@ -3296,9 +3445,16 @@ def _try_run_pipelined_top_level_prefetch(
                         [False] * len(target_schema.attnames),
                         rows,
                     )
+                    apply_fetch_mode_to_models(all_children, cand_fm)
                 else:
                     all_children = _hydrate_wire_rows_from_db(
-                        target_schema.model, db_alias, target_schema.attnames, (), [], rows
+                        target_schema.model,
+                        db_alias,
+                        target_schema.attnames,
+                        (),
+                        [],
+                        rows,
+                        fetch_mode=cand_fm,
                     )
             if to_attr is not None:
                 attach_prefetch_reverse_fk(
@@ -3349,6 +3505,7 @@ def _try_run_pipelined_top_level_prefetch(
             m2m: M2MRelSpec = cand["m2m"]
             if cand["wire_mode"] == 2:
                 all_targets, m2m_pair_src = raw_out
+                apply_fetch_mode_to_models(all_targets, cand_fm)
                 m2m_key_col: int | None = None
             else:
                 rows = raw_out
@@ -3364,9 +3521,16 @@ def _try_run_pipelined_top_level_prefetch(
                         [False] * len(target_schema.attnames),
                         rows,
                     )
+                    apply_fetch_mode_to_models(all_targets, cand_fm)
                 else:
                     all_targets = _hydrate_wire_rows_from_db(
-                        target_schema.model, db_alias, target_schema.attnames, (), [], rows
+                        target_schema.model,
+                        db_alias,
+                        target_schema.attnames,
+                        (),
+                        [],
+                        rows,
+                        fetch_mode=cand_fm,
                     )
                 m2m_pair_src = rows
             if to_attr is not None:
@@ -3544,6 +3708,11 @@ def _prefetch_heterogeneous_merged_forward_fk(
             target_join_col, "in", combined_prepped, target_spec.parent_join_key
         )
         exec_plan = base_plan.with_order_by([]).with_filter(in_filter, False)
+        multi_fm = (
+            getattr(custom_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+            if custom_qs is not None
+            else getattr(first_inst._state, "fetch_mode", DEFAULT_FETCH_MODE)
+        ) if HAS_FETCH_MODES else None
         if _qs_needs_rich_exec(source_qs, base_plan):
             assert source_qs is not None
             exec_ops = _push_op(
@@ -3562,12 +3731,13 @@ def _prefetch_heterogeneous_merged_forward_fk(
                 target_db,
                 clear_ordering=True,
                 required_attname=target_attname,
+                fetch_mode=multi_fm,
             )
             if not ok_rich:
                 return False, [], ()
         else:
             wire_ok, wire_objs = try_execute_wire_plan_models(
-                target_conn, target_schema, target_db, exec_plan
+                target_conn, target_schema, target_db, exec_plan, fetch_mode=multi_fm
             )
             if wire_ok and wire_objs is not None:
                 hydrated_objs = wire_objs
@@ -3600,6 +3770,7 @@ def _prefetch_heterogeneous_merged_forward_fk(
                             list(bool_mask),
                             rows,
                         )
+                        apply_fetch_mode_to_models(hydrated_objs, multi_fm)
                     else:
                         hydrated_objs = hydrate_models_from_db(
                             target_schema.model,
@@ -3607,6 +3778,7 @@ def _prefetch_heterogeneous_merged_forward_fk(
                             target_schema.attnames,
                             list(bool_mask),
                             rows,
+                            fetch_mode=multi_fm,
                         )
                     record_native_execution(empty_short_circuit=False)
                 else:

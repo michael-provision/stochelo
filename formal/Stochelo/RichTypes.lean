@@ -3,7 +3,7 @@ import Stochelo.Compiler
 
 namespace Stochelo
 
-/-- Rich domain values supported in Slice 7: fixed-scale Decimal, Date (ordinal days),
+/-- Rich domain values: fixed-scale Decimal, Date (ordinal days),
 DateTime (UTC epoch microseconds), Time (microseconds since midnight), and 128-bit UUID. -/
 inductive RichVal where
   | decimal (scaled : Int)
@@ -162,8 +162,8 @@ def distinctOnAux (cols : List String) (seen : List (List Val)) : List Row → L
 def evalDistinctOn (cols : List String) (rows : List Row) : List Row :=
   distinctOnAux cols [] rows
 
-/-- Slice 7 strangler routing request. -/
-structure Slice7RouteRequest where
+/-- Routing request for rich field types, deferred loading, row locking, and `DISTINCT ON`. -/
+structure RichTypesRouteRequest where
   supportedVendor : Bool
   concreteNonProxyModel : Bool
   supportedRichTypesOnly : Bool
@@ -174,12 +174,12 @@ structure Slice7RouteRequest where
   standardHydration : Bool
   deriving DecidableEq, Repr
 
-inductive Slice7RouteDecision where
+inductive RichTypesRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice7Query (req : Slice7RouteRequest) : Slice7RouteDecision :=
+def routeRichTypesQuery (req : RichTypesRouteRequest) : RichTypesRouteDecision :=
   if req.supportedVendor &&
      req.concreteNonProxyModel &&
      req.supportedRichTypesOnly &&

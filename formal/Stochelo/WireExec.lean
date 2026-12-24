@@ -220,8 +220,8 @@ def rewriteDjangoSqlString (d : WireDialect) (sql : String) : String × List Nat
   let target := rewriteSegments d segs 1
   (renderTargetSql target, targetParamIndices target)
 
-/-- Slice 11 direct wire execution routing request capturing every mandatory safety guard. -/
-structure Slice11WireRouteRequest where
+/-- Direct wire execution routing request capturing every mandatory safety guard. -/
+structure DirectWireRouteRequest where
   directDriverEnabled : Bool
   supportedVendor : Bool
   notInAtomicBlock : Bool
@@ -234,12 +234,12 @@ structure Slice11WireRouteRequest where
   supportedParamsOnly : Bool
   deriving DecidableEq, Repr
 
-inductive Slice11WireDecision where
+inductive DirectWireDecision where
   | directWire
   | dbapiNative
   deriving DecidableEq, Repr
 
-def routeSlice11DirectWire (req : Slice11WireRouteRequest) : Slice11WireDecision :=
+def routeDirectWire (req : DirectWireRouteRequest) : DirectWireDecision :=
   if req.directDriverEnabled &&
      req.supportedVendor &&
      req.notInAtomicBlock &&

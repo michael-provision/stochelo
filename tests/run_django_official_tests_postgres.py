@@ -125,8 +125,8 @@ def run_suite_subprocess(
 ) -> dict:
     if not DJANGO_TESTS_DIR.exists():
         raise SystemExit(
-            f"Django 6.0.11 tests not found at {DJANGO_TESTS_DIR}. "
-            "Clone with: git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse "
+            f"Django tests not found at {DJANGO_TESTS_DIR}. "
+            "Clone with: git clone --depth 1 -b 6.0.11 --filter=blob:none --sparse "
             "https://github.com/django/django.git vendor/django && "
             "git -C vendor/django sparse-checkout set tests django"
         )
@@ -227,7 +227,7 @@ print("STRANGLER_PG_REPORT_JSON:" + json.dumps(result))
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run official Django 6.0.11 ORM test suites against live PostgreSQL."
+        description="Run official Django ORM test suites against live PostgreSQL."
     )
     parser.add_argument(
         "suites",
@@ -255,7 +255,7 @@ def main() -> None:
     suites = args.suites or DEFAULT_PG_SUITES
 
     print(
-        f"Running {len(suites)} official Django 6.0.11 suites on PostgreSQL "
+        f"Running {len(suites)} official Django suites on PostgreSQL "
         f"(test DB: {args.test_db}): {suites}"
     )
 

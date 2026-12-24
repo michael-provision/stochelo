@@ -125,9 +125,9 @@ theorem placeholderRewrite_ignores_stringLit
     targetParamIndices (rewriteSegments d [.stringLit lit] startIdx) = [] := by
   exact ⟨rfl, rfl⟩
 
-/-- Theorem 10: Bidirectional soundness proof for Slice 11 direct wire execution routing. -/
-theorem routeSlice11DirectWire_sound (req : Slice11WireRouteRequest) :
-    routeSlice11DirectWire req = .directWire ↔
+/-- Theorem 10: Bidirectional soundness proof for direct wire execution routing. -/
+theorem routeDirectWire_sound (req : DirectWireRouteRequest) :
+    routeDirectWire req = .directWire ↔
       req.directDriverEnabled = true ∧
       req.supportedVendor = true ∧
       req.notInAtomicBlock = true ∧
@@ -138,7 +138,7 @@ theorem routeSlice11DirectWire_sound (req : Slice11WireRouteRequest) :
       req.primitiveColumnsOnly = true ∧
       req.noCustomConverters = true ∧
       req.supportedParamsOnly = true := by
-  unfold routeSlice11DirectWire
+  unfold routeDirectWire
   cases req
   simp
 

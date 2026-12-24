@@ -1271,7 +1271,11 @@ pub mod py_fast_save {
                 Ok(Some(db_val))
             }
             FastFieldKind::Json => {
-                if !field.json_has_custom_encoder {
+                if field.json_has_custom_encoder {
+                    if val.hasattr(pyo3::intern!(py, "resolve_expression")).unwrap_or(false) {
+                        return Ok(None);
+                    }
+                } else {
                     unsafe {
                         if ffi::PyList_CheckExact(ptr) != 0 && ffi::PyList_GET_SIZE(ptr) == 0 {
                             if is_sqlite {

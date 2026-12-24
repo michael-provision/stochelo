@@ -1227,6 +1227,7 @@ impl SqliteSessionCore {
             SqliteConnection::open_with_flags(path, flags)?
         };
         conn.busy_timeout(Duration::from_millis(timeout_ms))?;
+        crate::wire_exec::register_native_sqlite_dj61_functions(&conn)?;
         conn.set_prepared_statement_cache_capacity(MAX_CACHED_STMTS);
         Ok(Self {
             owner_pid: std::process::id(),
@@ -12795,13 +12796,14 @@ mod py_wire_v2 {
                 .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        #[pyo3(signature = (table_name, default_am="btree", index_suffix="idx"))]
+        #[pyo3(signature = (table_name, default_am="btree", index_suffix="idx", exclude_not_null=false))]
         fn introspect_constraints<'py>(
             &self,
             py: Python<'py>,
             table_name: &str,
             default_am: &str,
             index_suffix: &str,
+            exclude_not_null: bool,
         ) -> PyResult<Bound<'py, PyDict>> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -13019,6 +13021,9 @@ mod py_wire_v2 {
                 let conname: String = row.get(0);
                 let columns: Vec<Option<String>> = row.get(1);
                 let kind: String = row.get(2);
+                if exclude_not_null && kind == "n" {
+                    continue;
+                }
                 let used_cols: Option<String> = row.get(3);
                 let options: Option<Vec<Option<String>>> = row.get(4);
 
@@ -19109,7 +19114,7 @@ mod tests {
     }
 
     #[test]
-    fn pg_wave22_helpers_for_limits_sqlstates_and_text_codecs() {
+    fn pg_helpers_for_limits_sqlstates_and_text_codecs() {
         assert_eq!(
             parse_max_prepared_statements(None),
             Ok(DEFAULT_MAX_PREPARED_STATEMENTS)

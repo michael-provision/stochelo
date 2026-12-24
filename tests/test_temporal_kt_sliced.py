@@ -1,0 +1,1410 @@
+"""Tests for Subquery inner KT/scalar projection, temporal and
+DurationField arithmetic, explicit tzinfo on Trunc/Extract, Sliced expressions,
+and UUIDField pattern lookups.
+
+Runs across four backend modes:
+- Standard SQLite (`django.db.backends.sqlite3`)
+- Unified SQLite (`stochelo.backends.sqlite3`)
+- Standard PostgreSQL 18 (`django.db.backends.postgresql`)
+- Unified PostgreSQL 18 (`stochelo.backends.postgresql`)
+"""
+
+import datetime
+from decimal import Decimal
+import os
+import uuid
+from zoneinfo import ZoneInfo
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-temporal-kt-sliced",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.core.exceptions import FieldError
+from django.db import connections, models
+from django.db.models import (
+    CharField,
+    Count,
+    DateField,
+    DateTimeField,
+    DurationField,
+    ExpressionWrapper,
+    F,
+    IntegerField,
+    JSONField,
+    OuterRef,
+    Q,
+    Subquery,
+    TextField,
+    Value,
+)
+from django.db.models.fields.json import KT, KeyTextTransform, KeyTransform
+from django.db.models.functions import (
+    Coalesce,
+    Concat,
+    Extract,
+    ExtractDay,
+    ExtractHour,
+    ExtractIsoYear,
+    ExtractMinute,
+    ExtractYear,
+    Lower,
+    Substr,
+    Trunc,
+    TruncDate,
+    TruncDay,
+    TruncHour,
+    TruncMonth,
+    TruncTime,
+    TruncYear,
+    Upper,
+)
+from django.utils import timezone
+import pytest
+
+import stochelo
+
+
+class W14Parent(models.Model):
+    name = models.CharField(max_length=128)
+    body = models.TextField(default="")
+    code_uid = models.UUIDField(null=True)
+    pat = models.CharField(max_length=64, null=True)
+    score = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_parent"
+        ordering = ["id"]
+
+
+class W14Target(models.Model):
+    parent = models.ForeignKey(W14Parent, on_delete=models.CASCADE, related_name="targets")
+    position = models.IntegerField(default=0)
+    label = models.CharField(max_length=64, default="")
+    flag = models.BooleanField(default=False)
+    snapshot = models.JSONField(null=True)
+    weight = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_target"
+        ordering = ["id"]
+
+
+class W14Schedule(models.Model):
+    label = models.CharField(max_length=64)
+    start = models.DateTimeField(null=True)
+    end = models.DateTimeField(null=True)
+    day_start = models.DateField(null=True)
+    day_end = models.DateField(null=True)
+    clock_start = models.TimeField(null=True)
+    clock_end = models.TimeField(null=True)
+    estimated_time = models.DurationField(null=True)
+    bonus_time = models.DurationField(null=True)
+    factor_int = models.IntegerField(null=True)
+    factor_float = models.FloatField(null=True)
+    factor_dec = models.DecimalField(max_digits=8, decimal_places=2, null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w14_schedule"
+        ordering = ["id"]
+
+
+W14_MODELS = (W14Parent, W14Target, W14Schedule)
+W14_TABLES = tuple(m._meta.db_table for m in W14_MODELS)
+
+U_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+U_B = uuid.UUID("abcdef12-3456-4789-9abc-def012345678")
+U_C = uuid.UUID("00112233-4455-4677-8899-aabbccddeeff")
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    try:
+        delattr(connections._connections, alias)
+    except AttributeError:
+        pass
+
+
+def _pg_cfg(engine: str) -> dict:
+    return {
+        "ENGINE": engine,
+        "NAME": POSTGRES_TEST_DATABASE,
+        "USER": os.environ.get("PGUSER", "postgres"),
+        "PASSWORD": os.environ.get("PGPASSWORD", ""),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+    }
+
+
+def _check_pg_available() -> bool:
+    try:
+        import psycopg
+
+        conn = psycopg.connect(
+            host=os.environ.get("PGHOST", "localhost"),
+            port=os.environ.get("PGPORT", "5432"),
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", ""),
+            dbname=POSTGRES_TEST_DATABASE,
+            connect_timeout=2,
+        )
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+PG_AVAILABLE = _check_pg_available()
+
+
+def _clear_tables(alias: str) -> None:
+    conn = connections[alias]
+    if conn.vendor == "postgresql":
+        tables = ", ".join(conn.ops.quote_name(m._meta.db_table) for m in W14_MODELS)
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE")
+    else:
+        for m in reversed(W14_MODELS):
+            m.objects.using(alias).all().delete()
+
+
+@pytest.fixture(scope="module")
+def sqlite_aliases(tmp_path_factory):
+    db_file = str(tmp_path_factory.mktemp("w14_sqlite") / "w14.sqlite3")
+    _register_alias("w14_sq_stock", {"ENGINE": "django.db.backends.sqlite3", "NAME": db_file})
+    _register_alias("w14_sq_uni", {"ENGINE": "stochelo.backends.sqlite3", "NAME": db_file})
+    conn = connections["w14_sq_stock"]
+    existing = set(conn.introspection.table_names())
+    with conn.schema_editor() as editor:
+        for model in W14_MODELS:
+            if model._meta.db_table not in existing:
+                editor.create_model(model)
+    yield ("w14_sq_stock", "w14_sq_uni")
+    for alias in ("w14_sq_stock", "w14_sq_uni"):
+        try:
+            connections[alias].close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(scope="module")
+def pg_aliases():
+    if not PG_AVAILABLE:
+        pytest.skip("PostgreSQL 18 is not reachable")
+    _register_alias("w14_pg_stock", _pg_cfg("django.db.backends.postgresql"))
+    _register_alias("w14_pg_uni", _pg_cfg("stochelo.backends.postgresql"))
+    conn = connections["w14_pg_stock"]
+    with conn.cursor() as cur:
+        for tbl in reversed(W14_TABLES):
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    with conn.schema_editor() as editor:
+        for model in W14_MODELS:
+            editor.create_model(model)
+    yield ("w14_pg_stock", "w14_pg_uni")
+    try:
+        with connections["w14_pg_stock"].cursor() as cur:
+            for tbl in reversed(W14_TABLES):
+                cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    finally:
+        for alias in ("w14_pg_stock", "w14_pg_uni"):
+            try:
+                connections[alias].close()
+            except Exception:
+                pass
+
+
+def _assert_equal(a, b):
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        assert len(a) == len(b), f"tuple len mismatch: {a!r} vs {b!r}"
+        for x, y in zip(a, b):
+            _assert_equal(x, y)
+        return
+    if isinstance(a, list) and isinstance(b, list):
+        assert len(a) == len(b), f"list len mismatch: {a!r} vs {b!r}"
+        for x, y in zip(a, b):
+            _assert_equal(x, y)
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        assert a.keys() == b.keys(), f"dict keys mismatch: {a.keys()} vs {b.keys()}"
+        for k in a:
+            _assert_equal(a[k], b[k])
+        return
+    assert type(a) is type(b), f"type mismatch: {type(a)!r} ({a!r}) vs {type(b)!r} ({b!r})"
+    if isinstance(a, datetime.datetime):
+        assert a == b
+        assert (a.tzinfo is None) == (b.tzinfo is None)
+        if a.tzinfo is not None:
+            assert a.utcoffset() == b.utcoffset()
+    elif isinstance(a, float):
+        assert a == pytest.approx(b, rel=1e-9, abs=1e-9)
+    else:
+        assert a == b
+
+
+def _compare_pair(
+    stock_alias: str,
+    test_alias: str,
+    query_fn,
+    *,
+    expect_native: bool = True,
+    expect_direct_wire: bool = False,
+    expect_direct_wire_exec: bool = True,
+):
+    assert not stochelo.is_installed()
+    stock = query_fn(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        if expect_direct_wire:
+            with stochelo.direct_driver():
+                native = query_fn(test_alias)
+        else:
+            native = query_fn(test_alias)
+        snap = stochelo.get_telemetry()
+        wire_snap = stochelo.get_wire_telemetry()
+    _assert_equal(native, stock)
+    if expect_native:
+        assert snap.native_executions >= 1, f"expected native execution on {test_alias}, got {snap}"
+        assert snap.fallback_executions == 0, f"unexpected fallback on {test_alias}: {snap}"
+    if expect_direct_wire:
+        assert wire_snap.direct_wire_fallbacks == 0, (
+            f"unexpected wire fallback on {test_alias}: {wire_snap}"
+        )
+        if expect_direct_wire_exec:
+            assert wire_snap.direct_wire_executions >= 1, (
+                f"expected direct wire execution on {test_alias}: {wire_snap}"
+            )
+    return native
+
+
+# =============================================================================
+# 1. Subquery projecting inner KT / KeyTransform / KeyTextTransform / scalars
+# =============================================================================
+
+
+def _seed_subquery_kt_data(alias: str) -> None:
+    _clear_tables(alias)
+    long_text = "A" * 350
+    p1 = W14Parent.objects.using(alias).create(
+        name="Alpha-One", body="alpha body text", score=10, pat="Alpha"
+    )
+    p2 = W14Parent.objects.using(alias).create(
+        name="Beta-Two", body="beta body text", score=25, pat="Beta"
+    )
+    p3 = W14Parent.objects.using(alias).create(
+        name="Gamma-Empty", body="gamma body text", score=40, pat="Gamma"
+    )
+    p4 = W14Parent.objects.using(alias).create(
+        name="Delta-NullJson", body="delta body text", score=15, pat="Delta"
+    )
+    W14Target.objects.using(alias).bulk_create(
+        [
+            W14Target(
+                parent=p1,
+                position=2,
+                label="second",
+                flag=False,
+                weight=20,
+                snapshot={"text": "later item", "meta": {"note": "n2"}, "count": 2},
+            ),
+            W14Target(
+                parent=p1,
+                position=1,
+                label="FirstOne",
+                flag=True,
+                weight=5,
+                snapshot={"text": long_text, "meta": {"note": "top-note"}, "count": 7},
+            ),
+            W14Target(
+                parent=p2,
+                position=1,
+                label="BetaTarget",
+                flag=False,
+                weight=12,
+                snapshot={"text": "short summary", "meta": {"note": "beta-note"}, "count": 3},
+            ),
+            W14Target(
+                parent=p2,
+                position=3,
+                label="BetaLast",
+                flag=True,
+                weight=30,
+                snapshot={"text": "tail", "meta": {"note": "tail-note"}, "count": 9},
+            ),
+            W14Target(
+                parent=p4,
+                position=1,
+                label="NoJson",
+                flag=True,
+                weight=15,
+                snapshot=None,
+            ),
+        ]
+    )
+
+
+def _run_subquery_kt_suite(stock_alias: str, test_alias: str, *, is_unified: bool) -> None:
+    _seed_subquery_kt_data(stock_alias)
+
+    def make_primary_qs(a: str):
+        first_target = (
+            W14Target.objects.using(a)
+            .filter(parent=OuterRef("pk"))
+            .annotate(summary_text=KT("snapshot__text"))
+            .order_by("position", "id")
+        )
+        return (
+            W14Parent.objects.using(a)
+            .annotate(
+                target_count=Count("targets"),
+                target_text=Substr(Subquery(first_target.values("summary_text")[:1]), 1, 300),
+            )
+            .order_by("id")
+        )
+
+    queries = [
+        # Exact target pattern: list(), count(), values(), only(), defer()
+        lambda a: [(p.id, p.name, p.target_count, p.target_text) for p in make_primary_qs(a)],
+        lambda a: make_primary_qs(a).count(),
+        lambda a: list(make_primary_qs(a).values("id", "name", "target_count", "target_text")),
+        lambda a: [
+            (p.id, p.name, p.target_count, p.target_text, sorted(p.get_deferred_fields()))
+            for p in make_primary_qs(a).only("id", "name")
+        ],
+        lambda a: make_primary_qs(a).only("id", "name").count(),
+        lambda a: [
+            (p.id, p.name, p.target_count, p.target_text, sorted(p.get_deferred_fields()))
+            for p in make_primary_qs(a).defer("body")
+        ],
+        # Standalone Subquery(inner.annotate(alias=KT(...)).values("alias")[:1])
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                note=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(n=KT("snapshot__meta__note"))
+                    .order_by("position", "id")
+                    .values("n")[:1]
+                )
+            )
+            .values_list("name", "note")
+            .order_by("id")
+        ),
+        # Coalesce wrapping Subquery with KT
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                note=Coalesce(
+                    Subquery(
+                        W14Target.objects.using(a)
+                        .filter(parent=OuterRef("pk"))
+                        .annotate(n=KT("snapshot__meta__note"))
+                        .order_by("position", "id")
+                        .values("n")[:1]
+                    ),
+                    Value("none"),
+                    output_field=TextField(),
+                )
+            )
+            .values_list("name", "note")
+            .order_by("id")
+        ),
+        # KeyTextTransform (default and explicit output_field) + KeyTransform
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                ktt_default=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(t=KeyTextTransform("text", "snapshot"))
+                    .order_by("position", "id")
+                    .values("t")[:1]
+                ),
+                ktt_explicit=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(t=KeyTextTransform("text", "snapshot", output_field=TextField()))
+                    .order_by("position", "id")
+                    .values("t")[:1]
+                ),
+                kt_meta=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(m=KeyTransform("meta", "snapshot"))
+                    .order_by("position", "id")
+                    .values("m")[:1]
+                ),
+            )
+            .values_list("name", "ktt_default", "ktt_explicit", "kt_meta")
+            .order_by("id")
+        ),
+        # General inner scalar annotations (Lower, arithmetic, Coalesce)
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                first_lower=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(lbl=Lower(F("label")))
+                    .order_by("position", "id")
+                    .values("lbl")[:1]
+                ),
+                first_doubled=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(w2=F("weight") * 2 + 1)
+                    .order_by("position", "id")
+                    .values("w2")[:1]
+                ),
+                first_text_or_label=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(
+                        txt=Coalesce(KT("snapshot__text"), F("label"), output_field=TextField())
+                    )
+                    .order_by("position", "id")
+                    .values("txt")[:1]
+                ),
+            )
+            .values_list("name", "first_lower", "first_doubled", "first_text_or_label")
+            .order_by("id")
+        ),
+        # Boolean Subquery in filter() and exclude()
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(
+                Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .order_by("position", "id")
+                    .values("flag")[:1]
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .exclude(
+                Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .order_by("position", "id")
+                    .values("flag")[:1]
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        # Subquery on RHS of text and range lookups (test_lookups_subquery pattern)
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(
+                name__icontains=Subquery(
+                    W14Parent.objects.using(a)
+                    .filter(pk=OuterRef("pk"))
+                    .values("pat")[:1]
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(
+                score__range=(
+                    Subquery(
+                        W14Target.objects.using(a)
+                        .filter(parent=OuterRef("pk"))
+                        .order_by("position", "id")
+                        .values("weight")[:1]
+                    ),
+                    30,
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .exclude(
+                score__range=(
+                    Subquery(
+                        W14Target.objects.using(a)
+                        .filter(parent=OuterRef("pk"))
+                        .order_by("position", "id")
+                        .values("weight")[:1]
+                    ),
+                    30,
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+    ]
+
+    for q in queries:
+        _compare_pair(stock_alias, test_alias, q, expect_native=True, expect_direct_wire=is_unified)
+
+    # iterator(chunk_size=...) streams natively via chunked cursor
+    iter_queries = [
+        lambda a: [
+            (p.id, p.name, p.target_count, p.target_text)
+            for p in make_primary_qs(a).iterator(chunk_size=2)
+        ],
+        lambda a: [
+            (p.id, p.name, p.target_count, p.target_text)
+            for p in make_primary_qs(a).only("id", "name").iterator(chunk_size=2)
+        ],
+    ]
+    for q in iter_queries:
+        _compare_pair(
+            stock_alias,
+            test_alias,
+            q,
+            expect_native=True,
+            expect_direct_wire=is_unified,
+            expect_direct_wire_exec=False,
+        )
+
+
+def test_subquery_kt_and_lookups_sqlite(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _run_subquery_kt_suite(stock_alias, stock_alias, is_unified=False)
+    _run_subquery_kt_suite(stock_alias, uni_alias, is_unified=True)
+
+
+def test_subquery_kt_and_lookups_postgres(pg_aliases):
+    stock_alias, uni_alias = pg_aliases
+    _run_subquery_kt_suite(stock_alias, stock_alias, is_unified=False)
+    _run_subquery_kt_suite(stock_alias, uni_alias, is_unified=True)
+
+
+# =============================================================================
+# 2. Temporal and DurationField arithmetic (+, -, *, /)
+# =============================================================================
+
+
+def _seed_schedule_data(alias: str) -> None:
+    _clear_tables(alias)
+    utc = datetime.timezone.utc
+    W14Schedule.objects.using(alias).bulk_create(
+        [
+            W14Schedule(
+                label="s1",
+                start=datetime.datetime(2025, 3, 10, 8, 0, 0, tzinfo=utc),
+                end=datetime.datetime(2025, 3, 12, 14, 30, 0, tzinfo=utc),
+                day_start=datetime.date(2025, 3, 10),
+                day_end=datetime.date(2025, 3, 15),
+                clock_start=datetime.time(8, 15, 0),
+                clock_end=datetime.time(11, 45, 30),
+                estimated_time=datetime.timedelta(hours=2, minutes=30),
+                bonus_time=datetime.timedelta(minutes=45),
+                factor_int=3,
+                factor_float=1.5,
+                factor_dec=Decimal("0.50"),
+            ),
+            W14Schedule(
+                label="s2",
+                start=datetime.datetime(2025, 6, 1, 22, 15, 30, 250000, tzinfo=utc),
+                end=datetime.datetime(2025, 6, 2, 1, 15, 30, 750000, tzinfo=utc),
+                day_start=datetime.date(2025, 6, 1),
+                day_end=datetime.date(2025, 6, 4),
+                clock_start=datetime.time(14, 0, 0),
+                clock_end=datetime.time(16, 30, 0),
+                estimated_time=datetime.timedelta(days=1, hours=4),
+                bonus_time=datetime.timedelta(hours=1),
+                factor_int=2,
+                factor_float=2.0,
+                factor_dec=Decimal("2.00"),
+            ),
+            W14Schedule(
+                label="s3_nulls",
+                start=None,
+                end=datetime.datetime(2025, 7, 1, 12, 0, 0, tzinfo=utc),
+                day_start=None,
+                day_end=datetime.date(2025, 7, 1),
+                clock_start=None,
+                clock_end=datetime.time(9, 0, 0),
+                estimated_time=None,
+                bonus_time=datetime.timedelta(minutes=30),
+                factor_int=None,
+                factor_float=None,
+                factor_dec=None,
+            ),
+        ]
+    )
+
+
+def _run_temporal_duration_suite(stock_alias: str, test_alias: str, *, is_unified: bool) -> None:
+    _seed_schedule_data(stock_alias)
+    delta_2d = datetime.timedelta(days=2)
+    delta_90m = datetime.timedelta(hours=1, minutes=30)
+    delta_5h = datetime.timedelta(hours=5)
+
+    queries = [
+        # DateTime +/- timedelta (both operand orders) and DateTime +/- DurationField
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                dt_plus_lit=F("start") + delta_90m,
+                lit_plus_dt=delta_90m + F("start"),
+                dt_minus_lit=F("end") - delta_2d,
+                dt_plus_dur=F("start") + F("estimated_time"),
+                dur_plus_dt=F("estimated_time") + F("start"),
+                dt_minus_dur=F("end") - F("estimated_time"),
+            )
+            .values_list(
+                "label",
+                "dt_plus_lit",
+                "lit_plus_dt",
+                "dt_minus_lit",
+                "dt_plus_dur",
+                "dur_plus_dt",
+                "dt_minus_dur",
+            )
+            .order_by("id")
+        ),
+        # Date +/- timedelta (both orders) and Date +/- DurationField
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                d_plus=F("day_start") + delta_2d,
+                lit_plus_d=delta_2d + F("day_start"),
+                d_minus=F("day_end") - delta_2d,
+                d_plus_dur=ExpressionWrapper(
+                    F("day_start") + F("estimated_time"), output_field=DateField()
+                ),
+            )
+            .values_list("label", "d_plus", "lit_plus_d", "d_minus", "d_plus_dur")
+            .order_by("id")
+        ),
+        # DateTime - DateTime, Date - Date, Time - Time -> DurationField
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                dt_diff=F("end") - F("start"),
+                d_diff=F("day_end") - F("day_start"),
+                t_diff=F("clock_end") - F("clock_start"),
+            )
+            .values_list("label", "dt_diff", "d_diff", "t_diff")
+            .order_by("id")
+        ),
+        # DurationField +/- DurationField / timedelta, and * / scalars (int, float, Decimal, F)
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                dur_add=F("estimated_time") + F("bonus_time"),
+                dur_sub=F("estimated_time") - F("bonus_time"),
+                dur_add_lit=F("estimated_time") + delta_5h,
+                lit_sub_dur=delta_2d - F("estimated_time"),
+                dur_mul_i=ExpressionWrapper(F("estimated_time") * 2, output_field=DurationField()),
+                i_mul_dur=ExpressionWrapper(3 * F("bonus_time"), output_field=DurationField()),
+                dur_mul_f=ExpressionWrapper(F("estimated_time") * 1.5, output_field=DurationField()),
+                f_mul_dur=ExpressionWrapper(0.5 * F("estimated_time"), output_field=DurationField()),
+                dur_mul_d=ExpressionWrapper(
+                    F("estimated_time") * Decimal("0.5"), output_field=DurationField()
+                ),
+                dur_div_i=ExpressionWrapper(F("estimated_time") / 2, output_field=DurationField()),
+                dur_div_f=ExpressionWrapper(F("estimated_time") / 0.5, output_field=DurationField()),
+                dur_mul_col=ExpressionWrapper(
+                    F("estimated_time") * F("factor_int"), output_field=DurationField()
+                ),
+                col_mul_dur=ExpressionWrapper(
+                    F("factor_float") * F("estimated_time"), output_field=DurationField()
+                ),
+                dur_div_col=ExpressionWrapper(
+                    F("estimated_time") / F("factor_int"), output_field=DurationField()
+                ),
+            )
+            .values_list(
+                "label",
+                "dur_add",
+                "dur_sub",
+                "dur_add_lit",
+                "lit_sub_dur",
+                "dur_mul_i",
+                "i_mul_dur",
+                "dur_mul_f",
+                "f_mul_dur",
+                "dur_mul_d",
+                "dur_div_i",
+                "dur_div_f",
+                "dur_mul_col",
+                "col_mul_dur",
+                "dur_div_col",
+            )
+            .order_by("id")
+        ),
+        # NULL propagation with typed Value(None, output_field=DurationField())
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                null_add=F("start") + Value(None, output_field=DurationField()),
+                null_mul=ExpressionWrapper(
+                    F("estimated_time") * Value(None, output_field=IntegerField()),
+                    output_field=DurationField(),
+                ),
+            )
+            .values_list("label", "null_add", "null_mul")
+            .order_by("id")
+        ),
+        # filter() and exclude() with temporal/duration expressions (including NULL rows)
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .filter(end__gt=F("start") + delta_2d)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .exclude(end__gt=F("start") + delta_2d)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .filter(day_end__gt=F("day_start") + delta_2d)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .filter(start__gt=F("day_start") + delta_5h)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(span=F("end") - F("start"))
+            .filter(span__gte=datetime.timedelta(days=1))
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(
+                doubled=ExpressionWrapper(F("estimated_time") * 2, output_field=DurationField())
+            )
+            .exclude(doubled__gt=datetime.timedelta(hours=10))
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+    ]
+
+    for q in queries:
+        _compare_pair(stock_alias, test_alias, q, expect_native=True, expect_direct_wire=is_unified)
+
+    # Unwrapped DurationField * int in annotate() must preserve Django's FieldError
+    with stochelo.patch_django():
+        with pytest.raises(FieldError):
+            list(W14Schedule.objects.using(test_alias).annotate(bad=F("estimated_time") * 2))
+
+    # update() with temporal/duration expressions (direct and annotated)
+    def run_updates(a: str):
+        _seed_schedule_data(a)
+        n1 = W14Schedule.objects.using(a).update(
+            start=F("start") + delta_90m,
+            end=F("end") - delta_5h,
+            estimated_time=F("estimated_time") * 2,
+        )
+        n2 = (
+            W14Schedule.objects.using(a)
+            .annotate(shifted_day=F("day_start") + delta_2d)
+            .filter(label="s1")
+            .update(day_start=F("shifted_day"))
+        )
+        rows = list(
+            W14Schedule.objects.using(a)
+            .values_list("label", "start", "end", "day_start", "estimated_time")
+            .order_by("id")
+        )
+        return (n1, n2, rows)
+
+    assert not stochelo.is_installed()
+    stock_upd = run_updates(stock_alias)
+    _seed_schedule_data(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        n1 = W14Schedule.objects.using(test_alias).update(
+            start=F("start") + delta_90m,
+            end=F("end") - delta_5h,
+            estimated_time=F("estimated_time") * 2,
+        )
+        n2 = (
+            W14Schedule.objects.using(test_alias)
+            .annotate(shifted_day=F("day_start") + delta_2d)
+            .filter(label="s1")
+            .update(day_start=F("shifted_day"))
+        )
+        snap = stochelo.get_telemetry()
+    native_rows = list(
+        W14Schedule.objects.using(stock_alias)
+        .values_list("label", "start", "end", "day_start", "estimated_time")
+        .order_by("id")
+    )
+    _assert_equal((n1, n2, native_rows), stock_upd)
+    assert snap.native_executions == 2, f"expected 2 native updates on {test_alias}, got {snap}"
+    assert snap.fallback_executions == 0, f"unexpected fallback on updates on {test_alias}: {snap}"
+
+
+def test_temporal_and_duration_arithmetic_sqlite(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _run_temporal_duration_suite(stock_alias, stock_alias, is_unified=False)
+    _run_temporal_duration_suite(stock_alias, uni_alias, is_unified=True)
+
+
+def test_temporal_and_duration_arithmetic_postgres(pg_aliases):
+    stock_alias, uni_alias = pg_aliases
+    _run_temporal_duration_suite(stock_alias, stock_alias, is_unified=False)
+    _run_temporal_duration_suite(stock_alias, uni_alias, is_unified=True)
+
+
+# =============================================================================
+# 3. Trunc(..., tzinfo=...) and Extract(..., tzinfo=...) with explicit tzinfo
+# =============================================================================
+
+
+def _seed_tz_data(alias: str) -> None:
+    _clear_tables(alias)
+    utc = datetime.timezone.utc
+    W14Schedule.objects.using(alias).bulk_create(
+        [
+            W14Schedule(
+                label="summer_melb",
+                start=datetime.datetime(2025, 1, 15, 13, 45, 22, tzinfo=utc),
+                day_start=datetime.date(2025, 1, 15),
+            ),
+            W14Schedule(
+                label="winter_melb",
+                start=datetime.datetime(2025, 7, 15, 23, 30, 5, tzinfo=utc),
+                day_start=datetime.date(2025, 7, 15),
+            ),
+            W14Schedule(
+                label="year_boundary",
+                start=datetime.datetime(2024, 12, 31, 18, 15, 0, tzinfo=utc),
+                day_start=datetime.date(2024, 12, 31),
+            ),
+            W14Schedule(
+                label="null_dt",
+                start=None,
+                day_start=None,
+            ),
+        ]
+    )
+
+
+def _run_tzinfo_trunc_extract_suite(stock_alias: str, test_alias: str, *, is_unified: bool) -> None:
+    _seed_tz_data(stock_alias)
+    tz_cases = [
+        ZoneInfo("Australia/Melbourne"),
+        ZoneInfo("America/Los_Angeles"),
+        ZoneInfo("Asia/Ust-Nera"),
+        ZoneInfo("Etc/GMT+10"),
+        datetime.timezone.utc,
+        datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
+        datetime.timezone(datetime.timedelta(hours=-4)),
+    ]
+
+    for tz in tz_cases:
+        _compare_pair(
+            stock_alias,
+            test_alias,
+            lambda a, tz=tz: list(
+                W14Schedule.objects.using(a)
+                .annotate(
+                    t_yr=TruncYear("start", tzinfo=tz),
+                    t_mo=TruncMonth("start", tzinfo=tz),
+                    t_dy=TruncDay("start", tzinfo=tz),
+                    t_hr=TruncHour("start", tzinfo=tz),
+                    t_min=Trunc("start", "minute", tzinfo=tz),
+                    t_date=TruncDate("start", tzinfo=tz),
+                    t_time=TruncTime("start", tzinfo=tz),
+                    e_yr=ExtractYear("start", tzinfo=tz),
+                    e_iyr=ExtractIsoYear("start", tzinfo=tz),
+                    e_dy=ExtractDay("start", tzinfo=tz),
+                    e_hr=ExtractHour("start", tzinfo=tz),
+                    e_min=ExtractMinute("start", tzinfo=tz),
+                    e_wd=Extract("start", "week_day", tzinfo=tz),
+                )
+                .values_list(
+                    "label",
+                    "t_yr",
+                    "t_mo",
+                    "t_dy",
+                    "t_hr",
+                    "t_min",
+                    "t_date",
+                    "t_time",
+                    "e_yr",
+                    "e_iyr",
+                    "e_dy",
+                    "e_hr",
+                    "e_min",
+                    "e_wd",
+                )
+                .order_by("id")
+            ),
+            expect_native=True,
+            expect_direct_wire=is_unified,
+        )
+
+    # Filter and exclude on explicit-tzinfo Trunc / Extract annotations
+    melb = ZoneInfo("Australia/Melbourne")
+    la = ZoneInfo("America/Los_Angeles")
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(melb_yr=Extract("start", "year", tzinfo=melb))
+            .filter(melb_yr=2025)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        expect_native=True,
+        expect_direct_wire=is_unified,
+    )
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(melb_hr=ExtractHour("start", tzinfo=melb))
+            .filter(melb_hr=5)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        expect_native=True,
+        expect_direct_wire=is_unified,
+    )
+    # ExtractYear with explicit tzinfo filtered by direct literal preserves Django YearLookup parity
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(melb_yr=ExtractYear("start", tzinfo=melb))
+            .filter(melb_yr=2025)
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        expect_native=False,
+        expect_direct_wire=False,
+    )
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        lambda a: list(
+            W14Schedule.objects.using(a)
+            .annotate(la_day=TruncDate("start", tzinfo=la))
+            .exclude(la_day=datetime.date(2024, 12, 31))
+            .values_list("label", flat=True)
+            .order_by("id")
+        ),
+        expect_native=True,
+        expect_direct_wire=is_unified,
+    )
+
+    # Dynamic timezone.override reusing the same QuerySet definition
+    def run_dynamic_override(a: str):
+        base_qs = (
+            W14Schedule.objects.using(a)
+            .annotate(hr=ExtractHour("start"), day=TruncDay("start"))
+            .values_list("label", "hr", "day")
+            .order_by("id")
+        )
+        with timezone.override("Australia/Melbourne"):
+            r_melb = list(base_qs)
+        with timezone.override("America/Los_Angeles"):
+            r_la = list(base_qs)
+        return (r_melb, r_la)
+
+    _compare_pair(
+        stock_alias,
+        test_alias,
+        run_dynamic_override,
+        expect_native=True,
+        expect_direct_wire=is_unified,
+    )
+
+    # Non-DateTimeField with tzinfo must preserve Django's ValueError
+    with stochelo.patch_django():
+        with pytest.raises(ValueError, match="tzinfo can only be used with DateTimeField"):
+            list(W14Schedule.objects.using(test_alias).annotate(x=Trunc("day_start", "day", tzinfo=melb)))
+        with pytest.raises(ValueError, match="tzinfo can only be used with DateTimeField"):
+            list(W14Schedule.objects.using(test_alias).annotate(x=TruncDay("day_start", tzinfo=melb)))
+        with pytest.raises(ValueError, match="tzinfo can only be used with DateTimeField"):
+            list(W14Schedule.objects.using(test_alias).annotate(x=ExtractYear("day_start", tzinfo=melb)))
+        with pytest.raises(ValueError):
+            list(W14Schedule.objects.using(test_alias).annotate(x=ExtractHour("day_start", tzinfo=melb)))
+
+
+def test_trunc_extract_tzinfo_sqlite(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _run_tzinfo_trunc_extract_suite(stock_alias, stock_alias, is_unified=False)
+    _run_tzinfo_trunc_extract_suite(stock_alias, uni_alias, is_unified=True)
+
+
+def test_trunc_extract_tzinfo_postgres(pg_aliases):
+    stock_alias, uni_alias = pg_aliases
+    _run_tzinfo_trunc_extract_suite(stock_alias, stock_alias, is_unified=False)
+    _run_tzinfo_trunc_extract_suite(stock_alias, uni_alias, is_unified=True)
+
+
+# =============================================================================
+# 4. Sliced expressions (F("name")[:3], Expression[start:stop])
+# =============================================================================
+
+
+def _seed_sliced_data(alias: str) -> None:
+    _clear_tables(alias)
+    p1 = W14Parent.objects.using(alias).create(name="abcdefghij", body="0123456789xyz", score=1)
+    p2 = W14Parent.objects.using(alias).create(name="Short", body="hello world", score=2)
+    p3 = W14Parent.objects.using(alias).create(name="WXYZ1234", body="trailing", score=3)
+    W14Target.objects.using(alias).create(parent=p1, position=1, label="abc_match")
+    W14Target.objects.using(alias).create(parent=p2, position=1, label="Sho_match")
+    W14Target.objects.using(alias).create(parent=p3, position=1, label="other")
+
+
+def _run_sliced_suite(stock_alias: str, test_alias: str, *, is_unified: bool) -> None:
+    _seed_sliced_data(stock_alias)
+
+    queries = [
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                lo=Lower(F("name")),
+                up_sub=Upper(Substr(F("name"), 2, 5)),
+            )
+            .annotate(
+                s_prefix=F("name")[:3],
+                s_suffix=F("name")[3:],
+                s_mid=F("name")[2:5],
+                s_all=F("name")[:],
+                s_idx0=F("name")[0],
+                s_idx4=F("name")[4],
+                s_empty=F("name")[2:2],
+                s_oob=F("name")[50:60],
+                s_nested1=F("name")[:6][:4],
+                s_nested2=F("name")[1:][:3],
+                s_nested3=F("name")[1:8][2:5],
+                s_text=F("body")[:6],
+                s_lower=F("lo")[:4],
+                s_upper_sub=F("up_sub")[:3],
+            )
+            .values_list(
+                "name",
+                "s_prefix",
+                "s_suffix",
+                "s_mid",
+                "s_all",
+                "s_idx0",
+                "s_idx4",
+                "s_empty",
+                "s_oob",
+                "s_nested1",
+                "s_nested2",
+                "s_nested3",
+                "s_text",
+                "s_lower",
+                "s_upper_sub",
+            )
+            .order_by("id")
+        ),
+        # filter() and exclude() with Sliced
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(pref=F("name")[:3])
+            .filter(pref="abc")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(name__startswith=F("name")[:2])
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        # Sliced annotation inside Subquery and exclude()
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(
+                first_lbl_prefix=Subquery(
+                    W14Target.objects.using(a)
+                    .filter(parent=OuterRef("pk"))
+                    .annotate(p=F("label")[:3])
+                    .order_by("position", "id")
+                    .values("p")[:1]
+                )
+            )
+            .values_list("name", "first_lbl_prefix")
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .annotate(pref=F("name")[:3])
+            .exclude(pref="abc")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+    ]
+
+    for q in queries:
+        _compare_pair(stock_alias, test_alias, q, expect_native=True, expect_direct_wire=is_unified)
+
+    # update() and Model.save(update_fields=...) with Sliced expressions
+    def run_write_flow(a: str):
+        _seed_sliced_data(a)
+        upd_count = (
+            W14Parent.objects.using(a)
+            .filter(score=1)
+            .update(name=F("name")[:4], body=F("body")[2:8])
+        )
+        obj = W14Parent.objects.using(a).get(score=2)
+        obj.name = F("name")[:3]
+        obj.save(update_fields=["name"])
+        obj.refresh_from_db(using=a)
+        all_rows = list(
+            W14Parent.objects.using(a).values_list("score", "name", "body").order_by("score")
+        )
+        return (upd_count, obj.name, all_rows)
+
+    assert not stochelo.is_installed()
+    stock_res = run_write_flow(stock_alias)
+
+    _seed_sliced_data(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        upd_count = (
+            W14Parent.objects.using(test_alias)
+            .filter(score=1)
+            .update(name=F("name")[:4], body=F("body")[2:8])
+        )
+        obj = W14Parent.objects.using(test_alias).get(score=2)
+        obj.name = F("name")[:3]
+        obj.save(update_fields=["name"])
+        saved_name_after_save = obj.name
+        obj.refresh_from_db(using=test_alias)
+        snap = stochelo.get_telemetry()
+    native_rows = list(
+        W14Parent.objects.using(stock_alias).values_list("score", "name", "body").order_by("score")
+    )
+    _assert_equal((upd_count, obj.name, native_rows), stock_res)
+    if connections[test_alias].features.can_return_columns_from_insert:
+        assert saved_name_after_save == "Sho"
+    assert snap.native_executions >= 3, f"expected native executions on {test_alias}, got {snap}"
+    assert snap.fallback_executions == 0, f"unexpected fallback on sliced writes on {test_alias}: {snap}"
+
+    # Invalid slice bounds must raise Django's ValueError
+    with stochelo.patch_django():
+        with pytest.raises(ValueError):
+            _ = F("name")[-1:]
+        with pytest.raises(ValueError):
+            _ = F("name")[0:4:2]
+        with pytest.raises(ValueError):
+            _ = F("name")[5:2]
+        with pytest.raises(ValueError):
+            _ = F("name")[-2]
+
+
+def test_sliced_expressions_sqlite(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _run_sliced_suite(stock_alias, stock_alias, is_unified=False)
+    _run_sliced_suite(stock_alias, uni_alias, is_unified=True)
+
+
+def test_sliced_expressions_postgres(pg_aliases):
+    stock_alias, uni_alias = pg_aliases
+    _run_sliced_suite(stock_alias, stock_alias, is_unified=False)
+    _run_sliced_suite(stock_alias, uni_alias, is_unified=True)
+
+
+# =============================================================================
+# 5. UUIDField hyphenless and hyphenated pattern lookups
+# =============================================================================
+
+
+def _seed_uuid_data(alias: str) -> None:
+    _clear_tables(alias)
+    W14Parent.objects.using(alias).bulk_create(
+        [
+            W14Parent(name="u_a", code_uid=U_A, pat="550e8400-e29b", score=1),
+            W14Parent(name="u_b", code_uid=U_B, pat="34564789", score=2),
+            W14Parent(name="u_c", code_uid=U_C, pat="AABBCCDDEEFF", score=3),
+            W14Parent(name="u_null", code_uid=None, pat="550e8400", score=4),
+        ]
+    )
+
+
+def _run_uuid_lookup_suite(stock_alias: str, test_alias: str, *, is_unified: bool) -> None:
+    _seed_uuid_data(stock_alias)
+
+    queries = [
+        # Literal hyphenated and hyphenless lookups
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__iexact=str(U_A).upper())
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__iexact=U_A.hex.upper())
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__contains="550e8400-e29b")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__contains="550e8400e29b")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__icontains="E29B-41D4")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__icontains="E29B41D4")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__startswith="abcdef12-3456")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__istartswith="ABCDEF123456")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__endswith="8899-aabbccddeeff")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__iendswith="8899AABBCCDDEEFF")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__regex=r"^550e8400.*440000$")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__iregex=r"^ABCDEF12.*5678$")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        # Expression RHS on UUIDField (F, Concat, Subquery)
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__contains=F("pat"))
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__icontains=F("pat"))
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(code_uid__iendswith=F("pat"))
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(
+                code_uid__startswith=Concat(Value("550e8400"), Value("-e29b"), output_field=CharField())
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .filter(
+                code_uid__icontains=Subquery(
+                    W14Parent.objects.using(a).filter(score=1).values("pat")[:1]
+                )
+            )
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        # exclude() 3VL with NULL code_uid row
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .exclude(code_uid__icontains="550e8400-e29b")
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+        lambda a: list(
+            W14Parent.objects.using(a)
+            .exclude(code_uid__icontains=F("pat"))
+            .values_list("name", flat=True)
+            .order_by("id")
+        ),
+    ]
+
+    for q in queries:
+        _compare_pair(stock_alias, test_alias, q, expect_native=True, expect_direct_wire=is_unified)
+
+
+def test_uuid_pattern_lookups_sqlite(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _run_uuid_lookup_suite(stock_alias, stock_alias, is_unified=False)
+    _run_uuid_lookup_suite(stock_alias, uni_alias, is_unified=True)
+
+
+def test_uuid_pattern_lookups_postgres(pg_aliases):
+    stock_alias, uni_alias = pg_aliases
+    _run_uuid_lookup_suite(stock_alias, stock_alias, is_unified=False)
+    _run_uuid_lookup_suite(stock_alias, uni_alias, is_unified=True)

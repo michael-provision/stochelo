@@ -3,9 +3,9 @@ import Stochelo.NestedJsonRichWritesCache
 namespace Stochelo
 
 /-!
-# PR 15 Machine-Checked Proofs (`NestedJsonRichWritesCacheProofs.lean`)
+# Nested JSON, Rich Writes & Cache Proofs (`NestedJsonRichWritesCacheProofs.lean`)
 
-16 machine-checked theorems covering all PR 15 invariants (complete proofs, standard axioms only):
+16 machine-checked theorems covering nested JSON lookups, validated rich-string writes, and wire metadata caching (complete proofs, standard axioms only):
 1. `evalJsonPath_append`
 2. `evalNestedJsonHasKeys_iff_all_pathExists`
 3. `evalNestedJsonHasAnyKeys_iff_any_pathExists`

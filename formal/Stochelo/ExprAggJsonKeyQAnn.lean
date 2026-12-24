@@ -6,7 +6,7 @@ namespace Stochelo.ExprAggJsonKeyQAnn
 open Stochelo
 
 /-!
-# PR 21 Formal Semantics: Expression-Argument Aggregates, `KeyTransform`/`KeyTextTransform`,
+# Formal Semantics: Expression-Argument Aggregates, `KeyTransform`/`KeyTextTransform`,
 # Boolean `Q(...)` Annotations, and Alias-Shadowed `values().annotate(...)`
 
 Executable specifications for:

@@ -6,14 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 
 fn quote_ident(out: &mut String, ident: &str) {
-    out.push('"');
-    for ch in ident.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
+    crate::compiler::quote_identifier(out, ident);
 }
 
 fn push_qual_col(out: &mut String, table: &str, col: &str) {
@@ -781,6 +774,15 @@ mod tests {
         assert_eq!(
             sql,
             "UPDATE \"my\"\"tbl\" SET \"c\"\"1\" = %s WHERE \"my\"\"tbl\".\"pk\"\"col\" = %s"
+        );
+    }
+
+    #[test]
+    fn quote_ident_preserves_prequoted_identifiers() {
+        let sql = compile_pk_update_sql("\"foo\"", "\"quoted_id\"", &["\"val\"".to_string()]);
+        assert_eq!(
+            sql,
+            "UPDATE \"foo\" SET \"val\" = %s WHERE \"foo\".\"quoted_id\" = %s"
         );
     }
 }

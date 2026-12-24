@@ -338,16 +338,16 @@ theorem modelSave_routing_sound (req : ModelSaveRequest) :
     cases fi <;> cases fu <;> cases uf <;> cases pk <;> cases add <;> cases defPk <;> cases ex <;>
       simp [planModelSave]
 
-/-- Theorem U12: Bidirectional soundness of the Slice 8 write strangler router. -/
-theorem routeSlice8Write_sound (req : Slice8WriteRouteRequest) :
-    routeSlice8Write req = .native ↔
+/-- Theorem U12: Bidirectional soundness of the upsert and instance-write router. -/
+theorem routeUpsertWrite_sound (req : UpsertWriteRouteRequest) :
+    routeUpsertWrite req = .native ↔
       req.supportedVendor = true ∧
       req.concreteNonProxyModel = true ∧
       req.standardSaveAndManager = true ∧
       req.noSaveSignals = true ∧
       req.standardFieldPreSave = true ∧
       req.validOptionsAndValues = true := by
-  unfold routeSlice8Write
+  unfold routeUpsertWrite
   cases req
   simp
 

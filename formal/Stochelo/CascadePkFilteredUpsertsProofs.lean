@@ -3,9 +3,9 @@ import Stochelo.CascadePkFilteredUpserts
 namespace Stochelo
 
 /-!
-# PR 16 Machine-Checked Proofs (`CascadePkFilteredUpsertsProofs.lean`)
+# Cascade PK & Filtered Upsert Proofs (`CascadePkFilteredUpsertsProofs.lean`)
 
-15 machine-checked theorems covering all PR 16 invariants (complete proofs, standard axioms only):
+15 machine-checked theorems covering cascade PK normalization, filtered upserts, and per-model cache isolation (complete proofs, standard axioms only):
 1.  `nativeNormalizeInstancePk_eq_django`
 2.  `nativeNormalizeInstancePk_idempotent`
 3.  `nativePrepPkParam_eq_django`
