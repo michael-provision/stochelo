@@ -471,6 +471,64 @@ def test_django60_and_61_compat_baseline(sqlite_aliases):
                 vl_qs.in_bulk([b.pk for b in books])
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("patched", [False, True])
+def test_in_place_queryset_builders(sqlite_aliases, patched):
+    stock_alias, _ = sqlite_aliases
+    _seed_library(stock_alias)
+    with stochelo.patch_django() if patched else nullcontext():
+        original = W23Book.objects.using(stock_alias).order_by("pages")
+        qs = original.filter(pages__gte=200)
+        with qs._avoid_cloning():
+            qs.filter(pages__lte=300)
+            assert qs.exclude(title="B2") is qs
+            assert qs.order_by("-pages") is qs
+            assert qs.annotate(label=F("title")) is qs
+            assert qs.values_list("label", flat=True) is qs
+            clone = qs._clone()
+            assert clone is not qs
+            assert clone.all() is not clone
+        assert qs.exclude(label="B3") is not qs
+        assert list(qs) == ["B3"]
+        assert list(clone) == ["B3"]
+        assert list(original.values_list("title", flat=True)) == ["B1", "B2", "B3", "B4"]
+
+        explicit = original._disable_cloning()
+        assert explicit is original
+        assert explicit.filter(title="B2") is original
+        assert explicit._enable_cloning() is original
+        assert explicit.exclude(title="B2") is not original
+        assert list(original.values_list("title", flat=True)) == ["B2"]
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("patched", [False, True])
+def test_in_place_queryset_observed_query(sqlite_aliases, patched):
+    stock_alias, _ = sqlite_aliases
+    _seed_library(stock_alias)
+    with stochelo.patch_django() if patched else nullcontext():
+        qs = W23Book.objects.using(stock_alias)
+        query = qs.query
+        with qs._avoid_cloning():
+            assert qs.filter(title="B1") is qs
+            assert qs.query is query
+        assert list(qs.values_list("title", flat=True)) == ["B1"]
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("patched", [False, True])
+def test_in_place_queryset_combined(sqlite_aliases, patched):
+    stock_alias, _ = sqlite_aliases
+    _seed_library(stock_alias)
+    with stochelo.patch_django() if patched else nullcontext():
+        books = W23Book.objects.using(stock_alias)
+        qs = books.filter(pages=100).union(books.filter(pages=300))
+        with qs._avoid_cloning():
+            assert qs.order_by("-title") is qs
+            assert qs.values_list("title", flat=True) is qs
+        assert list(qs) == ["B3", "B1"]
+
+
 # ---------------------------------------------------------------------------
 # 1. QuerySet.fetch_mode() Parity (SQLite + Live PG 18 + Direct Wire + Async)
 # ---------------------------------------------------------------------------

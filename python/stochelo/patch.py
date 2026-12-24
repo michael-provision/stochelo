@@ -1268,6 +1268,10 @@ def _clone_native_queryset(
     *,
     for_clone: bool = False,
 ) -> QuerySet:
+    if HAS_FETCH_MODES and not for_clone and not getattr(qs, "_cloning_enabled", True):
+        qs._native_plan = next_plan
+        qs._native_ops = next_ops
+        return _patched_chain(qs)
     clone = _OBJ_NEW(type(qs))
     d = qs.__dict__.copy()
     d["_native_plan"] = next_plan
@@ -1405,6 +1409,9 @@ def _ensure_native_plan(qs: QuerySet) -> NativeQueryPlan | None:
         if is_tracked_query(q):
             if not validate_tracked_query(qs, q):
                 return None
+            if HAS_FETCH_MODES and not getattr(qs, "_cloning_enabled", True):
+                _materialize_django_query(qs, "direct_query_access")
+                return None
             if qs._deferred_filter is not None and qs._native_plan is not None:
                 detach_tracked_query(q)
                 qs._query = None
@@ -1421,6 +1428,9 @@ def _ensure_native_combinator_plan(qs: QuerySet) -> Any:
     if comb_plan is None:
         return None
     if qs._query is not None and has_non_shadow_query(qs):
+        return None
+    if HAS_FETCH_MODES and not getattr(qs, "_cloning_enabled", True):
+        _materialize_django_query(qs, "direct_query_access")
         return None
     return qs._native_combinator_plan
 
@@ -1736,6 +1746,7 @@ def _patched_fetch_mode(self: QuerySet, fetch_mode: Any) -> QuerySet:
 def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
     if (
         qs._native_plan is not None
+        or (HAS_FETCH_MODES and not getattr(qs, "_cloning_enabled", True))
         or qs._native_combinator_plan is not None
         or qs._query is None
         or (
