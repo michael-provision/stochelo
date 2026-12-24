@@ -643,6 +643,8 @@ class SyncPgPool:
         conn = self.getconn(timeout=timeout)
         try:
             yield conn
+            if not getattr(conn, "_closed", False) and conn.in_transaction:
+                conn.commit()
         finally:
             self.putconn(conn)
 
