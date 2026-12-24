@@ -317,6 +317,102 @@ def test_sync_pool_psycopg_pool_facade_properties_open_getconn_putconn_and_conte
         other_pool.close()
 
 
+@pytest.mark.parametrize("health_checks", [True, False])
+def test_custom_pool_check_retries_rejected_sessions_and_checks_reuse(health_checks):
+    checked = []
+    pids = []
+
+    class Check:
+        __hash__ = None
+
+        def __call__(self, conn):
+            checked.append(conn)
+            pids.append(conn.execute("SELECT pg_backend_pid()").fetchone()[0])
+            if len(checked) == 1:
+                raise psycopg.OperationalError("reject this connection")
+            if len(checked) == 3:
+                conn.close()
+
+    check = Check()
+    options = {"pool": {"min_size": 0, "max_size": 1, "timeout": 2.0, "check": check}}
+    wrapper = StocheloPgDatabaseWrapper(
+        _pg_settings_dict(options=options, conn_health_checks=health_checks),
+        alias="custom_pool_check",
+    )
+    try:
+        pool = wrapper.pool
+        assert pool._check is check
+        with wrapper.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid()")
+            assert cur.fetchone() == (pids[1],)
+        assert wrapper.connection is checked[1]
+        assert checked[0].closed
+        assert pids[0] != pids[1]
+        wrapper.close()
+        pool.check()
+        assert len(checked) == 2
+        with pool.connection() as conn:
+            assert conn is checked[3]
+            assert checked[2].closed
+            assert pids[1] == pids[2] != pids[3] == conn.info.backend_pid
+        raw = pool.acquire()
+        try:
+            assert pids[4] == pids[3]
+            assert checked[4].closed
+        finally:
+            pool.release(raw)
+        assert pool.get_stats()["active"] == 0
+        assert pool.get_stats()["discards"] == 2
+        assert pool.get_stats()["requests_num"] == 3
+        assert options["pool"]["check"] is check
+    finally:
+        wrapper.close()
+        wrapper.close_pool()
+
+
+def test_custom_pool_check_timeout_and_interruption_release_the_only_slot():
+    attempts = []
+    error = psycopg.OperationalError("unhealthy")
+
+    def check(conn):
+        attempts.append(conn)
+        if error:
+            raise error
+
+    options = {"pool": {"min_size": 0, "max_size": 1, "check": check}}
+    wrapper = StocheloPgDatabaseWrapper(
+        _pg_settings_dict(options=options), alias="pool_check_failed"
+    )
+    try:
+        pool = wrapper.pool
+        with pytest.raises(psycopg.OperationalError, match="timed out"):
+            pool.getconn(timeout=0.1)
+        assert attempts and all(conn.closed for conn in attempts)
+        assert pool.get_stats()["total"] == 0
+        assert pool.get_stats()["timeouts"] == 1
+        error = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            pool.getconn()
+        assert attempts[-1].closed
+        assert pool.get_stats()["total"] == 0
+        error = None
+        with pool.connection() as conn:
+            assert conn is attempts[-1]
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        wrapper.close_pool()
+
+
+def test_explicit_none_disables_default_pool_check():
+    cfg = _pg_settings_dict(options={"pool": {"check": None}}, conn_health_checks=True)
+    wrapper = StocheloPgDatabaseWrapper(cfg, alias="pool_disabled_check")
+    try:
+        assert wrapper.pool._check is None
+        assert cfg["OPTIONS"]["pool"] == {"check": None}
+    finally:
+        wrapper.close_pool()
+
+
 def test_pool_connection_commits_only_on_success():
     pool = SyncPgPool(
         alias="pool_transaction",
