@@ -105,6 +105,8 @@ async def publish_article(article_id: int):
         await Article.objects.filter(pk=article.pk).aupdate(published=True)
 ```
 
+Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
+
 ## Safe Production Rollout
 
 `stochelo` includes built-in controls for gradual adoption and instant rollback:
