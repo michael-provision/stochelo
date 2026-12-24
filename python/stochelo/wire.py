@@ -439,9 +439,8 @@ def resolve_pg_prepare_threshold(
     settings_dict: dict[str, Any],
 ) -> tuple[int | None, str | None]:
     options = settings_dict.get("OPTIONS") or {}
-    if "prepare_threshold" not in options:
-        return 0, None
-    val = options["prepare_threshold"]
+    default = None if options.get("server_side_binding") is True else 0
+    val = options.get("prepare_threshold", default)
     if val is None:
         return None, None
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:

@@ -65,6 +65,7 @@ from stochelo.wire import (
     pg_client_numeric_params,
     record_server_side_cursor_fetch,
     register_fork_handler,
+    resolve_pg_prepare_threshold,
 )
 
 register_fork_handler()
@@ -249,17 +250,13 @@ def _normalize_pg_host(raw_host: Any) -> str:
 
 
 def _resolve_pg_prepare_threshold(options: Mapping[str, Any]) -> int | None:
-    if "prepare_threshold" not in options:
-        return 0
-    val = options["prepare_threshold"]
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+    threshold, error = resolve_pg_prepare_threshold({"OPTIONS": options})
+    if error is not None:
         raise ImproperlyConfigured(
-            f"Invalid prepare_threshold {val!r} specified. "
+            f"Invalid prepare_threshold {options['prepare_threshold']!r} specified. "
             "Use None or a non-negative integer."
         )
-    return val
+    return threshold
 
 
 def _quote_pg_dsn_value(val: str) -> str:
