@@ -557,6 +557,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "700d18fa267b73b9b521fd7e13580e2f446916f176cacee1ab63fcc8191f1655"
 dependencies = [
  "libc",
+ "lock_api",
  "once_cell",
  "portable-atomic",
  "pyo3-build-config",
@@ -861,6 +862,7 @@ name = "stochelo"
 version = "0.1.25"
 dependencies = [
  "futures-util",
+ "parking_lot",
  "postgres",
  "pyo3",
  "rusqlite",

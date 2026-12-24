@@ -271,6 +271,112 @@ def test_sqlite_executemany_rejects_reads_before_calling_functions(rows):
         assert session.dbapi_execute("SELECT x FROM t ORDER BY x", None)[0] == [(1,), (2,)]
 
 
+def test_sqlite_callbacks_can_query_the_same_session_without_hanging():
+    script = """
+import sqlite3
+from stochelo._native import RustSqliteSession
+from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
+
+session = RustSqliteSession(":memory:")
+conn = _RustSqliteDbapiConnection(session)
+conn.execute("CREATE TABLE t (n INTEGER)")
+conn.execute("CREATE TABLE log (v INTEGER)")
+conn.cursor().executemany("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)])
+conn.commit()
+
+def subtotal(n):
+    return conn.execute("SELECT sum(n) FROM t WHERE n <= ?", (n,)).fetchone()[0]
+
+class Total:
+    def __init__(self):
+        self.value = 0
+    def step(self, n):
+        self.value += subtotal(n)
+    def finalize(self):
+        return conn.execute("SELECT ?", (self.value,)).fetchone()[0]
+
+def record(n):
+    conn.execute("INSERT INTO log VALUES (?)", (n,))
+    assert conn.in_transaction
+    return n
+
+conn.create_function("subtotal", 1, subtotal)
+conn.create_function("record", 1, record)
+conn.create_aggregate("total_of_sums", 1, Total)
+assert conn.execute("SELECT subtotal(n) FROM t").fetchall() == [(1,), (3,), (6,)]
+assert session.exec_count("SELECT total_of_sums(n) FROM t", ()) == 10
+assert conn.execute("SELECT record(n) FROM t").fetchall() == [(1,), (2,), (3,)]
+assert conn.execute("SELECT sum(v) FROM log").fetchone() == (6,)
+conn.rollback()
+assert conn.execute("SELECT count(*) FROM log").fetchone() == (0,)
+
+def fail():
+    conn.execute("SELECT * FROM missing_table")
+
+conn.create_function("fail_nested", 0, fail)
+try:
+    conn.execute("SELECT fail_nested()")
+except sqlite3.OperationalError as exc:
+    assert "user-defined function raised exception" in str(exc)
+else:
+    raise AssertionError("missing nested query error")
+assert conn.execute("SELECT subtotal(2)").fetchone() == (3,)
+conn.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
+def test_sqlite_callback_connections_release_the_gil_and_reject_unsafe_reentry():
+    script = """
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import sqlite3
+from stochelo._native import RustSqliteSession
+from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
+
+conn = _RustSqliteDbapiConnection(RustSqliteSession(":memory:"))
+entered = Event()
+waiting = Event()
+
+def pause():
+    entered.set()
+    assert waiting.wait(5)
+    return 42
+
+def query():
+    assert entered.wait(5)
+    waiting.set()
+    return conn.execute("SELECT 7").fetchone()
+
+conn.create_function("pause", 0, pause)
+with ThreadPoolExecutor(max_workers=1) as pool:
+    result = pool.submit(query)
+    assert conn.execute("SELECT pause()").fetchone() == (42,)
+    assert result.result() == (7,)
+
+blocked = []
+def hook(*args):
+    try:
+        conn.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        blocked.append(True)
+    return sqlite3.SQLITE_OK
+
+conn.set_progress_handler(hook, 1)
+assert conn.execute("SELECT 2").fetchone() == (2,)
+conn.set_progress_handler(None, 0)
+assert blocked
+blocked.clear()
+conn.set_authorizer(hook)
+assert conn.execute("SELECT 3").fetchone() == (3,)
+conn.set_authorizer(None)
+assert blocked
+assert conn.execute("SELECT 4").fetchone() == (4,)
+conn.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
 def test_sqlite_executemany_generator_can_read_earlier_rows_on_same_connection():
     script = """
 from stochelo._native import RustSqliteSession
