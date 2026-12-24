@@ -495,6 +495,102 @@ def test_manual_transaction_blocks_asyncio_run_signal_fallbacks(pg_aliases, back
     assert not AsyncTxCategory.objects.using(alias).exists()
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_uses_sync_parent_savepoints(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+
+    async def nested():
+        rows = AsyncTxCategory.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            assert await rows.filter(slug="pending").aexists()
+            await rows.acreate(slug="nested", title="inner")
+            with pytest.raises(ValueError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(slug="undo", title="inner")
+                    raise ValueError("undo")
+            assert await rows.extra(where=["1=1"]).acount() == 2
+
+    with transaction.atomic(using=alias):
+        categories.create(slug="pending", title="outer")
+        async_to_sync(nested)()
+        assert set(categories.values_list("slug", flat=True)) == {"pending", "nested"}
+        transaction.set_rollback(True, using=alias)
+    assert not categories.exists()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_respects_manual_sync_transaction(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def nested():
+        async with stochelo.aatomic(using=alias):
+            await AsyncTxCategory.objects.using(alias).acreate(slug="nested", title="inner")
+
+    transaction.set_autocommit(False, using=alias)
+    try:
+        rows.create(slug="pending", title="outer")
+        async_to_sync(nested)()
+        assert rows.count() == 2
+    finally:
+        transaction.rollback(using=alias)
+        transaction.set_autocommit(True, using=alias)
+    assert not rows.exists()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_rejects_unreachable_sync_transaction(pg_aliases, backend):
+    alias = pg_aliases[backend]
+
+    async def nested(using):
+        async with stochelo.aatomic(using=using):
+            await AsyncTxCategory.objects.using(using).acreate(slug="nested", title="inner")
+
+    with transaction.atomic(using=alias):
+        with pytest.raises(NotSupportedError, match="async_to_sync"):
+            asyncio.run(nested(alias))
+        asyncio.run(nested(pg_aliases["aux"]))
+        transaction.set_rollback(True, using=alias)
+    assert AsyncTxCategory.objects.using(alias).get().slug == "nested"
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_sync_parent_rolls_back_out_of_order_blocks(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def scenario():
+        ready = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def nested():
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(slug="nested", title="nested")
+                ready.set()
+                await leave.wait()
+
+        try:
+            with pytest.raises(TransactionManagementError):
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(slug="outer", title="outer")
+                    task = asyncio.create_task(nested())
+                    task.add_done_callback(lambda _: ready.set())
+                    await ready.wait()
+                    with pytest.raises(TransactionManagementError):
+                        await rows.extra(where=["1=1"]).acount()
+        finally:
+            leave.set()
+            outcome = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(outcome[0], TransactionManagementError)
+
+    with transaction.atomic(using=alias):
+        rows.create(slug="prior", title="prior")
+        async_to_sync(scenario)()
+        assert list(rows.values_list("slug", flat=True)) == ["prior"]
+    assert list(rows.values_list("slug", flat=True)) == ["prior"]
+
+
 def test_aatomic_prevents_fallback_writes_from_committing_elsewhere(pg_aliases):
     alias = pg_aliases["uni"]
 

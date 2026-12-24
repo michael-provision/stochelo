@@ -1155,6 +1155,49 @@ def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
         assert not rows.filter(code="guard").exists()
 
 
+def test_sqlite_aatomic_respects_sync_transaction(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def nested():
+        async with stochelo.aatomic(using=alias):
+            await AsyncObsGroup.objects.using(alias).acreate(code="nested", name="inner")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=alias):
+            with pytest.raises(NotSupportedError, match="async_to_sync"):
+                asyncio.run(nested())
+            rows.create(code="pending", name="outer")
+            async_to_sync(nested)()
+            assert rows.filter(code="nested").exists()
+            transaction.set_rollback(True, using=alias)
+        assert not rows.filter(code__in=["pending", "nested"]).exists()
+
+
+def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+
+    async def scenario():
+        ready = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def late_write():
+            ready.set()
+            await leave.wait()
+            await AsyncObsGroup.objects.using(alias).acreate(code="late", name="late")
+
+        async with stochelo.aatomic(using=alias):
+            child = asyncio.create_task(late_write())
+            await ready.wait()
+        leave.set()
+        with pytest.raises(TransactionManagementError):
+            await child
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(scenario())
+    assert not AsyncObsGroup.objects.using(alias).filter(code="late").exists()
+
+
 def test_sqlite_aatomic_commit_rollback_savepoints_durable_decorator(sqlite_file_alias):
     alias, _engine, seeded = sqlite_file_alias
     g1 = seeded["groups"][0]

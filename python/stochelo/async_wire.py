@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import contextvars
 from dataclasses import dataclass, field
 import functools
@@ -221,10 +222,10 @@ from stochelo.wire import (
 )
 
 _NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
-_SQLITE_AATOMIC_LOCKS: weakref.WeakKeyDictionary[
+_SYNC_AATOMIC_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
-_SQLITE_AATOMIC_LOCKS_GUARD = threading.Lock()
+_SYNC_AATOMIC_LOCKS_GUARD = threading.Lock()
 
 _ASYNC_MAX_WORKERS = 16
 _EXECUTOR_LOCK = threading.Lock()
@@ -302,10 +303,10 @@ def reset_pool_stats() -> None:
 
 
 def _reset_after_fork_python() -> None:
-    global _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_PID, _EXECUTOR_LOCK, _SQLITE_AATOMIC_LOCKS_GUARD
+    global _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_PID, _EXECUTOR_LOCK, _SYNC_AATOMIC_LOCKS_GUARD
     _EXECUTOR_LOCK = threading.Lock()
-    _SQLITE_AATOMIC_LOCKS_GUARD = threading.Lock()
-    _SQLITE_AATOMIC_LOCKS.clear()
+    _SYNC_AATOMIC_LOCKS_GUARD = threading.Lock()
+    _SYNC_AATOMIC_LOCKS.clear()
     _ASYNC_EXECUTOR = None
     _ASYNC_EXECUTOR_PID = os.getpid()
     _ASYNC_PG_VERSION_CACHE.clear()
@@ -754,12 +755,12 @@ class _MirrorQueriesLog:
         return bool(self._primary)
 
 
-def _get_sqlite_aatomic_lock(loop: asyncio.AbstractEventLoop, db_alias: str) -> asyncio.Lock:
-    with _SQLITE_AATOMIC_LOCKS_GUARD:
-        per_loop = _SQLITE_AATOMIC_LOCKS.get(loop)
+def _get_sync_aatomic_lock(loop: asyncio.AbstractEventLoop, db_alias: str) -> asyncio.Lock:
+    with _SYNC_AATOMIC_LOCKS_GUARD:
+        per_loop = _SYNC_AATOMIC_LOCKS.get(loop)
         if per_loop is None:
             per_loop = {}
-            _SQLITE_AATOMIC_LOCKS[loop] = per_loop
+            _SYNC_AATOMIC_LOCKS[loop] = per_loop
         lock = per_loop.get(db_alias)
         if lock is None:
             lock = asyncio.Lock()
@@ -775,13 +776,15 @@ async def _await_shielded(coro: Any) -> Any:
             res = await asyncio.shield(task)
             break
         except asyncio.CancelledError as exc:
+            if task.cancelled():
+                raise
             pending_cancel = exc
     if pending_cancel is not None:
         raise pending_cancel
     return res
 
 
-def _attach_sqlite_obs_mirrors(
+def _attach_sync_obs_mirrors(
     worker_conn: Any, candidate_conns: tuple[Any, ...]
 ) -> tuple[Any, bool, list[Any] | None] | None:
     mirrors: list[Any] = []
@@ -813,7 +816,7 @@ def _attach_sqlite_obs_mirrors(
     return (orig_log, orig_fdc, orig_wrappers)
 
 
-def _detach_sqlite_obs_mirrors(
+def _detach_sync_obs_mirrors(
     worker_conn: Any, restore: tuple[Any, bool, list[Any] | None] | None
 ) -> None:
     if restore is None:
@@ -842,9 +845,9 @@ class _AsyncTxState:
     )
     sync_obs_conn: Any = None
     has_parent_exec: bool = False
-    sqlite_lock: asyncio.Lock | None = None
-    sqlite_atomic_stack: list[Any] = field(default_factory=list)
-    sqlite_mirror_restore: Any = None
+    sync_lock: asyncio.Lock | None = None
+    sync_atomic_stack: list[Any] = field(default_factory=list)
+    sync_mirror_restore: Any = None
 
     @property
     def requires_rollback(self) -> bool:
@@ -863,11 +866,20 @@ _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
 def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     active = _ACTIVE_ASYNC_TX.get()
     state = active.get(db_alias) if active else None
-    if state is not None and state.local_scope.get() is not state.active_scope:
+    if state is not None and (
+        state.local_scope.get() is not state.active_scope
+        or (state.tx is None and not state.sync_atomic_stack)
+    ):
         raise TransactionManagementError(
             "Cannot use this transaction from outside its current aatomic() block."
         )
     return state
+
+
+def _has_sync_transaction(conn: Any) -> bool:
+    return conn is not None and (
+        conn.in_atomic_block or (conn.connection is not None and not conn.autocommit)
+    )
 
 
 def guard_async_fallback(method: Any) -> Any:
@@ -890,17 +902,15 @@ def guard_async_fallback(method: Any) -> Any:
                 if not alias:
                     route = router.db_for_write if is_write else router.db_for_read
                     alias = route(type(instance), instance=instance)
-            active_state = active.get(alias) if active else None
-            if active_state is not None and active_state.vendor != "sqlite":
+            active_state = _get_active_async_tx(alias) if active else None
+            if active_state is not None and active_state.tx is not None:
                 raise NotSupportedError(
                     f"{method.__name__}() cannot fall back to a separate connection "
                     f"inside stochelo.aatomic() on {alias!r}."
                 )
             if active_state is None:
                 conn = _get_same_thread_sync_conn(alias)
-                if conn is not None and (
-                    conn.in_atomic_block or (conn.connection is not None and not conn.autocommit)
-                ):
+                if _has_sync_transaction(conn):
                     raise NotSupportedError(
                         f"{method.__name__}() cannot fall back to a separate connection "
                         f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
@@ -968,38 +978,35 @@ class AsyncAtomic:
                 raise RuntimeError(
                     "A durable atomic block cannot be nested within another atomic block."
                 )
-            if existing.vendor == "sqlite":
+            if existing.tx is None:
                 inner_atomic = _DjangoAtomic(
                     using=db_alias, savepoint=self.savepoint, durable=False
                 )
-                entered = [False]
+                existing.active_scope = object()
+                token = existing.local_scope.set(existing.active_scope)
 
                 def _enter_inner() -> None:
+                    if not existing.sync_atomic_stack:
+                        raise TransactionManagementError("The parent transaction has closed.")
                     inner_atomic.__enter__()
-                    entered[0] = True
+                    existing.sync_atomic_stack.append(inner_atomic)
 
-                enter_task = asyncio.ensure_future(
-                    sync_to_async(_enter_inner, thread_sensitive=True)()
-                )
+                def _undo_inner(error: BaseException) -> None:
+                    if existing.sync_atomic_stack and existing.sync_atomic_stack[-1] is inner_atomic:
+                        existing.sync_atomic_stack.pop()
+                        inner_atomic.__exit__(type(error), error, error.__traceback__)
+
                 try:
-                    await enter_task
+                    await _await_shielded(sync_to_async(_enter_inner, thread_sensitive=True)())
                 except BaseException as exc:
-                    if isinstance(exc, asyncio.CancelledError) and not enter_task.done():
-                        try:
-                            await _await_shielded(enter_task)
-                        except BaseException:
-                            pass
-                    if entered[0]:
-                        await _await_shielded(
-                            sync_to_async(inner_atomic.__exit__, thread_sensitive=True)(
-                                type(exc), exc, exc.__traceback__
-                            )
-                        )
+                    try:
+                        await _await_shielded(sync_to_async(_undo_inner, thread_sensitive=True)(exc))
+                    finally:
+                        existing.restore_scope(token)
                     raise
-                existing.sqlite_atomic_stack.append(inner_atomic)
                 existing.depth += 1
                 self._task_frames.setdefault(task_key, []).append(
-                    (False, db_alias, existing, None)
+                    (False, db_alias, existing, token)
                 )
                 return existing
 
@@ -1041,10 +1048,31 @@ class AsyncAtomic:
                 "stochelo.aatomic() requires a PostgreSQL or SQLite database connection."
             )
 
-        if conn.vendor == "sqlite":
-            loop = asyncio.get_running_loop()
-            lock = _get_sqlite_aatomic_lock(loop, db_alias)
-            same_conn = _get_same_thread_sync_conn(db_alias)
+        same_conn = _get_same_thread_sync_conn(db_alias)
+        if _has_sync_transaction(same_conn):
+            raise NotSupportedError(
+                f"aatomic() cannot open a separate connection inside a synchronous "
+                f"transaction on {db_alias!r}. Use async_to_sync() for the coroutine."
+            )
+
+        loop = asyncio.get_running_loop()
+        sync_obs_conn = same_conn
+        has_parent_exec = False
+        if conn.vendor == "postgresql":
+            from stochelo.patch import is_installed
+
+            if not is_installed():
+                raise NotSupportedError("stochelo.aatomic() requires stochelo.install() before use.")
+
+            cur_exec = _get_active_current_thread_executor()
+            if cur_exec is not None:
+                has_parent_exec = True
+                sync_obs_conn = await loop.run_in_executor(
+                    cur_exec, _get_same_thread_sync_conn, db_alias
+                )
+
+        if conn.vendor == "sqlite" or _has_sync_transaction(sync_obs_conn):
+            lock = _get_sync_aatomic_lock(loop, db_alias)
             candidate_conns = (
                 (same_conn, conn) if same_conn is not None else (conn,)
             )
@@ -1055,18 +1083,20 @@ class AsyncAtomic:
             entered = [False]
             restore_box: list[Any] = [None]
 
-            def _enter_outer_sqlite() -> None:
+            def _enter_outer_sync() -> None:
                 worker_conn = _unwrap_conn(connections[db_alias])
-                restore_box[0] = _attach_sqlite_obs_mirrors(worker_conn, candidate_conns)
+                if conn.vendor == "postgresql" and worker_conn is not sync_obs_conn:
+                    raise TransactionManagementError("The parent transaction is no longer available.")
+                restore_box[0] = _attach_sync_obs_mirrors(worker_conn, candidate_conns)
                 try:
                     outer_atomic.__enter__()
                     entered[0] = True
                 except BaseException:
-                    _detach_sqlite_obs_mirrors(worker_conn, restore_box[0])
+                    _detach_sync_obs_mirrors(worker_conn, restore_box[0])
                     restore_box[0] = None
                     raise
 
-            def _cleanup_outer_sqlite(
+            def _cleanup_outer_sync(
                 exc_t: type[BaseException], exc_v: BaseException, exc_tb: Any
             ) -> None:
                 worker_conn = _unwrap_conn(connections[db_alias])
@@ -1074,24 +1104,16 @@ class AsyncAtomic:
                     if entered[0]:
                         outer_atomic.__exit__(exc_t, exc_v, exc_tb)
                 finally:
-                    _detach_sqlite_obs_mirrors(worker_conn, restore_box[0])
+                    _detach_sync_obs_mirrors(worker_conn, restore_box[0])
                     restore_box[0] = None
 
-            enter_task = asyncio.ensure_future(
-                sync_to_async(_enter_outer_sqlite, thread_sensitive=True)()
-            )
             try:
-                await enter_task
+                await _await_shielded(sync_to_async(_enter_outer_sync, thread_sensitive=True)())
             except BaseException as exc:
                 try:
-                    if isinstance(exc, asyncio.CancelledError) and not enter_task.done():
-                        try:
-                            await _await_shielded(enter_task)
-                        except BaseException:
-                            pass
                     if entered[0] or restore_box[0] is not None:
                         await _await_shielded(
-                            sync_to_async(_cleanup_outer_sqlite, thread_sensitive=True)(
+                            sync_to_async(_cleanup_outer_sync, thread_sensitive=True)(
                                 type(exc), exc, exc.__traceback__
                             )
                         )
@@ -1105,11 +1127,11 @@ class AsyncAtomic:
                 conn=conn,
                 prepare_threshold=None,
                 tx=None,
-                vendor="sqlite",
-                sync_obs_conn=same_conn,
-                sqlite_lock=lock,
-                sqlite_atomic_stack=[outer_atomic],
-                sqlite_mirror_restore=restore_box[0],
+                vendor=conn.vendor,
+                sync_obs_conn=sync_obs_conn,
+                sync_lock=lock,
+                sync_atomic_stack=[outer_atomic],
+                sync_mirror_restore=restore_box[0],
             )
             new_map = dict(active_map) if active_map else {}
             new_map[db_alias] = tx_state
@@ -1118,11 +1140,6 @@ class AsyncAtomic:
                 (True, db_alias, tx_state, cv_token)
             )
             return tx_state
-
-        from stochelo.patch import is_installed
-
-        if not is_installed():
-            raise NotSupportedError("stochelo.aatomic() requires stochelo.install() before use.")
 
         dsn, dsn_err = resolve_pg_dsn(conn.settings_dict)
         if dsn_err is not None or dsn is None:
@@ -1133,21 +1150,6 @@ class AsyncAtomic:
         if pt_err is not None:
             raise ValueError(f"Invalid prepare_threshold: {pt_err}")
         iso_sql = _resolve_pg_isolation_level_sql(conn.settings_dict)
-
-        sync_obs_conn: Any = None
-        has_parent_exec = False
-        cur_exec = _get_active_current_thread_executor()
-        if cur_exec is not None:
-            has_parent_exec = True
-            loop = asyncio.get_running_loop()
-            try:
-                sync_obs_conn = await loop.run_in_executor(
-                    cur_exec, _get_same_thread_sync_conn, db_alias
-                )
-            except RuntimeError:
-                sync_obs_conn = None
-        else:
-            sync_obs_conn = _get_same_thread_sync_conn(db_alias)
 
         obs, _ = (
             _build_async_obs_context(sync_obs_conn, (conn,), prefer_sync_outer=True)
@@ -1201,36 +1203,49 @@ class AsyncAtomic:
         if not frames:
             self._task_frames.pop(task_key, None)
 
-        if tx_state.vendor == "sqlite":
-            if not is_outer:
-                tx_state.depth -= 1
-                inner_atomic = tx_state.sqlite_atomic_stack.pop()
-                await _await_shielded(
-                    sync_to_async(inner_atomic.__exit__, thread_sensitive=True)(
-                        exc_type, exc_value, traceback
-                    )
-                )
-                return False
+        if tx_state.tx is None:
+            invalid = (
+                tx_state.local_scope.get() is not tx_state.active_scope
+                or not tx_state.sync_atomic_stack
+            )
+            error = (
+                TransactionManagementError("Nested aatomic() blocks must exit in order.")
+                if invalid else None
+            )
+            if is_outer or invalid:
+                tx_state.active_scope = object()
 
-            outer_atomic = tx_state.sqlite_atomic_stack.pop()
-
-            def _exit_outer_sqlite() -> None:
-                worker_conn = _unwrap_conn(connections[tx_state.db_alias])
+            def _exit_sync() -> None:
                 try:
-                    outer_atomic.__exit__(exc_type, exc_value, traceback)
+                    if error is not None:
+                        stack = ExitStack()
+                        for block in tx_state.sync_atomic_stack:
+                            stack.push(block)
+                        tx_state.sync_atomic_stack.clear()
+                        stack.__exit__(type(error), error, None)
+                    else:
+                        block = tx_state.sync_atomic_stack.pop()
+                        block.__exit__(exc_type, exc_value, traceback)
                 finally:
-                    _detach_sqlite_obs_mirrors(worker_conn, tx_state.sqlite_mirror_restore)
-                    tx_state.sqlite_mirror_restore = None
+                    if is_outer:
+                        worker_conn = _unwrap_conn(connections[tx_state.db_alias])
+                        _detach_sync_obs_mirrors(worker_conn, tx_state.sync_mirror_restore)
+                        tx_state.sync_mirror_restore = None
 
             try:
-                await _await_shielded(
-                    sync_to_async(_exit_outer_sqlite, thread_sensitive=True)()
-                )
+                await _await_shielded(sync_to_async(_exit_sync, thread_sensitive=True)())
             finally:
-                if cv_token is not None:
-                    _ACTIVE_ASYNC_TX.reset(cv_token)
-                if tx_state.sqlite_lock is not None:
-                    tx_state.sqlite_lock.release()
+                if is_outer:
+                    if cv_token is not None:
+                        _ACTIVE_ASYNC_TX.reset(cv_token)
+                    if tx_state.sync_lock is not None:
+                        tx_state.sync_lock.release()
+                else:
+                    tx_state.depth -= 1
+                    if cv_token is not None:
+                        tx_state.restore_scope(cv_token)
+            if error is not None and exc_type is None:
+                raise error
             return False
 
         obs, _ = _get_tx_obs_context(tx_state)
@@ -3631,9 +3646,9 @@ async def _resolve_async_pg_target_for_db(
     sub_dbs: Any = (),
 ) -> tuple[_AsyncExecTarget | None, str | None]:
     active_tx = _get_active_async_tx(db_alias)
-    if active_tx is not None:
-        if active_tx.vendor != "postgresql":
-            return None, "non_postgres_vendor"
+    if active_tx is not None and active_tx.vendor != "postgresql":
+        return None, "non_postgres_vendor"
+    if active_tx is not None and active_tx.tx is not None:
         if _shadow._SHADOW_ENABLED:
             return None, "shadow_mode_enabled"
         if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
