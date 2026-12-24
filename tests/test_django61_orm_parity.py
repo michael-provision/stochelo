@@ -952,6 +952,42 @@ def test_db_on_delete_parity_postgres(pg_aliases, mode):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_json_membership_distinguishes_whole_documents_and_keys(request, aliases):
+    stock, unified = request.getfixturevalue(aliases)
+    rows = W23JsonRow.objects.using(stock)
+    rows.all().delete()
+    values = [[], {}, {"a": 1}, [1, 2], {"in": [1]}, True, 1, {"a": True}, None]
+    rows.bulk_create([W23JsonRow(label=str(i), data=value) for i, value in enumerate(values)])
+    if connections[stock].vendor == "sqlite":
+        rows.create(label="compact", data=models.expressions.RawSQL("%s", ['{"a":1}']))
+
+    def matches(alias):
+        qs = W23JsonRow.objects.using(alias).order_by("label")
+        lookups = (
+            {"data__in": [[], {}, {"a": 1}, [1, 2]]},
+            {"data__in": [True, 1]},
+            {"data__in": [None, 1]},
+            {"data__in": []},
+            {"data__a__in": [1, True]},
+            {"data__a__in": [None, 1]},
+            {"data__in__exact": [1]},
+        )
+        return [
+            list(method(**lookup).values_list("label", flat=True))
+            for lookup in lookups
+            for method in (qs.filter, qs.exclude)
+        ]
+
+    expected = matches(stock)
+    assert expected[0][:4] == ["0", "1", "2", "3"]
+    for alias in (stock, unified):
+        with stochelo.patch_django():
+            assert matches(alias) == expected
+            with stochelo.direct_driver():
+                assert matches(alias) == expected
+
+
 def _run_json_null_scenario(alias: str) -> dict:
     W23JsonRow.objects.using(alias).all().delete()
     W23JsonNullDbDefaultRow.objects.using(alias).all().delete()

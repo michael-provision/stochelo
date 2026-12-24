@@ -39,6 +39,7 @@ from django.db.models.fields.json import (
     JSONExact,
     KeyTransform,
     KeyTransformEndsWith,
+    KeyTransformIn,
     KeyTransformIContains,
     KeyTransformIEndsWith,
     KeyTransformIExact,
@@ -49,6 +50,10 @@ from django.db.models.fields.json import (
 )
 from django.db.models import lookups as _django_lookups
 from django.db.models.lookups import Lookup
+try:
+    from django.db.models.fields.json import JSONIn as _JSONIn
+except ImportError:
+    _JSONIn = _django_lookups.In
 try:
     from django.db.models.fields.tuple_lookups import (
         Tuple as _DjangoTuple,
@@ -4088,12 +4093,23 @@ def build_json_path_filter(
         pg_val = bridge.DeferredDbPrep(target, value, last)
         return NativeFilter.json_cmp(spec.column, segments[:-1], last, sqlite_val, pg_val, join_key), None
 
-    if last == "in" and len(segments) >= 2:
+    if last == "in":
+        if is_nested:
+            if KeyTransform.get_class_lookups().get("in") is not KeyTransformIn:
+                return None, "has_unsupported_lookup"
+        elif spec.field.get_lookup("in") is not _JSONIn:
+            return None, "has_unsupported_lookup"
         if not isinstance(value, (list, tuple, set, frozenset)):
             return None, "has_unsupported_lookup"
+        if bridge._DJANGO_61 and any(item is None for item in value):
+            return None, "has_unsupported_lookup"
+        try:
+            items = dict.fromkeys(value)
+        except TypeError:
+            items = value
         sqlite_items: list[tuple[str, bool]] = []
         pg_vals: list[Any] = []
-        for item in value:
+        for item in items:
             if item is None:
                 continue
             if not bridge._is_valid_json_value(item):
@@ -4101,6 +4117,8 @@ def build_json_path_filter(
             jstr = json.dumps(item)
             sqlite_items.append((jstr, jstr in _SQLITE_JSON_DATATYPE_VALUES))
             pg_vals.append(bridge.DeferredDbPrep(target, item, "in"))
+        if not is_nested and _JSONIn is _django_lookups.In:
+            return NativeFilter.atom(spec.column, "in", pg_vals, join_key), None
         return NativeFilter.json_in_list(spec.column, segments[:-1], sqlite_items, pg_vals, join_key), None
 
     if last in _UNSUPPORTED_JSON_TERMINAL_LOOKUPS:
