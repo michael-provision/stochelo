@@ -609,3 +609,42 @@ def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
         finally:
             for alias in (stock_alias, unified_alias):
                 connections[alias].close()
+
+
+@pytest.mark.parametrize("month", [1, 7])
+def test_tstzrange_naive_bounds_follow_session_timezone(pg_pair, month):
+    from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+    start = datetime.datetime(2025, month, 1, 0, 15, 0, 123456)
+    end = start + datetime.timedelta(hours=2)
+    ranges = [
+        DateTimeTZRange(start, end),
+        DateTimeTZRange(None, end, "(]"),
+        DateTimeTZRange(start, None),
+        DateTimeTZRange(start.replace(tzinfo=datetime.timezone.utc), None),
+    ]
+
+    def bounds(alias):
+        with connections[alias].cursor() as cursor:
+            results = []
+            for value in ranges:
+                cursor.execute(
+                    "SELECT lower(r)::timestamp, upper(r)::timestamp, lower_inc(r), upper_inc(r) "
+                    "FROM (SELECT %s::tstzrange AS r) AS ranges",
+                    (value,),
+                )
+                results.append(cursor.fetchone())
+            return results
+
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Chicago"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            expected = bounds(stock)
+            assert expected[0] == (start, end, True, False)
+            assert bounds(unified) == expected
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
