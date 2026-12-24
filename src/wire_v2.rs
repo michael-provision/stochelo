@@ -771,6 +771,25 @@ fn is_pg_ident_byte(b: u8) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
+fn is_pg_transaction_control_batch(sql: &str) -> bool {
+    let Some(stmt) = pg_batch_statements(sql).next() else {
+        return false;
+    };
+    if pg_transaction_command(stmt).is_some() {
+        return true;
+    }
+    read_pg_keyword(stmt, 0).is_some_and(|(kw, pos)| {
+        kw.eq_ignore_ascii_case("SAVEPOINT")
+            || kw.eq_ignore_ascii_case("RELEASE")
+            || kw.eq_ignore_ascii_case("COMMIT")
+            || kw.eq_ignore_ascii_case("ROLLBACK")
+            || (kw.eq_ignore_ascii_case("PREPARE")
+                && read_pg_keyword(stmt, pos)
+                    .is_some_and(|(word, _)| word.eq_ignore_ascii_case("TRANSACTION")))
+    })
+}
+
+#[cfg(any(feature = "python", test))]
 fn is_pg_batch(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     sql.contains(';')
@@ -12713,11 +12732,7 @@ mod py_wire_v2 {
         }
 
         fn suspend_autocommit_for_batch(&self, py: Python<'_>, sql: &str) -> PyResult<bool> {
-            let kw = first_sql_keyword(sql);
-            if !is_dml_keyword(kw)
-                && !kw.eq_ignore_ascii_case("WITH")
-                && !kw.eq_ignore_ascii_case("MERGE")
-            {
+            if super::is_pg_transaction_control_batch(sql) {
                 return Ok(false);
             }
             self.ensure_owner_pid()
@@ -12741,6 +12756,12 @@ mod py_wire_v2 {
         ) -> PyResult<i64> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
+            if super::is_pg_transaction_control_batch(sql) {
+                for item in param_list.try_iter()? {
+                    self.dbapi_execute(py, sql, Some(&item?), false, None, None)?;
+                }
+                return Ok(0);
+            }
             let mut rows_py: Vec<Bound<'_, PySequence>> = Vec::new();
             let mut slot_hints: Vec<Option<u32>> = Vec::new();
             let mut needs_per_row_types = false;
@@ -20881,6 +20902,9 @@ mod tests {
         let sql = r#"; /* x; /* y */ */ SELECT E'it\'s; COMMIT', "a; END", 1 AS val$tag$;
             ; DO $body$ BEGIN PERFORM 1; END; $body$; -- ROLLBACK
             BEGIN; SELECT 'a''; COMMIT'; ROLLBACK TO s; END; ;"#;
+        assert!(is_pg_transaction_control_batch("; /* x */ START TRANSACTION"));
+        assert!(is_pg_transaction_control_batch("ROLLBACK TO SAVEPOINT a"));
+        assert!(!is_pg_transaction_control_batch("SELECT 'BEGIN'"));
         assert!(is_pg_batch(sql));
         assert!(!is_pg_batch("SELECT ';' /* ; */;"));
         assert!(!is_pg_batch("CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2);"));

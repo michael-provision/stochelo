@@ -714,6 +714,76 @@ def test_pool_recovers_only_transactions_started_before_batch_failure():
         pool.close()
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_executemany_rolls_back_partial_work_regardless_of_sql_prefix(threshold):
+    pool = SyncPgPool(
+        alias="batch_prefix",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=threshold,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        with pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE prefix_rows (n int CHECK (n > 0))")
+            cur.execute(
+                """
+                CREATE FUNCTION pg_temp.add_marker(x int) RETURNS int LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO prefix_rows VALUES (x);
+                    RETURN x;
+                END $$
+                """
+            )
+            for query in (
+                "INSERT/*trace*/ INTO prefix_rows VALUES (%s)",
+                "/* outer /* trace */ end */ INSERT INTO prefix_rows VALUES (%s)",
+                "; INSERT INTO prefix_rows VALUES (%s)",
+                "WITH/*tag*/ vals AS (SELECT %s AS n) INSERT INTO prefix_rows SELECT n FROM vals",
+                "SELECT pg_temp.add_marker(%s)",
+            ):
+                with pytest.raises(psycopg.errors.CheckViolation):
+                    cur.executemany(query, [(1,), (0,)])
+                assert conn.autocommit
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                cur.execute("SELECT n FROM prefix_rows")
+                assert cur.fetchall() == [], query
+            with pytest.raises(psycopg.errors.DuplicateTable):
+                cur.executemany("CREATE TEMP TABLE batch_ddl (n int)", [(), ()])
+            cur.execute("SELECT to_regclass('pg_temp.batch_ddl')")
+            assert cur.fetchone() == (None,)
+    finally:
+        pool.close()
+
+
+def test_executemany_transaction_controls_keep_the_callers_transaction():
+    pool = SyncPgPool(
+        alias="batch_controls",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        conn = pool.getconn()
+        pid = conn.info.backend_pid
+        with conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE batch_controls (n int)")
+            cur.executemany("START TRANSACTION", [()])
+            assert conn.info.transaction_status == TransactionStatus.INTRANS
+            cur.executemany("INSERT INTO batch_controls VALUES (%s)", [(1,), (2,)])
+            cur.executemany("ROLLBACK AND CHAIN", [(), ()])
+            assert conn.info.transaction_status == TransactionStatus.INTRANS
+            cur.execute("INSERT INTO batch_controls VALUES (3)")
+        pool.putconn(conn)
+        with pool.connection() as other, other.cursor() as cur:
+            assert other.info.backend_pid == pid
+            cur.execute("SELECT n FROM batch_controls")
+            assert cur.fetchall() == []
+    finally:
+        pool.close()
+
+
 def test_transaction_status_distinguishes_client_errors_from_server_errors():
     pool = SyncPgPool(
         alias="tx_status",
