@@ -271,6 +271,47 @@ def test_sqlite_executemany_rejects_reads_before_calling_functions(rows):
         assert session.dbapi_execute("SELECT x FROM t ORDER BY x", None)[0] == [(1,), (2,)]
 
 
+@pytest.mark.parametrize("source", ["adapter", "callback", "batch"])
+def test_sqlite_busy_cursor_cannot_be_reused_to_write_rows(source):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (n INTEGER)")
+        errors = []
+
+        def inspect_cursor():
+            for operation in (
+                lambda: cur.execute("INSERT INTO t VALUES (8)"),
+                lambda: cur.executemany("INSERT INTO t VALUES (?)", [(9,)]),
+                cur.fetchone,
+                cur.fetchmany,
+                cur.fetchall,
+                cur.close,
+            ):
+                try:
+                    operation()
+                except sqlite3.ProgrammingError as exc:
+                    errors.append(str(exc))
+            return conn.execute("SELECT 5").fetchone()[0]
+
+        class Number:
+            def __conform__(self, protocol):
+                return inspect_cursor()
+
+        if source == "adapter":
+            cur.execute("INSERT INTO t VALUES (?)", (Number(),))
+        elif source == "callback":
+            conn.create_function("inspect_cursor", 0, inspect_cursor)
+            cur.execute("INSERT INTO t VALUES (inspect_cursor())")
+        else:
+            cur.executemany("INSERT INTO t VALUES (?)", [(Number(),)])
+        assert errors == ["Recursive use of cursors not allowed."] * 6
+        assert cur.rowcount == 1
+        assert cur.execute("SELECT n FROM t").fetchall() == [(5,)]
+        with pytest.raises(sqlite3.OperationalError):
+            cur.execute("SELECT * FROM missing_table")
+        assert cur.execute("SELECT 42").fetchone() == (42,)
+
+
 def test_sqlite_callbacks_can_query_the_same_session_without_hanging():
     script = """
 import sqlite3

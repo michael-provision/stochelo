@@ -167,6 +167,7 @@ class _RustSqliteDbapiCursor:
         self._rows: list[tuple[Any, ...]] = []
         self._idx: int = 0
         self._closed: bool = False
+        self._executing = False
 
     @property
     def arraysize(self) -> int:
@@ -186,10 +187,12 @@ class _RustSqliteDbapiCursor:
             return 0
         return self._rowcount
 
-    def _check_open(self) -> None:
-        if self._closed:
+    def _check_open(self, *, closing: bool = False) -> None:
+        if self._closed and not closing:
             raise Database.ProgrammingError("Cannot operate on a closed cursor.")
         self.connection._check_open()
+        if self._executing:
+            raise Database.ProgrammingError("Recursive use of cursors not allowed.")
 
     def _clear_result(self) -> None:
         self.description = None
@@ -215,6 +218,13 @@ class _RustSqliteDbapiCursor:
             param_names = list(params) if isinstance(params, Mapping) else None
             query = self.convert_query(query, param_names=param_names)
         self._clear_result()
+        self._executing = True
+        try:
+            return self._execute(query, params)
+        finally:
+            self._executing = False
+
+    def _execute(self, query: str, params: Any) -> "_RustSqliteDbapiCursor":
         rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(query, params)
         self._rowcount = rowcount
         if lastrowid is not None:
@@ -261,7 +271,11 @@ class _RustSqliteDbapiCursor:
         param_names = list(first) if first is not None and isinstance(first, Mapping) else None
         query = self.convert_query(query, param_names=param_names)
         self._clear_result()
-        self._rowcount = self._session.dbapi_executemany(query, param_list)
+        self._executing = True
+        try:
+            self._rowcount = self._session.dbapi_executemany(query, param_list)
+        finally:
+            self._executing = False
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -293,7 +307,7 @@ class _RustSqliteDbapiCursor:
         return out
 
     def close(self) -> None:
-        self.connection._check_open()
+        self._check_open(closing=True)
         self._closed = True
         self._rowcount = self.rowcount
         self._rows = []
