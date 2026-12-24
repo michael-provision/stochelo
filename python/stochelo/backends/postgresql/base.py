@@ -829,14 +829,13 @@ class _RustPgConnectionInfo:
     def transaction_status(self) -> Any:
         if self._is_dead():
             return _TX_STATUS_UNKNOWN
-        if self._conn is not None and self._conn._tx_aborted:
-            return _TX_STATUS_INERROR
         try:
-            if self._session.in_transaction:
-                return _TX_STATUS_INTRANS
+            in_transaction, aborted = self._session.transaction_state
         except Exception:
             return _TX_STATUS_UNKNOWN
-        return _TX_STATUS_IDLE
+        if aborted:
+            return _TX_STATUS_INERROR
+        return _TX_STATUS_INTRANS if in_transaction else _TX_STATUS_IDLE
 
     @property
     def encoding(self) -> str:
@@ -867,9 +866,7 @@ class _RustPgConnectionInfo:
     def backend_pid(self) -> int:
         if self._backend_pid_cache is not None:
             return self._backend_pid_cache
-        if self._is_dead():
-            return 0
-        if self._conn is not None and self._conn._tx_aborted:
+        if self.transaction_status in (_TX_STATUS_UNKNOWN, _TX_STATUS_INERROR):
             return 0
         toggled = False
         was_ac = True
@@ -1068,22 +1065,13 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._last_query_cache = None
 
         use_tz, tz = _resolve_wrapper_tz(self._wrapper)
-        try:
-            rows, col_meta, rowcount = self._session.dbapi_execute(
-                sql_str,
-                exec_params,
-                use_tz=use_tz,
-                tz=tz,
-                text_loader=self.connection.load_text,
-            )
-        except Exception:
-            try:
-                if not self._session.is_closed() and self._session.in_transaction:
-                    self.connection._tx_aborted = True
-            except Exception:
-                pass
-            raise
-        self.connection._tx_aborted = False
+        rows, col_meta, rowcount = self._session.dbapi_execute(
+            sql_str,
+            exec_params,
+            use_tz=use_tz,
+            tz=tz,
+            text_loader=self.connection.load_text,
+        )
         self.rowcount = rowcount
         self._col_meta = col_meta
         if col_meta is not None:
@@ -1108,16 +1096,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             self._reset_result()
             self.rowcount = rowcount
         else:
-            try:
-                self.rowcount = self._session.dbapi_executemany(sql_str, rows)
-            except Exception:
-                try:
-                    if not self._session.is_closed() and self._session.in_transaction:
-                        self.connection._tx_aborted = True
-                except Exception:
-                    pass
-                raise
-            self.connection._tx_aborted = False
+            self.rowcount = self._session.dbapi_executemany(sql_str, rows)
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str
@@ -1284,24 +1263,15 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._last_query_cache = None
 
         _, tz = self._resolve_tz()
-        try:
-            self._session.declare_server_cursor(
-                self.name,
-                sql_str,
-                exec_params,
-                None,
-                tz,
-                with_hold=self.withhold,
-                scrollable=self.scrollable,
-            )
-        except Exception:
-            try:
-                if not self._session.is_closed() and self._session.in_transaction:
-                    self.connection._tx_aborted = True
-            except Exception:
-                pass
-            raise
-        self.connection._tx_aborted = False
+        self._session.declare_server_cursor(
+            self.name,
+            sql_str,
+            exec_params,
+            None,
+            tz,
+            with_hold=self.withhold,
+            scrollable=self.scrollable,
+        )
         self._declared = True
         self.rowcount = -1
         return self
@@ -1482,7 +1452,6 @@ class _RustPgDbapiConnection:
         self._pooled = pool is not None
         self._closed = False
         self._broken = False
-        self._tx_aborted = False
         self.isolation_level = isolation_level
         self.cursor_factory = cursor_factory
         self._owner_pid = os.getpid()
@@ -1551,8 +1520,6 @@ class _RustPgDbapiConnection:
     def autocommit(self, val: bool) -> None:
         self._check_open()
         self._session.autocommit = bool(val)
-        if val and not self._session.in_transaction:
-            self._tx_aborted = False
 
     @property
     def in_transaction(self) -> bool:
@@ -1580,12 +1547,10 @@ class _RustPgDbapiConnection:
     def commit(self) -> None:
         self._check_open()
         self._session.commit()
-        self._tx_aborted = False
 
     def rollback(self) -> None:
         self._check_open()
         self._session.rollback()
-        self._tx_aborted = False
 
     def close(self, *, discard: bool = False) -> None:
         if self._closed:
@@ -1883,12 +1848,8 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         if session is not None:
             with self.wrap_database_errors:
                 session.exec_savepoint_rollback(sid)
-            if isinstance(self.connection, _RustPgDbapiConnection):
-                self.connection._tx_aborted = False
             return
         super()._savepoint_rollback(sid)
-        if isinstance(self.connection, _RustPgDbapiConnection):
-            self.connection._tx_aborted = False
 
     def _savepoint_commit(self, sid):
         session = self._fast_control_session()

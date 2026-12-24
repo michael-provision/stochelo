@@ -10149,14 +10149,19 @@ mod py_wire_v2 {
 
         #[getter]
         fn in_transaction(&self) -> PyResult<bool> {
+            self.transaction_state().map(|(in_tx, _)| in_tx)
+        }
+
+        #[getter]
+        fn transaction_state(&self) -> PyResult<(bool, bool)> {
             if self.discard_if_forked() {
-                return Ok(false);
+                return Ok((false, false));
             }
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            Ok(guard.in_tx)
+            Ok((guard.in_tx, guard.tx_aborted))
         }
 
         #[getter]

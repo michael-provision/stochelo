@@ -604,6 +604,46 @@ def test_sync_pool_check_after_pg_terminate_backend_and_broken_putconn_discard()
         admin.close()
 
 
+def test_transaction_status_distinguishes_client_errors_from_server_errors():
+    pool = SyncPgPool(
+        alias="tx_status",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        with pool.connection() as conn:
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                with pytest.raises(psycopg.DataError):
+                    cur.execute("SELECT 'infinity'::date")
+                    cur.fetchone()
+                assert conn.info.transaction_status == TransactionStatus.INTRANS
+                with pytest.raises(psycopg.DataError):
+                    cur.executemany("SELECT %s::text", [("abc",), ("a\x00b",)])
+                assert conn.info.transaction_status == TransactionStatus.INTRANS
+                cur.execute("SELECT 2")
+                assert cur.fetchone() == (2,)
+
+                with pytest.raises(psycopg.errors.DivisionByZero):
+                    with cur.copy("COPY (SELECT 1 / 0) TO STDOUT") as copy:
+                        list(copy)
+                assert conn.info.transaction_status == TransactionStatus.INERROR
+                conn.rollback()
+
+            with conn.cursor(name="tx_status") as cur:
+                cur.execute("SELECT 1 / i FROM generate_series(0, 1) i")
+                with pytest.raises(psycopg.errors.DivisionByZero):
+                    cur.fetchone()
+                assert conn.info.transaction_status == TransactionStatus.INERROR
+                conn.rollback()
+            assert conn.info.transaction_status == TransactionStatus.IDLE
+    finally:
+        pool.close()
+
+
 def test_dbapi_connection_info_status_broken_and_transaction_status_transitions():
     alias = f"w23_diag_{uuid.uuid4().hex[:8]}"
     _register_alias(alias, options={"pool": {"min_size": 0, "max_size": 2}})
