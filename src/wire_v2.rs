@@ -55,9 +55,11 @@ use crate::wire_exec::{
 use crate::wire_exec::{
     bind_pg_params, build_pg_prepare_types, encode_wire_params_unnamed,
     encode_wire_params_untyped_text, infer_wire_param_oid, infer_wire_param_oids,
-    is_pg_prepare_type_mismatch, rewrite_django_sql, should_prepare_for_hits, WireDialect,
-    WireError, WireParam,
+    is_pg_prepare_type_mismatch, rewrite_parameterized_pg_sql, should_prepare_for_hits, WireError,
+    WireParam,
 };
+#[cfg(any(feature = "python", test))]
+use crate::wire_exec::{rewrite_django_sql, WireDialect};
 
 #[cfg(any(feature = "python", test))]
 pub(crate) async fn pipeline_ordered<F1, F2, O1, O2>(f1: F1, f2: F2) -> (O1, O2)
@@ -2798,7 +2800,7 @@ impl PgSessionCore {
             PgSqlMode::RawNoParam => (None, 0usize),
             PgSqlMode::Native => (None, param_oids.len()),
             PgSqlMode::Django => {
-                let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (rewritten, count) = rewrite_parameterized_pg_sql(sql);
                 if count != param_oids.len() {
                     return Err(Ok((count, param_oids.len())));
                 }
@@ -2958,7 +2960,7 @@ impl PgSessionCore {
             }
             PgSqlMode::Native => None,
             PgSqlMode::Django => {
-                let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (rewritten, count) = rewrite_parameterized_pg_sql(sql);
                 if count != params.len() {
                     return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
@@ -3273,7 +3275,7 @@ impl AsyncPgClientEntry {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != params.len() {
             return Err(WireError::ParamCountMismatch);
         }
@@ -3322,7 +3324,7 @@ impl AsyncPgClientEntry {
             self.stmts.clear();
             self.total_stmts = 0;
         }
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != param_oids.len() {
             return Err(WireError::ParamCountMismatch);
         }
@@ -4158,7 +4160,7 @@ mod py_wire_v2 {
         parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
         pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid,
         pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered, push_pg_array_text_str,
-        quote_pg_savepoint_ident, render_pg_sql_with_literals, rewrite_django_sql,
+        quote_pg_savepoint_ident, render_pg_sql_with_literals, rewrite_parameterized_pg_sql,
         run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
         try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
         widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
@@ -11501,7 +11503,7 @@ mod py_wire_v2 {
             };
 
             if !use_prepared {
-                let (pg_sql, expected_params) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, expected_params) = rewrite_parameterized_pg_sql(sql);
                 let plen = seq.len()?;
                 if plen != expected_params {
                     return Err(PyValueError::new_err(format!(
@@ -11874,7 +11876,7 @@ mod py_wire_v2 {
             }
 
             if has_text_fallback_cols {
-                let (pg_sql, _) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, _) = rewrite_parameterized_pg_sql(sql);
                 let mut literals = Vec::with_capacity(expected_params);
                 for i in 0..expected_params {
                     let item = seq.get_item(i)?;
@@ -12232,7 +12234,7 @@ mod py_wire_v2 {
             };
 
             if !use_prepared {
-                let (pg_sql, expected_params) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, expected_params) = rewrite_parameterized_pg_sql(sql);
                 let mut all_rows_unnamed: Vec<Vec<(PgUnnamedParam, PgType)>> =
                     Vec::with_capacity(rows_py.len());
                 for seq in &rows_py {
@@ -13554,7 +13556,7 @@ mod py_wire_v2 {
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     if !guard.should_prepare(sql, PgSqlMode::Django, oids_slice) {
-                        let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                        let (pg_sql, count) = rewrite_parameterized_pg_sql(sql);
                         if count != wire_params.len() {
                             return Ok(WriteOutcome::Fallback);
                         }
@@ -13970,7 +13972,7 @@ mod py_wire_v2 {
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
                     if !guard.should_prepare(sql, PgSqlMode::Django, oids_slice) {
-                        let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                        let (pg_sql, count) = rewrite_parameterized_pg_sql(sql);
                         if count != wire_params.len() {
                             return Ok(WriteRetOutcome::Fallback);
                         }
@@ -15027,7 +15029,7 @@ mod py_wire_v2 {
             if params_seq_opt.is_none() {
                 let final_sql = if params.is_some_and(|p| !p.is_none()) && declare_sql.contains("%%")
                 {
-                    let (rewritten, count) = rewrite_django_sql(&declare_sql, WireDialect::Postgres);
+                    let (rewritten, count) = rewrite_parameterized_pg_sql(&declare_sql);
                     if count != 0 {
                         return Err(PyValueError::new_err(format!(
                             "expected {count} params, got 0"
@@ -15096,7 +15098,7 @@ mod py_wire_v2 {
             }
 
             let seq = params_seq_opt.expect("checked non-empty");
-            let (pg_sql, expected_params) = rewrite_django_sql(&declare_sql, WireDialect::Postgres);
+            let (pg_sql, expected_params) = rewrite_parameterized_pg_sql(&declare_sql);
             let plen = seq.len()?;
             if plen != expected_params {
                 return Err(PyValueError::new_err(format!(
@@ -16800,7 +16802,7 @@ impl PgSessionCore {
             let mut prepared_unnamed: Vec<(String, Vec<(PgUnnamedParam, postgres::types::Type)>)> =
                 Vec::with_capacity(queries.len());
             for (sql, params) in queries {
-                let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, count) = rewrite_parameterized_pg_sql(sql);
                 if count != params.len() {
                     return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
@@ -16958,7 +16960,7 @@ impl PgSessionCore {
                 if seen_prep.iter().any(|(s, o)| *s == sql.as_str() && *o == oids) {
                     continue;
                 }
-                let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, count) = rewrite_parameterized_pg_sql(sql);
                 if count != params.len() {
                     return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
                 }
@@ -17230,7 +17232,7 @@ impl AsyncPgClientEntry {
         want_rows: bool,
         in_tx: bool,
     ) -> Result<AsyncWriteOutcome, AsyncPgWriteErr> {
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != params.len() {
             return Err(AsyncPgWriteErr::Fallback);
         }
@@ -17307,7 +17309,7 @@ impl AsyncPgClientEntry {
             self.stmts.clear();
             self.total_stmts = 0;
         }
-        let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
+        let (pg_sql, count) = rewrite_parameterized_pg_sql(django_sql);
         if count != param_oids.len() {
             return Err(AsyncPgWriteErr::Fallback);
         }

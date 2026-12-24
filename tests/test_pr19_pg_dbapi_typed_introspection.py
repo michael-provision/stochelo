@@ -417,6 +417,23 @@ def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
         assert uc.fetchone() == (1,)
 
 
+def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):
+    stock, unified, _ = pg_pair
+    sql = """SELECT 'a''b %%s / %%%% / é' AS "cost%%" """
+    with connections[stock].cursor() as sc, connections[unified].cursor() as uc:
+        for params in (None, (), None, ()):
+            sc.execute(sql, params)
+            uc.execute(sql, params)
+            assert uc.fetchone() == sc.fetchone()
+            assert uc.description[0].name == sc.description[0].name
+
+        sql = "SELECT '%%s', %s::text, 10 %% 3"
+        for value in ("%%s", "100%"):
+            sc.execute(sql, (value,))
+            uc.execute(sql, (value,))
+            assert uc.fetchone() == sc.fetchone() == ("%s", value, 1)
+
+
 def test_pg_executemany_widened_oids(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 
