@@ -416,13 +416,12 @@ theorem shouldRetryUntypedPrepare_never_in_tx
   simp [shouldRetryUntypedPrepare]
 
 -- Theorem 20: Outside a transaction with `allowUntypedRetry = true` and explicit parameter hints,
--- a `42883` (`undefined_function`) or `42804` (`datatype_mismatch`) prepare failure retries
--- untyped and resolves to the schema column OID; unrelated SQLSTATEs preserve the error.
+-- retry unresolved functions and operators while preserving assignment type errors.
 theorem resolvePreparedOid_retries_mismatch_outside_tx
     (hintOid schemaOid : Nat)
     (hHint : hintOid ≠ oidUnspecified) :
     resolvePreparedOid hintOid schemaOid false "42883" true false = .untypedOk schemaOid ∧
-    resolvePreparedOid hintOid schemaOid false "42804" true false = .untypedOk schemaOid ∧
+    resolvePreparedOid hintOid schemaOid false "42804" true false = .err "42804" ∧
     resolvePreparedOid hintOid schemaOid false "42P01" true false = .err "42P01" ∧
     resolvePreparedOid hintOid schemaOid false "42883" true true = .err "42883" := by
   have hNe : (hintOid != oidUnspecified) = true := bne_iff_ne.mpr hHint
