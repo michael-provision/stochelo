@@ -16,8 +16,9 @@ import psycopg
 from psycopg import sql as psycopg_sql
 from psycopg._copy_base import _parse_row_text, format_row_text
 from psycopg._queries import PostgresClientQuery
-from psycopg.adapt import AdaptersMap, Transformer
+from psycopg.adapt import AdaptersMap, PyFormat, Transformer
 from psycopg.pq import Format
+from psycopg.types.array import ListDumper
 from psycopg.types.datetime import TimestamptzLoader
 from psycopg.types.json import Json, Jsonb
 from psycopg.types.numeric import Int2, Int4, Int8, IntNumeric
@@ -404,6 +405,16 @@ def _resolve_wrapper_tz(wrapper: "DatabaseWrapper") -> tuple[bool, Any]:
     if tz_name is None:
         tz_name = wrapper.timezone_name
     return False, _resolve_session_zoneinfo(tz_name)
+
+
+class _DatetimeListDumper(ListDumper):
+    def _find_list_element(self, values: list[Any], format: PyFormat) -> Any:
+        sample = super()._find_list_element(values, format)
+        if type(sample) is datetime.datetime and sample.utcoffset() is None:
+            for item in self._flatiter(values, set()):
+                if type(item) is datetime.datetime and item.utcoffset() is not None:
+                    return item
+        return sample
 
 
 class _PsycopgAdaptContext:
@@ -1267,6 +1278,8 @@ class _RustPgDbapiConnection:
         self._owner_pid = os.getpid()
         self.info = _RustPgConnInfo(session)
         self.adapters = AdaptersMap(psycopg.adapters if adapters is None else adapters)
+        if self.adapters.get_dumper(list, PyFormat.AUTO) is ListDumper:
+            self.adapters.register_dumper(list, _DatetimeListDumper)
         self.adapt_context = _PsycopgAdaptContext(self.adapters)
         self._text_transformer: Transformer | None = None
 

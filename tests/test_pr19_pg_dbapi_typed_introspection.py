@@ -486,6 +486,22 @@ def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
                     sc.execute("SELECT ARRAY[%s::timestamptz, %s::timestamptz]::text", values)
                     uc.execute("SELECT %s::timestamptz[]::text", (values,))
                     assert uc.fetchone() == sc.fetchone()
+                for values, expected in (
+                    ([winter, None], "timestamp without time zone[]"),
+                    ([utc, None], "timestamp with time zone[]"),
+                    ([[utc, None], [winter, None]], "timestamp with time zone[]"),
+                ):
+                    uc.execute("SELECT pg_typeof(%s)::text", (values,))
+                    assert uc.fetchone() == (expected,)
+                uc.execute(
+                    "SELECT %s::timestamptz[]::text",
+                    ([[utc, None], [winter, None]],),
+                )
+                sc.execute(
+                    "SELECT ARRAY[[%s::timestamptz, NULL], [%s::timestamptz, NULL]]::text",
+                    (utc, winter),
+                )
+                assert uc.fetchone() == sc.fetchone()
         finally:
             for alias in (stock, unified):
                 connections[alias].close()
