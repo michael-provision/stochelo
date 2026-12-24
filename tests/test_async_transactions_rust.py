@@ -1,0 +1,1220 @@
+import asyncio
+import datetime
+from decimal import Decimal
+import inspect
+import os
+import statistics
+import time
+
+from asgiref.sync import async_to_sync, sync_to_async
+import django
+from django.conf import settings
+from postgres_test_database import POSTGRES_TEST_DATABASE
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-async-tx-rust",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.db import (
+    IntegrityError,
+    OperationalError,
+    connections,
+    models,
+    transaction,
+)
+from django.db.models import Count, F, Sum
+from django.db.transaction import TransactionManagementError
+import psycopg
+import pytest
+
+import stochelo
+from stochelo.async_wire import (
+    close_async_wire_pools,
+    configure_async_pool,
+    get_async_wire_telemetry,
+    get_pool_stats,
+    reset_async_wire_telemetry,
+    reset_pool_stats,
+)
+
+
+class AsyncTxCategory(models.Model):
+    slug = models.CharField(max_length=64, unique=True)
+    title = models.CharField(max_length=96)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_async_tx_category"
+        ordering = ["id"]
+
+
+class AsyncTxTag(models.Model):
+    code = models.CharField(max_length=48, unique=True)
+    label = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_async_tx_tag"
+        ordering = ["id"]
+
+
+class AsyncTxAccount(models.Model):
+    code = models.CharField(max_length=64, unique=True)
+    balance = models.IntegerField(default=0)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    note = models.CharField(max_length=128, default="")
+    category = models.ForeignKey(
+        AsyncTxCategory,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="accounts",
+    )
+    tags = models.ManyToManyField(AsyncTxTag, related_name="accounts")
+    created_at = models.DateTimeField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_async_tx_account"
+        ordering = ["id"]
+        get_latest_by = "created_at"
+
+
+TX_MODELS = [AsyncTxCategory, AsyncTxTag, AsyncTxAccount]
+TX_DROP_TABLES = [
+    "stochelo_async_tx_account_tags",
+    "stochelo_async_tx_account",
+    "stochelo_async_tx_tag",
+    "stochelo_async_tx_category",
+]
+
+
+def _pg_cfg(
+    engine: str = "stochelo.backends.postgresql",
+    *,
+    options: dict | None = None,
+) -> dict:
+    cfg: dict = {
+        "ENGINE": engine,
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+        "OPTIONS": dict(options) if options is not None else {},
+    }
+    if os.environ.get("PGUSER"):
+        cfg["USER"] = os.environ["PGUSER"]
+    if os.environ.get("PGPASSWORD"):
+        cfg["PASSWORD"] = os.environ["PGPASSWORD"]
+    return cfg
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+
+
+def _unregister_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            connections[alias].close()
+    except Exception:
+        pass
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+    connections.databases.pop(alias, None)
+    settings.DATABASES.pop(alias, None)
+
+
+def _open_psycopg_conn() -> psycopg.Connection:
+    cfg = _pg_cfg("django.db.backends.postgresql")
+    kwargs: dict = {
+        "dbname": cfg["NAME"],
+        "host": cfg["HOST"],
+        "port": int(cfg["PORT"]),
+        "connect_timeout": 3,
+    }
+    if cfg.get("USER"):
+        kwargs["user"] = cfg["USER"]
+    if cfg.get("PASSWORD"):
+        kwargs["password"] = cfg["PASSWORD"]
+    return psycopg.connect(**kwargs)
+
+
+def _pg_available() -> bool:
+    try:
+        with _open_psycopg_conn() as conn:
+            conn.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+def _truncate_tables(alias: str) -> None:
+    conn = connections[alias]
+    with conn.cursor() as cur:
+        cur.execute(
+            "TRUNCATE TABLE stochelo_async_tx_account_tags, "
+            "stochelo_async_tx_account, stochelo_async_tx_tag, "
+            "stochelo_async_tx_category RESTART IDENTITY CASCADE"
+        )
+
+
+def _base_dt(offset_secs: int = 0) -> datetime.datetime:
+    return datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc) + datetime.timedelta(
+        seconds=offset_secs
+    )
+
+
+@pytest.fixture(scope="module")
+def pg_aliases():
+    if not _pg_available():
+        pytest.skip("PostgreSQL server unavailable")
+
+    stochelo.install()
+    stochelo.enable_direct_driver()
+    configure_async_pool(max_size=24, acquire_timeout_secs=10.0)
+
+    uni = "async_tx_pg_uni"
+    stock = "async_tx_pg_stock"
+    aux = "async_tx_pg_aux"
+    pgbouncer = "async_tx_pg_pgbouncer"
+    repeatable = "async_tx_pg_repeatable"
+
+    _register_alias(uni, _pg_cfg("stochelo.backends.postgresql"))
+    _register_alias(stock, _pg_cfg("django.db.backends.postgresql"))
+    _register_alias(aux, _pg_cfg("stochelo.backends.postgresql"))
+    _register_alias(
+        pgbouncer,
+        _pg_cfg("stochelo.backends.postgresql", options={"prepare_threshold": None}),
+    )
+    _register_alias(
+        repeatable,
+        _pg_cfg(
+            "stochelo.backends.postgresql",
+            options={"isolation_level": psycopg.IsolationLevel.REPEATABLE_READ},
+        ),
+    )
+
+    conn = connections[uni]
+    with conn.cursor() as cur:
+        for table in TX_DROP_TABLES:
+            cur.execute(f'DROP TABLE IF EXISTS "{table}" CASCADE')
+    with conn.schema_editor() as editor:
+        for model in TX_MODELS:
+            editor.create_model(model)
+
+    yield {
+        "uni": uni,
+        "stock": stock,
+        "aux": aux,
+        "pgbouncer": pgbouncer,
+        "repeatable": repeatable,
+    }
+
+    close_async_wire_pools()
+    try:
+        with connections[uni].cursor() as cur:
+            for table in TX_DROP_TABLES:
+                cur.execute(f'DROP TABLE IF EXISTS "{table}" CASCADE')
+    finally:
+        for alias in (uni, stock, aux, pgbouncer, repeatable):
+            _unregister_alias(alias)
+
+
+@pytest.fixture(autouse=True)
+def clean_tx_tables(pg_aliases):
+    _truncate_tables(pg_aliases["uni"])
+    reset_async_wire_telemetry()
+    reset_pool_stats()
+    yield
+
+
+def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        cat = await AsyncTxCategory.objects.using(alias).acreate(slug="core", title="Core")
+        reset_async_wire_telemetry()
+
+        async with stochelo.aatomic(using=alias):
+            a1 = await AsyncTxAccount.objects.using(alias).acreate(
+                code="acc-1",
+                balance=100,
+                amount=Decimal("10.50"),
+                note="initial",
+                category=cat,
+                created_at=_base_dt(1),
+            )
+            a2 = AsyncTxAccount(
+                code="acc-2",
+                balance=200,
+                amount=Decimal("20.00"),
+                note="via-asave",
+                category=cat,
+                created_at=_base_dt(2),
+            )
+            await a2.asave(using=alias)
+
+            bulk_created = await AsyncTxAccount.objects.using(alias).abulk_create(
+                [
+                    AsyncTxAccount(
+                        code="acc-3",
+                        balance=300,
+                        amount=Decimal("30.00"),
+                        note="bulk-3",
+                        category=cat,
+                        created_at=_base_dt(3),
+                    ),
+                    AsyncTxAccount(
+                        code="acc-4",
+                        balance=400,
+                        amount=Decimal("40.00"),
+                        note="bulk-4",
+                        category=cat,
+                        created_at=_base_dt(4),
+                    ),
+                ]
+            )
+            assert len(bulk_created) == 2
+
+            updated_count = await AsyncTxAccount.objects.using(alias).filter(code="acc-1").aupdate(
+                balance=150, note="updated"
+            )
+            assert updated_count == 1
+
+            bulk_created[0].balance = 350
+            bulk_created[1].balance = 450
+            await AsyncTxAccount.objects.using(alias).abulk_update(bulk_created, ["balance"])
+
+            got, created = await AsyncTxAccount.objects.using(alias).aget_or_create(
+                code="acc-5",
+                defaults={
+                    "balance": 500,
+                    "amount": Decimal("50.00"),
+                    "note": "goc",
+                    "category": cat,
+                    "created_at": _base_dt(5),
+                },
+            )
+            assert created is True
+            assert got.balance == 500
+
+            got2, created2 = await AsyncTxAccount.objects.using(alias).aget_or_create(
+                code="acc-5",
+                defaults={"balance": 999, "created_at": _base_dt(6)},
+            )
+            assert created2 is False
+            assert got2.id == got.id
+
+            uoc, uoc_created = await AsyncTxAccount.objects.using(alias).aupdate_or_create(
+                code="acc-5",
+                defaults={"balance": 555, "note": "uoc-updated"},
+            )
+            assert uoc_created is False
+            assert uoc.balance == 555
+
+            await a1.arefresh_from_db(using=alias)
+            assert a1.balance == 150
+            assert a1.note == "updated"
+
+            del_count, _ = await AsyncTxAccount.objects.using(alias).filter(code="acc-4").adelete()
+            assert del_count == 1
+
+            del_a2_count, del_a2_map = await a2.adelete(using=alias)
+            assert del_a2_count == 1
+            assert del_a2_map == {AsyncTxAccount._meta.label: 1}
+
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions > 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+
+        rows = await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        assert [(r.code, r.balance, r.note) for r in rows] == [
+            ("acc-1", 150, "updated"),
+            ("acc-3", 350, "bulk-3"),
+            ("acc-5", 555, "uoc-updated"),
+        ]
+        stats = get_pool_stats()
+        assert stats.in_use_connections == 0, stats
+
+    asyncio.run(_run())
+
+
+def test_aatomic_unhandled_exception_rolls_back_all_writes(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        await AsyncTxAccount.objects.using(alias).acreate(
+            code="seed-1", balance=50, created_at=_base_dt(0)
+        )
+        reset_async_wire_telemetry()
+
+        with pytest.raises(RuntimeError, match="boom"):
+            async with stochelo.aatomic(using=alias):
+                await AsyncTxAccount.objects.using(alias).acreate(
+                    code="rolled-back", balance=999, created_at=_base_dt(1)
+                )
+                await AsyncTxAccount.objects.using(alias).filter(code="seed-1").aupdate(balance=777)
+                raise RuntimeError("boom")
+
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions > 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+
+        rows = await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        assert [(r.code, r.balance) for r in rows] == [("seed-1", 50)]
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_uncommitted_visibility_reads_prefetch_and_isolation(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        cat = await AsyncTxCategory.objects.using(alias).acreate(slug="vis", title="Visible")
+        tag = await AsyncTxTag.objects.using(alias).acreate(code="t1", label="Tag 1")
+        seed = await AsyncTxAccount.objects.using(alias).acreate(
+            code="a-seed", balance=10, category=cat, created_at=_base_dt(1)
+        )
+        await sync_to_async(seed.tags.add)(tag)
+        reset_async_wire_telemetry()
+
+        async with stochelo.aatomic(using=alias):
+            created = await AsyncTxAccount.objects.using(alias).acreate(
+                code="a-uncommitted",
+                balance=40,
+                amount=Decimal("40.00"),
+                category=cat,
+                created_at=_base_dt(10),
+            )
+            await AsyncTxAccount.objects.using(alias).filter(pk=seed.pk).aupdate(balance=25)
+
+            listed = await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+            assert [(r.code, r.balance) for r in listed] == [
+                ("a-seed", 25),
+                ("a-uncommitted", 40),
+            ]
+
+            iterated = [r.code async for r in AsyncTxAccount.objects.using(alias).order_by("code")]
+            assert iterated == ["a-seed", "a-uncommitted"]
+
+            streamed = [
+                r.code
+                async for r in AsyncTxAccount.objects.using(alias).order_by("code").aiterator()
+            ]
+            assert streamed == ["a-seed", "a-uncommitted"]
+
+            got = await AsyncTxAccount.objects.using(alias).aget(code="a-uncommitted")
+            assert got.id == created.id
+            first = await AsyncTxAccount.objects.using(alias).order_by("code").afirst()
+            last = await AsyncTxAccount.objects.using(alias).order_by("code").alast()
+            assert first is not None and first.code == "a-seed"
+            assert last is not None and last.code == "a-uncommitted"
+            assert await AsyncTxAccount.objects.using(alias).acount() == 2
+            assert await AsyncTxAccount.objects.using(alias).filter(code="a-uncommitted").aexists()
+            assert await AsyncTxAccount.objects.using(alias).acontains(created)
+
+            in_bulk = await AsyncTxAccount.objects.using(alias).ain_bulk([seed.pk, created.pk])
+            assert set(in_bulk.keys()) == {seed.pk, created.pk}
+            assert in_bulk[seed.pk].balance == 25
+
+            earliest = await AsyncTxAccount.objects.using(alias).aearliest()
+            latest = await AsyncTxAccount.objects.using(alias).alatest()
+            assert earliest.code == "a-seed"
+            assert latest.code == "a-uncommitted"
+
+            agg = await AsyncTxAccount.objects.using(alias).aaggregate(
+                total=Sum("balance"), n=Count("id")
+            )
+            assert agg == {"total": 65, "n": 2}
+
+            # Prefetch inside aatomic() must execute on the same pinned tx connection
+            # so uncommitted rows are visible to forward FK, reverse FK, and M2M prefetches.
+            cats = await stochelo.alist(
+                AsyncTxCategory.objects.using(alias).prefetch_related("accounts")
+            )
+            assert len(cats) == 1
+            assert sorted(a.code for a in cats[0].accounts.all()) == ["a-seed", "a-uncommitted"]
+
+            accs = await stochelo.alist(
+                AsyncTxAccount.objects.using(alias)
+                .prefetch_related("category", "tags")
+                .order_by("code")
+            )
+            assert [(a.code, a.category.slug, [t.code for t in a.tags.all()]) for a in accs] == [
+                ("a-seed", "vis", ["t1"]),
+                ("a-uncommitted", "vis", []),
+            ]
+
+            # Independent connection must NOT see uncommitted writes until commit.
+            def _check_outside():
+                with _open_psycopg_conn() as raw_conn:
+                    return raw_conn.execute(
+                        "SELECT code, balance FROM stochelo_async_tx_account ORDER BY code"
+                    ).fetchall()
+
+            outside_before = await asyncio.to_thread(_check_outside)
+            assert outside_before == [("a-seed", 10)]
+
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions > 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+
+        with _open_psycopg_conn() as raw_conn:
+            outside_after = raw_conn.execute(
+                "SELECT code, balance FROM stochelo_async_tx_account ORDER BY code"
+            ).fetchall()
+        assert outside_after == [("a-seed", 25), ("a-uncommitted", 40)]
+
+    asyncio.run(_run())
+
+
+def test_aatomic_nested_savepoint_true_and_false(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        reset_async_wire_telemetry()
+
+        # savepoint=True recovers from both Python exceptions and DB IntegrityError
+        async with stochelo.aatomic(using=alias):
+            await AsyncTxAccount.objects.using(alias).acreate(
+                code="outer-ok", balance=10, created_at=_base_dt(1)
+            )
+            with pytest.raises(ValueError, match="inner-python-err"):
+                async with stochelo.aatomic(using=alias, savepoint=True):
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code="inner-rb-1", balance=20, created_at=_base_dt(2)
+                    )
+                    raise ValueError("inner-python-err")
+
+            with pytest.raises(IntegrityError):
+                async with stochelo.aatomic(using=alias, savepoint=True):
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code="inner-rb-2", balance=30, created_at=_base_dt(3)
+                    )
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code="outer-ok", balance=99, created_at=_base_dt(4)
+                    )
+
+            async with stochelo.aatomic(using=alias, savepoint=True):
+                await AsyncTxAccount.objects.using(alias).acreate(
+                    code="inner-commit", balance=40, created_at=_base_dt(5)
+                )
+
+        rows = await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        assert [(r.code, r.balance) for r in rows] == [
+            ("inner-commit", 40),
+            ("outer-ok", 10),
+        ]
+
+        # savepoint=False: inner exception marks outer transaction for rollback
+        async with stochelo.aatomic(using=alias):
+            await AsyncTxAccount.objects.using(alias).acreate(
+                code="outer-doomed", balance=100, created_at=_base_dt(6)
+            )
+            with pytest.raises(RuntimeError, match="no-sp-boom"):
+                async with stochelo.aatomic(using=alias, savepoint=False):
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code="inner-doomed", balance=200, created_at=_base_dt(7)
+                    )
+                    raise RuntimeError("no-sp-boom")
+
+            # Querying after catching an error from savepoint=False must raise TransactionManagementError
+            with pytest.raises(TransactionManagementError):
+                await AsyncTxAccount.objects.using(alias).acount()
+
+        # Both outer-doomed and inner-doomed were rolled back when outer exited
+        codes = [
+            r.code
+            for r in await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        ]
+        assert codes == ["inner-commit", "outer-ok"]
+
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions > 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_decorator_forms(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    @stochelo.aatomic(using=alias)
+    async def create_pair(prefix: str, should_fail: bool = False):
+        await AsyncTxAccount.objects.using(alias).acreate(
+            code=f"{prefix}-1", balance=1, created_at=_base_dt(1)
+        )
+        await AsyncTxAccount.objects.using(alias).acreate(
+            code=f"{prefix}-2", balance=2, created_at=_base_dt(2)
+        )
+        if should_fail:
+            raise RuntimeError("decorator-rollback")
+        return prefix
+
+    async def _run():
+        res = await asyncio.gather(
+            create_pair("dec-a"),
+            create_pair("dec-b"),
+            create_pair("dec-c", should_fail=True),
+            return_exceptions=True,
+        )
+        assert res[0] == "dec-a"
+        assert res[1] == "dec-b"
+        assert isinstance(res[2], RuntimeError)
+
+        codes = [
+            r.code
+            for r in await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        ]
+        assert codes == ["dec-a-1", "dec-a-2", "dec-b-1", "dec-b-2"]
+
+        # Bare @stochelo.aatomic form (default alias) resolves AsyncAtomic cleanly
+        @stochelo.aatomic
+        async def bare_fn():
+            return "ok"
+
+        assert inspect.iscoroutinefunction(bare_fn)
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_select_for_update_locks_nowait_skip_locked_of_and_outside_error(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        cat = await AsyncTxCategory.objects.using(alias).acreate(slug="lock-cat", title="LockCat")
+        a1 = await AsyncTxAccount.objects.using(alias).acreate(
+            code="lock-1", balance=100, category=cat, created_at=_base_dt(1)
+        )
+        a2 = await AsyncTxAccount.objects.using(alias).acreate(
+            code="lock-2", balance=200, category=cat, created_at=_base_dt(2)
+        )
+
+        # Outside aatomic() and atomic(), select_for_update() MUST raise TransactionManagementError
+        # with async_wire_executions == 0.
+        reset_async_wire_telemetry()
+        with pytest.raises(TransactionManagementError):
+            await AsyncTxAccount.objects.using(alias).select_for_update(nowait=True).aget(pk=a1.pk)
+        snap_out = get_async_wire_telemetry()
+        assert snap_out.async_wire_executions == 0, snap_out
+
+        # Explicit select_for_update().aupdate_or_create() outside atomic falls back safely
+        reset_async_wire_telemetry()
+        uoc_obj, uoc_new = (
+            await AsyncTxAccount.objects.using(alias)
+            .select_for_update()
+            .aupdate_or_create(code="lock-1", defaults={"note": "sfu-uoc"})
+        )
+        assert uoc_new is False and uoc_obj.note == "sfu-uoc"
+        snap_uoc = get_async_wire_telemetry()
+        assert snap_uoc.async_wire_executions == 0, snap_uoc
+        assert snap_uoc.fallback_reasons.get("unsupported_upsert_plan", 0) >= 1, snap_uoc
+
+        # Inside aatomic(): acquires an active PostgreSQL row lock on a1
+        reset_async_wire_telemetry()
+        lock_acquired = asyncio.Event()
+        contender_done = asyncio.Event()
+        contender_errors: list[BaseException] = []
+        skipped_codes: list[str] = []
+
+        async def _holder():
+            async with stochelo.aatomic(using=alias):
+                locked = (
+                    await AsyncTxAccount.objects.using(alias)
+                    .select_for_update(nowait=True)
+                    .aget(pk=a1.pk)
+                )
+                assert locked.code == "lock-1"
+                lock_acquired.set()
+                await contender_done.wait()
+                await AsyncTxAccount.objects.using(alias).filter(pk=a1.pk).aupdate(balance=111)
+
+        async def _contender():
+            await lock_acquired.wait()
+            # Independent psycopg connection confirms row lock with 55P03 LockNotAvailable
+            def _probe_raw_lock():
+                with _open_psycopg_conn() as raw_conn:
+                    with raw_conn.transaction():
+                        raw_conn.execute(
+                            "SELECT id FROM stochelo_async_tx_account WHERE id = %s FOR UPDATE NOWAIT",
+                            (a1.pk,),
+                        )
+
+            with pytest.raises(psycopg.errors.LockNotAvailable) as raw_exc:
+                await asyncio.to_thread(_probe_raw_lock)
+            assert raw_exc.value.sqlstate == "55P03"
+
+            # Independent aatomic() task also gets OperationalError wrapping LockNotAvailable (55P03)
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await (
+                        AsyncTxAccount.objects.using(alias)
+                        .select_for_update(nowait=True)
+                        .aget(pk=a1.pk)
+                    )
+            except OperationalError as err:
+                contender_errors.append(err)
+
+            # skip_locked=True skips lock-1 and returns only lock-2
+            async with stochelo.aatomic(using=alias):
+                free_rows = await stochelo.alist(
+                    AsyncTxAccount.objects.using(alias)
+                    .select_for_update(skip_locked=True)
+                    .order_by("code")
+                )
+                skipped_codes.extend(r.code for r in free_rows)
+
+            contender_done.set()
+
+        await asyncio.gather(_holder(), _contender())
+
+        assert len(contender_errors) == 1
+        assert isinstance(contender_errors[0].__cause__, psycopg.errors.LockNotAvailable)
+        assert contender_errors[0].__cause__.sqlstate == "55P03"
+        assert skipped_codes == ["lock-2"]
+
+        # select_for_update(of=("self",)) with select_related("category") on nullable FK
+        # locks only the account row and avoids PostgreSQL's nullable outer-join restriction
+        async with stochelo.aatomic(using=alias):
+            joined = (
+                await AsyncTxAccount.objects.using(alias)
+                .select_related("category")
+                .select_for_update(nowait=True, of=("self",))
+                .aget(pk=a2.pk)
+            )
+            assert joined.category.slug == "lock-cat"
+
+        refreshed = await AsyncTxAccount.objects.using(alias).aget(pk=a1.pk)
+        assert refreshed.balance == 111
+
+        snap_in = get_async_wire_telemetry()
+        assert snap_in.async_wire_executions > 0, snap_in
+        assert snap_in.async_wire_fallbacks == 0, snap_in
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_concurrent_8_tasks_strict_isolation(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        reset_async_wire_telemetry()
+        entered_barrier = asyncio.Event()
+        verified_barrier = asyncio.Event()
+        entered = 0
+        verified = 0
+
+        async def _worker(idx: int):
+            nonlocal entered, verified
+            should_commit = idx % 2 == 0
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code=f"iso-{idx}",
+                        balance=idx * 10,
+                        created_at=_base_dt(idx),
+                    )
+                    entered += 1
+                    if entered == 8:
+                        entered_barrier.set()
+                    await entered_barrier.wait()
+
+                    # Every task sees ONLY its own uncommitted row before any task commits
+                    visible = await stochelo.alist(
+                        AsyncTxAccount.objects.using(alias).order_by("code")
+                    )
+                    assert [r.code for r in visible] == [f"iso-{idx}"], (
+                        idx,
+                        [r.code for r in visible],
+                    )
+                    verified += 1
+                    if verified == 8:
+                        verified_barrier.set()
+                    await verified_barrier.wait()
+                    if not should_commit:
+                        raise RuntimeError(f"rollback-{idx}")
+            except RuntimeError:
+                assert not should_commit
+
+        await asyncio.gather(*(_worker(i) for i in range(8)))
+
+        committed = [
+            (r.code, r.balance)
+            for r in await stochelo.alist(AsyncTxAccount.objects.using(alias).order_by("code"))
+        ]
+        assert committed == [
+            ("iso-0", 0),
+            ("iso-2", 20),
+            ("iso-4", 40),
+            ("iso-6", 60),
+        ]
+
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions > 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        row = await AsyncTxAccount.objects.using(alias).acreate(
+            code="cancel-target", balance=10, created_at=_base_dt(0)
+        )
+        reset_pool_stats()
+
+        # Case 1: Cancelled between queries inside aatomic()
+        entered_1 = asyncio.Event()
+
+        async def _task_between():
+            async with stochelo.aatomic(using=alias):
+                await AsyncTxAccount.objects.using(alias).acreate(
+                    code="cancel-between", balance=1, created_at=_base_dt(1)
+                )
+                entered_1.set()
+                await asyncio.sleep(30)
+
+        t1 = asyncio.create_task(_task_between())
+        await entered_1.wait()
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        assert not await AsyncTxAccount.objects.using(alias).filter(code="cancel-between").aexists()
+        assert get_pool_stats().in_use_connections == 0
+
+        # Case 2: Cancelled mid-I/O while blocked on a PostgreSQL row lock
+        lock_ready = asyncio.Event()
+        release_lock = asyncio.Event()
+        waiter_started = asyncio.Event()
+
+        async def _locker():
+            async with stochelo.aatomic(using=alias):
+                await (
+                    AsyncTxAccount.objects.using(alias)
+                    .select_for_update()
+                    .aget(pk=row.pk)
+                )
+                lock_ready.set()
+                await release_lock.wait()
+
+        async def _blocked_waiter():
+            await lock_ready.wait()
+            async with stochelo.aatomic(using=alias):
+                await AsyncTxAccount.objects.using(alias).acreate(
+                    code="cancel-mid-io", balance=2, created_at=_base_dt(2)
+                )
+                waiter_started.set()
+                # Blocks inside PostgreSQL waiting for _locker's row lock
+                await (
+                    AsyncTxAccount.objects.using(alias)
+                    .select_for_update()
+                    .aget(pk=row.pk)
+                )
+
+        locker_task = asyncio.create_task(_locker())
+        waiter_task = asyncio.create_task(_blocked_waiter())
+        await waiter_started.wait()
+        await asyncio.sleep(0.05)
+
+        waiter_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_task
+
+        release_lock.set()
+        await locker_task
+
+        # Uncommitted write from cancelled mid-I/O task is rolled back and zero pool slots leaked
+        assert not await AsyncTxAccount.objects.using(alias).filter(code="cancel-mid-io").aexists()
+        stats = get_pool_stats()
+        assert stats.in_use_connections == 0, stats
+
+        # Pool remains completely healthy after discarding the broken cancelled connection
+        async with stochelo.aatomic(using=alias):
+            await AsyncTxAccount.objects.using(alias).filter(pk=row.pk).aupdate(balance=99)
+        final_row = await AsyncTxAccount.objects.using(alias).aget(pk=row.pk)
+        assert final_row.balance == 99
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_pgbouncer_prepare_threshold_none_and_isolation_level(pg_aliases):
+    pgb = pg_aliases["pgbouncer"]
+    rep = pg_aliases["repeatable"]
+
+    async def _run():
+        # PgBouncer mode (prepare_threshold=None): never prepares named statements
+        async with stochelo.aatomic(using=pgb) as tx_state:
+            await AsyncTxAccount.objects.using(pgb).acreate(
+                code="pgb-1", balance=7, created_at=_base_dt(1)
+            )
+            for _ in range(5):
+                got = await AsyncTxAccount.objects.using(pgb).aget(code="pgb-1")
+                assert got.balance == 7
+            assert tx_state.tx.cached_stmt_count == 0
+
+        # REPEATABLE READ isolation level honored on BEGIN:
+        # Once tx snapshot starts, an external committed update is invisible until tx ends.
+        first_read = asyncio.Event()
+        external_committed = asyncio.Event()
+
+        async def _rr_reader():
+            async with stochelo.aatomic(using=rep):
+                a_before = await AsyncTxAccount.objects.using(rep).aget(code="pgb-1")
+                assert a_before.balance == 7
+                first_read.set()
+                await external_committed.wait()
+                a_after = await AsyncTxAccount.objects.using(rep).aget(code="pgb-1")
+                assert a_after.balance == 7
+
+        async def _external_writer():
+            await first_read.wait()
+            async with stochelo.aatomic(using=pgb):
+                await AsyncTxAccount.objects.using(pgb).filter(code="pgb-1").aupdate(balance=77)
+            external_committed.set()
+
+        await asyncio.gather(_rr_reader(), _external_writer())
+
+        final_val = await AsyncTxAccount.objects.using(rep).aget(code="pgb-1")
+        assert final_val.balance == 77
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_sync_atomic_on_rust_backend_executes_async_orm_natively(pg_aliases):
+    uni = pg_aliases["uni"]
+
+    # 1. Sync create -> async reads (alist, aget, acount, aaggregate, prefetch_related)
+    #    via BOTH async_to_sync and asyncio.run, seeing uncommitted sync rows with zero fallbacks.
+    cat = AsyncTxCategory.objects.using(uni).create(slug="sync-cat", title="SyncCat")
+    reset_async_wire_telemetry()
+
+    with transaction.atomic(using=uni):
+        created_sync = AsyncTxAccount.objects.using(uni).create(
+            code="sync-uncommitted",
+            balance=123,
+            category=cat,
+            created_at=_base_dt(1),
+        )
+
+        async def _read_inside():
+            listed = await stochelo.alist(AsyncTxAccount.objects.using(uni).order_by("code"))
+            got = await AsyncTxAccount.objects.using(uni).aget(pk=created_sync.pk)
+            cnt = await AsyncTxAccount.objects.using(uni).acount()
+            agg = await AsyncTxAccount.objects.using(uni).aaggregate(total=Sum("balance"))
+            cats = await stochelo.alist(
+                AsyncTxCategory.objects.using(uni).prefetch_related("accounts")
+            )
+            return listed, got, cnt, agg, cats
+
+        listed_a, got_a, cnt_a, agg_a, cats_a = async_to_sync(_read_inside)()
+        assert [(r.code, r.balance) for r in listed_a] == [("sync-uncommitted", 123)]
+        assert got_a.code == "sync-uncommitted"
+        assert cnt_a == 1
+        assert agg_a == {"total": 123}
+        assert [a.code for a in cats_a[0].accounts.all()] == ["sync-uncommitted"]
+
+        listed_b, got_b, cnt_b, agg_b, cats_b = asyncio.run(_read_inside())
+        assert [(r.code, r.balance) for r in listed_b] == [("sync-uncommitted", 123)]
+        assert got_b.id == created_sync.id
+        assert cnt_b == 1
+        assert agg_b == {"total": 123}
+        assert [a.code for a in cats_b[0].accounts.all()] == ["sync-uncommitted"]
+
+        # Async writes inside sync atomic() are visible to subsequent sync filter()
+        async def _write_inside():
+            await AsyncTxAccount.objects.using(uni).acreate(
+                code="async-inside-sync",
+                balance=456,
+                category=cat,
+                created_at=_base_dt(2),
+            )
+            await AsyncTxAccount.objects.using(uni).filter(code="sync-uncommitted").aupdate(
+                balance=321
+            )
+
+        async_to_sync(_write_inside)()
+
+        sync_rows = list(
+            AsyncTxAccount.objects.using(uni).order_by("code").values_list("code", "balance")
+        )
+        assert sync_rows == [("async-inside-sync", 456), ("sync-uncommitted", 321)]
+
+        # Nested sync savepoint rolls back async writes cleanly
+        async def _create_nested_rb():
+            await AsyncTxAccount.objects.using(uni).acreate(
+                code="nested-async-rb",
+                balance=999,
+                category=cat,
+                created_at=_base_dt(3),
+            )
+
+        with pytest.raises(ValueError, match="nested-sync-sp"):
+            with transaction.atomic(using=uni):
+                async_to_sync(_create_nested_rb)()
+                raise ValueError("nested-sync-sp")
+
+        assert not AsyncTxAccount.objects.using(uni).filter(code="nested-async-rb").exists()
+
+    snap = get_async_wire_telemetry()
+    assert snap.async_wire_executions > 0, snap
+    assert snap.async_wire_fallbacks == 0, snap
+
+    # Verify rollback of async writes when outer sync atomic() raises
+    reset_async_wire_telemetry()
+
+    async def _create_will_rb():
+        await AsyncTxAccount.objects.using(uni).acreate(
+            code="will-rollback",
+            balance=888,
+            category=cat,
+            created_at=_base_dt(4),
+        )
+
+    with pytest.raises(RuntimeError, match="outer-sync-rb"):
+        with transaction.atomic(using=uni):
+            async_to_sync(_create_will_rb)()
+            assert AsyncTxAccount.objects.using(uni).filter(code="will-rollback").exists()
+            raise RuntimeError("outer-sync-rb")
+
+    assert not AsyncTxAccount.objects.using(uni).filter(code="will-rollback").exists()
+    snap_rb = get_async_wire_telemetry()
+    assert snap_rb.async_wire_executions > 0, snap_rb
+    assert snap_rb.async_wire_fallbacks == 0, snap_rb
+
+    # Manual autocommit=False on stochelo.backends.postgresql also routes via RustPgSession
+    # and honors transaction.rollback()
+    reset_async_wire_telemetry()
+    transaction.set_autocommit(False, using=uni)
+    try:
+
+        async def _manual_tx_ops():
+            obj = await AsyncTxAccount.objects.using(uni).acreate(
+                code="manual-no-ac",
+                balance=77,
+                category=cat,
+                created_at=_base_dt(5),
+            )
+            got = await AsyncTxAccount.objects.using(uni).aget(pk=obj.pk)
+            assert got.balance == 77
+
+        async_to_sync(_manual_tx_ops)()
+        snap_ac = get_async_wire_telemetry()
+        assert snap_ac.async_wire_executions >= 2, snap_ac
+        assert snap_ac.async_wire_fallbacks == 0, snap_ac
+        transaction.rollback(using=uni)
+    finally:
+        transaction.set_autocommit(True, using=uni)
+    assert not AsyncTxAccount.objects.using(uni).filter(code="manual-no-ac").exists()
+
+
+def test_sync_atomic_select_for_update_holds_live_lock_on_rust_session(pg_aliases):
+    uni = pg_aliases["uni"]
+    a1 = AsyncTxAccount.objects.using(uni).create(
+        code="sync-lock-1", balance=10, created_at=_base_dt(1)
+    )
+    a2 = AsyncTxAccount.objects.using(uni).create(
+        code="sync-lock-2", balance=20, created_at=_base_dt(2)
+    )
+    reset_async_wire_telemetry()
+
+    async def _lock_a1():
+        return (
+            await AsyncTxAccount.objects.using(uni)
+            .select_for_update(nowait=True)
+            .aget(pk=a1.pk)
+        )
+
+    async def _update_a1():
+        await AsyncTxAccount.objects.using(uni).filter(pk=a1.pk).aupdate(balance=77)
+
+    with transaction.atomic(using=uni):
+        locked = async_to_sync(_lock_a1)()
+        assert locked.code == "sync-lock-1"
+
+        # Independent PG connection proves row a1 is actively locked on RustPgSession's backend
+        with _open_psycopg_conn() as raw_conn:
+            with pytest.raises(psycopg.errors.LockNotAvailable) as exc_info:
+                with raw_conn.transaction():
+                    raw_conn.execute(
+                        "SELECT id FROM stochelo_async_tx_account WHERE id = %s FOR UPDATE NOWAIT",
+                        (a1.pk,),
+                    )
+            assert exc_info.value.sqlstate == "55P03"
+
+            # skip_locked on independent connection skips locked a1 and sees a2
+            with raw_conn.transaction():
+                free_ids = [
+                    r[0]
+                    for r in raw_conn.execute(
+                        "SELECT id FROM stochelo_async_tx_account ORDER BY id FOR UPDATE SKIP LOCKED"
+                    ).fetchall()
+                ]
+            assert free_ids == [a2.pk]
+
+        async_to_sync(_update_a1)()
+
+    # After commit, lock is released and update is visible
+    with _open_psycopg_conn() as raw_conn:
+        with raw_conn.transaction():
+            val = raw_conn.execute(
+                "SELECT balance FROM stochelo_async_tx_account WHERE id = %s FOR UPDATE NOWAIT",
+                (a1.pk,),
+            ).fetchone()
+        assert val == (77,)
+
+    snap = get_async_wire_telemetry()
+    assert snap.async_wire_executions > 0, snap
+    assert snap.async_wire_fallbacks == 0, snap
+
+
+def test_stock_psycopg_backend_sync_atomic_preserves_safe_delegation(pg_aliases):
+    stock = pg_aliases["stock"]
+    reset_async_wire_telemetry()
+
+    async def _lock_stock(pk: int):
+        return (
+            await AsyncTxAccount.objects.using(stock)
+            .select_for_update(nowait=True)
+            .aget(pk=pk)
+        )
+
+    with transaction.atomic(using=stock):
+        created = AsyncTxAccount.objects.using(stock).create(
+            code="stock-sync-1", balance=50, created_at=_base_dt(1)
+        )
+        got = async_to_sync(_lock_stock)(created.pk)
+        assert got.balance == 50
+
+    snap = get_async_wire_telemetry()
+    assert snap.async_wire_executions == 0, snap
+    assert snap.fallback_reasons.get("in_atomic_block", 0) >= 1, snap
+
+
+def test_benchmark_20_concurrent_async_transactions_vs_stock_django(pg_aliases):
+    uni = pg_aliases["uni"]
+    stock = pg_aliases["stock"]
+    num_tasks = 20
+    rounds = 5
+
+    accounts = AsyncTxAccount.objects.using(uni).bulk_create(
+        [
+            AsyncTxAccount(
+                code=f"bench-{i:02d}",
+                balance=1000,
+                amount=Decimal("10.00"),
+                note="bench",
+                created_at=_base_dt(i),
+            )
+            for i in range(num_tasks)
+        ]
+    )
+    pks = [a.pk for a in accounts]
+
+    async def _run_stochelo_aatomic_tx(pk: int) -> int:
+        async with stochelo.aatomic(using=uni):
+            row = (
+                await AsyncTxAccount.objects.using(uni)
+                .select_for_update()
+                .aget(pk=pk)
+            )
+            await AsyncTxAccount.objects.using(uni).filter(pk=pk).aupdate(
+                balance=F("balance") + 1
+            )
+            after = await AsyncTxAccount.objects.using(uni).aget(pk=pk)
+            assert after.balance == row.balance + 1
+            return after.balance
+
+    def _sync_django_tx(pk: int) -> int:
+        try:
+            with transaction.atomic(using=stock):
+                row = (
+                    AsyncTxAccount.objects.using(stock)
+                    .select_for_update()
+                    .get(pk=pk)
+                )
+                AsyncTxAccount.objects.using(stock).filter(pk=pk).update(
+                    balance=F("balance") + 1
+                )
+                after = AsyncTxAccount.objects.using(stock).get(pk=pk)
+                assert after.balance == row.balance + 1
+                return after.balance
+        finally:
+            connections[stock].close()
+
+    async def _run_django_sync_to_async_tx(pk: int) -> int:
+        return await sync_to_async(_sync_django_tx, thread_sensitive=False)(pk)
+
+    async def _bench():
+        # Warmup both paths
+        await asyncio.gather(*(_run_stochelo_aatomic_tx(pk) for pk in pks))
+        await asyncio.gather(*(_run_django_sync_to_async_tx(pk) for pk in pks))
+
+        reset_async_wire_telemetry()
+        stochelo_times: list[float] = []
+        for _ in range(rounds):
+            t0 = time.perf_counter()
+            await asyncio.gather(*(_run_stochelo_aatomic_tx(pk) for pk in pks))
+            stochelo_times.append((time.perf_counter() - t0) * 1000.0)
+        snap = get_async_wire_telemetry()
+        assert snap.async_wire_executions >= num_tasks * rounds * 3, snap
+        assert snap.async_wire_fallbacks == 0, snap
+
+        django_times: list[float] = []
+        for _ in range(rounds):
+            t0 = time.perf_counter()
+            await asyncio.gather(*(_run_django_sync_to_async_tx(pk) for pk in pks))
+            django_times.append((time.perf_counter() - t0) * 1000.0)
+
+        return stochelo_times, django_times
+
+    stochelo_ms, django_ms = asyncio.run(_bench())
+    stochelo_med = statistics.median(stochelo_ms)
+    django_med = statistics.median(django_ms)
+    speedup = django_med / stochelo_med if stochelo_med > 0 else 0.0
+
+    print(
+        f"\n[BENCH 20 concurrent async transactions x {rounds} rounds] "
+        f"stochelo.aatomic median={stochelo_med:.2f}ms (runs={[round(x, 2) for x in stochelo_ms]}) | "
+        f"Django sync_to_async+atomic median={django_med:.2f}ms (runs={[round(x, 2) for x in django_ms]}) | "
+        f"speedup={speedup:.2f}x"
+    )
+
+    # Verify every account balance matches exact expected increments (1 warmup + rounds each path)
+    expected_balance = 1000 + (1 + rounds) * 2
+    final_balances = list(
+        AsyncTxAccount.objects.using(uni).order_by("id").values_list("balance", flat=True)
+    )
+    assert final_balances == [expected_balance] * num_tasks
+    assert get_pool_stats().in_use_connections == 0

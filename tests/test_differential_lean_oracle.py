@@ -483,23 +483,26 @@ def _to_nnf(node: dict, neg: bool = False) -> dict:
     return {"kind": "not", "inner": node} if neg else node
 
 
-def _swap_or_branches(node: dict) -> dict:
+def _swap_commutative_branches(node: dict, *, swap_or: bool = True, swap_and: bool = True) -> dict:
     kind = node["kind"]
     if kind == "or":
-        return {
-            "kind": "or",
-            "left": _swap_or_branches(node["right"]),
-            "right": _swap_or_branches(node["left"]),
-        }
+        left = _swap_commutative_branches(node["left"], swap_or=swap_or, swap_and=swap_and)
+        right = _swap_commutative_branches(node["right"], swap_or=swap_or, swap_and=swap_and)
+        return {"kind": "or", "left": right, "right": left} if swap_or else {"kind": "or", "left": left, "right": right}
     if kind == "and":
-        return {
-            "kind": "and",
-            "left": _swap_or_branches(node["left"]),
-            "right": _swap_or_branches(node["right"]),
-        }
+        left = _swap_commutative_branches(node["left"], swap_or=swap_or, swap_and=swap_and)
+        right = _swap_commutative_branches(node["right"], swap_or=swap_or, swap_and=swap_and)
+        return {"kind": "and", "left": right, "right": left} if swap_and else {"kind": "and", "left": left, "right": right}
     if kind == "not":
-        return {"kind": "not", "inner": _swap_or_branches(node["inner"])}
+        return {
+            "kind": "not",
+            "inner": _swap_commutative_branches(node["inner"], swap_or=swap_or, swap_and=swap_and),
+        }
     return node
+
+
+def _swap_or_branches(node: dict) -> dict:
+    return _swap_commutative_branches(node, swap_or=True, swap_and=False)
 
 
 @hyp_settings(max_examples=60, deadline=None)
@@ -571,20 +574,29 @@ def test_three_way_differential_join_select_lean_rust_django(filter_ir):
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
 
-    # Upstream Django has a known non-commutativity bug when OR combines
-    # ~Q(fk__nullable=None) before ~Q(fk__nonnull=val) (stale INNER join omits
-    # IS NOT NULL before OR promotes to LEFT OUTER). Check commutativity on stock:
+    # Upstream Django has a known non-commutativity bug under negation when an
+    # OR or AND combines a nullable joined condition with a non-null joined
+    # equality (branch order determines whether IS NOT NULL is emitted).
     if stock_rows != native_rows:
-        q_swapped = join_ir_to_q(_swap_or_branches(filter_ir))
-        stock_swapped = [
-            [b.id, b.title, b.author.name if b.author else None]
-            for b in DiffBook.objects.select_related("author").filter(q_swapped).order_by("id")
+        swapped_variants = [
+            _swap_commutative_branches(filter_ir, swap_or=True, swap_and=False),
+            _swap_commutative_branches(filter_ir, swap_or=False, swap_and=True),
+            _swap_commutative_branches(filter_ir, swap_or=True, swap_and=True),
         ]
-        assert stock_rows != stock_swapped, (
-            f"Unexpected mismatch (not Django OR non-commutativity): "
-            f"lean={lean_out['rows']} stock={stock_rows} native={native_rows}"
+        swapped_results = [
+            [
+                [b.id, b.title, b.author.name if b.author else None]
+                for b in DiffBook.objects.select_related("author")
+                .filter(join_ir_to_q(variant))
+                .order_by("id")
+            ]
+            for variant in swapped_variants
+        ]
+        assert any(res != stock_rows and res == native_rows for res in swapped_results), (
+            f"Unexpected mismatch (not Django commutative branch-order bug): "
+            f"lean={lean_out['rows']} stock={stock_rows} native={native_rows} "
+            f"swapped={swapped_results}"
         )
-        assert native_rows == stock_swapped
     else:
         assert lean_out["rows"] == stock_rows == native_rows
         assert lean_out["count"] == stock_count == native_count

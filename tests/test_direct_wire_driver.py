@@ -556,7 +556,7 @@ def _assert_atomic_and_debug_cursor_guards(alias: str) -> None:
         finally:
             S11Org.objects.using(alias).filter(pk=committed.pk).delete()
 
-        # 4. CaptureQueriesContext / force_debug_cursor: direct wire MUST defer
+        # 4. CaptureQueriesContext / force_debug_cursor logs queries on direct wire
         stochelo.reset_wire_telemetry()
         with CaptureQueriesContext(connections[alias]) as ctx:
             _ = list(S11Org.objects.using(alias).all())
@@ -565,8 +565,8 @@ def _assert_atomic_and_debug_cursor_guards(alias: str) -> None:
             _ = S11Org.objects.using(alias).aggregate(n=Count("id"))
         assert len(ctx.captured_queries) == 4
         wsnap_dbg = stochelo.get_wire_telemetry()
-        assert wsnap_dbg.direct_wire_executions == 0
-        assert wsnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 4
+        assert wsnap_dbg.direct_wire_executions == 4
+        assert wsnap_dbg.direct_wire_fallbacks == 0
 
 
 def test_sqlite_file_transaction_and_debug_guards(sqlite_file_db):

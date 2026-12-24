@@ -1,0 +1,987 @@
+"""Parity tests for RawSQL, JSONArray, multi-column ForeignObject joins,
+boolean filter expressions, NegatedExpression, FilteredRelation conditions,
+and transform projections across SQLite and live PostgreSQL 18.
+"""
+
+import datetime
+from decimal import Decimal
+import os
+from unittest.mock import PropertyMock, patch
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-expression-relation-parity",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        USE_TZ=False,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.core.exceptions import FieldError
+from django.db import NotSupportedError, connections, models
+from django.db.models import (
+    BooleanField,
+    Case,
+    CharField,
+    Count,
+    DecimalField,
+    Expression,
+    ExpressionWrapper,
+    F,
+    FilteredRelation,
+    FloatField,
+    IntegerField,
+    Q,
+    Value,
+    When,
+)
+from django.db.models.expressions import Col, RawSQL
+from django.db.models.fields.tuple_lookups import (
+    TupleExact,
+    TupleGreaterThan,
+    TupleGreaterThanOrEqual,
+    TupleIn,
+    TupleIsNull,
+    TupleLessThan,
+    TupleLessThanOrEqual,
+)
+from django.db.models.functions import Cast, JSONObject, Lower
+from django.db.models.lookups import Exact, IStartsWith
+import pytest
+
+try:
+    from django.db.models.functions import JSONArray
+except ImportError:
+    JSONArray = None
+
+import stochelo
+
+
+class ErpItem(models.Model):
+    name = models.CharField(max_length=64)
+    alias = models.CharField(max_length=64, null=True)
+    score = models.IntegerField(default=0)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    active = models.BooleanField(default=True)
+    created_on = models.DateField(default=datetime.date(2025, 1, 15))
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_item"
+        ordering = ["id"]
+
+
+class ErpItemNote(models.Model):
+    item = models.ForeignKey(ErpItem, on_delete=models.CASCADE, related_name="notes")
+    body = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_item_note"
+        ordering = ["id"]
+
+
+class ErpBasePlace(models.Model):
+    base_title = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_base_place"
+        ordering = ["id"]
+
+
+class ErpShop(ErpBasePlace):
+    floor_area = models.IntegerField(default=100)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_shop"
+        ordering = ["erpbaseplace_ptr_id"]
+
+
+class ErpTenant(models.Model):
+    code = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_tenant"
+        ordering = ["id"]
+
+
+class ErpAccount(models.Model):
+    name = models.CharField(max_length=64)
+    account_tenant_id = models.IntegerField()
+    account_tenant = models.ForeignObject(
+        ErpTenant,
+        from_fields=["account_tenant_id"],
+        to_fields=["id"],
+        on_delete=models.CASCADE,
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_account"
+        ordering = ["name", "id"]
+
+
+class ErpLedgerGroup(models.Model):
+    label = models.CharField(max_length=64)
+    group_tenant = models.ForeignKey(ErpTenant, on_delete=models.CASCADE)
+    members = models.ManyToManyField(
+        ErpAccount, related_name="groups", through="ErpLedgerMembership"
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_ledger_group"
+        ordering = ["label", "id"]
+
+
+class ErpLedgerMembership(models.Model):
+    membership_tenant = models.ForeignKey(ErpTenant, on_delete=models.CASCADE, null=True)
+    note = models.CharField(max_length=64, null=True)
+    account_id = models.IntegerField()
+    group_id = models.IntegerField(null=True)
+
+    account = models.ForeignObject(
+        ErpAccount,
+        from_fields=["account_id", "membership_tenant"],
+        to_fields=["id", "account_tenant_id"],
+        on_delete=models.CASCADE,
+    )
+    group = models.ForeignObject(
+        ErpLedgerGroup,
+        from_fields=["group_id", "membership_tenant"],
+        to_fields=["id", "group_tenant"],
+        on_delete=models.CASCADE,
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_ledger_membership"
+        ordering = ["id"]
+
+
+class ErpExtraRestrictionFO(models.ForeignObject):
+    def get_extra_restriction(self, alias, related_alias):
+        return Exact(Col(alias, self.remote_field.model._meta.get_field("code")), "t1")
+
+
+class ErpCustomRef(models.Model):
+    tenant_ref_id = models.IntegerField()
+    custom_tenant = ErpExtraRestrictionFO(
+        ErpTenant,
+        from_fields=["tenant_ref_id"],
+        to_fields=["id"],
+        on_delete=models.CASCADE,
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_erp_custom_ref"
+        ordering = ["id"]
+
+
+class CustomSubRawSQL(RawSQL):
+    def as_sql(self, compiler, connection):
+        sql, params = super().as_sql(compiler, connection)
+        return f"({sql} + 1)", params
+
+
+class CustomPyExpr(Expression):
+    output_field = IntegerField()
+
+    def as_sql(self, compiler, connection):
+        return "(score + %s)", [7]
+
+
+ALL_MODELS = (
+    ErpItem,
+    ErpItemNote,
+    ErpBasePlace,
+    ErpShop,
+    ErpTenant,
+    ErpAccount,
+    ErpLedgerGroup,
+    ErpLedgerMembership,
+    ErpCustomRef,
+)
+ALL_TABLES = tuple(m._meta.db_table for m in ALL_MODELS)
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    try:
+        connections[alias].close()
+    except Exception:
+        pass
+    try:
+        del connections._connections.__dict__[alias]
+    except Exception:
+        pass
+
+
+def _drop_tables(alias: str, is_pg: bool) -> None:
+    conn = connections[alias]
+    with conn.cursor() as cur:
+        for tbl in reversed(ALL_TABLES):
+            suffix = " CASCADE" if is_pg else ""
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}"{suffix}')
+
+
+def _seed_data(alias: str) -> dict:
+    i1 = ErpItem.objects.using(alias).create(
+        name="Alpha",
+        alias="alp",
+        score=10,
+        amount=Decimal("12.50"),
+        active=True,
+        created_on=datetime.date(2024, 3, 10),
+    )
+    i2 = ErpItem.objects.using(alias).create(
+        name="Beta",
+        alias=None,
+        score=25,
+        amount=Decimal("20.00"),
+        active=False,
+        created_on=datetime.date(2025, 7, 22),
+    )
+    i3 = ErpItem.objects.using(alias).create(
+        name="Gamma",
+        alias="gam",
+        score=40,
+        amount=Decimal("5.25"),
+        active=True,
+        created_on=datetime.date(2026, 11, 5),
+    )
+    ErpItemNote.objects.using(alias).create(item=i1, body="Poem by Alpha")
+    ErpItemNote.objects.using(alias).create(item=i1, body="Essay by Alpha")
+    ErpItemNote.objects.using(alias).create(item=i2, body="Draft by Beta")
+    ErpShop.objects.using(alias).create(base_title="Central Mart", floor_area=240)
+
+    t1 = ErpTenant.objects.using(alias).create(code="t1")
+    t2 = ErpTenant.objects.using(alias).create(code="t2")
+
+    acc_alice = ErpAccount.objects.using(alias).create(name="Alice", account_tenant_id=t1.id)
+    acc_bob = ErpAccount.objects.using(alias).create(name="Bob", account_tenant_id=t1.id)
+    acc_carol = ErpAccount.objects.using(alias).create(name="Carol", account_tenant_id=t2.id)
+
+    grp_ops = ErpLedgerGroup.objects.using(alias).create(label="Ops", group_tenant=t1)
+    grp_fin = ErpLedgerGroup.objects.using(alias).create(label="Finance", group_tenant=t1)
+    grp_t2 = ErpLedgerGroup.objects.using(alias).create(label="T2Ops", group_tenant=t2)
+
+    m_valid_1 = ErpLedgerMembership.objects.using(alias).create(
+        membership_tenant=t1, account_id=acc_alice.id, group_id=grp_ops.id, note="valid-alice"
+    )
+    m_valid_2 = ErpLedgerMembership.objects.using(alias).create(
+        membership_tenant=t1, account_id=acc_bob.id, group_id=grp_fin.id, note="valid-bob"
+    )
+    m_mismatch = ErpLedgerMembership.objects.using(alias).create(
+        membership_tenant=t2, account_id=acc_alice.id, group_id=grp_ops.id, note="mismatch-tenant"
+    )
+    m_null_grp = ErpLedgerMembership.objects.using(alias).create(
+        membership_tenant=t1, account_id=acc_bob.id, group_id=None, note="null-group"
+    )
+    m_t2_valid = ErpLedgerMembership.objects.using(alias).create(
+        membership_tenant=t2, account_id=acc_carol.id, group_id=grp_t2.id, note="valid-carol"
+    )
+    ErpCustomRef.objects.using(alias).create(tenant_ref_id=t1.id)
+    ErpCustomRef.objects.using(alias).create(tenant_ref_id=t2.id)
+
+    return {
+        "items": (i1, i2, i3),
+        "tenants": (t1, t2),
+        "accounts": (acc_alice, acc_bob, acc_carol),
+        "groups": (grp_ops, grp_fin, grp_t2),
+        "memberships": (m_valid_1, m_valid_2, m_mismatch, m_null_grp, m_t2_valid),
+    }
+
+
+@pytest.fixture(scope="module")
+def sqlite_env(tmp_path_factory):
+    db_file = str(tmp_path_factory.mktemp("erp_sqlite") / "erp.sqlite3")
+    stock_alias = "erp_sqlite_stock"
+    uni_alias = "erp_sqlite_uni"
+    _register_alias(
+        stock_alias,
+        {"ENGINE": "django.db.backends.sqlite3", "NAME": db_file},
+    )
+    _register_alias(
+        uni_alias,
+        {"ENGINE": "stochelo.backends.sqlite3", "NAME": db_file},
+    )
+    _drop_tables(stock_alias, is_pg=False)
+    with connections[stock_alias].schema_editor() as se:
+        for m in ALL_MODELS:
+            se.create_model(m)
+    seed = _seed_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+@pytest.fixture(scope="module")
+def pg_env():
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "")
+    password = os.environ.get("PGPASSWORD", "")
+    stock_alias = "erp_pg_stock"
+    uni_alias = "erp_pg_uni"
+    base_cfg = {
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": host,
+        "PORT": port,
+        "USER": user,
+        "PASSWORD": password,
+    }
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.postgresql", **base_cfg})
+    _register_alias(uni_alias, {"ENGINE": "stochelo.backends.postgresql", **base_cfg})
+    try:
+        connections[stock_alias].ensure_connection()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
+    _drop_tables(stock_alias, is_pg=True)
+    with connections[stock_alias].schema_editor() as se:
+        for m in ALL_MODELS:
+            se.create_model(m)
+    seed = _seed_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        _drop_tables(stock_alias, is_pg=True)
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+def _assert_parity(fn, stock_alias: str, native_alias: str, *, expect_native: bool = True):
+    assert not stochelo.is_installed()
+    stock_res = fn(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_res = fn(native_alias)
+        snap = stochelo.get_telemetry()
+    assert native_res == stock_res
+    if expect_native:
+        assert snap.fallback_executions == 0, (
+            f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
+        )
+        assert snap.native_executions >= 1
+    else:
+        assert snap.fallback_executions >= 1
+    return native_res
+
+
+def _run_raw_sql_suite(stock_alias: str, native_alias: str) -> None:
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(adj=RawSQL("score + %s", [10], output_field=IntegerField()))
+            .values_list("name", "adj")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(tag=RawSQL("%s", ["pinned"]))
+            .filter(tag="pinned")
+            .values_list("name", "tag")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(
+                adj=RawSQL("score + %s", [5], output_field=IntegerField()),
+                pct=RawSQL("CASE WHEN score >= %s THEN '100%%' ELSE '0%%' END", [25], output_field=CharField()),
+            )
+            .filter(
+                RawSQL("score > %s", [12], output_field=BooleanField()),
+                adj__lt=50,
+            )
+            .order_by(
+                RawSQL(
+                    """
+                    CASE WHEN score >= %s
+                         THEN 0
+                         ELSE 1 END
+                    """,
+                    [30],
+                ).asc(),
+                "id",
+            )
+            .values("name", "adj", "pct")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .distinct()
+            .order_by(
+                RawSQL(
+                    """
+                    CASE WHEN score > 20
+                         THEN score
+                         ELSE 0 END
+                    """,
+                    [],
+                ).desc(),
+                "id",
+            )
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: [
+            (o.name, hasattr(o, "hidden_raw"))
+            for o in ErpItem.objects.using(a)
+            .alias(hidden_raw=RawSQL("score * %s", [2], output_field=IntegerField()))
+            .filter(hidden_raw__gte=50)
+        ],
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: ErpItem.objects.using(a)
+        .annotate(win_raw=RawSQL("SUM(score) OVER (ORDER BY id)", []))
+        .aggregate(total=Count("pk")),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(
+                dec_val=RawSQL("amount + %s", [Decimal("1.50")], output_field=DecimalField()),
+                flag_val=RawSQL("score >= %s", [25], output_field=BooleanField()),
+            )
+            .values_list("name", "dec_val", "flag_val")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpShop.objects.using(a)
+            .annotate(lbl=RawSQL("base_title", ()))
+            .values_list("lbl", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(sub=CustomSubRawSQL("score", [], output_field=IntegerField()))
+            .values_list("name", "sub")
+        ),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(custom=CustomPyExpr())
+            .values_list("name", "custom")
+        ),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItemNote.objects.using(a)
+            .values("item__name", "body")
+            .order_by(RawSQL("stochelo_erp_item.score", []).desc(), "id")
+        ),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+
+
+def _run_json_array_and_ordering_suite(stock_alias: str, native_alias: str) -> None:
+    if JSONArray is not None:
+        _assert_parity(
+            lambda a: list(
+                ErpItem.objects.using(a)
+                .annotate(arr=JSONArray())
+                .values_list("arr", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a: list(
+                ErpItem.objects.using(a)
+                .annotate(
+                    arr=JSONArray(
+                        Lower("name"),
+                        F("alias"),
+                        Value(30000.15),
+                        F("score") * 2,
+                        Cast("score", CharField()),
+                    )
+                )
+                .values_list("arr", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a: list(
+                ErpItem.objects.using(a)
+                .annotate(
+                    nested=JSONArray(
+                        F("name"),
+                        JSONArray(F("alias"), F("score")),
+                        JSONObject(n="name", s=F("score")),
+                    ),
+                    wrapped=JSONObject(items=JSONArray(F("name"), F("score"))),
+                )
+                .values_list("nested", "wrapped")
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a: list(
+                ErpItem.objects.using(a)
+                .annotate(arr=JSONArray(JSONArray(F("name"))))
+                .order_by("-arr__0__0")
+                .values_list("name", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a: list(
+                ErpItem.objects.using(a)
+                .annotate(arr=JSONArray(F("name"), F("score")))
+                .order_by("arr__0")
+                .values_list("name", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+        with pytest.raises(FieldError):
+            list(
+                ErpItem.objects.using(stock_alias)
+                .annotate(arr=JSONArray(F("name"), F("score")))
+                .values_list("arr__0", flat=True)
+            )
+        with stochelo.patch_django():
+            with pytest.raises(FieldError):
+                list(
+                    ErpItem.objects.using(native_alias)
+                    .annotate(arr=JSONArray(F("name"), F("score")))
+                    .values_list("arr__0", flat=True)
+                )
+        with stochelo.patch_django():
+            with patch.object(
+                type(connections[native_alias].features),
+                "supports_json_field",
+                new_callable=PropertyMock,
+                return_value=False,
+            ):
+                with pytest.raises(NotSupportedError):
+                    list(ErpItem.objects.using(native_alias).annotate(arr=JSONArray()))
+
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(obj=JSONObject(nested=JSONObject(label=F("name"))))
+            .order_by("-obj__nested__label")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+def _run_foreign_object_suite(stock_alias: str, native_alias: str, seed: dict) -> None:
+    acc_alice, acc_bob, acc_carol = seed["accounts"]
+    t1, _ = seed["tenants"]
+    grp_ops, _, _ = seed["groups"]
+
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(account__name__contains="li")
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .exclude(account__name="Alice")
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .values("note", "account__name")
+            .order_by("account__name", "-id")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .order_by("account", "id")
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpAccount.objects.using(a)
+            .filter(erpledgermembership__note__startswith="valid")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpAccount.objects.using(a)
+            .exclude(erpledgermembership__note="valid-alice")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpAccount.objects.using(a)
+            .filter(groups__label="Ops")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpAccount.objects.using(a)
+            .exclude(groups__label="Ops")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerGroup.objects.using(a)
+            .filter(members__name="Alice")
+            .values_list("label", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(account=acc_alice)
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(account__in=[acc_alice, acc_carol])
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(account__gt=acc_alice)
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(group__isnull=True)
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpLedgerMembership.objects.using(a)
+            .filter(group__isnull=False)
+            .values_list("note", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    for lkp in (
+        TupleExact((F("account_id"), F("membership_tenant_id")), (acc_alice.id, t1.id)),
+        TupleGreaterThan((F("account_id"), F("membership_tenant_id")), (acc_alice.id, t1.id)),
+        TupleGreaterThanOrEqual((F("account_id"), F("membership_tenant_id")), (acc_bob.id, t1.id)),
+        TupleLessThan((F("account_id"), F("membership_tenant_id")), (acc_carol.id, t1.id)),
+        TupleLessThanOrEqual((F("account_id"), F("membership_tenant_id")), (acc_bob.id, t1.id)),
+        TupleIn(
+            (F("account_id"), F("membership_tenant_id")),
+            [(acc_alice.id, t1.id), (acc_carol.id, acc_carol.account_tenant_id)],
+        ),
+        TupleIsNull((F("group_id"), F("membership_tenant_id")), True),
+        TupleIsNull((F("group_id"), F("membership_tenant_id")), False),
+    ):
+        _assert_parity(
+            lambda a, lk=lkp: list(
+                ErpLedgerMembership.objects.using(a).filter(lk).values_list("note", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        created = ErpLedgerMembership.objects.using(native_alias).create(
+            membership_tenant=t1, account=acc_alice, group=grp_ops, note="temp-create"
+        )
+        snap = stochelo.get_telemetry()
+        assert snap.fallback_executions == 0
+        assert created.account_id == acc_alice.id
+        assert created.group_id == grp_ops.id
+        assert created.membership_tenant_id == t1.id
+        ErpLedgerMembership.objects.using(native_alias).filter(pk=created.pk).delete()
+
+    _assert_parity(
+        lambda a: list(
+            ErpCustomRef.objects.using(a)
+            .filter(custom_tenant__code="t1")
+            .values_list("tenant_ref_id", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+
+
+def _run_boolean_filtered_rel_and_transform_suite(stock_alias: str, native_alias: str) -> None:
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .filter(~F("active"))
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(neg=~F("active"), req=~Value(False))
+            .filter(active=~~F("req"))
+            .values_list("name", "neg", "req")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .filter(ExpressionWrapper(Q(score__gt=20), output_field=BooleanField()))
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .filter(
+                Case(
+                    When(score__gte=25, then=True),
+                    default=False,
+                    output_field=BooleanField(),
+                )
+            )
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(
+                poem_notes=FilteredRelation(
+                    "notes",
+                    condition=Q(IStartsWith(F("notes__body"), "poem")),
+                )
+            )
+            .filter(poem_notes__isnull=False)
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(
+                no_notes=FilteredRelation("notes", condition=Q(Value(False))),
+                exact_notes=FilteredRelation(
+                    "notes",
+                    condition=Q(
+                        ExpressionWrapper(
+                            Q(Exact(F("notes__body"), "Draft by Beta")),
+                            output_field=BooleanField(),
+                        )
+                    ),
+                ),
+            )
+            .filter(exact_notes__isnull=False, no_notes__isnull=True)
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItemNote.objects.using(a)
+            .annotate(
+                matching_item=FilteredRelation(
+                    "item",
+                    condition=Q(body__icontains=F("item__name")),
+                )
+            )
+            .filter(matching_item__isnull=False)
+            .values_list("body", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .annotate(
+                null_add=F("score") + None,
+                null_radd=None + F("score"),
+                prod=ExpressionWrapper(F("amount") * F("score"), output_field=FloatField()),
+            )
+            .values_list("name", "null_add", "null_radd", "prod")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a)
+            .alias(d_alias=F("created_on"))
+            .annotate(yr=F("d_alias__year"))
+            .values_list("name", "yr")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            ErpItem.objects.using(a).values("name", "created_on__year")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+def test_raw_sql_parity_sqlite(sqlite_env):
+    stock_alias, uni_alias, _ = sqlite_env
+    _run_raw_sql_suite(stock_alias, stock_alias)
+    _run_raw_sql_suite(stock_alias, uni_alias)
+
+
+def test_json_array_and_ordering_parity_sqlite(sqlite_env):
+    stock_alias, uni_alias, _ = sqlite_env
+    _run_json_array_and_ordering_suite(stock_alias, stock_alias)
+    _run_json_array_and_ordering_suite(stock_alias, uni_alias)
+
+
+def test_foreign_object_parity_sqlite(sqlite_env):
+    stock_alias, uni_alias, seed = sqlite_env
+    _run_foreign_object_suite(stock_alias, stock_alias, seed)
+    _run_foreign_object_suite(stock_alias, uni_alias, seed)
+
+
+def test_boolean_filtered_rel_and_transform_parity_sqlite(sqlite_env):
+    stock_alias, uni_alias, _ = sqlite_env
+    _run_boolean_filtered_rel_and_transform_suite(stock_alias, stock_alias)
+    _run_boolean_filtered_rel_and_transform_suite(stock_alias, uni_alias)
+
+
+def test_raw_sql_parity_postgres(pg_env):
+    stock_alias, uni_alias, _ = pg_env
+    _run_raw_sql_suite(stock_alias, stock_alias)
+    _run_raw_sql_suite(stock_alias, uni_alias)
+
+
+def test_json_array_and_ordering_parity_postgres(pg_env):
+    stock_alias, uni_alias, _ = pg_env
+    _run_json_array_and_ordering_suite(stock_alias, stock_alias)
+    _run_json_array_and_ordering_suite(stock_alias, uni_alias)
+
+
+def test_foreign_object_parity_postgres(pg_env):
+    stock_alias, uni_alias, seed = pg_env
+    _run_foreign_object_suite(stock_alias, stock_alias, seed)
+    _run_foreign_object_suite(stock_alias, uni_alias, seed)
+
+
+def test_boolean_filtered_rel_and_transform_parity_postgres(pg_env):
+    stock_alias, uni_alias, _ = pg_env
+    _run_boolean_filtered_rel_and_transform_suite(stock_alias, stock_alias)
+    _run_boolean_filtered_rel_and_transform_suite(stock_alias, uni_alias)

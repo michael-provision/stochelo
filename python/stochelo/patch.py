@@ -134,6 +134,8 @@ from stochelo.cascade import (
     try_native_model_delete,
 )
 from stochelo.coverage_ext import (
+    get_raw_sql_seq,
+    get_raw_sqls_since,
     make_initial_plan,
     native_mti_create,
     native_queryset_iterator,
@@ -883,6 +885,8 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_annotations": _EMPTY_DICT,
     "_native_has_agg_annotations": False,
     "_native_has_expr_order": False,
+    "_native_raw_sqls": (),
+    "_native_order_raw_sqls": (),
     "_native_has_outer_ref": False,
     "_native_order_explicit": False,
     "_native_deferred": _DEFAULT_DEFERRED,
@@ -1540,7 +1544,12 @@ def _can_execute_plan(
         json_fn_known_true = type(feats).has_json_object_function is True
     else:
         json_fn_known_true = has_json_fn_cached is True
-    if not json_fn_known_true:
+    supports_json_cached = feats.__dict__.get("supports_json_field", _UNSET)
+    if supports_json_cached is _UNSET:
+        json_field_known_true = type(feats).supports_json_field is True
+    else:
+        json_field_known_true = supports_json_cached is True
+    if not (json_fn_known_true and json_field_known_true):
         ann_map = qs._native_annotations
         if (plan is not schema._base_native_plan or ann_map) and (
             plan.has_json_object()
@@ -1551,8 +1560,24 @@ def _can_execute_plan(
                     for ann in ann_map.values()
                 )
             )
-        ) and not feats.has_json_object_function:
+        ) and (not feats.has_json_object_function or not feats.supports_json_field):
             return False, "has_annotations_or_expressions", None
+
+    if qs._native_raw_sqls or qs._native_order_raw_sqls:
+        all_joins = qs._native_joins
+        ord_joins = qs._native_order_joins
+        if all_joins or ord_joins:
+            base_tbl = schema.table.lower()
+            joined_tables = {
+                e.target_schema.table.lower()
+                for jmap in (all_joins, ord_joins)
+                for e in jmap.values()
+                if e.target_schema.table.lower() != base_tbl
+            }
+            if joined_tables:
+                all_raw = qs._native_raw_sqls + qs._native_order_raw_sqls
+                if any(tbl in rsql for rsql in all_raw for tbl in joined_tables):
+                    return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -2501,6 +2526,7 @@ def _filter_or_exclude_inplace_materialized(
         if self._native_has_agg_annotations and self._native_group_by:
             promote_cols = frozenset(p for k, p in self._native_group_by if k == "col")
         win_seq_before = get_subquery_window_seq()
+        raw_sql_seq_before = get_raw_sql_seq()
         where_filter, having_filter, required_joins, reason, is_empty = build_native_filter(
             schema,
             args,
@@ -2619,6 +2645,9 @@ def _filter_or_exclude_inplace_materialized(
             self._native_state_mask |= _MASK_HAS_WINDOW
         elif get_subquery_window_seq() != win_seq_before:
             self._native_state_mask |= _MASK_HAS_WINDOW
+        new_flt_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
+        if new_flt_raw_sqls:
+            self._native_raw_sqls = self._native_raw_sqls + new_flt_raw_sqls
         op_kind = "filter_sticky" if sticky_used_mv else "filter"
         self._native_plan = next_plan
         self._native_ops = _push_op(self._native_ops, op_kind, (negate, args, kwargs))
@@ -2762,6 +2791,7 @@ def _apply_native_annotate(
     added_has_window = False
     added_fr_aliases: set[str] = set()
     win_seq_before = get_subquery_window_seq()
+    raw_sql_seq_before = get_raw_sql_seq()
 
     for alias, expr in incoming.items():
         if isinstance(expr, FilteredRelation):
@@ -3021,6 +3051,7 @@ def _apply_native_annotate(
                             model_group_terms.append(("col", ann.scalar.col_ref))
                     elif (
                         ann.uses_joins
+                        or ann.scalar.is_raw_sql
                         or any(u_ref not in base_col_set for u_ref in ann.scalar.ungrouped_col_refs)
                         or _scalar_has_subquery(ann.scalar.native_expr)
                     ):
@@ -3063,6 +3094,9 @@ def _apply_native_annotate(
     clone._native_select_items = new_select_items
     if subquery_dbs:
         clone._native_subquery_dbs = self._native_subquery_dbs | frozenset(subquery_dbs)
+    new_ann_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
+    if new_ann_raw_sqls:
+        clone._native_raw_sqls = self._native_raw_sqls + new_ann_raw_sqls
     return clone
 
 
@@ -3976,6 +4010,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
             }
             grp_expr_aliases = {p[0] for k, p in cur_gb if k == "expr"}
             allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
+    raw_sql_seq_before = get_raw_sql_seq()
     order_items, required_joins, reason, has_non_col = build_native_order_by(
         self._native_schema,
         field_names,
@@ -4009,6 +4044,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         clone._native_state_mask |= _MASK_JOINS
     clone._native_order_explicit = True
     clone._native_has_expr_order = has_non_col
+    clone._native_order_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
     if (
         has_non_col
         and not (clone._native_state_mask & _MASK_HAS_WINDOW)

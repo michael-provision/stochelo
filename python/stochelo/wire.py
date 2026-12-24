@@ -1,6 +1,7 @@
 import _thread
 import asyncio
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass, field
@@ -9,9 +10,13 @@ from decimal import Decimal
 import functools
 import getpass
 import itertools
+import json
+import logging
 import os
+import re
 import sys
 import threading
+import time
 import types
 from typing import Any, Callable, Iterator
 import uuid
@@ -23,7 +28,10 @@ from django.conf import settings
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
-from django.db.backends.utils import CursorWrapper as _DjangoCursorWrapper
+from django.db.backends.utils import (
+    CursorDebugWrapper as _DjangoCursorDebugWrapper,
+    CursorWrapper as _DjangoCursorWrapper,
+)
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -152,6 +160,46 @@ _PG_FAST_WIRE_PARAM_TYPES = frozenset(
 _BASE_QUERIES_LOGGED_PROP = BaseDatabaseWrapper.queries_logged
 _BASE_TIMEZONE_PROP = BaseDatabaseWrapper.timezone
 _BASE_TIMEZONE_NAME_PROP = BaseDatabaseWrapper.timezone_name
+_BASE_MAKE_DEBUG_CURSOR = BaseDatabaseWrapper.make_debug_cursor
+_DB_BACKENDS_LOGGER = logging.getLogger("django.db.backends")
+_LOGGING_DEBUG = logging.DEBUG
+_NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
+
+try:
+    from django.db.backends.postgresql.base import (
+        CursorDebugWrapper as _DjangoPgCursorDebugWrapper,
+        DatabaseWrapper as _DjangoPgDatabaseWrapper,
+    )
+    from django.db.backends.postgresql.operations import (
+        DatabaseOperations as _DjangoPgDatabaseOperations,
+    )
+except Exception:
+    _DjangoPgCursorDebugWrapper = None
+    _DjangoPgDatabaseWrapper = None
+    _DjangoPgDatabaseOperations = None
+
+try:
+    from django.db.backends.sqlite3.base import (
+        DatabaseOperations as _DjangoSqliteDatabaseOperations,
+    )
+except Exception:
+    _DjangoSqliteDatabaseOperations = None
+
+_PG_MAKE_DEBUG_CURSOR = (
+    _DjangoPgDatabaseWrapper.make_debug_cursor
+    if _DjangoPgDatabaseWrapper is not None
+    else None
+)
+_STOCK_SQLITE_LAST_EXECUTED_QUERY = (
+    _DjangoSqliteDatabaseOperations.last_executed_query
+    if _DjangoSqliteDatabaseOperations is not None
+    else None
+)
+_STOCK_PG_LAST_EXECUTED_QUERY = (
+    _DjangoPgDatabaseOperations.last_executed_query
+    if _DjangoPgDatabaseOperations is not None
+    else None
+)
 _EMPTY_DICT: dict[str, Any] = {}
 _OBJ_GETATTR = object.__getattribute__
 _THREAD_GET_IDENT = _thread.get_ident
@@ -518,6 +566,410 @@ _STOCK_CURSOR_WRAPPER__EXECUTEMANY: Any | None = _find_stock_cursor_wrapper_meth
 )
 
 
+def _is_stock_debug_cursor_method(fn: Any, expected_qualname: str) -> bool:
+    return (
+        isinstance(fn, types.FunctionType)
+        and getattr(fn, "__module__", None) == "django.db.backends.utils"
+        and getattr(fn, "__qualname__", None) == expected_qualname
+        and getattr(fn, "__wrapped__", None) is None
+        and fn.__code__.co_freevars in ((), ("__class__",))
+    )
+
+
+def _find_stock_debug_cursor_method(fn: Any, expected_qualname: str) -> Any | None:
+    cur = fn
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        if _is_stock_debug_cursor_method(cur, expected_qualname):
+            return cur
+        seen.add(id(cur))
+        cur = getattr(cur, "__wrapped__", None)
+    return None
+
+
+def _is_stock_debug_sql_method(fn: Any) -> bool:
+    if not (
+        isinstance(fn, types.FunctionType)
+        and getattr(fn, "__module__", None) == "django.db.backends.utils"
+        and getattr(fn, "__qualname__", None) == "CursorDebugWrapper.debug_sql"
+    ):
+        return False
+    wrapped = getattr(fn, "__wrapped__", None)
+    if not (
+        isinstance(wrapped, types.FunctionType)
+        and getattr(wrapped, "__module__", None) == "django.db.backends.utils"
+        and getattr(wrapped, "__qualname__", None) == "CursorDebugWrapper.debug_sql"
+        and getattr(wrapped, "__wrapped__", None) is None
+        and wrapped.__closure__ is None
+    ):
+        return False
+    return (
+        fn.__code__.co_freevars == ("func",)
+        and fn.__closure__ is not None
+        and len(fn.__closure__) == 1
+        and fn.__closure__[0].cell_contents is wrapped
+    )
+
+
+def _find_stock_debug_sql_method(fn: Any) -> Any | None:
+    cur = fn
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        if _is_stock_debug_sql_method(cur):
+            return cur
+        seen.add(id(cur))
+        cur = getattr(cur, "__wrapped__", None)
+    return None
+
+
+_STOCK_DEBUG_CURSOR_EXECUTE: Any | None = _find_stock_debug_cursor_method(
+    _DjangoCursorDebugWrapper.execute, "CursorDebugWrapper.execute"
+)
+_STOCK_DEBUG_CURSOR_EXECUTEMANY: Any | None = _find_stock_debug_cursor_method(
+    _DjangoCursorDebugWrapper.executemany, "CursorDebugWrapper.executemany"
+)
+_STOCK_DEBUG_CURSOR_DEBUG_SQL: Any | None = _find_stock_debug_sql_method(
+    _DjangoCursorDebugWrapper.debug_sql
+)
+
+
+def _is_debug_cursor_wrapper_instrumented(conn: Any, many: bool = False) -> bool:
+    global _STOCK_DEBUG_CURSOR_EXECUTE, _STOCK_DEBUG_CURSOR_EXECUTEMANY
+    global _STOCK_DEBUG_CURSOR_DEBUG_SQL
+    cur_dsql = _DjangoCursorDebugWrapper.debug_sql
+    if cur_dsql is not _STOCK_DEBUG_CURSOR_DEBUG_SQL:
+        if _STOCK_DEBUG_CURSOR_DEBUG_SQL is None and _is_stock_debug_sql_method(cur_dsql):
+            _STOCK_DEBUG_CURSOR_DEBUG_SQL = cur_dsql
+        else:
+            return True
+    if not many:
+        cur_exec = _DjangoCursorDebugWrapper.execute
+        if cur_exec is not _STOCK_DEBUG_CURSOR_EXECUTE:
+            if _STOCK_DEBUG_CURSOR_EXECUTE is None and _is_stock_debug_cursor_method(
+                cur_exec, "CursorDebugWrapper.execute"
+            ):
+                _STOCK_DEBUG_CURSOR_EXECUTE = cur_exec
+            else:
+                return True
+        if _DjangoCursorDebugWrapper._execute is not _DjangoCursorWrapper._execute:
+            return True
+        if conn.vendor == "postgresql" and _DjangoPgCursorDebugWrapper is not None:
+            if (
+                _DjangoPgCursorDebugWrapper.execute is not cur_exec
+                or _DjangoPgCursorDebugWrapper._execute is not _DjangoCursorDebugWrapper._execute
+                or _DjangoPgCursorDebugWrapper.debug_sql is not cur_dsql
+            ):
+                return True
+        return False
+
+    cur_exec = _DjangoCursorDebugWrapper.executemany
+    if cur_exec is not _STOCK_DEBUG_CURSOR_EXECUTEMANY:
+        if _STOCK_DEBUG_CURSOR_EXECUTEMANY is None and _is_stock_debug_cursor_method(
+            cur_exec, "CursorDebugWrapper.executemany"
+        ):
+            _STOCK_DEBUG_CURSOR_EXECUTEMANY = cur_exec
+        else:
+            return True
+    if _DjangoCursorDebugWrapper._executemany is not _DjangoCursorWrapper._executemany:
+        return True
+    if conn.vendor == "postgresql" and _DjangoPgCursorDebugWrapper is not None:
+        if (
+            _DjangoPgCursorDebugWrapper.executemany is not cur_exec
+            or _DjangoPgCursorDebugWrapper._executemany
+            is not _DjangoCursorDebugWrapper._executemany
+            or _DjangoPgCursorDebugWrapper.debug_sql is not cur_dsql
+        ):
+            return True
+    return False
+
+
+def _is_make_debug_cursor_overridden(conn: Any) -> bool:
+    cdict = getattr(conn, "__dict__", _EMPTY_DICT)
+    if "make_debug_cursor" in cdict:
+        return True
+    mdc = getattr(type(conn), "make_debug_cursor", None)
+    if mdc is _BASE_MAKE_DEBUG_CURSOR or (
+        _PG_MAKE_DEBUG_CURSOR is not None and mdc is _PG_MAKE_DEBUG_CURSOR
+    ):
+        return False
+    if (
+        isinstance(mdc, types.FunctionType)
+        and getattr(mdc, "__module__", None) == "stochelo.backends.postgresql.base"
+        and getattr(mdc, "__qualname__", None) == "DatabaseWrapper.make_debug_cursor"
+        and getattr(mdc, "__wrapped__", None) is None
+        and mdc.__closure__ is None
+    ):
+        return False
+    return True
+
+
+def _quote_pg_debug_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    vt = type(value)
+    if vt is bool:
+        return "true" if value else "false"
+    if vt is int or vt is float or vt is Decimal:
+        return str(value)
+    if vt is str:
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, Decimal)):
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"'\\x{bytes(value).hex()}'::bytea"
+    if isinstance(value, datetime.datetime):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, datetime.date):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, datetime.time):
+        return f"'{value.isoformat()}'"
+    if isinstance(value, uuid.UUID):
+        return f"'{value}'::uuid"
+    if hasattr(value, "obj") and hasattr(value, "dumps"):
+        dumped = value.dumps(value.obj) if value.dumps else json.dumps(value.obj)
+        return "'" + dumped.replace("'", "''") + "'::jsonb"
+    if isinstance(value, (list, tuple)):
+        inner = ", ".join(_quote_pg_debug_literal(x) for x in value)
+        return f"ARRAY[{inner}]"
+    if isinstance(value, dict):
+        parts = []
+        for k, v in value.items():
+            ek = str(k).replace("\\", "\\\\").replace('"', '\\"')
+            if v is None:
+                parts.append(f'"{ek}"=>NULL')
+            else:
+                ev = str(v).replace("\\", "\\\\").replace('"', '\\"')
+                parts.append(f'"{ek}"=>"{ev}"')
+        return "'" + ",".join(parts).replace("'", "''") + "'::hstore"
+    s = str(value)
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _format_pg_debug_sql(sql_str: str, params: Any) -> str:
+    if not params:
+        return sql_str
+    if isinstance(params, Mapping):
+        def _repl_named(m: re.Match[str]) -> str:
+            return _quote_pg_debug_literal(params[m.group(1)])
+
+        return _NAMED_PARAM_RE.sub(_repl_named, sql_str).replace("%%", "%")
+
+    params_seq = params if type(params) is tuple else tuple(params)
+    p_len = len(params_seq)
+    if "'" not in sql_str and "%%" not in sql_str:
+        parts = sql_str.split("%s")
+        if len(parts) == p_len + 1:
+            out_parts: list[str] = [parts[0]]
+            for idx, p in enumerate(params_seq):
+                out_parts.append(_quote_pg_debug_literal(p))
+                out_parts.append(parts[idx + 1])
+            return "".join(out_parts)
+
+    out: list[str] = []
+    i = 0
+    n = len(sql_str)
+    p_idx = 0
+    while i < n:
+        ch = sql_str[i]
+        if ch == "'" or ch == '"':
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if sql_str[i] == quote:
+                    if i + 1 < n and sql_str[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            chunk = sql_str[start:i]
+            out.append(chunk.replace("%%", "%") if "%%" in chunk else chunk)
+        elif ch == "%" and i + 1 < n:
+            nxt = sql_str[i + 1]
+            if nxt == "s" and p_idx < p_len:
+                out.append(_quote_pg_debug_literal(params_seq[p_idx]))
+                p_idx += 1
+                i += 2
+            elif nxt == "%":
+                out.append("%")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            start = i
+            i += 1
+            while i < n and sql_str[i] not in ("'", '"', "%"):
+                i += 1
+            out.append(sql_str[start:i])
+    return "".join(out)
+
+
+def _quote_sqlite_debug_param(value: Any) -> str | None:
+    if value is None:
+        return "NULL"
+    vt = type(value)
+    if vt is str:
+        if "\x00" in value:
+            return None
+        return "'" + value.replace("'", "''") + "'"
+    if vt is int:
+        if -9223372036854775808 <= value <= 9223372036854775807:
+            return str(value)
+        return None
+    if vt is bool:
+        return "1" if value else "0"
+    if vt is bytes:
+        return "X'" + value.hex().upper() + "'"
+    return None
+
+
+def _substitute_sqlite_debug_sql(sql_str: str, quoted_params: tuple[str, ...]) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(sql_str)
+    p_idx = 0
+    p_len = len(quoted_params)
+    while i < n:
+        ch = sql_str[i]
+        if ch == "'" or ch == '"':
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if sql_str[i] == quote:
+                    if i + 1 < n and sql_str[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            chunk = sql_str[start:i]
+            out.append(chunk.replace("%%", "%") if "%%" in chunk else chunk)
+        elif ch == "%" and i + 1 < n:
+            nxt = sql_str[i + 1]
+            if nxt == "s" and p_idx < p_len:
+                out.append(quoted_params[p_idx])
+                p_idx += 1
+                i += 2
+            elif nxt == "%":
+                out.append("%")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            start = i
+            i += 1
+            while i < n and sql_str[i] not in ("'", '"', "%"):
+                i += 1
+            out.append(sql_str[start:i])
+    return "".join(out)
+
+
+def _format_sqlite_debug_sql(conn: Any, sql_str: str, params: Any) -> str:
+    if not params:
+        return sql_str
+    if type(conn.ops).last_executed_query is _STOCK_SQLITE_LAST_EXECUTED_QUERY:
+        if isinstance(params, (tuple, list)):
+            quoted: list[str] = []
+            for p in params:
+                qp = _quote_sqlite_debug_param(p)
+                if qp is None:
+                    break
+                quoted.append(qp)
+            else:
+                quoted_t = tuple(quoted)
+                try:
+                    return sql_str % quoted_t
+                except (TypeError, ValueError):
+                    return _substitute_sqlite_debug_sql(sql_str, quoted_t)
+        elif isinstance(params, Mapping):
+            quoted_map: dict[Any, str] = {}
+            for k, v in params.items():
+                qp = _quote_sqlite_debug_param(v)
+                if qp is None:
+                    break
+                quoted_map[k] = qp
+            else:
+                try:
+                    return sql_str % quoted_map
+                except (TypeError, ValueError):
+                    pass
+    if conn.connection is None:
+        conn.ensure_connection()
+    try:
+        return conn.ops.last_executed_query(None, sql_str, params)
+    except (TypeError, ValueError):
+        if isinstance(params, (tuple, list)) and hasattr(
+            conn.ops, "_quote_params_for_last_executed_query"
+        ):
+            quoted_db = conn.ops._quote_params_for_last_executed_query(params)
+            return _substitute_sqlite_debug_sql(sql_str, tuple(quoted_db))
+        return sql_str
+
+
+def _is_stock_pg_last_executed_query(ops_cls: type) -> bool:
+    fn = getattr(ops_cls, "last_executed_query", None)
+    if _STOCK_PG_LAST_EXECUTED_QUERY is not None and fn is _STOCK_PG_LAST_EXECUTED_QUERY:
+        return True
+    return (
+        isinstance(fn, types.FunctionType)
+        and getattr(fn, "__module__", None) == "stochelo.backends.postgresql.base"
+        and getattr(fn, "__qualname__", None) == "RustPgOperations.last_executed_query"
+        and getattr(fn, "__wrapped__", None) is None
+        and fn.__closure__ is None
+    )
+
+
+def _format_debug_sql(conn: Any, sql_str: str, params: Any) -> str:
+    vendor = conn.vendor
+    if vendor == "sqlite":
+        return _format_sqlite_debug_sql(conn, sql_str, params)
+    if vendor == "postgresql":
+        if _is_stock_pg_last_executed_query(type(conn.ops)):
+            return _format_pg_debug_sql(sql_str, params)
+        return conn.ops.last_executed_query(None, sql_str, params)
+    return conn.ops.last_executed_query(None, sql_str, params)
+
+
+def _record_debug_query(
+    conn: Any,
+    sql_str: str,
+    params: Any,
+    duration: float,
+    *,
+    formatted_sql: str | None = None,
+) -> None:
+    if formatted_sql is None:
+        formatted_sql = _format_debug_sql(conn, sql_str, params)
+    conn.queries_log.append(
+        {
+            "sql": formatted_sql,
+            "time": "%.3f" % duration,
+        }
+    )
+    if _DB_BACKENDS_LOGGER.isEnabledFor(_LOGGING_DEBUG):
+        _DB_BACKENDS_LOGGER.debug(
+            "(%.3f) %s; args=%s; alias=%s",
+            duration,
+            formatted_sql,
+            params,
+            conn.alias,
+            extra={
+                "duration": duration,
+                "sql": formatted_sql,
+                "params": params,
+                "alias": conn.alias,
+            },
+        )
+
+
 def _is_cursor_wrapper_instrumented(many: bool = False) -> bool:
     global _STOCK_CURSOR_WRAPPER_EXECUTE, _STOCK_CURSOR_WRAPPER_EXECUTEMANY
     global _STOCK_CURSOR_WRAPPER__EXECUTE, _STOCK_CURSOR_WRAPPER__EXECUTEMANY
@@ -631,6 +1083,20 @@ def _unwrap_conn(conn: Any) -> Any:
     return conn
 
 
+class _DirectWireLazyPgQuery:
+    __slots__ = ("_cursor",)
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    @property
+    def query(self) -> bytes | None:
+        lq = self._cursor.last_query
+        if lq is None:
+            return None
+        return lq.encode("utf-8")
+
+
 class _DirectWireCursorShim:
     __slots__ = (
         "db",
@@ -639,7 +1105,10 @@ class _DirectWireCursorShim:
         "rowcount",
         "description",
         "query",
-        "last_query",
+        "_last_query",
+        "_eff_sql",
+        "_eff_params",
+        "_debug_logged",
         "lastrowid",
         "statusmessage",
         "arraysize",
@@ -648,20 +1117,50 @@ class _DirectWireCursorShim:
         "_query",
     )
 
-    def __init__(self, conn: Any, sql: str | None = None) -> None:
+    def __init__(
+        self, conn: Any, sql: str | None = None, *, debug_logged: bool = False
+    ) -> None:
         self.db = conn
         self.connection = conn
         self.cursor = self
         self.rowcount: int = -1
         self.description: Any = None
         self.query: str | None = sql
-        self.last_query: str | None = sql
+        self._last_query: str | None = None if debug_logged else sql
+        self._eff_sql: str | None = None
+        self._eff_params: Any = None
+        self._debug_logged: bool = debug_logged
         self.lastrowid: Any = None
         self.statusmessage: str | None = None
         self.arraysize: int = 1
         self.closed: bool = False
         self.name: str | None = None
         self._query: Any = None
+
+    @property
+    def last_query(self) -> str | None:
+        if self._last_query is None and self._debug_logged and self._eff_sql is not None:
+            if self.db.vendor == "postgresql":
+                self._last_query = _format_pg_debug_sql(self._eff_sql, self._eff_params)
+            else:
+                self._last_query = self._eff_sql
+        return self._last_query
+
+    @last_query.setter
+    def last_query(self, value: str | None) -> None:
+        self._last_query = value
+
+    def _record_executed(self, eff_sql: Any, eff_params: Any) -> None:
+        if isinstance(eff_sql, str):
+            self.query = eff_sql
+            if self._debug_logged:
+                self._eff_sql = eff_sql
+                self._eff_params = eff_params
+                self._last_query = None
+                if self.db.vendor == "postgresql":
+                    self._query = _DirectWireLazyPgQuery(self)
+            else:
+                self._last_query = eff_sql
 
 
 class _DirectWireSpanCursor:
@@ -671,7 +1170,10 @@ class _DirectWireSpanCursor:
         "rowcount",
         "description",
         "query",
-        "last_query",
+        "_last_query",
+        "_eff_sql",
+        "_eff_params",
+        "_debug_logged",
         "lastrowid",
         "statusmessage",
         "arraysize",
@@ -686,13 +1188,18 @@ class _DirectWireSpanCursor:
         conn: Any,
         sql: str | None,
         exec_fn: Callable[[Any, Any, bool], Any],
+        *,
+        debug_logged: bool = False,
     ) -> None:
         self.db = conn
         self.connection = conn
         self.rowcount: int = -1
         self.description: Any = None
         self.query: str | None = sql
-        self.last_query: str | None = sql
+        self._last_query: str | None = None if debug_logged else sql
+        self._eff_sql: str | None = None
+        self._eff_params: Any = None
+        self._debug_logged: bool = debug_logged
         self.lastrowid: Any = None
         self.statusmessage: str | None = None
         self.arraysize: int = 1
@@ -700,6 +1207,31 @@ class _DirectWireSpanCursor:
         self.name: str | None = None
         self._query: Any = None
         self._exec_fn = exec_fn
+
+    @property
+    def last_query(self) -> str | None:
+        if self._last_query is None and self._debug_logged and self._eff_sql is not None:
+            if self.db.vendor == "postgresql":
+                self._last_query = _format_pg_debug_sql(self._eff_sql, self._eff_params)
+            else:
+                self._last_query = self._eff_sql
+        return self._last_query
+
+    @last_query.setter
+    def last_query(self, value: str | None) -> None:
+        self._last_query = value
+
+    def _record_executed(self, eff_sql: Any, eff_params: Any) -> None:
+        if isinstance(eff_sql, str):
+            self.query = eff_sql
+            if self._debug_logged:
+                self._eff_sql = eff_sql
+                self._eff_params = eff_params
+                self._last_query = None
+                if self.db.vendor == "postgresql":
+                    self._query = _DirectWireLazyPgQuery(self)
+            else:
+                self._last_query = eff_sql
 
     def execute(self, sql: Any, params: Any = None) -> Any:
         return self._exec_fn(sql, params, False)
@@ -713,6 +1245,21 @@ class _DirectWireSpanCursor:
 
 class DirectWireCursorWrapper(_DjangoCursorWrapper):
     pass
+
+
+class DirectWireCursorDebugWrapper(_DjangoCursorDebugWrapper, DirectWireCursorWrapper):
+    pass
+
+
+if _DjangoPgCursorDebugWrapper is not None:
+
+    class DirectWirePgCursorDebugWrapper(
+        _DjangoPgCursorDebugWrapper, DirectWireCursorWrapper
+    ):
+        pass
+
+else:
+    DirectWirePgCursorDebugWrapper = DirectWireCursorDebugWrapper
 
 
 def _exec_raw_cursor_bypass_wrappers(
@@ -754,6 +1301,13 @@ def _exec_raw_cursor_bypass_wrappers(
             shim.description = cursor.description
             shim.lastrowid = getattr(cursor, "lastrowid", None)
             shim.statusmessage = getattr(cursor, "statusmessage", None)
+            raw_cur = getattr(cursor, "cursor", cursor)
+            raw_q = getattr(raw_cur, "_query", None)
+            if raw_q is not None:
+                shim._query = raw_q
+            raw_lq = getattr(raw_cur, "last_query", None)
+            if raw_lq is not None:
+                shim.last_query = raw_lq
         if fetch_mode == "all":
             return cursor.fetchall()
         if fetch_mode == "one":
@@ -777,30 +1331,70 @@ def run_with_execute_wrappers(
     *,
     fallback_executor: Callable[[Any, Any, bool, Any], Any] | None = None,
     rowcount_fn: Callable[[Any], int] | None = None,
+    queries_logged: bool | None = None,
 ) -> tuple[str, Any]:
     conn = _unwrap_conn(conn)
     wrappers = conn.execute_wrappers
-    cursor_instrumented = _is_cursor_wrapper_instrumented(many=many)
-    if not wrappers and not cursor_instrumented:
+    if not many:
+        cursor_instrumented = (
+            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+        ) and _is_cursor_wrapper_instrumented(many=False)
+    else:
+        cursor_instrumented = _is_cursor_wrapper_instrumented(many=True)
+    if queries_logged is None:
+        queries_logged = is_debug_or_logged(conn)
+    debug_instrumented = (
+        _is_debug_cursor_wrapper_instrumented(conn, many=many)
+        if queries_logged
+        else False
+    )
+    if not wrappers and not cursor_instrumented and not debug_instrumented:
+        if not queries_logged:
+            try:
+                res = rust_executor(sql, params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
+            if res is None:
+                return "miss", None
+            return "wire", res
+        start = time.monotonic()
+        should_log = True
         try:
-            res = rust_executor(sql, params)
-        except Exception:
-            with conn.wrap_database_errors:
-                raise
-        if res is None:
-            return "miss", None
-        return "wire", res
+            if conn.needs_rollback:
+                conn.validate_no_broken_transaction()
+            try:
+                res = rust_executor(sql, params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
+            if res is None:
+                should_log = False
+                return "miss", None
+            return "wire", res
+        finally:
+            if should_log:
+                duration = time.monotonic() - start
+                if many:
+                    try:
+                        times: Any = len(params)
+                    except TypeError:
+                        times = "?"
+                    _record_debug_query(
+                        conn, sql, params, duration, formatted_sql="%s times: %s" % (times, sql)
+                    )
+                else:
+                    _record_debug_query(conn, sql, params, duration)
 
-    if cursor_instrumented:
+    if cursor_instrumented or debug_instrumented:
         state: list[Any] = [False, "short_circuit", None]
 
         def _exec_direct(eff_sql: Any, eff_params: Any, eff_many: bool) -> Any:
             state[0] = True
             if conn.needs_rollback:
                 conn.validate_no_broken_transaction()
-            if isinstance(eff_sql, str):
-                span_cursor.query = eff_sql
-                span_cursor.last_query = eff_sql
+            span_cursor._record_executed(eff_sql, eff_params)
             can_rust = not eff_many and isinstance(eff_sql, str)
             wire_params: tuple[Any, ...] | None = None
             if can_rust:
@@ -838,34 +1432,97 @@ def run_with_execute_wrappers(
             state[2] = None
             return None
 
-        span_cursor = _DirectWireSpanCursor(conn, sql, _exec_direct)
-        wrapper = DirectWireCursorWrapper(span_cursor, conn)
-        if many:
-            wrapper_ret = wrapper.executemany(sql, params)
+        span_cursor = _DirectWireSpanCursor(conn, sql, _exec_direct, debug_logged=queries_logged)
+        if queries_logged:
+            wrapper_cls: Any = (
+                DirectWirePgCursorDebugWrapper
+                if conn.vendor == "postgresql"
+                else DirectWireCursorDebugWrapper
+            )
+            wrapper = wrapper_cls(span_cursor, conn)
+            if debug_instrumented:
+                if conn.vendor == "sqlite" and conn.connection is None:
+                    conn.ensure_connection()
+                if many:
+                    wrapper_ret = wrapper.executemany(sql, params)
+                else:
+                    wrapper_ret = wrapper.execute(sql, params)
+            else:
+                start = time.monotonic()
+                try:
+                    if many:
+                        wrapper_ret = super(_DjangoCursorDebugWrapper, wrapper).executemany(
+                            sql, params
+                        )
+                    else:
+                        wrapper_ret = super(_DjangoCursorDebugWrapper, wrapper).execute(
+                            sql, params
+                        )
+                finally:
+                    if state[1] != "miss":
+                        duration = time.monotonic() - start
+                        if many:
+                            log_sql = (
+                                span_cursor._eff_sql
+                                if (state[0] and conn.vendor == "postgresql" and span_cursor._eff_sql is not None)
+                                else sql
+                            )
+                            log_params = (
+                                span_cursor._eff_params
+                                if (state[0] and conn.vendor == "postgresql" and span_cursor._eff_sql is not None)
+                                else params
+                            )
+                            try:
+                                times_a: Any = len(log_params)
+                            except TypeError:
+                                times_a = "?"
+                            _record_debug_query(
+                                conn,
+                                str(log_sql),
+                                log_params,
+                                duration,
+                                formatted_sql="%s times: %s" % (times_a, log_sql),
+                            )
+                        elif state[0] and conn.vendor == "postgresql":
+                            fmt_lq = span_cursor.last_query
+                            _record_debug_query(
+                                conn,
+                                str(span_cursor._eff_sql if span_cursor._eff_sql is not None else sql),
+                                span_cursor._eff_params if span_cursor._eff_sql is not None else params,
+                                duration,
+                                formatted_sql=fmt_lq if isinstance(fmt_lq, str) else None,
+                            )
+                        else:
+                            _record_debug_query(conn, str(sql), params, duration)
         else:
-            wrapper_ret = wrapper.execute(sql, params)
+            wrapper = DirectWireCursorWrapper(span_cursor, conn)
+            if many:
+                wrapper_ret = wrapper.executemany(sql, params)
+            else:
+                wrapper_ret = wrapper.execute(sql, params)
         if not state[0]:
             return "short_circuit", wrapper_ret
         return state[1], state[2]
 
-    shim = _DirectWireCursorShim(conn, sql)
+    shim = _DirectWireCursorShim(conn, sql, debug_logged=queries_logged)
     context: dict[str, Any] = {"connection": conn, "cursor": shim}
     state = [False, "short_circuit", None]
+    eff_info: list[Any] = [sql, params]
 
     def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any, eff_context: Any) -> Any:
         state[0] = True
         if conn.needs_rollback:
             conn.validate_no_broken_transaction()
+        eff_info[0] = eff_sql
+        eff_info[1] = eff_params
         eff_cursor = eff_context.get("cursor", shim) if isinstance(eff_context, dict) else shim
-        if isinstance(eff_sql, str):
-            shim.query = eff_sql
-            shim.last_query = eff_sql
-            if eff_cursor is not shim:
-                try:
-                    eff_cursor.query = eff_sql
-                    eff_cursor.last_query = eff_sql
-                except Exception:
-                    pass
+        shim._record_executed(eff_sql, eff_params)
+        if isinstance(eff_sql, str) and eff_cursor is not shim:
+            try:
+                eff_cursor.query = eff_sql
+                eff_cursor.last_query = shim.last_query
+            except Exception:
+                pass
         can_rust = not eff_many and isinstance(eff_sql, str)
         wire_params: tuple[Any, ...] | None = None
         if can_rust:
@@ -912,7 +1569,40 @@ def run_with_execute_wrappers(
     executor: Any = _base_exec
     for wrapper in reversed(tuple(wrappers)):
         executor = functools.partial(wrapper, executor)
-    wrapper_ret = executor(sql, params, many, context)
+    if queries_logged:
+        start = time.monotonic()
+        try:
+            wrapper_ret = executor(sql, params, many, context)
+        finally:
+            if state[1] != "miss":
+                duration = time.monotonic() - start
+                if many:
+                    log_sql = eff_info[0] if (state[0] and conn.vendor == "postgresql") else sql
+                    log_params = eff_info[1] if (state[0] and conn.vendor == "postgresql") else params
+                    try:
+                        times_w: Any = len(log_params)
+                    except TypeError:
+                        times_w = "?"
+                    _record_debug_query(
+                        conn,
+                        str(log_sql),
+                        log_params,
+                        duration,
+                        formatted_sql="%s times: %s" % (times_w, log_sql),
+                    )
+                elif state[0] and conn.vendor == "postgresql":
+                    fmt_sql = shim.last_query
+                    _record_debug_query(
+                        conn,
+                        str(eff_info[0]),
+                        eff_info[1],
+                        duration,
+                        formatted_sql=fmt_sql if isinstance(fmt_sql, str) else None,
+                    )
+                else:
+                    _record_debug_query(conn, str(sql), params, duration)
+    else:
+        wrapper_ret = executor(sql, params, many, context)
     if not state[0]:
         return "short_circuit", wrapper_ret
     return state[1], state[2]
@@ -920,12 +1610,16 @@ def run_with_execute_wrappers(
 
 def _get_unified_session_for_write(conn: Any) -> Any | None:
     conn = _unwrap_conn(conn)
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    if (
+        not is_debug_or_logged(conn)
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         return _get_unified_session_fast(conn)
     if not _is_unified_conn(conn):
@@ -941,17 +1635,9 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
         return None, "async_context_unsafe"
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
-    if conn.force_debug_cursor:
-        return None, "debug_cursor_or_queries_logged"
-    wrapped = _OBJ_GETATTR(settings, "_wrapped")
-    if (
-        wrapped is not _EMPTY_SETTING
-        and getattr(type(conn), "queries_logged", None) is _BASE_QUERIES_LOGGED_PROP
-    ):
-        if wrapped.DEBUG:
-            return None, "debug_cursor_or_queries_logged"
-    elif conn.queries_logged:
-        return None, "debug_cursor_or_queries_logged"
+    queries_logged = is_debug_or_logged(conn)
+    if queries_logged and _is_make_debug_cursor_overridden(conn):
+        return None, "debug_cursor_overridden"
     cdict = getattr(conn, "__dict__", _EMPTY_DICT)
     if "cursor" in cdict:
         return None, "cursor_method_overridden"
@@ -964,7 +1650,8 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     if cdict.get("connection") is None:
         conn.ensure_connection()
     if (
-        not conn.execute_wrappers
+        not queries_logged
+        and not conn.execute_wrappers
         and not (
             (
                 _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
@@ -984,6 +1671,14 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
         return None, "missing_unified_session"
     if not _session_matches_vendor(session, conn.vendor):
         return None, "vendor_session_mismatch"
+    if (
+        queries_logged
+        and not conn.needs_rollback
+        and type(session) is RustPgSession
+        and session.pending_savepoint_count
+    ):
+        with conn.wrap_database_errors:
+            session.flush_pending_control()
     return session, None
 
 
@@ -1012,8 +1707,8 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
     elif not conn.get_autocommit():
         return None, None, "autocommit_disabled"
 
-    if is_debug_or_logged(conn):
-        return None, None, "debug_cursor_or_queries_logged"
+    if is_debug_or_logged(conn) and _is_make_debug_cursor_overridden(conn):
+        return None, None, "debug_cursor_overridden"
 
     if "cursor" in conn.__dict__:
         return None, None, "cursor_method_overridden"
@@ -2709,6 +3404,8 @@ def _run_wrapped_select_call(
     unified_session: Any,
     vendor: str | None,
     rust_fn: Callable[[str, tuple[Any, ...]], Any],
+    *,
+    queries_logged: bool | None = None,
 ) -> tuple[str, Any]:
     def _checked_rust(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
         if (
@@ -2733,6 +3430,7 @@ def _run_wrapped_select_call(
         _checked_rust,
         fallback_executor=_fb,
         rowcount_fn=len,
+        queries_logged=queries_logged,
     )
 
 
@@ -2806,12 +3504,17 @@ def try_execute_wire_select(
     if db_alias is None:
         db_alias = conn.alias if hasattr(conn, "alias") else qs.db
 
-    has_wrappers = bool(conn.execute_wrappers) or (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    has_wrappers = (
+        queries_logged
+        or bool(conn.execute_wrappers)
+        or (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     )
 
     if (
@@ -3856,12 +4559,17 @@ def try_execute_wire_count(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, 0
 
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         if unified_session is not None:
             try:
@@ -3901,6 +4609,7 @@ def try_execute_wire_count(
             _rust_count,
             fallback_executor=_fb_count,
             rowcount_fn=lambda _r: 1,
+            queries_logged=queries_logged,
         )
         if status == "short_circuit":
             return True, 0
@@ -3948,12 +4657,17 @@ def try_execute_wire_exists(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, False
 
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         if unified_session is not None:
             try:
@@ -3993,6 +4707,7 @@ def try_execute_wire_exists(
             _rust_exists,
             fallback_executor=_fb_exists,
             rowcount_fn=lambda r: 1 if r else 0,
+            queries_logged=queries_logged,
         )
         if status == "short_circuit":
             return True, False
@@ -4077,12 +4792,17 @@ def try_execute_wire_aggregate(
         _WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
 
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         if unified_session is not None:
             try:
@@ -4139,6 +4859,7 @@ def try_execute_wire_aggregate(
             _rust_agg,
             fallback_executor=_fb_agg,
             rowcount_fn=lambda _r: 1,
+            queries_logged=queries_logged,
         )
         if status == "short_circuit":
             return True, dict(zip(aliases_tup, empty_defaults_tup))
@@ -4177,12 +4898,17 @@ def try_execute_wire_write(
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         return False, None
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         with conn.wrap_database_errors:
             result = session.exec_write(sql_str, resolved_params, returning_single)
@@ -4210,6 +4936,7 @@ def try_execute_wire_write(
         _rust_write,
         fallback_executor=_fb_write,
         rowcount_fn=lambda res: int(res[0]) if res else -1,
+        queries_logged=queries_logged,
     )
     if status == "wire":
         _WIRE_EXEC_INC()
@@ -4283,12 +5010,17 @@ def try_execute_wire_write_returning(
     if ret_meta is None:
         return False, None
     coercions_b, custom_converters = ret_meta
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         with conn.wrap_database_errors:
             rows = session.exec_write_returning(sql_str, resolved_params, coercions_b)
@@ -4316,6 +5048,7 @@ def try_execute_wire_write_returning(
         _rust_write_ret,
         fallback_executor=_fb_write_ret,
         rowcount_fn=len,
+        queries_logged=queries_logged,
     )
     if status == "wire":
         if custom_converters:
@@ -4384,12 +5117,17 @@ def try_execute_wire_model_select(
         )
 
     can_native = can_hydrate_model_natively(schema)
-    has_wrappers = bool(conn.execute_wrappers) or (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    has_wrappers = (
+        queries_logged
+        or bool(conn.execute_wrappers)
+        or (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     )
 
     def _hydrate_fb_models(fb_rows: list[tuple[Any, ...]]) -> list[Any]:
@@ -4565,12 +5303,17 @@ def try_execute_wire_rows(
         _, coercions_b, custom_converters = cached_vals
         cols_for_fb = tuple(s.column for s in target_specs)
 
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         if unified_session is not None:
             try:
@@ -4599,6 +5342,7 @@ def try_execute_wire_rows(
             (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
             if unified_session is not None
             else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
+            queries_logged=queries_logged,
         )
         if status == "short_circuit":
             return True, []
@@ -5448,12 +6192,19 @@ def try_execute_wire_plan_models(
         return False, None
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
-        if (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
-        ) and _is_cursor_wrapper_instrumented():
-            uconn = _unwrap_conn(conn)
-            if is_supported_native_vendor(uconn) and not is_debug_or_logged(uconn):
+        uconn = _unwrap_conn(conn)
+        if is_supported_native_vendor(uconn) and (
+            is_debug_or_logged(uconn)
+            or bool(uconn.execute_wrappers)
+            or (
+                (
+                    _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                    or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+                )
+                and _is_cursor_wrapper_instrumented()
+            )
+        ):
+            if _is_unified_conn(uconn) or not uconn.in_atomic_block:
                 is_empty, sql_str, params = exec_plan.compile_select(uconn.vendor)
                 if is_empty:
                     return True, []
@@ -5835,12 +6586,17 @@ def try_execute_wire_values_list(
     if cached_vals is None or not cached_vals[0]:
         return False, None
     _, coercions_b, custom_converters = cached_vals
-    has_wrappers = bool(conn.execute_wrappers) or (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    has_wrappers = (
+        queries_logged
+        or bool(conn.execute_wrappers)
+        or (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     )
 
     def _finish_fb(fb_rows: list[tuple[Any, ...]]) -> list[Any]:
@@ -5927,12 +6683,17 @@ def try_execute_wire_coerced_rows(
     if resolved_params is None:
         return False, None, False
 
-    if not conn.execute_wrappers and not (
-        (
-            _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
-            or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+    queries_logged = is_debug_or_logged(conn)
+    if (
+        not queries_logged
+        and not conn.execute_wrappers
+        and not (
+            (
+                _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
+                or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
+            )
+            and _is_cursor_wrapper_instrumented()
         )
-        and _is_cursor_wrapper_instrumented()
     ):
         if unified_session is not None:
             try:
@@ -5965,6 +6726,7 @@ def try_execute_wire_coerced_rows(
         (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
         if unified_session is not None
         else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
+        queries_logged=queries_logged,
     )
     if status == "wire":
         _WIRE_EXEC_INC()

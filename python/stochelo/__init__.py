@@ -11,6 +11,7 @@ from stochelo.apps import (
 from stochelo.async_wire import (
     AsyncPoolStats,
     AsyncWireTelemetrySnapshot,
+    aatomic,
     alist,
     configure_async_pool,
     get_async_wire_telemetry,
@@ -74,6 +75,7 @@ __all__ = [
     "StocheloQuerySet",
     "TelemetrySnapshot",
     "WireTelemetrySnapshot",
+    "aatomic",
     "alist",
     "clear_plan_cache",
     "close_direct_connections",

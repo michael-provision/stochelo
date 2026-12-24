@@ -142,3 +142,5 @@ import Stochelo.SequenceFlush
 import Stochelo.SequenceFlushProofs
 import Stochelo.ProdReadiness
 import Stochelo.ProdReadinessProofs
+import Stochelo.AsyncTransactions
+import Stochelo.AsyncTransactionsProofs

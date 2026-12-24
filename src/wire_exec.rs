@@ -208,7 +208,7 @@ pub enum WireError {
     AcquireTimeout(String),
 }
 
-#[cfg(any(feature = "python", test))]
+#[cfg(feature = "python")]
 pub(crate) fn widen_pg_float4(value: f32) -> f64 {
     value.to_string().parse().unwrap_or(f64::from(value))
 }

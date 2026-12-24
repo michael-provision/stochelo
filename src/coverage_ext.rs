@@ -216,7 +216,14 @@ impl PgLiteralType {
     }
 }
 
+pub const RAW_SQL_FUNC_PREFIX: &str = "\x1f__stochelo_raw_sql__:";
+pub const JSON_ARRAY_FUNC_NAME: &str = "__stochelo_json_array__";
+pub const JSON_EXPR_EXTRACT_FUNC_NAME: &str = "__stochelo_json_extract__";
+
 pub fn is_valid_sql_func_name(name: &str) -> bool {
+    if let Some(body) = name.strip_prefix(RAW_SQL_FUNC_PREFIX) {
+        return !body.trim().is_empty();
+    }
     let bytes = name.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -1355,9 +1362,12 @@ impl CoverageExtExpr {
                 left.contains_json_object() || right.contains_json_object()
             }
             Self::BoolFilter(node) => node.contains_json_object(),
-            Self::MathFunc { args, .. }
-            | Self::TextFunc { args, .. }
-            | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_json_object()),
+            Self::MathFunc { args, .. } | Self::TextFunc { args, .. } => {
+                args.iter().any(|a| a.contains_json_object())
+            }
+            Self::GenericFunc { function, args } => {
+                function == JSON_ARRAY_FUNC_NAME || args.iter().any(|a| a.contains_json_object())
+            }
             Self::PgSearchVector {
                 items,
                 config,
@@ -1557,9 +1567,8 @@ pub fn coverage_ext_expr_can_be_null(
             scalar_expr_can_be_null(schema, joins, left)
                 || scalar_expr_can_be_null(schema, joins, right)
         }
-        CoverageExtExpr::Mod { .. }
-        | CoverageExtExpr::Power { .. }
-        | CoverageExtExpr::GenericFunc { .. } => true,
+        CoverageExtExpr::Mod { .. } | CoverageExtExpr::Power { .. } => true,
+        CoverageExtExpr::GenericFunc { function, .. } => function != JSON_ARRAY_FUNC_NAME,
         CoverageExtExpr::MathFunc { kind, args, .. } => match kind {
             MathFuncKind::Pi => false,
             MathFuncKind::Ceil
@@ -3194,25 +3203,209 @@ pub(crate) fn render_coverage_ext_expr(
             quote_identifier(out, collation);
         }
         CoverageExtExpr::GenericFunc { function, args } => {
-            out.push_str(function);
-            out.push('(');
-            for (idx, arg) in args.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+            if let Some(raw_sql) = function.strip_prefix(RAW_SQL_FUNC_PREFIX) {
+                out.push('(');
+                out.push_str(raw_sql);
+                out.push(')');
+                for arg in args {
+                    if let ScalarExpr::Lit(param) = arg {
+                        params.push(param.clone());
+                    }
                 }
-                render_scalar_expr_ctx(
-                    out,
-                    params,
-                    dialect,
-                    schema,
-                    base_qualifier,
-                    joins,
-                    outer_ctx,
-                    subq_counter,
-                    arg,
-                );
+            } else if function == JSON_ARRAY_FUNC_NAME {
+                match dialect {
+                    Dialect::Sqlite => {
+                        out.push_str("JSON_ARRAY(");
+                        for (idx, arg) in args.iter().enumerate() {
+                            if idx > 0 {
+                                out.push_str(", ");
+                            }
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                arg,
+                            );
+                        }
+                        out.push(')');
+                    }
+                    Dialect::Postgres => {
+                        out.push_str("JSONB_BUILD_ARRAY(");
+                        for (idx, arg) in args.iter().enumerate() {
+                            if idx > 0 {
+                                out.push_str(", ");
+                            }
+                            match arg {
+                                ScalarExpr::Lit(SqlParam::Str(s)) => {
+                                    out.push_str("(%s)::text");
+                                    params.push(SqlParam::Str(s.clone()));
+                                }
+                                ScalarExpr::Lit(SqlParam::Int(n)) => {
+                                    out.push_str("(%s)::bigint");
+                                    params.push(SqlParam::Int(*n));
+                                }
+                                ScalarExpr::Lit(SqlParam::Float(f)) => {
+                                    out.push_str("(%s)::double precision");
+                                    params.push(SqlParam::Float(*f));
+                                }
+                                ScalarExpr::Lit(SqlParam::Bool(b)) => {
+                                    out.push_str("(%s)::boolean");
+                                    params.push(SqlParam::Bool(*b));
+                                }
+                                _ => render_scalar_expr_ctx(
+                                    out,
+                                    params,
+                                    dialect,
+                                    schema,
+                                    base_qualifier,
+                                    joins,
+                                    outer_ctx,
+                                    subq_counter,
+                                    arg,
+                                ),
+                            }
+                        }
+                        out.push(')');
+                    }
+                }
+            } else if function == JSON_EXPR_EXTRACT_FUNC_NAME && !args.is_empty() {
+                let target = &args[0];
+                let path: Vec<String> = args[1..]
+                    .iter()
+                    .filter_map(|a| match a {
+                        ScalarExpr::Lit(SqlParam::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if path.is_empty() {
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        target,
+                    );
+                } else {
+                    match dialect {
+                        Dialect::Sqlite => {
+                            let jpath = format_sqlite_json_path(&path, false);
+                            out.push_str("(CASE WHEN JSON_TYPE(");
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                target,
+                            );
+                            out.push_str(", %s) IN ('false','null','true') THEN JSON_TYPE(");
+                            params.push(SqlParam::Str(jpath.clone()));
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                target,
+                            );
+                            out.push_str(", %s) ELSE JSON_EXTRACT(");
+                            params.push(SqlParam::Str(jpath.clone()));
+                            render_scalar_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                target,
+                            );
+                            out.push_str(", %s) END)");
+                            params.push(SqlParam::Str(jpath));
+                        }
+                        Dialect::Postgres => {
+                            if path.len() == 1 {
+                                out.push('(');
+                                render_scalar_expr_ctx(
+                                    out,
+                                    params,
+                                    dialect,
+                                    schema,
+                                    base_qualifier,
+                                    joins,
+                                    outer_ctx,
+                                    subq_counter,
+                                    target,
+                                );
+                                out.push_str(" -> %s)");
+                                if let Ok(num) = path[0].parse::<i64>() {
+                                    params.push(SqlParam::Int(num));
+                                } else {
+                                    params.push(SqlParam::Str(path[0].clone()));
+                                }
+                            } else {
+                                out.push('(');
+                                render_scalar_expr_ctx(
+                                    out,
+                                    params,
+                                    dialect,
+                                    schema,
+                                    base_qualifier,
+                                    joins,
+                                    outer_ctx,
+                                    subq_counter,
+                                    target,
+                                );
+                                out.push_str(" #> ARRAY[");
+                                for (idx, seg) in path.iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push_str(", ");
+                                    }
+                                    out.push_str("%s");
+                                    params.push(SqlParam::Str(seg.clone()));
+                                }
+                                out.push_str("]::text[])");
+                            }
+                        }
+                    }
+                }
+            } else {
+                out.push_str(function);
+                out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        arg,
+                    );
+                }
+                out.push(')');
             }
-            out.push(')');
         }
         CoverageExtExpr::PgSearchVector {
             items,
@@ -7313,5 +7506,122 @@ mod tests {
         assert!(pg.sql.contains("UPPER("));
         assert!(pg.params.contains(&SqlParam::Str("%550e-8400%".to_string())));
         assert!(pg.sql.contains(" BETWEEN %s AND \"events\".\"amt\""));
+    }
+
+    #[test]
+    fn raw_sql_json_array_and_json_expr_extract_compile_sqlite_and_pg() {
+        let schema = sample_schema();
+        let raw_sel = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: format!("{RAW_SQL_FUNC_PREFIX}amt + %s"),
+            args: vec![ScalarExpr::Lit(SqlParam::Int(10))],
+        }));
+        let raw_where = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: format!("{RAW_SQL_FUNC_PREFIX}amt > %s"),
+            args: vec![ScalarExpr::Lit(SqlParam::Int(5))],
+        }));
+        let raw_order = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: format!("{RAW_SQL_FUNC_PREFIX}CASE WHEN amt > %s THEN 1 ELSE 0 END"),
+            args: vec![ScalarExpr::Lit(SqlParam::Int(20))],
+        }));
+        let json_arr = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: JSON_ARRAY_FUNC_NAME.to_string(),
+            args: vec![
+                ScalarExpr::Lit(SqlParam::Str("tag".to_string())),
+                ScalarExpr::Col(ColRef::base("amt")),
+                ScalarExpr::Lit(SqlParam::Null),
+            ],
+        }));
+        let json_arr_key = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: JSON_EXPR_EXTRACT_FUNC_NAME.to_string(),
+            args: vec![json_arr.clone(), ScalarExpr::Lit(SqlParam::Str("0".to_string()))],
+        }));
+        assert!(json_arr.contains_json_object());
+        assert!(!scalar_expr_can_be_null(&schema, &[], &json_arr));
+        assert!(is_valid_sql_func_name(&format!("{RAW_SQL_FUNC_PREFIX}1 + 1")));
+        assert!(!is_valid_sql_func_name(RAW_SQL_FUNC_PREFIX));
+
+        let items = vec![
+            SelectItem::Expr {
+                alias: "raw_val".to_string(),
+                expr: raw_sel,
+            },
+            SelectItem::Expr {
+                alias: "arr".to_string(),
+                expr: json_arr,
+            },
+        ];
+        let flt = FilterNode::ExprCmp {
+            lhs: raw_where,
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Lit(SqlParam::Bool(true))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        };
+        let ob = vec![
+            OrderTerm {
+                target: OrderTarget::Expr(raw_order),
+                descending: true,
+                nulls_first: None,
+            },
+            OrderTerm {
+                target: OrderTarget::Expr(json_arr_key),
+                descending: false,
+                nulls_first: None,
+            },
+        ];
+
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &ob,
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq.sql.contains("(amt + %s) AS \"raw_val\""));
+        assert!(sq.sql.contains("JSON_ARRAY(%s, \"events\".\"amt\", NULL) AS \"arr\""));
+        assert!(sq.sql.contains("(amt > %s) = %s"));
+        assert!(sq
+            .sql
+            .contains("ORDER BY (CASE WHEN amt > %s THEN 1 ELSE 0 END) DESC"));
+        assert!(sq.sql.contains("JSON_EXTRACT(JSON_ARRAY("));
+        assert_eq!(sq.params[0], SqlParam::Int(10));
+        assert_eq!(sq.params[1], SqlParam::Str("tag".to_string()));
+        assert_eq!(sq.params[2], SqlParam::Int(5));
+        assert_eq!(sq.params[3], SqlParam::Bool(true));
+        assert_eq!(sq.params[4], SqlParam::Int(20));
+
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &items,
+            &flt,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &ob,
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg.sql.contains("(amt + %s) AS \"raw_val\""));
+        assert!(pg
+            .sql
+            .contains("JSONB_BUILD_ARRAY((%s)::text, \"events\".\"amt\", NULL) AS \"arr\""));
+        assert!(pg.sql.contains("-> %s) ASC"));
+        assert_eq!(pg.params[0], SqlParam::Int(10));
+        assert_eq!(pg.params[1], SqlParam::Str("tag".to_string()));
+        assert_eq!(pg.params[2], SqlParam::Int(5));
+        assert_eq!(pg.params[3], SqlParam::Bool(true));
+        assert_eq!(pg.params[4], SqlParam::Int(20));
+        assert_eq!(pg.params[5], SqlParam::Str("tag".to_string()));
+        assert_eq!(pg.params[6], SqlParam::Int(0));
     }
 }

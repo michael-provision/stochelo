@@ -1,6 +1,6 @@
 [package]
 name = "stochelo"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2024"
 description = "A faster, drop-in Rust engine for the Django ORM."
 license = "MIT"

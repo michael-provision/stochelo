@@ -89,8 +89,8 @@ where
     .await
 }
 
-const MAX_CACHED_STMTS: usize = 512;
 #[cfg(any(feature = "python", test))]
+const MAX_CACHED_STMTS: usize = 512;
 const DEFAULT_MAX_PREPARED_STATEMENTS: usize = 256;
 const DEFAULT_ASYNC_POOL_MAX_SIZE: usize = 16;
 const DEFAULT_ASYNC_POOL_IDLE_TIMEOUT_SECS: f64 = 300.0;
@@ -2185,8 +2185,8 @@ enum PgCoreConnectErr {
     Pg(postgres::Error),
 }
 
-#[cfg(any(feature = "python", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
 pub(crate) enum PgSqlMode {
     Django,
     RawNoParam,
@@ -2202,7 +2202,6 @@ struct PgStmtEntry {
     has_text_fallback_cols: bool,
 }
 
-#[cfg(any(feature = "python", test))]
 struct PgStmtLruNode<T> {
     sql: String,
     mode: PgSqlMode,
@@ -2212,7 +2211,6 @@ struct PgStmtLruNode<T> {
     next: Option<usize>,
 }
 
-#[cfg(any(feature = "python", test))]
 pub(crate) struct PgStmtLru<T> {
     by_sql: HashMap<String, Vec<(PgSqlMode, Vec<u32>, usize)>>,
     nodes: Vec<Option<PgStmtLruNode<T>>>,
@@ -2224,14 +2222,13 @@ pub(crate) struct PgStmtLru<T> {
     hit_counts: HashMap<(String, PgSqlMode, Vec<u32>), usize>,
 }
 
-#[cfg(any(feature = "python", test))]
 impl<T> Default for PgStmtLru<T> {
     fn default() -> Self {
         Self::with_capacity(DEFAULT_MAX_PREPARED_STATEMENTS)
     }
 }
 
-#[cfg(any(feature = "python", test))]
+#[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
 impl<T> PgStmtLru<T> {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
@@ -2426,10 +2423,8 @@ impl<T> PgStmtLru<T> {
 
     pub(crate) fn clear(&mut self) -> Vec<T> {
         let mut evicted = Vec::with_capacity(self.len);
-        for slot in self.nodes.drain(..) {
-            if let Some(node) = slot {
-                evicted.push(node.value);
-            }
+        for node in self.nodes.drain(..).flatten() {
+            evicted.push(node.value);
         }
         self.by_sql.clear();
         self.free.clear();
@@ -3204,21 +3199,284 @@ impl PgSessionCore {
             "postgres query failed".to_string(),
         )))
     }
+
+    fn exec_wire_write_step(
+        &mut self,
+        sql: &str,
+        wire_params: &[WireParam],
+        want_rows: bool,
+    ) -> Result<AsyncWriteOutcome, postgres::Error> {
+        let param_oids = infer_wire_param_oids_inline(wire_params);
+        let oids_slice = param_oids.as_slice();
+        if !self.should_prepare(sql, PgSqlMode::Django, oids_slice) {
+            let (pg_sql, count) = rewrite_django_sql(sql, WireDialect::Postgres);
+            if count != wire_params.len() {
+                return Ok(AsyncWriteOutcome::Fallback);
+            }
+            let encoded = if wire_params.is_empty() {
+                Vec::new()
+            } else {
+                let Ok(enc) = encode_wire_params_unnamed(wire_params) else {
+                    return Ok(AsyncWriteOutcome::Fallback);
+                };
+                enc
+            };
+            let typed_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = encoded
+                .iter()
+                .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                .collect();
+            let autocommit = self.autocommit;
+            let exec_needs_begin = !autocommit && !self.in_tx;
+            let exec_ctrl = build_pg_control_batch(
+                exec_needs_begin,
+                &self.begin_sql,
+                &self.pending_savepoint_ops,
+            );
+            self.pending_savepoint_ops.clear();
+            let Self {
+                runtime,
+                client,
+                in_tx,
+                tx_aborted,
+                io_errored,
+                ..
+            } = self;
+            let Some(client) = client.as_ref() else {
+                return Ok(AsyncWriteOutcome::Fallback);
+            };
+            let step_res = if let Some(ctrl_sql) = exec_ctrl {
+                let (b_res, op_res) = if want_rows {
+                    let (b, r) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(&ctrl_sql),
+                        client.query_typed(&pg_sql, &typed_refs),
+                    ));
+                    (b, r.map(AsyncWriteOutcome::Returning))
+                } else {
+                    let (b, r) = runtime.block_on(pipeline_ordered(
+                        client.batch_execute(&ctrl_sql),
+                        client.execute_typed(&pg_sql, &typed_refs),
+                    ));
+                    (b, r.map(AsyncWriteOutcome::Affected))
+                };
+                match b_res {
+                    Ok(()) => {
+                        if exec_needs_begin {
+                            *in_tx = true;
+                        }
+                    }
+                    Err(e) => {
+                        apply_pg_error_state(&e, in_tx, tx_aborted, io_errored);
+                        return Err(e);
+                    }
+                }
+                op_res
+            } else if want_rows {
+                runtime
+                    .block_on(client.query_typed(&pg_sql, &typed_refs))
+                    .map(AsyncWriteOutcome::Returning)
+            } else {
+                runtime
+                    .block_on(client.execute_typed(&pg_sql, &typed_refs))
+                    .map(AsyncWriteOutcome::Affected)
+            };
+            let outcome = match step_res {
+                Ok(out) => out,
+                Err(e)
+                    if !*in_tx
+                        && !wire_params.is_empty()
+                        && is_pg_prepare_type_mismatch(&e) =>
+                {
+                    let Ok(fb) = encode_wire_params_untyped_text(wire_params) else {
+                        return Err(e);
+                    };
+                    let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fb
+                        .iter()
+                        .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                        .collect();
+                    let retry_res = if want_rows {
+                        runtime
+                            .block_on(client.query_typed(&pg_sql, &fb_refs))
+                            .map(AsyncWriteOutcome::Returning)
+                    } else {
+                        runtime
+                            .block_on(client.execute_typed(&pg_sql, &fb_refs))
+                            .map(AsyncWriteOutcome::Affected)
+                    };
+                    match retry_res {
+                        Ok(out) => out,
+                        Err(err) => {
+                            apply_pg_error_state(&err, in_tx, tx_aborted, io_errored);
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    apply_pg_error_state(&e, in_tx, tx_aborted, io_errored);
+                    return Err(e);
+                }
+            };
+            self.record_unnamed_hit(sql, PgSqlMode::Django, oids_slice);
+            return Ok(outcome);
+        }
+
+        let autocommit = self.autocommit;
+        let Self {
+            runtime,
+            client,
+            stmts,
+            begin_sql,
+            in_tx,
+            tx_aborted,
+            io_errored,
+            pending_savepoint_ops,
+            ..
+        } = self;
+        let Some(client) = client.as_ref() else {
+            return Ok(AsyncWriteOutcome::Fallback);
+        };
+        let entry = if stmts.contains(sql, PgSqlMode::Django, oids_slice) {
+            stmts
+                .get_mut(sql, PgSqlMode::Django, oids_slice)
+                .expect("present")
+        } else {
+            let cur_needs_begin = !autocommit && !*in_tx;
+            let ctrl = build_pg_control_batch(cur_needs_begin, begin_sql, pending_savepoint_ops);
+            pending_savepoint_ops.clear();
+            match Self::prepare_and_cache(
+                runtime,
+                client,
+                stmts,
+                sql,
+                PgSqlMode::Django,
+                oids_slice,
+                ctrl.as_deref(),
+                cur_needs_begin,
+                in_tx,
+                tx_aborted,
+                io_errored,
+                true,
+            ) {
+                Ok(e) => e,
+                Err(Ok(_)) => return Ok(AsyncWriteOutcome::Fallback),
+                Err(Err(e)) if !*in_tx && is_pg_stale_plan_or_prepare_err(&e) => {
+                    stmts.clear();
+                    let retry_begin = !autocommit && !*in_tx;
+                    let retry_ctrl =
+                        build_pg_control_batch(retry_begin, begin_sql, pending_savepoint_ops);
+                    pending_savepoint_ops.clear();
+                    match Self::prepare_and_cache(
+                        runtime,
+                        client,
+                        stmts,
+                        sql,
+                        PgSqlMode::Django,
+                        oids_slice,
+                        retry_ctrl.as_deref(),
+                        retry_begin,
+                        in_tx,
+                        tx_aborted,
+                        io_errored,
+                        true,
+                    ) {
+                        Ok(e) => e,
+                        Err(Ok(_)) => return Ok(AsyncWriteOutcome::Fallback),
+                        Err(Err(e)) => return Err(e),
+                    }
+                }
+                Err(Err(e)) => return Err(e),
+            }
+        };
+        if entry.expected_params != wire_params.len() {
+            return Ok(AsyncWriteOutcome::Fallback);
+        }
+        if want_rows && entry.has_text_fallback_cols {
+            return Ok(AsyncWriteOutcome::Fallback);
+        }
+        let stmt_ref = &entry.stmt;
+        let bound = if wire_params.is_empty() {
+            Vec::new()
+        } else {
+            let Ok(b) = bind_pg_params(wire_params, stmt_ref.params()) else {
+                return Ok(AsyncWriteOutcome::Fallback);
+            };
+            b
+        };
+        let exec_needs_begin = !autocommit && !*in_tx;
+        let exec_ctrl = build_pg_control_batch(exec_needs_begin, begin_sql, pending_savepoint_ops);
+        pending_savepoint_ops.clear();
+        let mut stack_refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP];
+        let heap_refs: Vec<&(dyn ToSql + Sync)>;
+        let param_slice: &[&(dyn ToSql + Sync)] = if bound.is_empty() {
+            &[]
+        } else if bound.len() <= PG_STACK_PARAM_CAP {
+            stack_refs = [&bound[0]; PG_STACK_PARAM_CAP];
+            for (dst, src) in stack_refs.iter_mut().zip(bound.iter()) {
+                *dst = src;
+            }
+            &stack_refs[..bound.len()]
+        } else {
+            heap_refs = bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+            &heap_refs
+        };
+        let op_res = if let Some(ctrl_sql) = exec_ctrl {
+            let (b_res, op_res) = if want_rows {
+                let (b, r) = runtime.block_on(pipeline_ordered(
+                    client.batch_execute(&ctrl_sql),
+                    client.query(stmt_ref, param_slice),
+                ));
+                (b, r.map(AsyncWriteOutcome::Returning))
+            } else {
+                let (b, r) = runtime.block_on(pipeline_ordered(
+                    client.batch_execute(&ctrl_sql),
+                    client.execute(stmt_ref, param_slice),
+                ));
+                (b, r.map(AsyncWriteOutcome::Affected))
+            };
+            match b_res {
+                Ok(()) => {
+                    if exec_needs_begin {
+                        *in_tx = true;
+                    }
+                }
+                Err(e) => {
+                    apply_pg_error_state(&e, in_tx, tx_aborted, io_errored);
+                    return Err(e);
+                }
+            }
+            op_res
+        } else if want_rows {
+            runtime
+                .block_on(client.query(stmt_ref, param_slice))
+                .map(AsyncWriteOutcome::Returning)
+        } else {
+            runtime
+                .block_on(client.execute(stmt_ref, param_slice))
+                .map(AsyncWriteOutcome::Affected)
+        };
+        op_res.inspect_err(|e| apply_pg_error_state(e, in_tx, tx_aborted, io_errored))
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn build_pg_begin_sql(isolation_level: Option<&str>) -> String {
+    match isolation_level {
+        Some(iso) if !iso.is_empty() => format!("BEGIN TRANSACTION ISOLATION LEVEL {iso}"),
+        _ => "BEGIN".to_string(),
+    }
 }
 
 struct AsyncPgClientEntry {
     client: AsyncPgClient,
-    stmts: HashMap<String, Vec<(Vec<u32>, AsyncPgStatement, usize)>>,
-    total_stmts: usize,
+    conn_handle: tokio::task::JoinHandle<()>,
+    stmts: PgStmtLru<(AsyncPgStatement, usize)>,
     prepare_threshold: Option<usize>,
-    hit_counts: HashMap<(String, Vec<u32>), usize>,
     created_at: Instant,
     last_used_at: Instant,
 }
 
 impl AsyncPgClientEntry {
     async fn connect(dsn: &str, prepare_threshold: Option<usize>) -> Result<Self, WireError> {
-        let (client, _conn_handle) = connect_tokio_postgres(dsn)
+        let (client, conn_handle) = connect_tokio_postgres(dsn)
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         client
@@ -3226,47 +3484,50 @@ impl AsyncPgClientEntry {
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         let now = Instant::now();
+        let max_stmts = if prepare_threshold.is_none() {
+            0
+        } else {
+            DEFAULT_MAX_PREPARED_STATEMENTS
+        };
         Ok(Self {
             client,
-            stmts: HashMap::new(),
-            total_stmts: 0,
+            conn_handle,
+            stmts: PgStmtLru::with_capacity(max_stmts),
             prepare_threshold,
-            hit_counts: HashMap::new(),
             created_at: now,
             last_used_at: now,
         })
     }
 
-    fn has_cached(&self, django_sql: &str, param_oids: &[u32]) -> bool {
-        self.stmts.get(django_sql).is_some_and(|variants| {
-            variants
-                .iter()
-                .any(|(oids, _, _)| oids.as_slice() == param_oids)
-        })
+    #[inline]
+    fn is_broken(&self) -> bool {
+        self.client.is_closed() || self.conn_handle.is_finished()
+    }
+
+    #[cfg(feature = "python")]
+    fn abort_connection(self) {
+        self.conn_handle.abort();
+        drop(self.client);
     }
 
     fn should_prepare(&self, django_sql: &str, param_oids: &[u32]) -> bool {
-        if self.has_cached(django_sql, param_oids) {
+        if self.stmts.max_entries() == 0 {
+            return false;
+        }
+        if self.stmts.contains(django_sql, PgSqlMode::Django, param_oids) {
             return true;
         }
-        let hits = self
-            .hit_counts
-            .get(&(django_sql.to_owned(), param_oids.to_vec()))
-            .copied()
-            .unwrap_or(0);
-        should_prepare_for_hits(self.prepare_threshold, hits)
+        should_prepare_for_hits(
+            self.prepare_threshold,
+            self.stmts.hit_count(django_sql, PgSqlMode::Django, param_oids),
+        )
     }
 
     fn record_hit(&mut self, django_sql: &str, param_oids: &[u32]) {
-        if self.prepare_threshold.is_none() {
-            return;
+        if self.prepare_threshold.is_some() && self.stmts.max_entries() > 0 {
+            self.stmts
+                .record_hit(django_sql, PgSqlMode::Django, param_oids);
         }
-        if self.hit_counts.len() >= MAX_CACHED_STMTS {
-            self.hit_counts.clear();
-        }
-        let key = (django_sql.to_owned(), param_oids.to_vec());
-        let counter = self.hit_counts.entry(key).or_insert(0);
-        *counter = counter.saturating_add(1);
     }
 
     async fn query_unnamed(
@@ -3312,16 +3573,8 @@ impl AsyncPgClientEntry {
         django_sql: &str,
         param_oids: &[u32],
     ) -> Result<(AsyncPgStatement, usize), WireError> {
-        if let Some(variants) = self.stmts.get(django_sql)
-            && let Some((_, stmt, cnt)) = variants
-                .iter()
-                .find(|(oids, _, _)| oids.as_slice() == param_oids)
-        {
+        if let Some((stmt, cnt)) = self.stmts.get_mut(django_sql, PgSqlMode::Django, param_oids) {
             return Ok((stmt.clone(), *cnt));
-        }
-        if self.total_stmts >= MAX_CACHED_STMTS {
-            self.stmts.clear();
-            self.total_stmts = 0;
         }
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != param_oids.len() {
@@ -3340,11 +3593,13 @@ impl AsyncPgClientEntry {
             }
         }
         .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-        self.stmts
-            .entry(django_sql.to_owned())
-            .or_default()
-            .push((param_oids.to_vec(), stmt.clone(), count));
-        self.total_stmts += 1;
+        let (_, evicted) = self.stmts.insert_value(
+            django_sql,
+            PgSqlMode::Django,
+            param_oids,
+            (stmt.clone(), count),
+        );
+        drop(evicted);
         Ok((stmt, count))
     }
 }
@@ -3384,6 +3639,31 @@ impl<'a> AsyncPoolInUseGuard<'a> {
 impl Drop for AsyncPoolInUseGuard<'_> {
     fn drop(&mut self) {
         self.counters
+            .in_use_connections
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+struct OwnedAsyncPoolInUseGuard {
+    pool: Arc<AsyncPgDsnPool>,
+}
+
+#[cfg(any(feature = "python", test))]
+impl OwnedAsyncPoolInUseGuard {
+    fn new(pool: Arc<AsyncPgDsnPool>) -> Self {
+        pool.counters
+            .in_use_connections
+            .fetch_add(1, Ordering::Relaxed);
+        Self { pool }
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+impl Drop for OwnedAsyncPoolInUseGuard {
+    fn drop(&mut self) {
+        self.pool
+            .counters
             .in_use_connections
             .fetch_sub(1, Ordering::Relaxed);
     }
@@ -3439,7 +3719,7 @@ impl AsyncPgDsnPool {
         let mut i = 0;
         while i < guard.len() {
             let entry = &guard[i];
-            if entry.client.is_closed() {
+            if entry.is_broken() {
                 guard.swap_remove(i);
                 self.counters
                     .idle_connections
@@ -3492,6 +3772,34 @@ impl AsyncPgDsnPool {
         }
     }
 
+    #[cfg(any(feature = "python", test))]
+    async fn acquire_owned_permit(
+        self: &Arc<Self>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, WireError> {
+        match self.config.acquire_timeout_secs {
+            Some(secs) => {
+                let dur = Duration::from_secs_f64(secs);
+                match tokio::time::timeout(dur, Arc::clone(&self.semaphore).acquire_owned()).await {
+                    Ok(Ok(permit)) => Ok(permit),
+                    Ok(Err(e)) => Err(WireError::ConnectionFailed(e.to_string())),
+                    Err(_) => {
+                        self.counters
+                            .total_acquire_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        Err(WireError::AcquireTimeout(format!(
+                            "async PostgreSQL pool acquire timed out after {secs:.3}s (max_size={})",
+                            self.config.max_size
+                        )))
+                    }
+                }
+            }
+            None => Arc::clone(&self.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|e| WireError::ConnectionFailed(e.to_string())),
+        }
+    }
+
     async fn checkout(&self) -> Result<AsyncPgClientEntry, WireError> {
         {
             let mut guard = self.idle.lock().await;
@@ -3500,7 +3808,7 @@ impl AsyncPgDsnPool {
                 self.counters
                     .idle_connections
                     .fetch_sub(1, Ordering::Relaxed);
-                if entry.client.is_closed() {
+                if entry.is_broken() {
                     continue;
                 }
                 if self.is_lifetime_expired(&entry, now) {
@@ -3532,7 +3840,7 @@ impl AsyncPgDsnPool {
 
     async fn checkin(&self, mut entry: AsyncPgClientEntry) {
         let now = Instant::now();
-        if entry.client.is_closed() {
+        if entry.is_broken() {
             return;
         }
         if self.is_lifetime_expired(&entry, now) {
@@ -4115,7 +4423,7 @@ fn format_pg_db_error_message(
 
 #[cfg(feature = "python")]
 mod py_wire_v2 {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::os::raw::c_int;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14368,6 +14676,242 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
+        fn exec_models_with_key<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            params: &Bound<'py, PyTuple>,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<(Bound<'py, PyList>, Bound<'py, PyList>)>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let Ok(wire_params) = extract_wire_params(params) else {
+                return Ok(None);
+            };
+            let pg_rows = match py.detach(|| {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err(PgWireQueryErr::Fallback(WireError::ConnectionFailed(
+                        "pg session lock poisoned".to_string(),
+                    )));
+                };
+                guard.query_wire_rows(sql, &wire_params)
+            }) {
+                Ok(r) => r,
+                Err(e) => return pg_wire_err_to_py_opt(py, e),
+            };
+            hydrate_pg_rows_to_models_with_key(
+                py,
+                &pg_rows,
+                model_cls,
+                state_cls,
+                db_alias,
+                attnames,
+                col_coercions,
+                use_inline_setattr,
+            )
+        }
+
+        fn exec_write_batch<'py>(
+            &self,
+            py: Python<'py>,
+            statements: &Bound<'py, PyList>,
+        ) -> PyResult<Option<Bound<'py, PyList>>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let mut parsed: Vec<super::AsyncBatchStmt> = Vec::with_capacity(statements.len());
+            let mut coercions_per_stmt: Vec<Option<Vec<u8>>> = Vec::with_capacity(statements.len());
+            for item in statements.iter() {
+                let Ok(tup) = item.cast_into::<PyTuple>() else {
+                    return Ok(None);
+                };
+                if tup.len() != 3 {
+                    return Ok(None);
+                }
+                let sql_str: String = tup.get_item(0)?.extract()?;
+                let params_any = tup.get_item(1)?;
+                let Ok(params_tup) = params_any.cast_into::<PyTuple>() else {
+                    return Ok(None);
+                };
+                let Ok(wire_params) = extract_wire_params(&params_tup) else {
+                    return Ok(None);
+                };
+                let coerc_any = tup.get_item(2)?;
+                let coerc_opt: Option<Vec<u8>> = if coerc_any.is_none() {
+                    None
+                } else {
+                    Some(coerc_any.extract::<Vec<u8>>()?)
+                };
+                parsed.push(super::AsyncBatchStmt {
+                    sql: sql_str,
+                    params: wire_params,
+                    want_rows: coerc_opt.is_some(),
+                });
+                coercions_per_stmt.push(coerc_opt);
+            }
+            let outcome: Option<Vec<super::AsyncBatchResult>> = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let mut out = Vec::with_capacity(parsed.len());
+                    for stmt_spec in &parsed {
+                        match guard
+                            .exec_wire_write_step(&stmt_spec.sql, &stmt_spec.params, stmt_spec.want_rows)
+                            .map_err(PgExecErr::Pg)?
+                        {
+                            super::AsyncWriteOutcome::Fallback => return Ok(None),
+                            super::AsyncWriteOutcome::Affected(n) => {
+                                out.push(super::AsyncBatchResult::Affected(n));
+                            }
+                            super::AsyncWriteOutcome::Returning(rows) => {
+                                out.push(super::AsyncBatchResult::Rows(rows));
+                            }
+                        }
+                    }
+                    Ok(Some(out))
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let Some(results) = outcome else {
+                return Ok(None);
+            };
+            let out_list = PyList::empty(py);
+            for (res, coerc_opt) in results.into_iter().zip(coercions_per_stmt) {
+                match (res, coerc_opt) {
+                    (super::AsyncBatchResult::Affected(n), _) => {
+                        let pair = PyTuple::new(
+                            py,
+                            [(n as i64).into_pyobject(py)?.into_any(), py.None().into_bound(py)],
+                        )?;
+                        out_list.append(pair)?;
+                    }
+                    (super::AsyncBatchResult::Rows(rows), Some(coercions)) => {
+                        let row_count = rows.len() as i64;
+                        let Some(py_rows) =
+                            hydrate_pg_rows_to_values_list(py, &rows, &coercions, false)?
+                        else {
+                            return Err(PyRuntimeError::new_err(
+                                "failed to decode PostgreSQL RETURNING row",
+                            ));
+                        };
+                        let pair = PyTuple::new(
+                            py,
+                            [row_count.into_pyobject(py)?.into_any(), py_rows.into_any()],
+                        )?;
+                        out_list.append(pair)?;
+                    }
+                    (super::AsyncBatchResult::Rows(rows), None) => {
+                        let pair = PyTuple::new(
+                            py,
+                            [
+                                (rows.len() as i64).into_pyobject(py)?.into_any(),
+                                py.None().into_bound(py),
+                            ],
+                        )?;
+                        out_list.append(pair)?;
+                    }
+                }
+            }
+            Ok(Some(out_list))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (select_sql, select_params, pk_col_idx, update_sql, update_params_prefix, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
+        fn exec_select_for_update_and_write<'py>(
+            &self,
+            py: Python<'py>,
+            select_sql: &str,
+            select_params: &Bound<'py, PyTuple>,
+            pk_col_idx: usize,
+            update_sql: Option<&str>,
+            update_params_prefix: Option<&Bound<'py, PyTuple>>,
+            model_cls: &Bound<'py, PyAny>,
+            state_cls: &Bound<'py, PyAny>,
+            db_alias: &Bound<'py, PyString>,
+            attnames: &Bound<'py, PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<Option<(Bound<'py, PyList>, i64)>> {
+            self.ensure_owner_pid()
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let Ok(sel_wire_params) = extract_wire_params(select_params) else {
+                return Ok(None);
+            };
+            let upd_spec: Option<(String, Vec<super::WireParam>)> =
+                match (update_sql, update_params_prefix) {
+                    (Some(usql), Some(uparms)) => {
+                        let Ok(wp) = extract_wire_params(uparms) else {
+                            return Ok(None);
+                        };
+                        Some((usql.to_owned(), wp))
+                    }
+                    (Some(usql), None) => Some((usql.to_owned(), Vec::new())),
+                    (None, _) => None,
+                };
+            let outcome = py
+                .detach(|| {
+                    let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                    let rows = match guard.query_wire_rows(select_sql, &sel_wire_params) {
+                        Ok(r) => r,
+                        Err(PgWireQueryErr::Pg(e)) => return Err(PgExecErr::Pg(e)),
+                        Err(PgWireQueryErr::Fallback(_)) => {
+                            return Ok(super::AsyncSelectForUpdateOutcome::Fallback);
+                        }
+                    };
+                    if rows.len() != 1 || upd_spec.is_none() {
+                        return Ok(super::AsyncSelectForUpdateOutcome::Done { rows, affected: 0 });
+                    }
+                    let (upd_sql, upd_prefix) = upd_spec.as_ref().expect("some");
+                    let Some(pk_param) = super::extract_pg_row_pk_wire_param(&rows[0], pk_col_idx)
+                    else {
+                        return Ok(super::AsyncSelectForUpdateOutcome::Fallback);
+                    };
+                    let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
+                    full_upd_params.extend_from_slice(upd_prefix);
+                    full_upd_params.push(pk_param);
+                    match guard
+                        .exec_wire_write_step(upd_sql, &full_upd_params, false)
+                        .map_err(PgExecErr::Pg)?
+                    {
+                        super::AsyncWriteOutcome::Fallback => {
+                            Ok(super::AsyncSelectForUpdateOutcome::Fallback)
+                        }
+                        super::AsyncWriteOutcome::Affected(n) => {
+                            Ok(super::AsyncSelectForUpdateOutcome::Done { rows, affected: n })
+                        }
+                        super::AsyncWriteOutcome::Returning(r) => {
+                            Ok(super::AsyncSelectForUpdateOutcome::Done {
+                                rows,
+                                affected: r.len() as u64,
+                            })
+                        }
+                    }
+                })
+                .map_err(|e| pg_exec_err_to_py(py, e))?;
+            match outcome {
+                super::AsyncSelectForUpdateOutcome::Fallback => Ok(None),
+                super::AsyncSelectForUpdateOutcome::Done { rows, affected } => {
+                    let Some(models_list) = hydrate_pg_rows_to_models(
+                        py,
+                        &rows,
+                        model_cls,
+                        state_cls,
+                        db_alias,
+                        attnames,
+                        col_coercions,
+                        use_inline_setattr,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((models_list, affected as i64)))
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn exec_plan_models<'py>(
             &self,
             py: Python<'py>,
@@ -16856,9 +17400,1744 @@ mod py_wire_v2 {
         Ok(())
     }
 
+    enum AsyncPgTxErr {
+        Fallback,
+        Closed,
+        Broken(String),
+        Forked { owner_pid: u32, current_pid: u32 },
+        AcquireTimeout(String),
+        Pg(postgres::Error),
+    }
+
+    fn async_pg_tx_err_to_py(py: Python<'_>, err: AsyncPgTxErr) -> PyErr {
+        match err {
+            AsyncPgTxErr::Pg(e) => pg_err_to_py(py, e),
+            AsyncPgTxErr::AcquireTimeout(msg) => PyTimeoutError::new_err(msg),
+            AsyncPgTxErr::Closed => {
+                pg_operational_err_to_py(py, "async PostgreSQL transaction is closed".to_string())
+            }
+            AsyncPgTxErr::Broken(msg) => {
+                pg_operational_err_to_py(py, msg)
+            }
+            AsyncPgTxErr::Forked {
+                owner_pid,
+                current_pid,
+            } => pg_operational_err_to_py(
+                py,
+                format!(
+                    "async PostgreSQL transaction created in PID {owner_pid} cannot be used in forked child PID {current_pid}"
+                ),
+            ),
+            AsyncPgTxErr::Fallback => PyRuntimeError::new_err("async tx fallback"),
+        }
+    }
+
+    struct AsyncPgTxLease {
+        pool: Arc<super::AsyncPgDsnPool>,
+        entry: super::AsyncPgClientEntry,
+        _in_use: super::OwnedAsyncPoolInUseGuard,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    struct AsyncPgTxState {
+        lease: Option<AsyncPgTxLease>,
+        in_tx: bool,
+        tx_aborted: bool,
+        broken: bool,
+        closed: bool,
+    }
+
+    impl AsyncPgTxState {
+        #[inline]
+        fn apply_pg_err(&mut self, e: &postgres::Error) {
+            apply_pg_error_state(e, &mut self.in_tx, &mut self.tx_aborted, &mut self.broken);
+        }
+    }
+
+    impl Drop for AsyncPgTxState {
+        fn drop(&mut self) {
+            if let Some(lease) = self.lease.take() {
+                lease.entry.abort_connection();
+            }
+        }
+    }
+
+    struct AsyncPgTxShared {
+        owner_pid: u32,
+        state: super::TokioMutex<AsyncPgTxState>,
+        in_tx_atomic: AtomicBool,
+        tx_aborted_atomic: AtomicBool,
+        broken_atomic: AtomicBool,
+        closed_atomic: AtomicBool,
+        active_wire_op: AtomicU64,
+        next_op_id: AtomicU64,
+        in_flight_ops: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    }
+
+    impl AsyncPgTxShared {
+        #[inline]
+        fn sync_atomics(&self, state: &AsyncPgTxState) {
+            self.in_tx_atomic.store(state.in_tx, Ordering::Release);
+            self.tx_aborted_atomic
+                .store(state.tx_aborted, Ordering::Release);
+            if state.broken {
+                self.broken_atomic.store(true, Ordering::Release);
+            }
+            self.closed_atomic.store(state.closed, Ordering::Release);
+        }
+
+        #[inline]
+        fn clear_op(&self, op_id: u64) {
+            let _ = self.active_wire_op.compare_exchange(
+                op_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            if let Ok(mut ops) = self.in_flight_ops.lock() {
+                ops.remove(&op_id);
+            }
+        }
+    }
+
+    fn finish_py_future_ok(
+        py: Python<'_>,
+        py_loop: &Py<PyAny>,
+        py_future: &Py<PyAny>,
+        ok_cb: &Py<PyAny>,
+        value: Py<PyAny>,
+    ) {
+        if py_future
+            .bind(py)
+            .call_method0("done")
+            .and_then(|v| v.extract::<bool>())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let _ = py_loop.bind(py).call_method1(
+            "call_soon_threadsafe",
+            (ok_cb.bind(py), py_future.bind(py), value),
+        );
+    }
+
+    fn finish_py_future_err(
+        py: Python<'_>,
+        py_loop: &Py<PyAny>,
+        py_future: &Py<PyAny>,
+        err_cb: &Py<PyAny>,
+        err: PyErr,
+    ) {
+        if py_future
+            .bind(py)
+            .call_method0("done")
+            .and_then(|v| v.extract::<bool>())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let exc_val = err.into_value(py);
+        let _ = py_loop.bind(py).call_method1(
+            "call_soon_threadsafe",
+            (err_cb.bind(py), py_future.bind(py), exc_val),
+        );
+    }
+
+    #[inline]
+    fn is_py_future_done(py: Python<'_>, py_future: &Py<PyAny>) -> bool {
+        py_future
+            .bind(py)
+            .call_method0("done")
+            .and_then(|v| v.extract::<bool>())
+            .unwrap_or(true)
+    }
+
+    async fn run_tx_query_on_shared(
+        shared: &AsyncPgTxShared,
+        op_id: u64,
+        sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, AsyncPgTxErr> {
+        let mut state = shared.state.lock().await;
+        if state.closed {
+            shared.clear_op(op_id);
+            return Err(AsyncPgTxErr::Closed);
+        }
+        if shared.broken_atomic.load(Ordering::Acquire) || state.broken {
+            state.broken = true;
+            shared.sync_atomics(&state);
+            shared.clear_op(op_id);
+            return Err(AsyncPgTxErr::Broken(
+                "async PostgreSQL transaction connection is broken".to_string(),
+            ));
+        }
+        let Some(lease) = state.lease.as_mut() else {
+            shared.clear_op(op_id);
+            return Err(AsyncPgTxErr::Closed);
+        };
+        if lease.entry.is_broken() {
+            state.broken = true;
+            state.in_tx = false;
+            shared.sync_atomics(&state);
+            shared.clear_op(op_id);
+            return Err(AsyncPgTxErr::Broken(
+                "async PostgreSQL transaction connection closed unexpectedly".to_string(),
+            ));
+        }
+        shared.active_wire_op.store(op_id, Ordering::Release);
+        let res = lease.entry.exec_query_in_tx(sql, params).await;
+        shared.clear_op(op_id);
+        match res {
+            Ok(rows) => Ok(rows),
+            Err(super::AsyncPgWriteErr::Fallback) => Err(AsyncPgTxErr::Fallback),
+            Err(super::AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                Err(AsyncPgTxErr::AcquireTimeout(msg))
+            }
+            Err(super::AsyncPgWriteErr::Pg(e)) => {
+                state.apply_pg_err(&e);
+                shared.sync_atomics(&state);
+                Err(AsyncPgTxErr::Pg(e))
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct RustAsyncAbortHandle {
+        handle: Mutex<Option<tokio::task::AbortHandle>>,
+    }
+
+    #[pymethods]
+    impl RustAsyncAbortHandle {
+        fn abort(&self) {
+            if let Ok(mut g) = self.handle.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+        }
+    }
+
+    #[pyclass]
+    pub struct RustAsyncPgTx {
+        shared: Arc<AsyncPgTxShared>,
+    }
+
+    impl RustAsyncPgTx {
+        fn ensure_owner_pid(&self) -> Result<(), AsyncPgTxErr> {
+            let pid = std::process::id();
+            if pid != self.shared.owner_pid {
+                return Err(AsyncPgTxErr::Forked {
+                    owner_pid: self.shared.owner_pid,
+                    current_pid: pid,
+                });
+            }
+            Ok(())
+        }
+
+        fn next_op_id(&self) -> u64 {
+            self.shared.next_op_id.fetch_add(1, Ordering::AcqRel) + 1
+        }
+
+        fn spawn_tracked<F>(&self, rt: &super::TokioRuntime, op_id: u64, fut: F)
+        where
+            F: std::future::Future<Output = ()> + Send + 'static,
+        {
+            let mut ops = self
+                .shared
+                .in_flight_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let join_handle = rt.spawn(fut);
+            ops.insert(op_id, join_handle.abort_handle());
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn spawn_tx_query_with_hydrator<F>(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            hydrate: F,
+        ) -> PyResult<u64>
+        where
+            F: FnOnce(Python<'_>, &[PgRow]) -> PyResult<Option<Py<PyAny>>> + Send + 'static,
+        {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let Ok(wire_params) = extract_wire_params(params) else {
+                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                return Ok(0);
+            };
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            let sql_owned = sql.to_owned();
+            self.spawn_tracked(&rt, op_id, async move {
+                let query_res =
+                    run_tx_query_on_shared(&shared, op_id, &sql_owned, &wire_params).await;
+                Python::attach(|py| {
+                    if is_py_future_done(py, &py_future) {
+                        drop((hydrate, py_loop, py_future, ok_cb, err_cb));
+                        return;
+                    }
+                    match query_res {
+                        Ok(rows) => match hydrate(py, &rows) {
+                            Ok(Some(val)) => {
+                                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, val);
+                            }
+                            Ok(None) => {
+                                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                            }
+                            Err(py_err) => {
+                                finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                            }
+                        },
+                        Err(AsyncPgTxErr::Fallback) => {
+                            drop(hydrate);
+                            finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                        }
+                        Err(tx_err) => {
+                            drop(hydrate);
+                            let py_err = async_pg_tx_err_to_py(py, tx_err);
+                            finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+    }
+
+    #[pymethods]
+    impl RustAsyncPgTx {
+        #[staticmethod]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (py_loop, py_future, ok_cb, err_cb, dsn, isolation_level=None, prepare_threshold=Some(0)))]
+        fn begin_async(
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            dsn: String,
+            isolation_level: Option<String>,
+            prepare_threshold: Option<i64>,
+        ) -> PyResult<RustAsyncAbortHandle> {
+            let prep_thresh =
+                parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
+            let begin_sql = super::build_pg_begin_sql(isolation_level.as_deref());
+            let pool = super::get_async_pg_pool_with_threshold(&dsn, prep_thresh)
+                .map_err(|e| pg_operational_err_to_py(py, format!("{e:?}")))?;
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let owner_pid = std::process::id();
+            let join_handle = rt.spawn(async move {
+                let permit = match pool.acquire_owned_permit().await {
+                    Ok(p) => p,
+                    Err(WireError::AcquireTimeout(msg)) => {
+                        Python::attach(|py| {
+                            finish_py_future_err(
+                                py,
+                                &py_loop,
+                                &py_future,
+                                &err_cb,
+                                PyTimeoutError::new_err(msg),
+                            );
+                            drop((py_loop, py_future, ok_cb, err_cb));
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        Python::attach(|py| {
+                            finish_py_future_err(
+                                py,
+                                &py_loop,
+                                &py_future,
+                                &err_cb,
+                                pg_operational_err_to_py(py, format!("{e:?}")),
+                            );
+                            drop((py_loop, py_future, ok_cb, err_cb));
+                        });
+                        return;
+                    }
+                };
+                let in_use = super::OwnedAsyncPoolInUseGuard::new(Arc::clone(&pool));
+                let entry = match pool.checkout().await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        drop(in_use);
+                        drop(permit);
+                        Python::attach(|py| {
+                            finish_py_future_err(
+                                py,
+                                &py_loop,
+                                &py_future,
+                                &err_cb,
+                                pg_operational_err_to_py(py, format!("{e:?}")),
+                            );
+                            drop((py_loop, py_future, ok_cb, err_cb));
+                        });
+                        return;
+                    }
+                };
+                if let Err(pg_err) = entry.client.batch_execute(&begin_sql).await {
+                    if !entry.is_broken() {
+                        pool.checkin(entry).await;
+                    }
+                    drop(in_use);
+                    drop(permit);
+                    Python::attach(|py| {
+                        let py_err = pg_err_to_py(py, pg_err);
+                        finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        drop((py_loop, py_future, ok_cb, err_cb));
+                    });
+                    return;
+                }
+                let fut_already_done = Python::attach(|py| is_py_future_done(py, &py_future));
+                if fut_already_done {
+                    if !entry.is_broken() && entry.client.batch_execute("ROLLBACK").await.is_ok() {
+                        pool.checkin(entry).await;
+                    }
+                    drop(in_use);
+                    drop(permit);
+                    Python::attach(|_py| {
+                        drop((py_loop, py_future, ok_cb, err_cb));
+                    });
+                    return;
+                }
+                let shared = Arc::new(AsyncPgTxShared {
+                    owner_pid,
+                    state: super::TokioMutex::new(AsyncPgTxState {
+                        lease: Some(AsyncPgTxLease {
+                            pool,
+                            entry,
+                            _in_use: in_use,
+                            _permit: permit,
+                        }),
+                        in_tx: true,
+                        tx_aborted: false,
+                        broken: false,
+                        closed: false,
+                    }),
+                    in_tx_atomic: AtomicBool::new(true),
+                    tx_aborted_atomic: AtomicBool::new(false),
+                    broken_atomic: AtomicBool::new(false),
+                    closed_atomic: AtomicBool::new(false),
+                    active_wire_op: AtomicU64::new(0),
+                    next_op_id: AtomicU64::new(0),
+                    in_flight_ops: Mutex::new(HashMap::new()),
+                });
+                Python::attach(|py| {
+                    match Py::new(py, RustAsyncPgTx { shared }) {
+                        Ok(py_tx) => {
+                            let _ = py_loop.bind(py).call_method1(
+                                "call_soon_threadsafe",
+                                (ok_cb.bind(py), py_future.bind(py), py_tx.into_any()),
+                            );
+                        }
+                        Err(py_err) => {
+                            finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(RustAsyncAbortHandle {
+                handle: Mutex::new(Some(join_handle.abort_handle())),
+            })
+        }
+
+        #[getter]
+        fn in_tx(&self) -> bool {
+            self.shared.in_tx_atomic.load(Ordering::Acquire)
+        }
+
+        #[getter]
+        fn tx_aborted(&self) -> bool {
+            self.shared.tx_aborted_atomic.load(Ordering::Acquire)
+        }
+
+        #[getter]
+        fn is_broken(&self) -> bool {
+            self.shared.broken_atomic.load(Ordering::Acquire)
+        }
+
+        #[getter]
+        fn is_closed(&self) -> bool {
+            self.shared.closed_atomic.load(Ordering::Acquire)
+        }
+
+        #[getter]
+        fn cached_stmt_count(&self) -> usize {
+            if let Ok(state) = self.shared.state.try_lock()
+                && let Some(lease) = state.lease.as_ref()
+            {
+                return lease.entry.stmts.len();
+            }
+            0
+        }
+
+        fn cancel_op(&self, op_id: u64) {
+            if op_id == 0 {
+                return;
+            }
+            let handle = self
+                .shared
+                .in_flight_ops
+                .lock()
+                .ok()
+                .and_then(|mut ops| ops.remove(&op_id));
+            if let Some(h) = handle {
+                self.shared.broken_atomic.store(true, Ordering::Release);
+                h.abort();
+            }
+        }
+
+        fn discard_sync(&self) {
+            self.shared.broken_atomic.store(true, Ordering::Release);
+            self.shared.closed_atomic.store(true, Ordering::Release);
+            self.shared.in_tx_atomic.store(false, Ordering::Release);
+            self.shared.tx_aborted_atomic.store(false, Ordering::Release);
+            if let Ok(mut ops) = self.shared.in_flight_ops.lock() {
+                for (_, h) in ops.drain() {
+                    h.abort();
+                }
+            }
+            if let Ok(mut state) = self.shared.state.try_lock() {
+                state.broken = true;
+                state.closed = true;
+                state.in_tx = false;
+                state.tx_aborted = false;
+                let lease = state.lease.take();
+                drop(state);
+                if let Some(lease) = lease {
+                    lease.entry.abort_connection();
+                }
+            } else if let Ok(rt) = super::get_async_pg_runtime() {
+                let shared = Arc::clone(&self.shared);
+                rt.spawn(async move {
+                    let mut state = shared.state.lock().await;
+                    state.broken = true;
+                    state.closed = true;
+                    state.in_tx = false;
+                    state.tx_aborted = false;
+                    let lease = state.lease.take();
+                    drop(state);
+                    if let Some(lease) = lease {
+                        lease.entry.abort_connection();
+                    }
+                });
+            }
+        }
+
+        fn commit_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<(), AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    }
+                    state.closed = true;
+                    let Some(lease) = state.lease.take() else {
+                        state.in_tx = false;
+                        state.tx_aborted = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    };
+                    let is_broken =
+                        shared.broken_atomic.load(Ordering::Acquire) || state.broken || lease.entry.is_broken();
+                    if is_broken {
+                        state.broken = true;
+                        state.in_tx = false;
+                        state.tx_aborted = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        drop(state);
+                        lease.entry.abort_connection();
+                        return Err(AsyncPgTxErr::Broken(
+                            "cannot commit broken async PostgreSQL transaction".to_string(),
+                        ));
+                    }
+                    let cmd = if state.tx_aborted { "ROLLBACK" } else { "COMMIT" };
+                    shared.active_wire_op.store(op_id, Ordering::Release);
+                    let exec_res = lease.entry.client.batch_execute(cmd).await;
+                    shared.clear_op(op_id);
+                    state.in_tx = false;
+                    state.tx_aborted = false;
+                    match exec_res {
+                        Ok(()) => {
+                            shared.sync_atomics(&state);
+                            drop(state);
+                            let AsyncPgTxLease {
+                                pool,
+                                entry,
+                                _in_use,
+                                _permit,
+                            } = lease;
+                            if !entry.is_broken() {
+                                pool.checkin(entry).await;
+                            } else {
+                                entry.abort_connection();
+                            }
+                            drop(_in_use);
+                            drop(_permit);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let fatal = is_pg_fatal_or_transport_err(&e);
+                            if fatal {
+                                state.broken = true;
+                            }
+                            shared.sync_atomics(&state);
+                            drop(state);
+                            let AsyncPgTxLease {
+                                pool,
+                                entry,
+                                _in_use,
+                                _permit,
+                            } = lease;
+                            if !fatal && !entry.is_broken() {
+                                pool.checkin(entry).await;
+                            } else {
+                                entry.abort_connection();
+                            }
+                            drop(_in_use);
+                            drop(_permit);
+                            Err(AsyncPgTxErr::Pg(e))
+                        }
+                    }
+                }
+                .await;
+                Python::attach(|py| {
+                    match res {
+                        Ok(()) => finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None()),
+                        Err(tx_err) => {
+                            let py_err = async_pg_tx_err_to_py(py, tx_err);
+                            finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+
+        fn rollback_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<(), AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Ok(());
+                    }
+                    state.closed = true;
+                    let Some(lease) = state.lease.take() else {
+                        state.in_tx = false;
+                        state.tx_aborted = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Ok(());
+                    };
+                    let is_broken = shared.broken_atomic.load(Ordering::Acquire)
+                        || state.broken
+                        || lease.entry.is_broken();
+                    let needs_rb = state.in_tx || state.tx_aborted;
+                    state.in_tx = false;
+                    state.tx_aborted = false;
+                    if is_broken {
+                        state.broken = true;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        drop(state);
+                        lease.entry.abort_connection();
+                        return Ok(());
+                    }
+                    shared.sync_atomics(&state);
+                    drop(state);
+                    let AsyncPgTxLease {
+                        pool,
+                        entry,
+                        _in_use,
+                        _permit,
+                    } = lease;
+                    if needs_rb {
+                        shared.active_wire_op.store(op_id, Ordering::Release);
+                        let rb_res = entry.client.batch_execute("ROLLBACK").await;
+                        shared.clear_op(op_id);
+                        if rb_res.is_ok() && !entry.is_broken() {
+                            pool.checkin(entry).await;
+                        } else {
+                            entry.abort_connection();
+                        }
+                    } else {
+                        shared.clear_op(op_id);
+                        if !entry.is_broken() {
+                            pool.checkin(entry).await;
+                        } else {
+                            entry.abort_connection();
+                        }
+                    }
+                    drop(_in_use);
+                    drop(_permit);
+                    Ok(())
+                }
+                .await;
+                Python::attach(|py| {
+                    match res {
+                        Ok(()) => finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None()),
+                        Err(tx_err) => {
+                            let py_err = async_pg_tx_err_to_py(py, tx_err);
+                            finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+
+        fn savepoint_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            name: &str,
+        ) -> PyResult<u64> {
+            let sql = format!("SAVEPOINT {}", quote_pg_savepoint_ident(name));
+            self.exec_control_sql_async(py, py_loop, py_future, ok_cb, err_cb, sql, false)
+        }
+
+        fn release_savepoint_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            name: &str,
+        ) -> PyResult<u64> {
+            let sql = format!("RELEASE SAVEPOINT {}", quote_pg_savepoint_ident(name));
+            self.exec_control_sql_async(py, py_loop, py_future, ok_cb, err_cb, sql, false)
+        }
+
+        #[pyo3(signature = (py_loop, py_future, ok_cb, err_cb, name, release=false))]
+        fn rollback_to_savepoint_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            name: &str,
+            release: bool,
+        ) -> PyResult<u64> {
+            let qname = quote_pg_savepoint_ident(name);
+            let sql = if release {
+                format!("ROLLBACK TO SAVEPOINT {qname}; RELEASE SAVEPOINT {qname}")
+            } else {
+                format!("ROLLBACK TO SAVEPOINT {qname}")
+            };
+            self.exec_control_sql_async(py, py_loop, py_future, ok_cb, err_cb, sql, true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_models_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            model_cls: Py<PyAny>,
+            state_cls: Py<PyAny>,
+            db_alias: Py<PyString>,
+            attnames: Py<PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let res = hydrate_pg_rows_to_models(
+                        py,
+                        rows,
+                        model_cls.bind(py),
+                        state_cls.bind(py),
+                        db_alias.bind(py),
+                        attnames.bind(py),
+                        &coercions_owned,
+                        use_inline_setattr,
+                    )?;
+                    Ok(res.map(|l| l.into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_models_with_relations_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            model_cls: Py<PyAny>,
+            state_cls: Py<PyAny>,
+            db_alias: Py<PyString>,
+            base_attnames: Py<PyTuple>,
+            base_coercions: &[u8],
+            base_use_inline: bool,
+            relations: Py<PyList>,
+        ) -> PyResult<u64> {
+            let coercions_owned = base_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let res = hydrate_pg_rows_to_models_with_relations(
+                        py,
+                        rows,
+                        model_cls.bind(py),
+                        state_cls.bind(py),
+                        db_alias.bind(py),
+                        base_attnames.bind(py),
+                        &coercions_owned,
+                        base_use_inline,
+                        relations.bind(py),
+                    )?;
+                    Ok(res.map(|l| l.into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_models_with_key_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            model_cls: Py<PyAny>,
+            state_cls: Py<PyAny>,
+            db_alias: Py<PyString>,
+            attnames: Py<PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let res = hydrate_pg_rows_to_models_with_key(
+                        py,
+                        rows,
+                        model_cls.bind(py),
+                        state_cls.bind(py),
+                        db_alias.bind(py),
+                        attnames.bind(py),
+                        &coercions_owned,
+                        use_inline_setattr,
+                    )?;
+                    match res {
+                        Some((m, k)) => {
+                            let tup = PyTuple::new(py, [m.into_any(), k.into_any()])?;
+                            Ok(Some(tup.into_any().unbind()))
+                        }
+                        None => Ok(None),
+                    }
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_values_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            field_names: Py<PyTuple>,
+            col_coercions: &[u8],
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let res = hydrate_pg_rows_to_values(
+                        py,
+                        rows,
+                        field_names.bind(py),
+                        &coercions_owned,
+                    )?;
+                    Ok(res.map(|l| l.into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_values_list_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            col_coercions: &[u8],
+            flat: bool,
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let res = hydrate_pg_rows_to_values_list(py, rows, &coercions_owned, flat)?;
+                    Ok(res.map(|l| l.into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_count_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<u64> {
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| match decode_pg_count(rows) {
+                    Some(v) => Ok(Some(v.into_pyobject(py)?.into_any().unbind())),
+                    None => Ok(None),
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_exists_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+        ) -> PyResult<u64> {
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    let b = !rows.is_empty();
+                    Ok(Some(b.into_pyobject(py)?.to_owned().into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_aggregate_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            aliases: Py<PyTuple>,
+            col_coercions: &[u8],
+            empty_defaults: Py<PyTuple>,
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, pg_rows| {
+                    let aliases_b = aliases.bind(py);
+                    let empty_b = empty_defaults.bind(py);
+                    let col_count = aliases_b.len();
+                    let mut cache = WirePyCache::new(py)?;
+                    let out_dict = PyDict::new(py);
+                    unsafe {
+                        match pg_rows.first() {
+                            None => {
+                                for idx in 0..col_count {
+                                    if ffi::PyDict_SetItem(
+                                        out_dict.as_ptr(),
+                                        ffi::PyTuple_GET_ITEM(aliases_b.as_ptr(), idx as isize),
+                                        ffi::PyTuple_GET_ITEM(empty_b.as_ptr(), idx as isize),
+                                    ) != 0
+                                    {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                            Some(row) => {
+                                for idx in 0..col_count {
+                                    let coercion =
+                                        coercions_owned.get(idx).copied().unwrap_or(COERCE_NONE);
+                                    let Ok(val) = row.decode_cell(py, idx, coercion, &mut cache)
+                                    else {
+                                        if PyErr::occurred(py) {
+                                            let _ = PyErr::take(py);
+                                        }
+                                        return Ok(None);
+                                    };
+                                    if ffi::PyDict_SetItem(
+                                        out_dict.as_ptr(),
+                                        ffi::PyTuple_GET_ITEM(aliases_b.as_ptr(), idx as isize),
+                                        val.as_ptr(),
+                                    ) != 0
+                                    {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(out_dict.into_any().unbind()))
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (py_loop, py_future, ok_cb, err_cb, sql, params, returning_single=false))]
+        fn exec_write_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            returning_single: bool,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let Ok(wire_params) = extract_wire_params(params) else {
+                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                return Ok(0);
+            };
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            let sql_owned = sql.to_owned();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<super::AsyncWriteOutcome, AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    }
+                    if shared.broken_atomic.load(Ordering::Acquire) || state.broken {
+                        state.broken = true;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection is broken".to_string(),
+                        ));
+                    }
+                    let Some(lease) = state.lease.as_mut() else {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    };
+                    if lease.entry.is_broken() {
+                        state.broken = true;
+                        state.in_tx = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection closed unexpectedly".to_string(),
+                        ));
+                    }
+                    shared.active_wire_op.store(op_id, Ordering::Release);
+                    let wres = lease
+                        .entry
+                        .exec_write_in_tx(&sql_owned, &wire_params, returning_single)
+                        .await;
+                    shared.clear_op(op_id);
+                    match wres {
+                        Ok(out) => Ok(out),
+                        Err(super::AsyncPgWriteErr::Fallback) => Err(AsyncPgTxErr::Fallback),
+                        Err(super::AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                            Err(AsyncPgTxErr::AcquireTimeout(msg))
+                        }
+                        Err(super::AsyncPgWriteErr::Pg(e)) => {
+                            state.apply_pg_err(&e);
+                            shared.sync_atomics(&state);
+                            Err(AsyncPgTxErr::Pg(e))
+                        }
+                    }
+                }
+                .await;
+                Python::attach(|py| {
+                    if !is_py_future_done(py, &py_future) {
+                        match res {
+                            Ok(super::AsyncWriteOutcome::Fallback)
+                            | Err(AsyncPgTxErr::Fallback) => {
+                                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                            }
+                            Ok(super::AsyncWriteOutcome::Affected(n)) => {
+                                match PyTuple::new(
+                                    py,
+                                    [
+                                        (n as i64).into_pyobject(py).unwrap().into_any(),
+                                        py.None().into_bound(py),
+                                    ],
+                                ) {
+                                    Ok(tup) => finish_py_future_ok(
+                                        py,
+                                        &py_loop,
+                                        &py_future,
+                                        &ok_cb,
+                                        tup.into_any().unbind(),
+                                    ),
+                                    Err(e) => finish_py_future_err(
+                                        py, &py_loop, &py_future, &err_cb, e,
+                                    ),
+                                }
+                            }
+                            Ok(super::AsyncWriteOutcome::Returning(rows)) => {
+                                let decoded: PyResult<Py<PyAny>> = match rows.first() {
+                                    Some(row) => {
+                                        decode_pg_dbapi_cell(py, row, 0, false, None, None)
+                                            .map(|v| v.unbind())
+                                    }
+                                    None => Ok(py.None()),
+                                };
+                                match decoded.and_then(|ret_val| {
+                                    Ok(PyTuple::new(
+                                        py,
+                                        [
+                                            (rows.len() as i64).into_pyobject(py)?.into_any(),
+                                            ret_val.into_bound(py),
+                                        ],
+                                    )?
+                                    .into_any()
+                                    .unbind())
+                                }) {
+                                    Ok(val) => finish_py_future_ok(
+                                        py, &py_loop, &py_future, &ok_cb, val,
+                                    ),
+                                    Err(e) => finish_py_future_err(
+                                        py, &py_loop, &py_future, &err_cb, e,
+                                    ),
+                                }
+                            }
+                            Err(tx_err) => {
+                                let py_err = async_pg_tx_err_to_py(py, tx_err);
+                                finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                            }
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_write_returning_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: &str,
+            params: &Bound<'_, PyTuple>,
+            col_coercions: &[u8],
+        ) -> PyResult<u64> {
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tx_query_with_hydrator(
+                py,
+                py_loop,
+                py_future,
+                ok_cb,
+                err_cb,
+                sql,
+                params,
+                move |py, rows| {
+                    match hydrate_pg_rows_to_values_list(py, rows, &coercions_owned, false)? {
+                        Some(list) => Ok(Some(list.into_any().unbind())),
+                        None => Err(PyRuntimeError::new_err(
+                            "failed to decode PostgreSQL RETURNING row",
+                        )),
+                    }
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_write_batch_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            statements: &Bound<'_, PyList>,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let mut parsed: Vec<super::AsyncBatchStmt> = Vec::with_capacity(statements.len());
+            let mut coercions_per_stmt: Vec<Option<Vec<u8>>> = Vec::with_capacity(statements.len());
+            for item in statements.iter() {
+                let Ok(tup) = item.cast_into::<PyTuple>() else {
+                    finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                    return Ok(0);
+                };
+                if tup.len() != 3 {
+                    finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                    return Ok(0);
+                }
+                let sql_str: String = tup.get_item(0)?.extract()?;
+                let params_any = tup.get_item(1)?;
+                let Ok(params_tup) = params_any.cast_into::<PyTuple>() else {
+                    finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                    return Ok(0);
+                };
+                let Ok(wire_params) = extract_wire_params(&params_tup) else {
+                    finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                    return Ok(0);
+                };
+                let coerc_any = tup.get_item(2)?;
+                let coerc_opt: Option<Vec<u8>> = if coerc_any.is_none() {
+                    None
+                } else {
+                    Some(coerc_any.extract::<Vec<u8>>()?)
+                };
+                parsed.push(super::AsyncBatchStmt {
+                    sql: sql_str,
+                    params: wire_params,
+                    want_rows: coerc_opt.is_some(),
+                });
+                coercions_per_stmt.push(coerc_opt);
+            }
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<Option<Vec<super::AsyncBatchResult>>, AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    }
+                    if shared.broken_atomic.load(Ordering::Acquire) || state.broken {
+                        state.broken = true;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection is broken".to_string(),
+                        ));
+                    }
+                    let Some(lease) = state.lease.as_mut() else {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    };
+                    if lease.entry.is_broken() {
+                        state.broken = true;
+                        state.in_tx = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection closed unexpectedly".to_string(),
+                        ));
+                    }
+                    shared.active_wire_op.store(op_id, Ordering::Release);
+                    let bres = lease.entry.exec_write_batch_in_tx(&parsed).await;
+                    shared.clear_op(op_id);
+                    match bres {
+                        Ok(out) => Ok(out),
+                        Err(super::AsyncPgWriteErr::Fallback) => Err(AsyncPgTxErr::Fallback),
+                        Err(super::AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                            Err(AsyncPgTxErr::AcquireTimeout(msg))
+                        }
+                        Err(super::AsyncPgWriteErr::Pg(e)) => {
+                            state.apply_pg_err(&e);
+                            shared.sync_atomics(&state);
+                            Err(AsyncPgTxErr::Pg(e))
+                        }
+                    }
+                }
+                .await;
+                Python::attach(|py| {
+                    if !is_py_future_done(py, &py_future) {
+                        match res {
+                            Ok(None) | Err(AsyncPgTxErr::Fallback) => {
+                                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                            }
+                            Ok(Some(results)) => {
+                                let build: PyResult<Py<PyAny>> = (|| {
+                                    let out_list = PyList::empty(py);
+                                    for (res_item, coerc_opt) in
+                                        results.into_iter().zip(coercions_per_stmt)
+                                    {
+                                        match (res_item, coerc_opt) {
+                                            (super::AsyncBatchResult::Affected(n), _) => {
+                                                let pair = PyTuple::new(
+                                                    py,
+                                                    [
+                                                        (n as i64).into_pyobject(py)?.into_any(),
+                                                        py.None().into_bound(py),
+                                                    ],
+                                                )?;
+                                                out_list.append(pair)?;
+                                            }
+                                            (
+                                                super::AsyncBatchResult::Rows(rows),
+                                                Some(coercions),
+                                            ) => {
+                                                let row_count = rows.len() as i64;
+                                                let Some(py_rows) = hydrate_pg_rows_to_values_list(
+                                                    py, &rows, &coercions, false,
+                                                )?
+                                                else {
+                                                    return Err(PyRuntimeError::new_err(
+                                                        "failed to decode PostgreSQL RETURNING row",
+                                                    ));
+                                                };
+                                                let pair = PyTuple::new(
+                                                    py,
+                                                    [
+                                                        row_count.into_pyobject(py)?.into_any(),
+                                                        py_rows.into_any(),
+                                                    ],
+                                                )?;
+                                                out_list.append(pair)?;
+                                            }
+                                            (super::AsyncBatchResult::Rows(rows), None) => {
+                                                let pair = PyTuple::new(
+                                                    py,
+                                                    [
+                                                        (rows.len() as i64)
+                                                            .into_pyobject(py)?
+                                                            .into_any(),
+                                                        py.None().into_bound(py),
+                                                    ],
+                                                )?;
+                                                out_list.append(pair)?;
+                                            }
+                                        }
+                                    }
+                                    Ok(out_list.into_any().unbind())
+                                })();
+                                match build {
+                                    Ok(val) => finish_py_future_ok(
+                                        py, &py_loop, &py_future, &ok_cb, val,
+                                    ),
+                                    Err(e) => finish_py_future_err(
+                                        py, &py_loop, &py_future, &err_cb, e,
+                                    ),
+                                }
+                            }
+                            Err(tx_err) => {
+                                let py_err = async_pg_tx_err_to_py(py, tx_err);
+                                finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                            }
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (py_loop, py_future, ok_cb, err_cb, select_sql, select_params, pk_col_idx, update_sql, update_params_prefix, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr))]
+        fn exec_select_for_update_and_write_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            select_sql: &str,
+            select_params: &Bound<'_, PyTuple>,
+            pk_col_idx: usize,
+            update_sql: Option<&str>,
+            update_params_prefix: Option<&Bound<'_, PyTuple>>,
+            model_cls: Py<PyAny>,
+            state_cls: Py<PyAny>,
+            db_alias: Py<PyString>,
+            attnames: Py<PyTuple>,
+            col_coercions: &[u8],
+            use_inline_setattr: bool,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let Ok(sel_wire_params) = extract_wire_params(select_params) else {
+                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                return Ok(0);
+            };
+            let upd_spec: Option<(String, Vec<super::WireParam>)> =
+                match (update_sql, update_params_prefix) {
+                    (Some(usql), Some(uparms)) => {
+                        let Ok(wp) = extract_wire_params(uparms) else {
+                            finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                            return Ok(0);
+                        };
+                        Some((usql.to_owned(), wp))
+                    }
+                    (Some(usql), None) => Some((usql.to_owned(), Vec::new())),
+                    (None, _) => None,
+                };
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            let sel_sql_owned = select_sql.to_owned();
+            let coercions_owned = col_coercions.to_vec();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<super::AsyncSelectForUpdateOutcome, AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    }
+                    if shared.broken_atomic.load(Ordering::Acquire) || state.broken {
+                        state.broken = true;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection is broken".to_string(),
+                        ));
+                    }
+                    let Some(lease) = state.lease.as_mut() else {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    };
+                    if lease.entry.is_broken() {
+                        state.broken = true;
+                        state.in_tx = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection closed unexpectedly".to_string(),
+                        ));
+                    }
+                    shared.active_wire_op.store(op_id, Ordering::Release);
+                    let ures = lease
+                        .entry
+                        .exec_select_for_update_and_write_in_tx(
+                            &sel_sql_owned,
+                            &sel_wire_params,
+                            pk_col_idx,
+                            upd_spec.as_ref().map(|(s, p)| (s.as_str(), p.as_slice())),
+                        )
+                        .await;
+                    shared.clear_op(op_id);
+                    match ures {
+                        Ok(out) => Ok(out),
+                        Err(super::AsyncPgWriteErr::Fallback) => Err(AsyncPgTxErr::Fallback),
+                        Err(super::AsyncPgWriteErr::AcquireTimeout(msg)) => {
+                            Err(AsyncPgTxErr::AcquireTimeout(msg))
+                        }
+                        Err(super::AsyncPgWriteErr::Pg(e)) => {
+                            state.apply_pg_err(&e);
+                            shared.sync_atomics(&state);
+                            Err(AsyncPgTxErr::Pg(e))
+                        }
+                    }
+                }
+                .await;
+                Python::attach(|py| {
+                    if !is_py_future_done(py, &py_future) {
+                        match res {
+                            Ok(super::AsyncSelectForUpdateOutcome::Fallback)
+                            | Err(AsyncPgTxErr::Fallback) => {
+                                finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
+                            }
+                            Ok(super::AsyncSelectForUpdateOutcome::Done { rows, affected }) => {
+                                let build: PyResult<Option<Py<PyAny>>> = (|| {
+                                    let Some(models_list) = hydrate_pg_rows_to_models(
+                                        py,
+                                        &rows,
+                                        model_cls.bind(py),
+                                        state_cls.bind(py),
+                                        db_alias.bind(py),
+                                        attnames.bind(py),
+                                        &coercions_owned,
+                                        use_inline_setattr,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    let tup = PyTuple::new(
+                                        py,
+                                        [
+                                            models_list.into_any(),
+                                            (affected as i64).into_pyobject(py)?.into_any(),
+                                        ],
+                                    )?;
+                                    Ok(Some(tup.into_any().unbind()))
+                                })();
+                                match build {
+                                    Ok(Some(val)) => finish_py_future_ok(
+                                        py, &py_loop, &py_future, &ok_cb, val,
+                                    ),
+                                    Ok(None) => finish_py_future_ok(
+                                        py, &py_loop, &py_future, &ok_cb, py.None(),
+                                    ),
+                                    Err(e) => finish_py_future_err(
+                                        py, &py_loop, &py_future, &err_cb, e,
+                                    ),
+                                }
+                            }
+                            Err(tx_err) => {
+                                let py_err = async_pg_tx_err_to_py(py, tx_err);
+                                finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                            }
+                        }
+                    }
+                    drop((model_cls, state_cls, db_alias, attnames, py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+    }
+
+    impl RustAsyncPgTx {
+        #[allow(clippy::too_many_arguments)]
+        fn exec_control_sql_async(
+            &self,
+            py: Python<'_>,
+            py_loop: Py<PyAny>,
+            py_future: Py<PyAny>,
+            ok_cb: Py<PyAny>,
+            err_cb: Py<PyAny>,
+            sql: String,
+            clears_aborted: bool,
+        ) -> PyResult<u64> {
+            if let Err(err) = self.ensure_owner_pid() {
+                finish_py_future_err(
+                    py,
+                    &py_loop,
+                    &py_future,
+                    &err_cb,
+                    async_pg_tx_err_to_py(py, err),
+                );
+                return Ok(0);
+            }
+            let rt = super::get_async_pg_runtime()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let shared = Arc::clone(&self.shared);
+            let op_id = self.next_op_id();
+            self.spawn_tracked(&rt, op_id, async move {
+                let res: Result<(), AsyncPgTxErr> = async {
+                    let mut state = shared.state.lock().await;
+                    if state.closed {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    }
+                    if shared.broken_atomic.load(Ordering::Acquire) || state.broken {
+                        state.broken = true;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection is broken".to_string(),
+                        ));
+                    }
+                    let Some(lease) = state.lease.as_mut() else {
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Closed);
+                    };
+                    if lease.entry.is_broken() {
+                        state.broken = true;
+                        state.in_tx = false;
+                        shared.sync_atomics(&state);
+                        shared.clear_op(op_id);
+                        return Err(AsyncPgTxErr::Broken(
+                            "async PostgreSQL transaction connection closed unexpectedly".to_string(),
+                        ));
+                    }
+                    shared.active_wire_op.store(op_id, Ordering::Release);
+                    let cres = lease.entry.client.batch_execute(&sql).await;
+                    shared.clear_op(op_id);
+                    match cres {
+                        Ok(()) => {
+                            if clears_aborted {
+                                state.tx_aborted = false;
+                                shared.sync_atomics(&state);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            state.apply_pg_err(&e);
+                            shared.sync_atomics(&state);
+                            Err(AsyncPgTxErr::Pg(e))
+                        }
+                    }
+                }
+                .await;
+                Python::attach(|py| {
+                    match res {
+                        Ok(()) => finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None()),
+                        Err(tx_err) => {
+                            let py_err = async_pg_tx_err_to_py(py, tx_err);
+                            finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);
+                        }
+                    }
+                    drop((py_loop, py_future, ok_cb, err_cb));
+                });
+            });
+            Ok(op_id)
+        }
+    }
+
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<RustSqliteSession>()?;
         m.add_class::<RustPgSession>()?;
+        m.add_class::<RustAsyncPgTx>()?;
+        m.add_class::<RustAsyncAbortHandle>()?;
         m.add_function(wrap_pyfunction!(async_wire_exec_models, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_models_with_relations, m)?)?;
         m.add_function(wrap_pyfunction!(async_wire_exec_models_with_key, m)?)?;
@@ -17466,17 +19745,10 @@ impl AsyncPgClientEntry {
         &mut self,
         django_sql: &str,
         param_oids: &[u32],
+        in_tx: bool,
     ) -> Result<(AsyncPgStatement, usize), AsyncPgWriteErr> {
-        if let Some(variants) = self.stmts.get(django_sql)
-            && let Some((_, stmt, cnt)) = variants
-                .iter()
-                .find(|(oids, _, _)| oids.as_slice() == param_oids)
-        {
+        if let Some((stmt, cnt)) = self.stmts.get_mut(django_sql, PgSqlMode::Django, param_oids) {
             return Ok((stmt.clone(), *cnt));
-        }
-        if self.total_stmts >= MAX_CACHED_STMTS {
-            self.stmts.clear();
-            self.total_stmts = 0;
         }
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != param_oids.len() {
@@ -17488,19 +19760,150 @@ impl AsyncPgClientEntry {
         } else {
             match self.client.prepare_typed(&pg_sql, &prep_types).await {
                 Ok(s) => Ok(s),
-                Err(e) if is_pg_prepare_type_mismatch(&e) => {
+                Err(e) if !in_tx && is_pg_prepare_type_mismatch(&e) => {
                     self.client.prepare(&pg_sql).await.or(Err(e))
                 }
                 Err(e) => Err(e),
             }
         }
         .map_err(AsyncPgWriteErr::Pg)?;
-        self.stmts
-            .entry(django_sql.to_owned())
-            .or_default()
-            .push((param_oids.to_vec(), stmt.clone(), count));
-        self.total_stmts += 1;
+        let (_, evicted) = self.stmts.insert_value(
+            django_sql,
+            PgSqlMode::Django,
+            param_oids,
+            (stmt.clone(), count),
+        );
+        drop(evicted);
         Ok((stmt, count))
+    }
+
+    async fn exec_query_in_tx(
+        &mut self,
+        django_sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, AsyncPgWriteErr> {
+        match self.exec_write_in_tx(django_sql, params, true).await? {
+            AsyncWriteOutcome::Returning(rows) => Ok(rows),
+            AsyncWriteOutcome::Affected(_) => Ok(Vec::new()),
+            AsyncWriteOutcome::Fallback => Err(AsyncPgWriteErr::Fallback),
+        }
+    }
+
+    async fn exec_write_in_tx(
+        &mut self,
+        django_sql: &str,
+        params: &[WireParam],
+        want_rows: bool,
+    ) -> Result<AsyncWriteOutcome, AsyncPgWriteErr> {
+        let param_oids = infer_wire_param_oids_inline(params);
+        let oids_slice = param_oids.as_slice();
+        if !self.should_prepare(django_sql, oids_slice) {
+            let out = self
+                .exec_unnamed_write_step(django_sql, params, want_rows, true)
+                .await?;
+            self.record_hit(django_sql, oids_slice);
+            return Ok(out);
+        }
+        let (stmt, expected_params) = self.get_or_prepare_pg(django_sql, oids_slice, true).await?;
+        if expected_params != params.len() {
+            return Ok(AsyncWriteOutcome::Fallback);
+        }
+        if params.is_empty() {
+            return if want_rows {
+                self.client
+                    .query(&stmt, &[])
+                    .await
+                    .map(AsyncWriteOutcome::Returning)
+                    .map_err(AsyncPgWriteErr::Pg)
+            } else {
+                self.client
+                    .execute(&stmt, &[])
+                    .await
+                    .map(AsyncWriteOutcome::Affected)
+                    .map_err(AsyncPgWriteErr::Pg)
+            };
+        }
+        let Ok(bound) = bind_pg_params(params, stmt.params()) else {
+            return Ok(AsyncWriteOutcome::Fallback);
+        };
+        let mut stack_refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP];
+        let heap_refs: Vec<&(dyn ToSql + Sync)>;
+        let param_slice: &[&(dyn ToSql + Sync)] = if bound.len() <= PG_STACK_PARAM_CAP {
+            stack_refs = [&bound[0]; PG_STACK_PARAM_CAP];
+            for (dst, src) in stack_refs.iter_mut().zip(bound.iter()) {
+                *dst = src;
+            }
+            &stack_refs[..bound.len()]
+        } else {
+            heap_refs = bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+            &heap_refs
+        };
+        if want_rows {
+            self.client
+                .query(&stmt, param_slice)
+                .await
+                .map(AsyncWriteOutcome::Returning)
+                .map_err(AsyncPgWriteErr::Pg)
+        } else {
+            self.client
+                .execute(&stmt, param_slice)
+                .await
+                .map(AsyncWriteOutcome::Affected)
+                .map_err(AsyncPgWriteErr::Pg)
+        }
+    }
+
+    async fn exec_write_batch_in_tx(
+        &mut self,
+        statements: &[AsyncBatchStmt],
+    ) -> Result<Option<Vec<AsyncBatchResult>>, AsyncPgWriteErr> {
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt_spec in statements {
+            match self
+                .exec_write_in_tx(&stmt_spec.sql, &stmt_spec.params, stmt_spec.want_rows)
+                .await?
+            {
+                AsyncWriteOutcome::Fallback => return Ok(None),
+                AsyncWriteOutcome::Affected(n) => results.push(AsyncBatchResult::Affected(n)),
+                AsyncWriteOutcome::Returning(rows) => results.push(AsyncBatchResult::Rows(rows)),
+            }
+        }
+        Ok(Some(results))
+    }
+
+    async fn exec_select_for_update_and_write_in_tx(
+        &mut self,
+        select_sql: &str,
+        select_params: &[WireParam],
+        pk_col_idx: usize,
+        update_spec: Option<(&str, &[WireParam])>,
+    ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
+        let rows = match self.exec_query_in_tx(select_sql, select_params).await {
+            Ok(r) => r,
+            Err(AsyncPgWriteErr::Fallback) => return Ok(AsyncSelectForUpdateOutcome::Fallback),
+            Err(e) => return Err(e),
+        };
+        if rows.len() != 1 || update_spec.is_none() {
+            return Ok(AsyncSelectForUpdateOutcome::Done { rows, affected: 0 });
+        }
+        let (upd_sql, upd_prefix) = update_spec.expect("some");
+        let Some(pk_param) = extract_pg_row_pk_wire_param(&rows[0], pk_col_idx) else {
+            return Ok(AsyncSelectForUpdateOutcome::Fallback);
+        };
+        let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
+        full_upd_params.extend_from_slice(upd_prefix);
+        full_upd_params.push(pk_param);
+        match self.exec_write_in_tx(upd_sql, &full_upd_params, false).await? {
+            AsyncWriteOutcome::Fallback => Ok(AsyncSelectForUpdateOutcome::Fallback),
+            AsyncWriteOutcome::Affected(n) => Ok(AsyncSelectForUpdateOutcome::Done {
+                rows,
+                affected: n,
+            }),
+            AsyncWriteOutcome::Returning(r) => Ok(AsyncSelectForUpdateOutcome::Done {
+                rows,
+                affected: r.len() as u64,
+            }),
+        }
     }
 }
 
@@ -17562,7 +19965,7 @@ impl AsyncPgDsnPool {
                     }
                 }
             }
-            let (stmt, expected_params) = match entry.get_or_prepare_pg(django_sql, oids_slice).await
+            let (stmt, expected_params) = match entry.get_or_prepare_pg(django_sql, oids_slice, false).await
             {
                 Ok(pair) => pair,
                 Err(AsyncPgWriteErr::Fallback) => {
@@ -17776,7 +20179,7 @@ impl AsyncPgDsnPool {
         for stmt_spec in statements {
             let oids = infer_wire_param_oids_inline(&stmt_spec.params);
             match entry
-                .get_or_prepare_pg(&stmt_spec.sql, oids.as_slice())
+                .get_or_prepare_pg(&stmt_spec.sql, oids.as_slice(), false)
                 .await
             {
                 Ok((stmt, expected)) if expected == stmt_spec.params.len() => {
@@ -17995,7 +20398,7 @@ impl AsyncPgDsnPool {
             return Ok(AsyncSelectForUpdateOutcome::Done { rows, affected });
         }
         let (sel_stmt, sel_expected) = match entry
-            .get_or_prepare_pg(select_sql, sel_oids.as_slice())
+            .get_or_prepare_pg(select_sql, sel_oids.as_slice(), false)
             .await
         {
             Ok(pair) => pair,
@@ -18072,7 +20475,7 @@ impl AsyncPgDsnPool {
         full_upd_params.push(pk_param);
         let upd_oids = infer_wire_param_oids_inline(&full_upd_params);
         let (upd_stmt, upd_expected) = match entry
-            .get_or_prepare_pg(upd_sql, upd_oids.as_slice())
+            .get_or_prepare_pg(upd_sql, upd_oids.as_slice(), true)
             .await
         {
             Ok(pair) => pair,
@@ -19373,5 +21776,61 @@ mod tests {
                 PgTextArrayNode::Null,
             ]))
         );
+    }
+
+    #[test]
+    fn async_tx_begin_sql_and_owned_pool_guard_accounting() {
+        assert_eq!(build_pg_begin_sql(None), "BEGIN");
+        assert_eq!(build_pg_begin_sql(Some("")), "BEGIN");
+        assert_eq!(
+            build_pg_begin_sql(Some("REPEATABLE READ")),
+            "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        );
+        assert_eq!(
+            build_pg_begin_sql(Some("SERIALIZABLE")),
+            "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        );
+
+        let cfg = AsyncPgPoolConfig {
+            max_size: 2,
+            idle_timeout_secs: Some(60.0),
+            max_lifetime_secs: Some(300.0),
+            acquire_timeout_secs: Some(0.05),
+        };
+        let pool = Arc::new(AsyncPgDsnPool::with_config(
+            "host=localhost port=5432 dbname=stochelo_test".to_string(),
+            Some(0),
+            cfg,
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let p1 = pool.acquire_owned_permit().await.unwrap();
+            let g1 = OwnedAsyncPoolInUseGuard::new(Arc::clone(&pool));
+            assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 1);
+
+            let p2 = pool.acquire_owned_permit().await.unwrap();
+            let g2 = OwnedAsyncPoolInUseGuard::new(Arc::clone(&pool));
+            assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 2);
+
+            let err = pool.acquire_owned_permit().await.unwrap_err();
+            assert!(matches!(err, WireError::AcquireTimeout(_)));
+            assert_eq!(
+                pool.counters.total_acquire_timeouts.load(Ordering::Relaxed),
+                1
+            );
+
+            drop(g1);
+            drop(p1);
+            assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 1);
+
+            let p3 = pool.acquire_owned_permit().await.unwrap();
+            drop(p3);
+            drop(g2);
+            drop(p2);
+            assert_eq!(pool.counters.in_use_connections.load(Ordering::Relaxed), 0);
+        });
     }
 }

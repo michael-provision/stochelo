@@ -523,7 +523,7 @@ def _assert_unified_atomic_savepoint_and_capture(alias: str) -> None:
                 _ = S13Org.objects.using(alias).count()
             transaction.set_rollback(True, using=alias)
 
-        # 6. CaptureQueriesContext MUST still capture every query (defers direct wire)
+        # 6. CaptureQueriesContext captures every query while staying on direct wire
         stochelo.reset_wire_telemetry()
         with CaptureQueriesContext(conn) as ctx:
             _ = list(S13Org.objects.using(alias).all())
@@ -532,8 +532,8 @@ def _assert_unified_atomic_savepoint_and_capture(alias: str) -> None:
             _ = S13Org.objects.using(alias).aggregate(n=Count("id"))
         assert len(ctx.captured_queries) == 4
         wsnap_dbg = stochelo.get_wire_telemetry()
-        assert wsnap_dbg.direct_wire_executions == 0
-        assert wsnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 4
+        assert wsnap_dbg.direct_wire_executions == 4
+        assert wsnap_dbg.direct_wire_fallbacks == 0
 
         # 7. Rich types + custom converter field execute via hybrid direct wire
         stochelo.reset_wire_telemetry()

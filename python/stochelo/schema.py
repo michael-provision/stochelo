@@ -52,7 +52,12 @@ from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ForwardOneToOneDescriptor,
 )
-from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
+from django.db.models.fields.reverse_related import (
+    ForeignObjectRel,
+    ManyToManyRel,
+    ManyToOneRel,
+    OneToOneRel,
+)
 from django.db.models.functions import JSONObject, Now
 from django.db.models.query import ModelIterable
 try:
@@ -337,6 +342,44 @@ class M2MRelSpec:
 
 
 @dataclass(frozen=True)
+class ForwardForeignObjectSpec:
+    name: str
+    field: models.ForeignObject
+    target_model: type[models.Model]
+    from_specs: tuple[FieldSpec, ...]
+    to_cols: tuple[str, ...]
+    to_attnames: tuple[str, ...]
+    nullable: bool
+    is_one_to_one: bool
+
+
+@dataclass(frozen=True)
+class ReverseForeignObjectSpec:
+    query_name: str
+    accessor_name: str
+    cache_name: str
+    is_one_to_one: bool
+    target_model: type[models.Model]
+    source_cols: tuple[str, ...]
+    source_join_keys: tuple[str | None, ...]
+    target_cols: tuple[str, ...]
+    target_fo_field: models.ForeignObject
+
+
+@dataclass(frozen=True)
+class M2MForeignObjectSpec:
+    query_name: str
+    through_model: type[models.Model]
+    target_model: type[models.Model]
+    source_cols: tuple[str, ...]
+    source_join_keys: tuple[str | None, ...]
+    through_from_cols: tuple[str, ...]
+    through_to_cols: tuple[str, ...]
+    target_cols: tuple[str, ...]
+    through_to_nullable: bool
+
+
+@dataclass(frozen=True)
 class JoinEdge:
     join_key: str
     parent_join_key: str | None
@@ -349,6 +392,11 @@ class JoinEdge:
     reverse_cache_name: str | None
     is_mti_parent: bool = False
     is_parent_link_reverse: bool = False
+
+
+@dataclass(frozen=True)
+class MultiColJoinEdge(JoinEdge):
+    extra_on: Any = None
 
 
 def resolve_mti_join_key(
@@ -509,6 +557,10 @@ class ModelNativeSchema:
     _can_fast_direct_create_static: bool = False
     _can_native_create_static_reason: str | None = None
     _rel_entry: Any = None
+    _fo_rel_entry: Any = None
+    forward_foreign_objects_by_name: dict[str, ForwardForeignObjectSpec] = field(
+        default_factory=dict
+    )
     _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
         default_factory=dict
     )
@@ -1820,6 +1872,50 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                     is_parent_link=is_plink,
                 )
 
+    forward_foreign_objects_by_name: dict[str, ForwardForeignObjectSpec] = {}
+    for field in meta.fields:
+        if not _is_safe_standard_foreign_object(field):
+            continue
+        rel_model = getattr(field, "related_model", None)
+        if not isinstance(rel_model, type) or not issubclass(rel_model, models.Model):
+            continue
+        try:
+            joining = field.get_joining_fields()
+        except Exception:
+            continue
+        if not joining:
+            continue
+        f_specs: list[FieldSpec] = []
+        t_cols: list[str] = []
+        t_atts: list[str] = []
+        valid_fo = True
+        for from_f, to_f in joining:
+            f_col = getattr(from_f, "column", None)
+            t_col = getattr(to_f, "column", None)
+            t_att = getattr(to_f, "attname", None)
+            if f_col is None or t_col is None or t_att is None:
+                valid_fo = False
+                break
+            from_spec = by_column.get(f_col)
+            if from_spec is None:
+                valid_fo = False
+                break
+            f_specs.append(from_spec)
+            t_cols.append(t_col)
+            t_atts.append(t_att)
+        if not valid_fo:
+            continue
+        forward_foreign_objects_by_name[field.name] = ForwardForeignObjectSpec(
+            name=field.name,
+            field=field,
+            target_model=rel_model,
+            from_specs=tuple(f_specs),
+            to_cols=tuple(t_cols),
+            to_attnames=tuple(t_atts),
+            nullable=bool(field.null),
+            is_one_to_one=bool(getattr(field, "one_to_one", False)),
+        )
+
     if is_composite_pk:
         pk_specs_list: list[FieldSpec] = []
         pk_indices_list: list[int] = []
@@ -1945,6 +2041,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         pk_is_auto=pk_is_auto,
         has_foreign_keys=any(spec.is_foreign_key for spec in specs),
         forward_fks_by_name=forward_fks_by_name,
+        forward_foreign_objects_by_name=forward_foreign_objects_by_name,
         concrete_fields=tuple(specs),
         attnames=tuple(spec.attname for spec in specs),
         columns=tuple(spec.column for spec in specs),
@@ -2334,6 +2431,243 @@ def _get_relation_maps(
     schema._rel_entry = rel_entry
     setattr(model, "_stochelo_rel_entry", rel_entry)
     return maps
+
+
+def _is_safe_standard_foreign_object(field: Any) -> bool:
+    if not isinstance(field, models.ForeignObject) or isinstance(field, models.ForeignKey):
+        return False
+    cls = type(field)
+    if (
+        cls.get_extra_restriction is not models.ForeignObject.get_extra_restriction
+        or cls.get_extra_descriptor_filter is not models.ForeignObject.get_extra_descriptor_filter
+        or cls.get_joining_fields is not models.ForeignObject.get_joining_fields
+    ):
+        return False
+    rel_model = getattr(field, "related_model", None)
+    return isinstance(rel_model, type) and issubclass(rel_model, models.Model)
+
+
+def _extract_through_joining_fields(field: Any) -> tuple[bool, list[tuple[Any, Any]] | None]:
+    if isinstance(field, models.ForeignKey):
+        t_f = getattr(field, "target_field", None)
+        if (
+            getattr(field, "column", None) is None
+            or t_f is None
+            or getattr(t_f, "column", None) is None
+        ):
+            return False, None
+        return False, [(field, t_f)]
+    if _is_safe_standard_foreign_object(field):
+        try:
+            joining = list(field.get_joining_fields())
+        except Exception:
+            return False, None
+        if not joining:
+            return False, None
+        for from_f, to_f in joining:
+            if getattr(from_f, "column", None) is None or getattr(to_f, "column", None) is None:
+                return False, None
+        return True, joining
+    return False, None
+
+
+def _get_foreign_object_relation_maps(
+    schema: ModelNativeSchema,
+) -> tuple[
+    dict[str, ReverseForeignObjectSpec],
+    dict[str, M2MForeignObjectSpec],
+]:
+    model = schema.model
+    meta = model._meta
+    rel_objs = meta.related_objects
+    m2m_fields = meta.many_to_many
+    cached = schema._fo_rel_entry
+    if cached is not None and cached[0] is rel_objs and cached[1] is m2m_fields:
+        return cached[2]
+    model_cached = model.__dict__.get("_stochelo_fo_rel_entry")
+    if model_cached is not None and model_cached[0] is rel_objs and model_cached[1] is m2m_fields:
+        schema._fo_rel_entry = model_cached
+        return model_cached[2]
+
+    rev_by_qname: dict[str, ReverseForeignObjectSpec] = {}
+    m2m_by_qname: dict[str, M2MForeignObjectSpec] = {}
+
+    for rel in rel_objs:
+        if isinstance(rel, ForeignObjectRel) and not isinstance(rel, ManyToManyRel):
+            fo_field = rel.field
+            if not _is_safe_standard_foreign_object(fo_field):
+                continue
+            related_model = rel.related_model
+            if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+                continue
+            qname = rel.name
+            accessor = rel.get_accessor_name()
+            cache_name = rel.cache_name
+            if not qname or not accessor or qname.endswith("+") or accessor.endswith("+"):
+                continue
+            try:
+                joining = fo_field.get_joining_fields()
+            except Exception:
+                continue
+            if not joining:
+                continue
+            src_cols: list[str] = []
+            src_jks: list[str | None] = []
+            tgt_cols: list[str] = []
+            valid = True
+            for from_f, to_f in joining:
+                f_col = getattr(from_f, "column", None)
+                t_col = getattr(to_f, "column", None)
+                if f_col is None or t_col is None:
+                    valid = False
+                    break
+                if schema.is_mti:
+                    if to_f.model not in schema.parent_join_key_by_model:
+                        valid = False
+                        break
+                    s_jk = schema.parent_join_key_by_model[to_f.model]
+                else:
+                    s_jk = None
+                src_cols.append(t_col)
+                src_jks.append(s_jk)
+                tgt_cols.append(f_col)
+            if not valid:
+                continue
+            rev_by_qname[qname] = ReverseForeignObjectSpec(
+                query_name=qname,
+                accessor_name=accessor,
+                cache_name=cache_name,
+                is_one_to_one=isinstance(rel, OneToOneRel),
+                target_model=related_model,
+                source_cols=tuple(src_cols),
+                source_join_keys=tuple(src_jks),
+                target_cols=tuple(tgt_cols),
+                target_fo_field=fo_field,
+            )
+        elif isinstance(rel, ManyToManyRel):
+            m2m_field = rel.field
+            through = getattr(rel, "through", None)
+            if through is None or through._meta.proxy or through._meta.concrete_model is not through:
+                continue
+            is_hidden = bool(rel.hidden)
+            accessor = None if is_hidden else rel.get_accessor_name()
+            if not is_hidden and (not accessor or accessor.endswith("+")):
+                continue
+            qname = rel.name
+            if not isinstance(qname, str) or not qname or qname == "+" or (not is_hidden and qname.endswith("+")):
+                continue
+            related_model = rel.related_model
+            if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+                continue
+            try:
+                from_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
+                to_field = through._meta.get_field(m2m_field.m2m_field_name())
+            except Exception:
+                continue
+            if from_field == to_field:
+                continue
+            from_is_fo, from_joining = _extract_through_joining_fields(from_field)
+            to_is_fo, to_joining = _extract_through_joining_fields(to_field)
+            if not (from_is_fo or to_is_fo) or from_joining is None or to_joining is None:
+                continue
+            src_cols = []
+            src_jks = []
+            th_from_cols = []
+            valid = True
+            for th_f, self_f in from_joining:
+                if schema.is_mti:
+                    if self_f.model not in schema.parent_join_key_by_model:
+                        valid = False
+                        break
+                    s_jk = schema.parent_join_key_by_model[self_f.model]
+                else:
+                    s_jk = None
+                src_cols.append(self_f.column)
+                src_jks.append(s_jk)
+                th_from_cols.append(th_f.column)
+            if not valid:
+                continue
+            th_to_cols = [th_f.column for th_f, _ in to_joining]
+            tgt_cols = [tgt_f.column for _, tgt_f in to_joining]
+            m2m_by_qname[qname] = M2MForeignObjectSpec(
+                query_name=qname,
+                through_model=through,
+                target_model=related_model,
+                source_cols=tuple(src_cols),
+                source_join_keys=tuple(src_jks),
+                through_from_cols=tuple(th_from_cols),
+                through_to_cols=tuple(th_to_cols),
+                target_cols=tuple(tgt_cols),
+                through_to_nullable=bool(to_field.null),
+            )
+
+    for m2m_field in m2m_fields:
+        remote = getattr(m2m_field, "remote_field", None)
+        through = getattr(remote, "through", None) if remote is not None else None
+        if through is None or through._meta.proxy or through._meta.concrete_model is not through:
+            continue
+        related_model = m2m_field.related_model
+        if not isinstance(related_model, type) or not issubclass(related_model, models.Model):
+            continue
+        try:
+            from_field = through._meta.get_field(m2m_field.m2m_field_name())
+            to_field = through._meta.get_field(m2m_field.m2m_reverse_field_name())
+        except Exception:
+            continue
+        if from_field == to_field:
+            continue
+        from_is_fo, from_joining = _extract_through_joining_fields(from_field)
+        to_is_fo, to_joining = _extract_through_joining_fields(to_field)
+        if not (from_is_fo or to_is_fo) or from_joining is None or to_joining is None:
+            continue
+        src_cols = []
+        src_jks = []
+        th_from_cols = []
+        valid = True
+        for th_f, self_f in from_joining:
+            if schema.is_mti:
+                if self_f.model not in schema.parent_join_key_by_model:
+                    valid = False
+                    break
+                s_jk = schema.parent_join_key_by_model[self_f.model]
+            else:
+                s_jk = None
+            src_cols.append(self_f.column)
+            src_jks.append(s_jk)
+            th_from_cols.append(th_f.column)
+        if not valid:
+            continue
+        th_to_cols = [th_f.column for th_f, _ in to_joining]
+        tgt_cols = [tgt_f.column for _, tgt_f in to_joining]
+        m2m_by_qname[m2m_field.name] = M2MForeignObjectSpec(
+            query_name=m2m_field.name,
+            through_model=through,
+            target_model=related_model,
+            source_cols=tuple(src_cols),
+            source_join_keys=tuple(src_jks),
+            through_from_cols=tuple(th_from_cols),
+            through_to_cols=tuple(th_to_cols),
+            target_cols=tuple(tgt_cols),
+            through_to_nullable=bool(to_field.null),
+        )
+
+    maps = (rev_by_qname, m2m_by_qname)
+    fo_entry = (rel_objs, m2m_fields, maps)
+    schema._fo_rel_entry = fo_entry
+    setattr(model, "_stochelo_fo_rel_entry", fo_entry)
+    return maps
+
+
+def get_reverse_foreign_objects_by_query_name(
+    schema: ModelNativeSchema,
+) -> dict[str, ReverseForeignObjectSpec]:
+    return _get_foreign_object_relation_maps(schema)[0]
+
+
+def get_m2m_foreign_objects_by_query_name(
+    schema: ModelNativeSchema,
+) -> dict[str, M2MForeignObjectSpec]:
+    return _get_foreign_object_relation_maps(schema)[1]
 
 
 def get_reverse_rels_by_query_name(schema: ModelNativeSchema) -> dict[str, ReverseRelSpec]:
