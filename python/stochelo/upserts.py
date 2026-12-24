@@ -8,6 +8,7 @@ import operator
 import threading
 from typing import Any, Iterator
 
+import django
 from django.conf import settings
 from django.db import DEFAULT_DB_ALIAS, IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
@@ -1805,6 +1806,14 @@ def native_bulk_update(
     return rows_updated
 
 
+def _upsert_returns_supplied_pk(schema: ModelNativeSchema, on_conflict: OnConflict | None) -> bool:
+    return (
+        django.VERSION >= (6, 1)
+        and on_conflict == OnConflict.UPDATE
+        and schema.pk_spec.field.db_returning
+    )
+
+
 def native_bulk_create_with_conflicts(
     qs: QuerySet,
     objs: Any,
@@ -1932,6 +1941,7 @@ def native_bulk_create_with_conflicts(
     )
     use_pg_unnest = conn.vendor == "postgresql" and not has_non_unnest_field
 
+    want_returning_with_pk = can_return and _upsert_returns_supplied_pk(schema, on_conflict)
     want_returning_without_pk = (
         can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
     )
@@ -1948,7 +1958,7 @@ def native_bulk_create_with_conflicts(
                 objs_with_pk,
                 schema.insert_fields_with_pk,
                 conn,
-                want_pk_returning=False,
+                want_pk_returning=want_returning_with_pk,
                 on_conflict=on_conflict,
                 can_return=can_return,
                 pending_defaults=pending_const_defaults_with,
@@ -2094,6 +2104,7 @@ def native_bulk_create_with_conflicts(
         elif objs_with_pk and params_with_pk is not None:
             cols = list(schema.insert_columns_with_pk)
             col_count = len(cols)
+            ret_col = schema.pk_column if want_returning_with_pk else None
             columnar_with = use_pg_unnest and len(objs_with_pk) > 1
             unnest_sql = (
                 compile_pg_unnest_upsert(
@@ -2103,11 +2114,12 @@ def native_bulk_create_with_conflicts(
                     conflict_mode,
                     unique_cols,
                     update_cols,
-                    None,
+                    ret_col,
                 )
                 if columnar_with
                 else None
             )
+            returned_with_pk = [] if want_returning_with_pk else None
             with LazyCursor(conn) as lazy_cur:
                 for start in range(0, len(objs_with_pk), step_with_pk):
                     end = min(start + step_with_pk, len(objs_with_pk))
@@ -2127,14 +2139,25 @@ def native_bulk_create_with_conflicts(
                             conflict_mode,
                             unique_cols,
                             update_cols,
-                            None,
+                            ret_col,
                         )
                         chunk_params = params_with_pk[start * col_count : end * col_count]
+                    if returned_with_pk is not None:
+                        wire_ok, wire_rows = try_execute_wire_write_returning(
+                            conn, schema, (schema.pk_spec,), exec_sql, chunk_params
+                        )
+                        if wire_ok and wire_rows is not None:
+                            returned_with_pk.extend(wire_rows)
+                        else:
+                            cur = lazy_cur.get()
+                            cur.execute(exec_sql, chunk_params)
+                            returned_with_pk.extend(cur.fetchall())
+                        continue
                     wire_ok, _ = try_execute_wire_write(conn, exec_sql, chunk_params)
                     if not wire_ok:
                         cur = lazy_cur.get()
                         cur.execute(exec_sql, chunk_params)
-            finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
+            finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, returned_with_pk)
 
         if objs_without_pk and now_plan_without is not None:
             execute_bulk_create_now_group(

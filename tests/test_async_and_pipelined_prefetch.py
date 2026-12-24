@@ -621,6 +621,36 @@ def test_pg_bulk_update_filter_split_preserves_first_value(pg_unified_alias, use
     ]
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_pg_upsert_returns_correct_keys_for_mixed_objects(pg_unified_alias, use_async, batch_size):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias)
+    prefix = f"mixed_{use_async}_{batch_size}_"
+    existing = rows.create(code=prefix + "old", name="old")
+    offered = -2 * existing.pk
+    objects = [
+        W15StandaloneItem(code=prefix + "auto", name="auto"),
+        W15StandaloneItem(pk=offered, code=existing.code, name="changed"),
+        W15StandaloneItem(pk=offered + 1, code=prefix + "new", name="new"),
+    ]
+    options = dict(
+        update_conflicts=True, unique_fields=["code"], update_fields=["name"], batch_size=batch_size
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            result = asyncio.run(rows.abulk_create(objects, **options))
+        else:
+            result = rows.bulk_create(objects, **options)
+    assert all(a is b for a, b in zip(result, objects, strict=True))
+    keys = dict(rows.filter(code__startswith=prefix).values_list("name", "pk"))
+    assert keys["changed"] == existing.pk
+    assert [obj.pk for obj in objects] == [
+        keys["auto"], existing.pk if django.VERSION >= (6, 1) else offered, keys["new"]
+    ]
+    assert all(obj._state.db == alias and not obj._state.adding for obj in objects)
+
+
 def test_empty_async_bulk_update_validates_pending_values(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem(pk=1, score="invalid")
