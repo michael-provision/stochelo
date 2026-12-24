@@ -2927,10 +2927,26 @@ async def _target_exec_write_returning(
     return res
 
 
+_ApplyInsertGroup = Callable[[bool, list[tuple[int, Any]]], None]
+_InsertGroups = tuple[int, _ApplyInsertGroup]
+
+
 async def _exec_write_batch_sequential(
     exec_target: _AsyncExecTarget,
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
+    insert_groups: _InsertGroups | None,
 ) -> list[tuple[int, Any]] | None:
+    if insert_groups is not None:
+        end, apply_group = insert_groups
+        results = []
+        for with_pk, batch in ((True, statements[:end]), (False, statements[end:])):
+            part = await _target_exec_write_batch(exec_target, batch, False)
+            if part is None:
+                return None
+            apply_group(with_pk, part)
+            results.extend(part)
+        return results
+
     out: list[tuple[int, Any]] = []
     for stmt_sql, stmt_params, coercions_list in statements:
         if coercions_list is None:
@@ -2952,10 +2968,12 @@ async def _target_exec_write_batch(
     target: _AsyncExecTarget,
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
     atomic: bool,
+    *,
+    insert_groups: _InsertGroups | None = None,
 ) -> list[tuple[int, Any]] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if not obs.is_plain_fast_path:
+    if insert_groups is not None or not obs.is_plain_fast_path:
         if not obs.has_wrappers and len(statements) == 1:
             stmt_sql, stmt_params, _ = statements[0]
 
@@ -3018,7 +3036,7 @@ async def _target_exec_write_batch(
                 in_transaction=True,
             )
             try:
-                out = await _exec_write_batch_sequential(tx_target, statements)
+                out = await _exec_write_batch_sequential(tx_target, statements, insert_groups)
             except BaseException:
                 r_start = time.monotonic() if obs.queries_logged else 0.0
                 try:
@@ -3076,7 +3094,7 @@ async def _target_exec_write_batch(
             )
             return out
 
-        return await _exec_write_batch_sequential(target, statements)
+        return await _exec_write_batch_sequential(target, statements, insert_groups)
 
     if target.kind == "aatomic":
         assert target.tx_state is not None
@@ -7394,6 +7412,26 @@ async def patched_adelete_impl(
     return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
 
 
+async def _exec_bulk_create_groups(
+    target: _AsyncExecTarget,
+    statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
+    with_pk_end: int,
+    apply_group: _ApplyInsertGroup,
+) -> bool:
+    mixed = 0 < with_pk_end < len(statements)
+    results = await _target_exec_write_batch(
+        target,
+        statements,
+        len(statements) > 1,
+        insert_groups=(with_pk_end, apply_group) if mixed else None,
+    )
+    if results is None:
+        return False
+    if not mixed:
+        apply_group(bool(with_pk_end), results)
+    return True
+
+
 async def patched_abulk_create_impl(
     self: QuerySet,
     orig_abulk_create: Any,
@@ -7523,7 +7561,8 @@ async def patched_abulk_create_impl(
 
     if needs_bulk_returning_plan(schema, objs_with_pk):
         statements = []
-        groups = []
+        groups = {}
+        with_pk_end = 0
         for group, specs, with_pk in (
             (objs_with_pk, schema.insert_fields_with_pk, True),
             (objs_without_pk, schema.insert_fields_without_pk, False),
@@ -7548,7 +7587,6 @@ async def patched_abulk_create_impl(
             meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
             if ret_specs and meta is None:
                 return await _fb("non_primitive_or_converter")
-            start = len(statements)
             for sql, params in iter_bulk_create_statements(
                 schema, plan, conn, step, on_conflict, unique_cols, update_cols
             ):
@@ -7556,16 +7594,19 @@ async def patched_abulk_create_impl(
                 if resolved is None:
                     return await _fb("non_primitive_or_converter")
                 statements.append((sql, resolved, meta[0] if meta else None))
-            groups.append((group, with_pk, ret_specs, meta, start, len(statements)))
+            groups[with_pk] = (group, ret_specs, meta)
+            if with_pk:
+                with_pk_end = len(statements)
 
-        results = await _target_exec_write_batch(target, statements, len(statements) > 1)
-        if results is None:
-            return await _fb("async_wire_exec_fallback")
-        for group, with_pk, ret_specs, meta, start, end in groups:
-            rows = [row for _, part in results[start:end] if part for row in part]
+        def apply_returned_fields(with_pk: bool, results: list[tuple[int, Any]]) -> None:
+            group, ret_specs, meta = groups[with_pk]
+            rows = [row for _, part in results if part for row in part]
             if meta and meta[1]:
                 rows = apply_row_converters(rows, list(meta[1]), conn)
             apply_bulk_create_results(group, db_alias, with_pk, ret_specs, rows)
+
+        if not await _exec_bulk_create_groups(target, statements, with_pk_end, apply_returned_fields):
+            return await _fb("async_wire_exec_fallback")
         _record_target_wire_execution(target)
         return objs_list
 
@@ -7780,26 +7821,20 @@ async def patched_abulk_create_impl(
             else:
                 statements.append((exec_sql, resolved_chunk, None))
 
-    batch_results = await _target_exec_write_batch(target, statements, len(statements) > 1)
-    if batch_results is None:
-        return await _fb("async_wire_exec_fallback")
+    def apply_returned_keys(with_pk: bool, results: list[tuple[int, Any]]) -> None:
+        group = objs_with_pk if with_pk else objs_without_pk
+        returning = want_returning_with_pk if with_pk else want_returning_without_pk
+        if not returning:
+            if with_pk:
+                finalize_bulk_insert_objs(group, pk_attname, db_alias, None)
+            return
+        rows = [row for _, part in results if part for row in part]
+        if ret_pk_converters:
+            rows = apply_row_converters(rows, list(ret_pk_converters), conn)
+        finalize_bulk_insert_objs(group, pk_attname, db_alias, rows)
 
-    if objs_with_pk and not want_returning_with_pk:
-        finalize_bulk_insert_objs(objs_with_pk, pk_attname, db_alias, None)
-    for group, returning, start, end in (
-        (objs_with_pk, want_returning_with_pk, 0, with_pk_end),
-        (objs_without_pk, want_returning_without_pk, with_pk_end, len(statements)),
-    ):
-        if not group or not returning:
-            continue
-        returned_rows: list[Any] = []
-        for sidx in range(start, end):
-            rows_part = batch_results[sidx][1]
-            if rows_part:
-                if ret_pk_converters:
-                    rows_part = apply_row_converters(rows_part, list(ret_pk_converters), conn)
-                returned_rows.extend(rows_part)
-        finalize_bulk_insert_objs(group, pk_attname, db_alias, returned_rows)
+    if not await _exec_bulk_create_groups(target, statements, with_pk_end, apply_returned_keys):
+        return await _fb("async_wire_exec_fallback")
 
     _record_target_wire_execution(target)
     return objs_list
