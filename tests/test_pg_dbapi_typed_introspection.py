@@ -18,7 +18,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import DataError, InterfaceError, connections, models, transaction
+from django.db import DataError, InterfaceError, ProgrammingError, connections, models, transaction
 from django.db.models import Max, Value
 from django.db.models.functions import Substr
 import psycopg
@@ -823,6 +823,43 @@ def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
             sc.execute(query, params)
             uc.execute(query, params)
             assert uc.fetchall() == sc.fetchall(), query
+
+
+def test_pg_failed_statement_discards_unread_rows(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            for operation, query, params in (
+                (cursor.execute, "SELECT 1 / %s", (0,)),
+                (cursor.execute, "SELECT %s", ("a\x00b",)),
+                (cursor.executemany, "SELECT 1 / %s", [(0,)]),
+            ):
+                cursor.execute("SELECT i AS previous FROM generate_series(1, 2) i")
+                assert cursor.fetchone() == (1,)
+                assert cursor.description[0].name == "previous"
+                with pytest.raises(DataError):
+                    operation(query, params)
+                assert cursor.description is None
+                assert cursor.rowcount in (-1, 0)
+                for fetch in (cursor.fetchone, cursor.fetchmany, cursor.fetchall):
+                    with pytest.raises(ProgrammingError, match="no result available"):
+                        fetch()
+                cursor.execute("SELECT 1 WHERE FALSE")
+                assert cursor.fetchone() is None
+                assert cursor.fetchall() == []
+                cursor.execute("SELECT 3")
+                assert cursor.fetchall() == [(3,)]
+
+
+def test_pg_copy_discards_unread_rows(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("SELECT 1 AS previous")
+            with cursor.copy("COPY (SELECT 2) TO STDOUT") as copy:
+                assert b"".join(copy) == b"2\n"
+            with pytest.raises(ProgrammingError):
+                cursor.fetchone()
+            cursor.execute("SELECT 3")
+            assert cursor.fetchone() == (3,)
 
 
 def test_pg_cursor_rejects_nul_and_use_after_close(pg_pair):
