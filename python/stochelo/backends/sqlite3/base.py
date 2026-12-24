@@ -1,7 +1,7 @@
 import _thread
 from collections.abc import Mapping
 from contextlib import closing
-from itertools import tee
+from itertools import chain
 import os
 from sqlite3 import dbapi2 as Database
 import tempfile
@@ -186,8 +186,16 @@ class _RustSqliteDbapiCursor:
 
     def executemany(self, query: str, param_list: Any) -> "_RustSqliteDbapiCursor":
         self._check_open()
-        peekable, param_list = tee(iter(param_list))
-        first = next(peekable, None)
+        if type(param_list) in (list, tuple):
+            first = param_list[0] if param_list else None
+        else:
+            rows = iter(param_list)
+            try:
+                first = next(rows)
+            except StopIteration:
+                first, param_list = None, ()
+            else:
+                param_list = chain((first,), rows)
         param_names = list(first) if first is not None and isinstance(first, Mapping) else None
         query = self.convert_query(query, param_names=param_names)
         self.rowcount = self._session.dbapi_executemany(query, param_list)

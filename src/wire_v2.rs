@@ -5872,6 +5872,32 @@ mod py_wire_v2 {
     }
 
     impl RustSqliteSession {
+        fn execute_batch_rows<'py>(
+            guard: &mut SqliteSessionCore,
+            py: Python<'_>,
+            sql: &str,
+            rows: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+        ) -> PyResult<i64> {
+            guard
+                .maybe_begin_implicit_tx(sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            let conn = guard
+                .conn_mut()
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let mut stmt = conn
+                .prepare_cached(sql)
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            let mut total: i64 = 0;
+            for item in rows {
+                let row_params = item?;
+                stmt.clear_bindings();
+                bind_sqlite_params(py, &mut stmt, Some(&row_params))?;
+                let changed = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
+                total += changed as i64;
+            }
+            Ok(total)
+        }
+
         #[inline]
         fn discard_if_forked(&self) -> bool {
             if std::process::id() != self.owner_pid {
@@ -6576,20 +6602,22 @@ mod py_wire_v2 {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard
-                .maybe_begin_implicit_tx(sql)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
-            let conn = guard
-                .conn_mut()
-                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
-            let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-            let mut total: i64 = 0;
+            if param_list.is_exact_instance_of::<PyList>()
+                || param_list.is_exact_instance_of::<PyTuple>()
+            {
+                return Self::execute_batch_rows(&mut guard, py, sql, param_list.try_iter()?);
+            }
+
+            let mut total = Self::execute_batch_rows(&mut guard, py, sql, std::iter::empty())?;
+            drop(guard);
             for item in param_list.try_iter()? {
-                let row_params = item?;
-                stmt.clear_bindings();
-                bind_sqlite_params(py, &mut stmt, Some(&row_params))?;
-                let changed = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
-                total += changed as i64;
+                let row = item?;
+                self.ensure_owner_pid(py)?;
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+                total += Self::execute_batch_rows(&mut guard, py, sql, std::iter::once(Ok(row)))?;
             }
             Ok(total)
         }
