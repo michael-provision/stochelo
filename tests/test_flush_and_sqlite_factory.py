@@ -703,6 +703,53 @@ def test_stock_sqlite_custom_factory_bypasses_direct_wire_v1():
         td.cleanup()
 
 
+@pytest.mark.parametrize(
+    "placeholders, params",
+    [
+        ("?, ?", None),
+        ("?, ?", ()),
+        ("?, ?", (1,)),
+        ("?, ?", (1, 2, 3)),
+        ("?, ?", {"x": 1, "y": 2}),
+        (":x, :y", {"x": 1, "extra": 2}),
+    ],
+)
+def test_sqlite_invalid_bindings_never_write_partial_rows(placeholders, params):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.isolation_level = None
+        session.dbapi_execute("CREATE TABLE t (x, y)", None)
+        sql = f"INSERT INTO t VALUES ({placeholders})"
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_execute(sql, params)
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == []
+        session.dbapi_execute("INSERT INTO t VALUES (?, ?)", (1, None))
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, None)]
+
+
+def test_sqlite_named_bindings_use_statement_parameters():
+    with closing(RustSqliteSession(":memory:")) as session:
+        sql = "SELECT :x, :x, @y, $y, ?4"
+        params = {"x": 3, "y": 4, "4": 5, "unused": 6}
+        assert session.dbapi_execute(sql, params)[0] == [(3, 3, 4, 4, 5)]
+
+
+@pytest.mark.parametrize(
+    "sql, rows",
+    [
+        ("INSERT INTO t VALUES (?, ?)", [(1, 2), (3,)]),
+        ("INSERT INTO t VALUES (:x, :y)", [{"x": 1, "y": 2}, {"x": 3}]),
+    ],
+)
+def test_sqlite_executemany_checks_each_binding_before_writing(sql, rows):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x, y)", None)
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_executemany(sql, rows)
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, 2)]
+        session.rollback()
+        assert session.dbapi_execute("SELECT * FROM t", None)[0] == []
+
+
 def test_sqlite_without_factory_keeps_rust_session_and_shared_memory_bridge():
     uri = "file:test_w20_no_factory_shm?mode=memory&cache=shared"
     alias = "w20_sq_normal_shm"
