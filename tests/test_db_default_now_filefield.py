@@ -11,7 +11,7 @@ from django.conf import settings
 from django.core.exceptions import FieldError
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage
-from django.db import connection, connections, models
+from django.db import IntegrityError, connection, connections, models
 from django.db.models import Count, Value
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models.functions import Now
@@ -404,6 +404,15 @@ class DnfSetCallableCodeChild(models.Model):
         db_table = "stochelo_dnf_set_callable_code"
 
 
+class DnfSetExpressionChild(models.Model):
+    owner = models.ForeignKey(DnfSetOwner, on_delete=models.SET(lambda: models.F("replacement")))
+    replacement = models.BigIntegerField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_dnf_set_expression"
+
+
 ALL_DNF_MODELS = [
     DnfParentRef,
     DnfNullDefaultRecord,
@@ -429,6 +438,7 @@ ALL_DNF_MODELS = [
     DnfSetNullViaSetChild,
     DnfSetCallablePkChild,
     DnfSetCallableCodeChild,
+    DnfSetExpressionChild,
 ]
 
 
@@ -967,6 +977,54 @@ def test_filefield_and_hybrid_custom_converter_direct_wire_sqlite():
     finally:
         stochelo.close_direct_connections()
         _unregister_db_alias(alias)
+
+
+def test_set_default_updates_children_collected_before_pre_delete():
+    source = DnfCodeParent.objects.create(code="source")
+    moved = DnfCodeParent.objects.create(code="moved")
+    fallback = DnfCodeParent.objects.create(code="fallback-code")
+    child = DnfToFieldSetDefaultChild.objects.create(parent=source, label="before")
+
+    def move_child(**kwargs):
+        DnfToFieldSetDefaultChild.objects.filter(pk=child.pk).update(parent=moved)
+
+    pre_delete.connect(move_child, sender=DnfCodeParent)
+    try:
+        with stochelo.patch_django():
+            source.delete()
+    finally:
+        pre_delete.disconnect(move_child, sender=DnfCodeParent)
+    child.refresh_from_db()
+    assert child.parent_id == fallback.code
+
+
+def test_callable_set_does_not_reassign_children_added_by_pre_delete():
+    owner = DnfSetOwner.objects.create(slug="original")
+    child = DnfSetCallablePkChild.objects.create(owner=owner, label="first")
+
+    def attach_child(instance, **kwargs):
+        DnfSetCallablePkChild.objects.create(owner=instance, label="late")
+
+    pre_delete.connect(attach_child, sender=DnfSetOwner)
+    try:
+        with stochelo.patch_django(), pytest.raises(IntegrityError):
+            DnfSetOwner.objects.filter(pk=owner.pk).delete()
+    finally:
+        pre_delete.disconnect(attach_child, sender=DnfSetOwner)
+    child.refresh_from_db()
+    assert child.owner_id == owner.pk
+    assert DnfSetCallablePkChild.objects.count() == 1
+
+
+def test_callable_set_accepts_a_per_row_expression():
+    source = DnfSetOwner.objects.create(slug="source")
+    replacements = [DnfSetOwner.objects.create(slug=slug) for slug in ("first", "second")]
+    for owner in replacements:
+        DnfSetExpressionChild.objects.create(owner=source, replacement=owner.pk)
+    with stochelo.patch_django():
+        source.delete()
+    saved = DnfSetExpressionChild.objects.order_by("pk").values_list("owner_id", flat=True)
+    assert list(saved) == [owner.pk for owner in replacements]
 
 
 def test_cascade_to_field_and_set_on_delete_native():

@@ -23,6 +23,7 @@ from django.db.models.deletion import (
 )
 from django.db.models.expressions import BaseExpression, Combinable, Value
 from django.db.models.signals import post_delete, pre_delete
+from django.db.models.sql import UpdateQuery
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 from django.utils import timezone
 
@@ -1003,6 +1004,23 @@ def _topological_delete_order(
     return ordered
 
 
+@dataclass
+class _CollectedFieldUpdate:
+    field: models.Field
+    value: Any
+    pks: set[Any]
+
+    def execute(self, conn: Any, cursor: LazyCursor, using: str) -> None:
+        query = UpdateQuery(self.field.model)
+        query.add_update_values({self.field.name: self.value})
+        pks = list(self.pks)
+        for start in range(0, len(pks), GET_ITERATOR_CHUNK_SIZE):
+            query.clear_where()
+            query.add_filter("pk__in", pks[start : start + GET_ITERATOR_CHUNK_SIZE])
+            sql, params = query.get_compiler(using).as_sql()
+            _exec_write_rowcount(conn, cursor, sql, params)
+
+
 def _execute_cascade_delete_core(
     *,
     graph: CascadeGraphPlan,
@@ -1029,7 +1047,9 @@ def _execute_cascade_delete_core(
     # Field updates: (child_schema, field, fk_col, new_value, parent_pk_spec, parent_pks_list)
     field_updates: list[
         tuple[ModelNativeSchema, models.Field, str, Any, FieldSpec, list[Any]]
+        | _CollectedFieldUpdate
     ] = []
+    collected_updates: dict[tuple[models.Field, Any], _CollectedFieldUpdate] = {}
     # Restricted tracking: {child_model: {field: set_of_child_pks}}
     restricted_pks: dict[type[models.Model], dict[models.Field, set[Any]]] = defaultdict(
         lambda: defaultdict(set)
@@ -1217,17 +1237,6 @@ def _execute_cascade_delete_core(
                 field_updates.append(
                     (edge.child_schema, edge.field, edge.fk_col, None, target_spec, join_vals)
                 )
-            elif edge.action == "set_default":
-                field_updates.append(
-                    (
-                        edge.child_schema,
-                        edge.field,
-                        edge.fk_col,
-                        edge.default_val,
-                        target_spec,
-                        join_vals,
-                    )
-                )
             elif edge.action == "set_value":
                 resolved_val = _resolve_runtime_set_value(
                     edge.field, edge.child_model, edge.default_val
@@ -1242,7 +1251,7 @@ def _execute_cascade_delete_core(
                         join_vals,
                     )
                 )
-            elif edge.action == "set_callable":
+            elif edge.action in ("set_default", "set_callable"):
                 bs = _batch_size_for([edge.field], len(join_vals))
                 for start in range(0, len(join_vals), bs):
                     val_batch = join_vals[start : start + bs]
@@ -1255,21 +1264,16 @@ def _execute_cascade_delete_core(
                         val_batch,
                         bs,
                     )
-                    if matching_pks:
-                        raw_set_val = edge.set_callable()
-                        resolved_val = _resolve_runtime_set_value(
-                            edge.field, edge.child_model, raw_set_val
-                        )
-                        field_updates.append(
-                            (
-                                edge.child_schema,
-                                edge.field,
-                                edge.fk_col,
-                                resolved_val,
-                                target_spec,
-                                val_batch,
-                            )
-                        )
+                    if not matching_pks:
+                        continue
+                    value = edge.set_callable() if edge.action == "set_callable" else edge.default_val
+                    key = (edge.field, value)
+                    update = collected_updates.get(key)
+                    if update is None:
+                        update = _CollectedFieldUpdate(edge.field, value, set())
+                        collected_updates[key] = update
+                        field_updates.append(update)
+                    update.pks.update(matching_pks)
 
         if protected_by_key:
             raise ProtectedError(
@@ -1492,7 +1496,11 @@ def _execute_cascade_delete_core(
                                     deleted_counter[label] = deleted_counter.get(label, 0) + rc
 
                 # 2. Execute SET_NULL / SET_DEFAULT / cycle-breaking field updates.
-                for child_schema, edge_field, fk_col, set_val, parent_pk_spec, parent_pks in field_updates:
+                for update in field_updates:
+                    if isinstance(update, _CollectedFieldUpdate):
+                        update.execute(conn, del_cursor, db_alias)
+                        continue
+                    child_schema, edge_field, fk_col, set_val, parent_pk_spec, parent_pks = update
                     table_q = qn(child_schema.table)
                     fk_q = qn(fk_col)
                     raw_bs = _batch_size_for([child_schema.pk_spec.field], len(parent_pks))
