@@ -57,6 +57,7 @@ from stochelo.bridge import (
     prepare_internal_update_assignments,
     prepare_related_fields_for_bulk,
     resolve_db_params,
+    validate_pg_integer_bindings,
 )
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -855,7 +856,12 @@ def _extract_bulk_update_batches_rich(
                     raw_val = obj.__dict__[att]
                 ok, val_p = _prep_upsert_write_scalar(spec, raw_val, conn)
                 if not ok:
-                    return None
+                    if conn.vendor != "postgresql" or not spec.is_fast_int or type(raw_val) not in (int, str):
+                        return None
+                    try:
+                        val_p = int(raw_val)
+                    except ValueError:
+                        return None
                 params.append(pk_params[idx])
                 params.append(val_p)
         params.extend(pk_params)
@@ -1369,7 +1375,9 @@ def _prepare_bulk_update_batches(
     batch_size: int | None,
     where_param_count: int,
     *,
+    where_is_empty: bool,
     async_wire: bool = False,
+    async_tx: Any = None,
 ) -> list[tuple[Any, ...]] | None:
     size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
     limit = _get_bulk_update_batch_size(
@@ -1391,6 +1399,22 @@ def _prepare_bulk_update_batches(
         )
     if batches is None:
         batches = _extract_bulk_update_batches_rich(objs, pk_spec, field_specs, limit, conn)
+    if (
+        batches is not None
+        and not where_is_empty
+        and conn.vendor == "postgresql"
+        and conn.settings_dict["OPTIONS"].get("server_side_binding") is True
+    ):
+        for params in batches:
+            count = len(params) // (2 * len(field_specs) + 1)
+            if pk_spec.is_fast_int:
+                validate_pg_integer_bindings(conn, pk_spec, params[-count:], async_tx=async_tx)
+            for i, spec in enumerate(field_specs):
+                if spec.is_fast_int:
+                    start = 2 * i * count
+                    validate_pg_integer_bindings(
+                        conn, spec, params[start + 1 : start + 2 * count : 2], async_tx=async_tx
+                    )
     if batches is not None and limit < min(size, len(objs)):
         return _regroup_bulk_updates(batches, len(field_specs), size, limit)
     return batches
@@ -1728,7 +1752,8 @@ def native_bulk_update(
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     batches_params = _prepare_bulk_update_batches(
-        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params)
+        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params),
+        where_is_empty=where_is_empty,
     )
     if batches_params is None:
         return _fallback("unsupported_filter_or_value")

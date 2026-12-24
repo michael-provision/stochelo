@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import closing
 import datetime
 from decimal import Decimal
@@ -595,6 +596,46 @@ def test_warm_update_checks_values_even_when_no_rows_match(pg_pair, direct, fiel
                 update(unified, invalid)
             assert records.filter(active=True).count() == 2
             assert update(unified, valid) == 0
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "field,value",
+    [("small_code", 32768), ("small_code", "-32769"), ("big_count", 2**63)],
+)
+def test_server_bound_bulk_update_validates_inactive_values(pg_pair, use_async, field, value):
+    alias = "pti_bulk_server_binding"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    uid = pg_pair[2][0]
+
+    async def run_async(rows, objects):
+        async with stochelo.aatomic(using=alias):
+            assert await rows.none().abulk_update(objects, [field]) == 0
+            await rows.filter(uid=uid).aupdate(active=False)
+            with pytest.raises(DataError):
+                await rows.abulk_update(objects, [field])
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = PtiRecord.objects.using(alias)
+            pk = rows.get(uid=uid).pk
+            for keys in ((-1,), (pk, pk)):
+                objects = [PtiRecord(pk=k, **{field: 1}) for k in keys]
+                setattr(objects[-1], field, value)
+                if use_async:
+                    asyncio.run(run_async(rows, objects))
+                else:
+                    assert rows.none().bulk_update(objects, [field]) == 0
+                    with transaction.atomic(using=alias):
+                        rows.filter(uid=uid).update(active=False)
+                        with pytest.raises(DataError):
+                            rows.bulk_update(objects, [field])
+                assert rows.get(uid=uid).active
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
 
 
 def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
