@@ -4,6 +4,7 @@ import datetime
 import os
 import tempfile
 import uuid
+import warnings
 
 from asgiref.sync import async_to_sync
 import django
@@ -1044,6 +1045,51 @@ def test_json_membership_distinguishes_whole_documents_and_keys(request, aliases
             assert matches(alias) == expected
             with stochelo.direct_driver():
                 assert matches(alias) == expected
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("database", ["sqlite_aliases", "pg_aliases"])
+def test_django61_query_deprecations(request, database):
+    from django.utils.deprecation import RemovedInDjango2028Warning
+
+    stock, unified = request.getfixturevalue(database)
+
+    def scenario(alias):
+        books = W23Book.objects.using(alias)
+        rows = W23JsonRow.objects.using(alias)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RemovedInDjango2028Warning)
+
+            def emitted():
+                result = [str(w.message) for w in caught if w.category is RemovedInDjango2028Warning]
+                caught.clear()
+                return result
+
+            related = books.select_related()
+            related_warning = emitted()
+            flat = books.values_list(flat=True)
+            flat_warning = emitted()
+            list(related)
+            list(flat)
+            books.select_related("author").values_list("pk", flat=True)
+            list(rows.filter(data=JSONNull()))
+            list(rows.filter(data__isnull=True))
+            list(rows.filter(data__key=None))
+            query = rows.filter(data=None)
+            assert not emitted()
+            list(query)
+            json_warning = emitted()
+            list(query)
+            assert not emitted()
+            return related_warning, flat_warning, json_warning
+
+    expected = scenario(stock)
+    assert [len(group) for group in expected] == [1, 1, 1]
+    with stochelo.patch_django():
+        assert scenario(stock) == expected
+        with stochelo.direct_driver():
+            assert scenario(stock) == expected
+            assert scenario(unified) == expected
 
 
 def _run_json_null_scenario(alias: str) -> dict:
