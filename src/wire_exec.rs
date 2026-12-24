@@ -2050,7 +2050,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             let Kind::Array(elem_ty) = ty.kind() else {
                 return Err(WireError::UnsupportedParam);
             };
-            if let Some(text) = p.timestamp_array_text(elem_ty)? {
+            if let Some(text) = p.temporal_array_text(elem_ty)? {
                 return Ok(PgBoundParam::TextFmt(text));
             }
             let (dims, flat_items) = flatten_nd_wire_array(items)?;
@@ -2446,8 +2446,12 @@ pub(crate) fn encode_wire_params_untyped_text(
     Ok(out)
 }
 
+pub(crate) fn is_pg_temporal_type(ty: &Type) -> bool {
+    matches!(*ty, Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ)
+}
+
 impl WireParam {
-    pub(crate) fn timestamp_array_text(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
+    pub(crate) fn temporal_array_text(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
         fn needs_text(value: &WireParam, elem_ty: &Type) -> bool {
             match value {
                 WireParam::Str(_) => true,
@@ -2458,7 +2462,7 @@ impl WireParam {
         }
 
         if let Self::Array(items) = self
-            && matches!(*elem_ty, Type::TIMESTAMP | Type::TIMESTAMPTZ)
+            && is_pg_temporal_type(elem_ty)
             && needs_text(self, elem_ty)
         {
             return format_pg_array_text_literal_wire(items).map(Some);
@@ -2499,7 +2503,7 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        if matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ)
+        if is_pg_temporal_type(ty)
             && let WireParam::Str(text) = p
             && !text.contains('\0')
         {
@@ -6406,7 +6410,7 @@ mod tests {
         assert_eq!(bound[1], PgBoundParam::Uuid(u));
         assert_eq!(bound[2], PgBoundParam::Uuid(u));
         assert_eq!(bound[5], PgBoundParam::Date(10));
-        assert_eq!(bound[6], PgBoundParam::Date(10));
+        assert_eq!(bound[6], PgBoundParam::TextFmt("2000-01-11".into()));
         assert_eq!(bound[7], PgBoundParam::Time(3_661_000_000));
         assert_eq!(bound[8], PgBoundParam::Timestamp(1_000_000));
         assert_eq!(bound[9], PgBoundParam::Timestamp(1_000_000));
@@ -6429,6 +6433,24 @@ mod tests {
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn pg_date_time_strings_keep_server_parsing() {
+        for (ty, array_ty, text) in [
+            (Type::DATE, Type::DATE_ARRAY, "20250201"),
+            (Type::TIME, Type::TIME_ARRAY, "01:23:45.1234567"),
+        ] {
+            let value = WireParam::Str(text.into());
+            let params = [value.clone(), WireParam::Array(vec![value, WireParam::Null])];
+            assert_eq!(
+                bind_pg_params(&params, &[ty, array_ty]).unwrap(),
+                vec![
+                    PgBoundParam::TextFmt(text.into()),
+                    PgBoundParam::TextFmt(format!("{{{text},NULL}}")),
+                ]
+            );
+        }
     }
 
     #[test]

@@ -681,6 +681,34 @@ def test_pg_noparam_select_cache_ddl_invalidation_and_direct_wire_writes(pg_pair
         assert wsnap.direct_wire_fallbacks == 0, wsnap
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_date_time_strings_use_server_parsing(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pr19_temporal_strings"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, value in (
+                ("SELECT %s::date", "20250201"),
+                ("SELECT %s::date", "2025-04-20 23:45:00"),
+                ("SELECT %s::time", "12:35 PM"),
+                ("SELECT %s::time", "01:23:45.1234567"),
+                ("SELECT %s::date[]", [["20240229", None]]),
+                ("SELECT %s::time[]", ["03:45 PM", "12:22:33.1234567", None]),
+            ):
+                sc.execute(query, (value,))
+                uc.execute(query, (value,))
+                assert uc.fetchone() == sc.fetchone(), (query, value)
+            for query, value in (("SELECT %s::date", "2025-02-29"), ("SELECT %s::time", "25:00")):
+                with pytest.raises(DataError) as exc:
+                    uc.execute(query, (value,))
+                assert exc.value.__cause__.sqlstate == "22008"
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_timestamp_strings_follow_session_timezone(pg_pair):
     from django.test.utils import override_settings
 
@@ -796,6 +824,31 @@ def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
             cursor.execute("SELECT count(*) FROM stochelo_copy")
             assert cursor.fetchone() == (2,)
             cursor.execute("DROP TABLE stochelo_copy")
+
+
+def test_pg_unrepresentable_temporal_results_raise_data_error(pg_pair):
+    queries = (
+        "SELECT 'infinity'::date",
+        "SELECT '24:00:00'::time",
+        "SELECT '24:00:00+03'::timetz",
+        "SELECT '10000-01-01'::timestamp",
+        "SELECT '-infinity'::timestamptz",
+        "SELECT interval '1000000000 days'",
+        "SELECT ARRAY['infinity'::date, NULL]",
+        "SELECT ARRAY['24:00'::time]",
+        "SELECT tsrange('2001-01-01', 'infinity')",
+        "SELECT 'infinity'::date, point(1, 2)",
+        "SELECT '24:00'::time, point(1, 2)",
+        "SELECT ARRAY['-infinity'::timestamptz], point(1, 2)",
+    )
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            for query in queries:
+                with pytest.raises(DataError):
+                    cursor.execute(query)
+                    cursor.fetchone()
+            cursor.execute("SELECT '9999-12-31'::date, '23:59:59.999999'::time")
+            assert cursor.fetchone() == (datetime.date.max, datetime.time.max)
 
 
 def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):

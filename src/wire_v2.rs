@@ -4187,7 +4187,8 @@ mod py_wire_v2 {
         WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{
-        bind_pg_params, widen_pg_float4, PgNumeric, WireDialect, WireError, WireParam, COERCE_NONE,
+        bind_pg_params, is_pg_temporal_type, widen_pg_float4, PgNumeric, WireDialect, WireError,
+        WireParam, COERCE_NONE,
     };
     use crate::NativeQueryPlan;
 
@@ -7237,14 +7238,21 @@ mod py_wire_v2 {
         }
     }
 
-    fn ensure_pg_text_has_no_nul(py: Python<'_>, text: &str) -> PyResult<()> {
-        if !text.as_bytes().contains(&0) {
-            return Ok(());
+    fn pg_data_error(py: Python<'_>, message: &'static str) -> PyErr {
+        match py.import("psycopg").and_then(|pg| pg.call_method1("DataError", (message,))) {
+            Ok(error) => PyErr::from_value(error),
+            Err(error) => error,
         }
-        let data_error = py.import("psycopg")?.getattr("DataError")?;
-        Err(PyErr::from_value(data_error.call1((
-            "PostgreSQL text fields cannot contain NUL (0x00) bytes",
-        ))?))
+    }
+
+    fn ensure_pg_text_has_no_nul(py: Python<'_>, text: &str) -> PyResult<()> {
+        if text.as_bytes().contains(&0) {
+            return Err(pg_data_error(
+                py,
+                "PostgreSQL text fields cannot contain NUL (0x00) bytes",
+            ));
+        }
+        Ok(())
     }
 
     fn bind_pg_dbapi_statement_param(
@@ -7252,13 +7260,12 @@ mod py_wire_v2 {
         obj: &Bound<'_, PyAny>,
         ty: &PgType,
     ) -> PyResult<PgDbapiBoundParam> {
-        if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+        if is_pg_temporal_type(ty)
             && let Ok(py_str) = obj.cast::<PyString>()
         {
             let text = py_str.to_str()?;
-            if !text.contains('\0') {
-                return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
-            }
+            ensure_pg_text_has_no_nul(py, text)?;
+            return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
         }
         if *ty == PgType::TSTZ_RANGE
             && let Ok(range) = extract_wire_param_item(py, obj, false)
@@ -7567,12 +7574,12 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
-                if matches!(*elem_ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+                if is_pg_temporal_type(elem_ty)
                     && infer_pg_param_oid_py(obj)? != ty.oid()
                     && let Ok(array) = extract_wire_param_item(py, obj, true)
                     && let Some(text) = array
-                        .timestamp_array_text(elem_ty)
-                        .map_err(|_| PyValueError::new_err("invalid timestamp array"))?
+                        .temporal_array_text(elem_ty)
+                        .map_err(|_| PyValueError::new_err("invalid temporal array"))?
                 {
                     return Ok(PgDbapiBoundParam::TextFmt(text));
                 }
@@ -7864,7 +7871,7 @@ mod py_wire_v2 {
                 let shifted = us.checked_sub(days * MICROS_PER_DAY)?;
                 pg_micros_to_ymdhmsu(shifted).map(|parts| (days, parts))
             })
-            .ok_or_else(|| PyValueError::new_err("timestamptz out of range"))?;
+            .ok_or_else(|| pg_data_error(py, "timestamptz out of range"))?;
         let Some(target_tz) = target_tz else {
             let tzinfo = use_tz.then_some(utc);
             return Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, tzinfo)?.into_any());
@@ -7955,13 +7962,13 @@ mod py_wire_v2 {
             1082 if raw.len() == 4 => {
                 let days = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let (y, m, d) = pg_days_to_ymd(days)
-                    .ok_or_else(|| PyValueError::new_err("date out of range"))?;
+                    .ok_or_else(|| pg_data_error(py, "date out of range"))?;
                 Ok(PyDate::new(py, y, m, d)?.into_any())
             }
             1083 if raw.len() == 8 => {
                 let us = i64::from_be_bytes(raw.try_into().unwrap());
                 if !(0..MICROS_PER_DAY).contains(&us) {
-                    return Err(PyValueError::new_err("time out of range"));
+                    return Err(pg_data_error(py, "time out of range"));
                 }
                 let total_secs = (us / 1_000_000) as u64;
                 let micro = (us % 1_000_000) as u32;
@@ -7973,7 +7980,7 @@ mod py_wire_v2 {
             1114 if raw.len() == 8 => {
                 let us = i64::from_be_bytes(raw.try_into().unwrap());
                 let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
-                    .ok_or_else(|| PyValueError::new_err("timestamp out of range"))?;
+                    .ok_or_else(|| pg_data_error(py, "timestamp out of range"))?;
                 Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
             }
             1184 if raw.len() == 8 => {
@@ -7985,7 +7992,7 @@ mod py_wire_v2 {
                 let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
                 let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
                 let (d, s, u) = pg_interval_to_dsu(days, us, months)
-                    .ok_or_else(|| PyValueError::new_err("interval out of timedelta range"))?;
+                    .ok_or_else(|| pg_data_error(py, "interval out of timedelta range"))?;
                 Ok(PyDelta::new(py, d, s, u, false)?.into_any())
             }
             26 if raw.len() == 4 => {
@@ -8163,7 +8170,7 @@ mod py_wire_v2 {
                     Some(raw) if raw.0.len() == 4 => {
                         let days = i32::from_be_bytes([raw.0[0], raw.0[1], raw.0[2], raw.0[3]]);
                         let (y, m, d) = pg_days_to_ymd(days)
-                            .ok_or_else(|| PyValueError::new_err("date out of range"))?;
+                            .ok_or_else(|| pg_data_error(py, "date out of range"))?;
                         Ok(PyDate::new(py, y, m, d)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8175,7 +8182,7 @@ mod py_wire_v2 {
                     Some(raw) if raw.0.len() == 8 => {
                         let us = i64::from_be_bytes(raw.0.try_into().unwrap());
                         if !(0..MICROS_PER_DAY).contains(&us) {
-                            return Err(PyValueError::new_err("time out of range"));
+                            return Err(pg_data_error(py, "time out of range"));
                         }
                         let total_secs = (us / 1_000_000) as u64;
                         let micro = (us % 1_000_000) as u32;
@@ -8194,7 +8201,7 @@ mod py_wire_v2 {
                         let us = i64::from_be_bytes(raw.0[0..8].try_into().unwrap());
                         let zone_secs = i32::from_be_bytes(raw.0[8..12].try_into().unwrap());
                         if !(0..MICROS_PER_DAY).contains(&us) {
-                            return Err(PyValueError::new_err("timetz out of range"));
+                            return Err(pg_data_error(py, "timetz out of range"));
                         }
                         let total_secs = (us / 1_000_000) as u64;
                         let micro = (us % 1_000_000) as u32;
@@ -8218,7 +8225,7 @@ mod py_wire_v2 {
                             return decode_pg_timestamptz(py, us, use_tz, tz);
                         }
                         let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
-                            .ok_or_else(|| PyValueError::new_err("timestamp out of range"))?;
+                            .ok_or_else(|| pg_data_error(py, "timestamp out of range"))?;
                         Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8241,7 +8248,7 @@ mod py_wire_v2 {
                         let days = i32::from_be_bytes(raw.0[8..12].try_into().unwrap());
                         let months = i32::from_be_bytes(raw.0[12..16].try_into().unwrap());
                         let (d, s, u) = pg_interval_to_dsu(days, us, months)
-                            .ok_or_else(|| PyValueError::new_err("interval out of timedelta range"))?;
+                            .ok_or_else(|| pg_data_error(py, "interval out of timedelta range"))?;
                         Ok(PyDelta::new(py, d, s, u, false)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8660,6 +8667,10 @@ mod py_wire_v2 {
             return Ok(py.None().into_bound(py));
         };
         let ty = unwrap_pg_domain(ty);
+        let load_temporal = || match text_loader {
+            Some(loader) => loader.call1((ty.oid(), s)),
+            None => Ok(s.into_pyobject(py)?.into_any()),
+        };
         match *ty {
             PgType::BOOL => {
                 let b = matches!(s, "t" | "true" | "TRUE" | "1");
@@ -8701,11 +8712,11 @@ mod py_wire_v2 {
             },
             PgType::DATE => match parse_iso_date(s) {
                 Some((y, m, d)) => Ok(PyDate::new(py, y, m, d)?.into_any()),
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             PgType::TIME => match parse_iso_time(s) {
                 Some((h, m, sec, us)) => Ok(PyTime::new(py, h, m, sec, us, None)?.into_any()),
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             PgType::TIMESTAMP | PgType::TIMESTAMPTZ => match parse_iso_datetime(s) {
                 Some(dt) => {
@@ -8768,7 +8779,7 @@ mod py_wire_v2 {
                         .into_any())
                     }
                 }
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             _ => {
                 if let PgKind::Array(elem_ty) = ty.kind()
