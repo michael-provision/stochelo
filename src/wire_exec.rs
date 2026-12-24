@@ -858,98 +858,42 @@ pub(crate) fn encode_pg_numeric_str(s: &str, out: &mut BytesMut) -> Result<(), S
         return Err(format!("invalid decimal literal: {s}"));
     }
 
-    let mut all_digits = String::with_capacity(int_raw.len() + frac_raw.len() + 8);
-    all_digits.push_str(int_raw);
-    all_digits.push_str(frac_raw);
-    let decimal_pos_signed = (int_raw.len() as i32) + exp10;
+    const MAX_DSCALE: i64 = 0x3fff;
+    let scale = (frac_raw.len() as i64 - i64::from(exp10)).max(0);
+    if scale > MAX_DSCALE || exp10 > i32::MAX / 2 {
+        return Err("value overflows numeric format".into());
+    }
 
-    let (int_part, frac_part) = if decimal_pos_signed <= 0 {
-        let pad = (-decimal_pos_signed) as usize;
-        let mut frac = String::with_capacity(pad + all_digits.len());
-        for _ in 0..pad {
-            frac.push('0');
-        }
-        frac.push_str(&all_digits);
-        (String::new(), frac)
-    } else if (decimal_pos_signed as usize) >= all_digits.len() {
-        let pad = (decimal_pos_signed as usize) - all_digits.len();
-        let mut intp = all_digits;
-        for _ in 0..pad {
-            intp.push('0');
-        }
-        (intp, String::new())
+    let mut mantissa = String::with_capacity(int_raw.len() + frac_raw.len());
+    mantissa.push_str(int_raw);
+    mantissa.push_str(frac_raw);
+    let significant = mantissa.trim_start_matches('0');
+    let leading_zeros = mantissa.len() - significant.len();
+    let digits = significant.trim_end_matches('0').as_bytes();
+    let (weight, padding) = if digits.is_empty() {
+        (0, 0)
     } else {
-        let split = decimal_pos_signed as usize;
-        (
-            all_digits[..split].to_string(),
-            all_digits[split..].to_string(),
-        )
+        let power = int_raw.len() as i64 + i64::from(exp10) - leading_zeros as i64 - 1;
+        let weight = i16::try_from(power.div_euclid(4))
+            .map_err(|_| "value overflows numeric format".to_string())?;
+        (weight, 3 - power.rem_euclid(4) as usize)
     };
-
-    let dscale = u16::try_from(frac_part.len()).map_err(|_| "dscale overflow".to_string())?;
-    let int_trimmed = int_part.trim_start_matches('0');
-    let frac_trimmed = frac_part.trim_end_matches('0');
-
-    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&0i16.to_be_bytes());
-        out.extend_from_slice(&0x0000u16.to_be_bytes());
-        out.extend_from_slice(&dscale.to_be_bytes());
-        return Ok(());
-    }
-
-    let mut int_groups: Vec<u16> = Vec::new();
-    if !int_trimmed.is_empty() {
-        let rem = int_trimmed.len() % 4;
-        let mut idx = 0;
-        if rem != 0 {
-            let chunk = &int_trimmed[..rem];
-            int_groups.push(chunk.parse::<u16>().unwrap());
-            idx = rem;
-        }
-        while idx < int_trimmed.len() {
-            let chunk = &int_trimmed[idx..idx + 4];
-            int_groups.push(chunk.parse::<u16>().unwrap());
-            idx += 4;
-        }
-    }
-
-    let mut frac_groups: Vec<u16> = Vec::new();
-    if !frac_trimmed.is_empty() {
-        let mut idx = 0;
-        while idx < frac_trimmed.len() {
-            let end = (idx + 4).min(frac_trimmed.len());
-            let mut val = frac_trimmed[idx..end].parse::<u16>().unwrap();
-            for _ in 0..(4 - (end - idx)) {
-                val *= 10;
-            }
-            frac_groups.push(val);
-            idx += 4;
-        }
-    }
-
-    let mut weight: i32 = (int_groups.len() as i32) - 1;
-    let mut digits = int_groups;
-    digits.extend(frac_groups);
-
-    while let Some(&0) = digits.first() {
-        digits.remove(0);
-        weight -= 1;
-    }
-    while let Some(&0) = digits.last() {
-        digits.pop();
-    }
-
-    let ndigits = u16::try_from(digits.len()).map_err(|_| "ndigits overflow".to_string())?;
-    let weight_i16 = i16::try_from(weight).map_err(|_| "weight overflow".to_string())?;
-    let sign: u16 = if neg { 0x4000 } else { 0x0000 };
-
+    let ndigits = u16::try_from((padding + digits.len()).div_ceil(4))
+        .map_err(|_| "ndigits overflow".to_string())?;
+    let sign: u16 = if neg && ndigits != 0 { 0x4000 } else { 0 };
     out.extend_from_slice(&ndigits.to_be_bytes());
-    out.extend_from_slice(&weight_i16.to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
     out.extend_from_slice(&sign.to_be_bytes());
-    out.extend_from_slice(&dscale.to_be_bytes());
-    for d in digits {
-        out.extend_from_slice(&d.to_be_bytes());
+    out.extend_from_slice(&(scale as u16).to_be_bytes());
+
+    let mut decimal_digits =
+        std::iter::repeat_n(0u16, padding).chain(digits.iter().map(|b| u16::from(b - b'0')));
+    for _ in 0..ndigits {
+        let mut group = 0u16;
+        for _ in 0..4 {
+            group = group * 10 + decimal_digits.next().unwrap_or(0);
+        }
+        out.extend_from_slice(&group.to_be_bytes());
     }
     Ok(())
 }
@@ -957,7 +901,7 @@ pub(crate) fn encode_pg_numeric_str(s: &str, out: &mut BytesMut) -> Result<(), S
 pub(crate) fn encode_pg_numeric_vec(s: &str) -> Result<Vec<u8>, WireError> {
     let mut buf = BytesMut::new();
     encode_pg_numeric_str(s, &mut buf).map_err(|_| WireError::UnsupportedParam)?;
-    Ok(buf.to_vec())
+    Ok(buf.into())
 }
 
 #[cfg(any(feature = "python", test))]
@@ -6108,6 +6052,48 @@ mod tests {
         assert_eq!(pg_cnt, 2);
         assert!(pg.contains("WHERE \"t\".\"a\" = $1 "));
         assert!(pg.ends_with("AND \"t\".\"b\" = $2 /* end='100%' */"));
+    }
+
+    #[test]
+    fn pg_numeric_encoding_respects_wire_limits() {
+        for input in [
+            "1e-16384",
+            "0e-16384",
+            "1e131072",
+            "1e2147483647",
+            "1e-2147483648",
+            "0e1073741824",
+        ] {
+            let mut out = BytesMut::from(&b"prefix"[..]);
+            assert!(encode_pg_numeric_str(input, &mut out).is_err(), "{input}");
+            assert_eq!(&out[..], b"prefix");
+        }
+    }
+
+    #[test]
+    fn pg_numeric_encoding_preserves_exponent_alignment_and_scale() {
+        for (input, weight, scale, sign, digits) in [
+            ("1e131071", 32767, 0, 0, vec![1000]),
+            ("1e-16383", -4096, 16383, 0, vec![10]),
+            ("-001.2345678e-8", -2, 15, 0x4000, vec![1, 2345, 6780]),
+            ("0.00012e5", 0, 0, 0, vec![12]),
+            ("1.00e-2", -1, 4, 0, vec![100]),
+            ("-0.000", 0, 3, 0, vec![]),
+            ("0e1073741823", 0, 0, 0, vec![]),
+        ] {
+            let bytes = encode_pg_numeric_vec(input).unwrap();
+            let decoded = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+            assert_eq!(
+                decoded,
+                PgNumeric {
+                    weight,
+                    sign,
+                    dscale: scale,
+                    digits
+                },
+                "{input}"
+            );
+        }
     }
 
     #[test]
