@@ -5048,15 +5048,23 @@ mod py_wire_v2 {
             return Ok(SqliteValue::Integer(if b { 1 } else { 0 }));
         }
         if obj.is_instance_of::<PyInt>() {
-            let n: i64 = obj.extract()?;
+            let n: i64 = obj.extract().map_err(|err: PyErr| {
+                if err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+                    pyo3::exceptions::PyOverflowError::new_err(
+                        "Python int too large to convert to SQLite INTEGER",
+                    )
+                } else {
+                    err
+                }
+            })?;
             return Ok(SqliteValue::Integer(n));
         }
         if obj.is_instance_of::<PyFloat>() {
             let f: f64 = obj.extract()?;
             return Ok(SqliteValue::Real(f));
         }
-        if let Ok(s) = obj.extract::<String>() {
-            return Ok(SqliteValue::Text(s));
+        if obj.is_instance_of::<PyString>() {
+            return Ok(SqliteValue::Text(obj.extract()?));
         }
         if obj.is_instance_of::<PyBytes>() {
             let b: Vec<u8> = obj.extract()?;
@@ -5087,7 +5095,6 @@ mod py_wire_v2 {
             let s: String = obj.getattr("hex")?.extract()?;
             return Ok(SqliteValue::Text(s));
         }
-        let _ = py;
         let s: String = obj.str()?.extract()?;
         Ok(SqliteValue::Text(s))
     }
@@ -5811,57 +5818,146 @@ mod py_wire_v2 {
         }
     }
 
+    struct SqliteAdapters {
+        registry: Py<PyDict>,
+        protocol: Py<PyAny>,
+        adapt: Py<PyAny>,
+    }
+
+    impl SqliteAdapters {
+        fn get(py: Python<'_>) -> PyResult<&'static Self> {
+            static ADAPTERS: PyOnceLock<SqliteAdapters> = PyOnceLock::new();
+            ADAPTERS.get_or_try_init(py, || {
+                let sqlite = py.import("sqlite3")?;
+                Ok(Self {
+                    registry: sqlite.getattr("adapters")?.cast_into::<PyDict>()?.unbind(),
+                    protocol: sqlite.getattr("PrepareProtocol")?.unbind(),
+                    adapt: sqlite.getattr("adapt")?.unbind(),
+                })
+            })
+        }
+
+        fn direct_row(&self, params: &Bound<'_, PyAny>) -> PyResult<bool> {
+            if !params.is_exact_instance_of::<PyTuple>()
+                && !params.is_exact_instance_of::<PyList>()
+            {
+                return Ok(false);
+            }
+            let py = params.py();
+            let registry = self.registry.bind(py);
+            let protocol = self.protocol.bind(py);
+            for value in params.try_iter()? {
+                let value = value?;
+                let primitive = value.is_none()
+                    || value.is_exact_instance_of::<PyInt>()
+                    || value.is_exact_instance_of::<PyFloat>()
+                    || value.is_exact_instance_of::<PyString>()
+                    || value.is_exact_instance_of::<PyBytes>()
+                    || value.is_exact_instance_of::<PyBool>()
+                    || value.is_exact_instance_of::<PyByteArray>();
+                if !primitive || registry.contains((value.get_type(), protocol))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
+        fn adapt_value<'py>(
+            &self,
+            idx: usize,
+            value: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let py = value.py();
+            let adapted = self.adapt.bind(py).call1((value, self.protocol.bind(py), value))?;
+            if adapted.is_none()
+                || adapted.is_instance_of::<PyInt>()
+                || adapted.is_instance_of::<PyFloat>()
+                || adapted.is_instance_of::<PyString>()
+                || adapted.is_instance_of::<PyBytes>()
+            {
+                return Ok(adapted);
+            }
+            if unsafe { ffi::PyObject_CheckBuffer(adapted.as_ptr()) } != 0 {
+                let view = pyo3::types::PyMemoryView::from(&adapted)?;
+                if !view.getattr("c_contiguous")?.is_truthy()? {
+                    return Err(pyo3::exceptions::PyBufferError::new_err(
+                        "memoryview: underlying buffer is not C-contiguous",
+                    ));
+                }
+                return view.call_method0("tobytes");
+            }
+            let ty = adapted.get_type().name()?;
+            Err(sqlite_programming_err_to_py(
+                py,
+                format!("Error binding parameter {idx}: type '{ty}' is not supported"),
+            ))
+        }
+
+        fn adapt_row<'py>(
+            &self,
+            names: &[Option<String>],
+            row: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyTuple>> {
+            let py = row.py();
+            let mut values = Vec::with_capacity(names.len());
+            if let Ok(mapping) = row.cast::<PyMapping>() {
+                for (i, name) in names.iter().enumerate() {
+                    let idx = i + 1;
+                    let key = name.as_deref().ok_or_else(|| {
+                        sqlite_programming_err_to_py(
+                            py,
+                            format!("Binding {idx} has no name, but you supplied a dictionary (which has only names)."),
+                        )
+                    })?;
+                    let value = mapping.get_item(key).map_err(|err| {
+                        if err.is_instance_of::<PyKeyError>(py) {
+                            sqlite_programming_err_to_py(
+                                py,
+                                format!("You did not supply a value for binding parameter :{key}."),
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                    values.push(self.adapt_value(idx, &value)?);
+                }
+            } else {
+                let seq = row.cast::<PySequence>().map_err(|_| {
+                    sqlite_programming_err_to_py(py, "parameters are of unsupported type".to_owned())
+                })?;
+                ensure_sqlite_param_count(py, names.len(), seq.len()?)?;
+                for i in 0..names.len() {
+                    values.push(self.adapt_value(i + 1, &seq.get_item(i)?)?);
+                }
+            }
+            PyTuple::new(py, values)
+        }
+    }
+
+    fn ensure_sqlite_param_count(py: Python<'_>, expected: usize, given: usize) -> PyResult<()> {
+        if given == expected {
+            return Ok(());
+        }
+        Err(sqlite_programming_err_to_py(
+            py,
+            format!(
+                "Incorrect number of bindings supplied. The current statement uses {expected}, and there are {given} supplied."
+            ),
+        ))
+    }
+
     fn bind_sqlite_params(
         py: Python<'_>,
         stmt: &mut rusqlite::Statement<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let expected = stmt.parameter_count();
-        let count_error = |given: usize| {
-            sqlite_programming_err_to_py(
-                py,
-                format!(
-                    "Incorrect number of bindings supplied. The current statement uses {expected}, and there are {given} supplied."
-                ),
-            )
+        let Some(p) = params else {
+            return ensure_sqlite_param_count(py, expected, 0);
         };
-        let Some(p) = params.filter(|p| !p.is_none()) else {
-            return if expected == 0 {
-                Ok(())
-            } else {
-                Err(count_error(0))
-            };
-        };
-        if let Ok(mapping) = p.cast::<PyMapping>() {
-            for idx in 1..=expected {
-                let name = stmt.parameter_name(idx).ok_or_else(|| {
-                    sqlite_programming_err_to_py(
-                        py,
-                        format!("Binding {idx} has no name, but you supplied a dictionary (which has only names)."),
-                    )
-                })?;
-                let key = &name[1..];
-                let value = mapping.get_item(key).map_err(|err| {
-                    if err.is_instance_of::<PyKeyError>(py) {
-                        sqlite_programming_err_to_py(
-                            py,
-                            format!("You did not supply a value for binding parameter :{key}."),
-                        )
-                    } else {
-                        err
-                    }
-                })?;
-                stmt.raw_bind_parameter(idx, py_to_sqlite_value(py, &value)?)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-            }
-            return Ok(());
-        }
         let seq = p.cast::<PySequence>()?;
-        let len = seq.len()?;
-        if len != expected {
-            return Err(count_error(len));
-        }
-        for idx in 0..len {
+        ensure_sqlite_param_count(py, expected, seq.len()?)?;
+        for idx in 0..expected {
             let item = seq.get_item(idx)?;
             let val = py_to_sqlite_value(py, &item)?;
             stmt.raw_bind_parameter(idx + 1, val)
@@ -5886,33 +5982,51 @@ mod py_wire_v2 {
             })
         }
 
-        fn execute_batch_rows<'py>(
-            guard: &mut SqliteSessionCore,
+        fn dbapi_guard(
+            &self,
+            py: Python<'_>,
+        ) -> PyResult<std::sync::MutexGuard<'_, SqliteSessionCore>> {
+            self.ensure_owner_pid(py)?;
+            self.inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))
+        }
+
+        fn prepare_bindings<'a>(
+            guard: &'a SqliteSessionCore,
             py: Python<'_>,
             sql: &str,
-            rows: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
-        ) -> PyResult<i64> {
+            batch: bool,
+        ) -> PyResult<rusqlite::CachedStatement<'a>> {
             let conn = Self::dbapi_connection(py, guard)?;
-            let mut stmt = conn
-                .prepare_cached(sql)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
-            if stmt.readonly() {
+            let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+            if batch && stmt.readonly() {
                 return Err(sqlite_programming_err_to_py(
                     py,
                     "executemany() can only execute DML statements.".to_owned(),
                 ));
             }
-            let mut total: i64 = 0;
             SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
-            for item in rows {
-                let row_params = item?;
-                stmt.clear_bindings();
-                bind_sqlite_params(py, &mut stmt, Some(&row_params))?;
-                let changed = stmt.raw_execute().map_err(|e| sqlite_err_to_py(py, e))?;
-                total += changed as i64;
-            }
-            Ok(total)
+            Ok(stmt)
+        }
+
+        fn parameter_names(stmt: &rusqlite::Statement<'_>) -> Vec<Option<String>> {
+            (1..=stmt.parameter_count())
+                .map(|i| stmt.parameter_name(i).map(|name| name[1..].to_owned()))
+                .collect()
+        }
+
+        fn execute_batch_row(
+            py: Python<'_>,
+            stmt: &mut rusqlite::Statement<'_>,
+            row: &Bound<'_, PyAny>,
+        ) -> PyResult<i64> {
+            stmt.clear_bindings();
+            bind_sqlite_params(py, stmt, Some(row))?;
+            stmt.raw_execute()
+                .map(|n| n as i64)
+                .map_err(|e| sqlite_err_to_py(py, e))
         }
 
         #[inline]
@@ -6511,10 +6625,18 @@ mod py_wire_v2 {
         )> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let adapted = match params {
+                Some(row) if !SqliteAdapters::get(py)?.direct_row(row)? => {
+                    let names = {
+                        let guard = self.dbapi_guard(py)?;
+                        let stmt = Self::prepare_bindings(&guard, py, sql, false)?;
+                        Self::parameter_names(&stmt)
+                    };
+                    Some(SqliteAdapters::get(py)?.adapt_row(&names, row)?)
+                }
+                _ => None,
+            };
+            let guard = self.dbapi_guard(py)?;
             let conn = Self::dbapi_connection(py, &guard)?;
 
             let kw = first_sql_keyword(sql);
@@ -6524,10 +6646,12 @@ mod py_wire_v2 {
                 i64,
                 Option<i64>,
             )> {
-                SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
+                if adapted.is_none() {
+                    SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
+                        .map_err(|e| sqlite_err_to_py(py, e))?;
+                }
                 stmt.clear_bindings();
-                bind_sqlite_params(py, stmt, params)?;
+                bind_sqlite_params(py, stmt, adapted.as_ref().map(|row| row.as_any()).or(params))?;
 
                 let col_count = stmt.column_count();
                 if col_count == 0 {
@@ -6612,28 +6736,38 @@ mod py_wire_v2 {
         ) -> PyResult<i64> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
             let rowcount = |total| if is_dml_keyword(first_sql_keyword(sql)) { total } else { -1 };
-            if param_list.is_exact_instance_of::<PyList>()
-                || param_list.is_exact_instance_of::<PyTuple>()
-            {
-                return Self::execute_batch_rows(&mut guard, py, sql, param_list.try_iter()?)
-                    .map(rowcount);
-            }
+            let adapters = SqliteAdapters::get(py)?;
+            let mut rows = param_list.try_iter()?;
+            let mut total = 0;
+            let mut pending = None;
+            let names = {
+                let guard = self.dbapi_guard(py)?;
+                let mut stmt = Self::prepare_bindings(&guard, py, sql, true)?;
+                if param_list.is_exact_instance_of::<PyList>()
+                    || param_list.is_exact_instance_of::<PyTuple>()
+                {
+                    for item in rows.by_ref() {
+                        let row = item?;
+                        if !adapters.direct_row(&row)? {
+                            pending = Some(Ok(row));
+                            break;
+                        }
+                        total += Self::execute_batch_row(py, &mut stmt, &row)?;
+                    }
+                    if pending.is_none() {
+                        return Ok(rowcount(total));
+                    }
+                }
+                Self::parameter_names(&stmt)
+            };
 
-            let mut total = Self::execute_batch_rows(&mut guard, py, sql, std::iter::empty())?;
-            drop(guard);
-            for item in param_list.try_iter()? {
-                let row = item?;
-                self.ensure_owner_pid(py)?;
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-                total += Self::execute_batch_rows(&mut guard, py, sql, std::iter::once(Ok(row)))?;
+            for item in pending.into_iter().chain(rows) {
+                let row = adapters.adapt_row(&names, &item?)?;
+                let guard = self.dbapi_guard(py)?;
+                let conn = Self::dbapi_connection(py, &guard)?;
+                let mut stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+                total += Self::execute_batch_row(py, &mut stmt, row.as_any())?;
             }
             Ok(rowcount(total))
         }
