@@ -5177,6 +5177,7 @@ mod py_wire_v2 {
     fn sqlite_value_ref_to_py<'py>(
         py: Python<'py>,
         vref: SqliteValueRef<'_>,
+        on_invalid_text: impl FnOnce() -> PyResult<()>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match vref {
             SqliteValueRef::Null => Ok(py.None().into_bound(py)),
@@ -5184,7 +5185,10 @@ mod py_wire_v2 {
             SqliteValueRef::Real(f) => Ok(f.into_pyobject(py)?.into_any()),
             SqliteValueRef::Text(b) => match std::str::from_utf8(b) {
                 Ok(s) => Ok(s.into_pyobject(py)?.into_any()),
-                Err(_) => Ok(PyBytes::new(py, b).into_any()),
+                Err(_) => {
+                    on_invalid_text()?;
+                    Ok(PyBytes::new(py, b).into_any())
+                }
             },
             SqliteValueRef::Blob(b) => Ok(PyBytes::new(py, b).into_any()),
         }
@@ -5219,7 +5223,7 @@ mod py_wire_v2 {
                     .map_err(|_| PyValueError::new_err("invalid SQLite text"))?
                     .into_pyobject(py)?
                     .into_any(),
-                value => sqlite_value_ref_to_py(py, value)?,
+                value => sqlite_value_ref_to_py(py, value, || Ok(()))?,
             };
             args.push(arg);
         }
@@ -6725,12 +6729,13 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (sql, params=None))]
+        #[pyo3(signature = (sql, params=None, *, invalid_text=None))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
             sql: &str,
             params: Option<&Bound<'py, PyAny>>,
+            invalid_text: Option<&Bound<'py, PyDict>>,
         ) -> PyResult<(
             Bound<'py, PyList>,
             Option<Vec<(String, Option<String>)>>,
@@ -6800,9 +6805,14 @@ mod py_wire_v2 {
                         return Err(PyErr::fetch(py));
                     }
                     let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                    for idx in 0..col_count {
+                    for (idx, (name, _)) in col_meta.iter().enumerate() {
                         let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
-                        let py_val = sqlite_value_ref_to_py(py, vref)?;
+                        let py_val = sqlite_value_ref_to_py(py, vref, || {
+                            if let Some(cells) = invalid_text {
+                                cells.set_item((out_rows.len(), idx), name)?;
+                            }
+                            Ok(())
+                        })?;
                         unsafe {
                             ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
                         }
@@ -7337,7 +7347,7 @@ mod py_wire_v2 {
                                 }
                                 pyo3::Bound::from_owned_ptr(py, ptr).unbind()
                             },
-                            other => sqlite_value_ref_to_py(py, other)?.unbind(),
+                            other => sqlite_value_ref_to_py(py, other, || Ok(()))?.unbind(),
                         });
                     }
                     row_count += 1;

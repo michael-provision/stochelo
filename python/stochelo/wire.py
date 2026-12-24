@@ -562,6 +562,8 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
     options = conn.settings_dict.get("OPTIONS") or {}
     if options.get("detect_types", flags) != flags:
         return True
+    if getattr(conn.connection, "text_factory", str) is not str:
+        return True
     for live, expected in ((db.adapters, adapters), (db.converters, converters)):
         if len(live) != len(expected):
             return True

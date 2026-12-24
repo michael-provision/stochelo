@@ -64,6 +64,7 @@ def _is_debug_or_logged(conn: Any) -> bool:
 
 
 _DEFAULT_DETECT_TYPES = Database.PARSE_DECLTYPES | Database.PARSE_COLNAMES
+_SQLITE_DECODE_ERROR_BYTES = 198
 
 
 def _extract_col_name_and_converter(raw_name: str, decl_type: str | None, detect_types: int):
@@ -133,6 +134,7 @@ class _RustSqliteDbapiCursor:
         self._closed: bool = False
         self._executing = False
         self._converters: list[tuple[int, Any]] = []
+        self._invalid_text: dict[tuple[int, int], str] = {}
 
     @property
     def arraysize(self) -> int:
@@ -162,6 +164,7 @@ class _RustSqliteDbapiCursor:
     def _clear_result(self) -> None:
         self.description = None
         self._converters.clear()
+        self._invalid_text.clear()
         self._rows = []
         self._idx = 0
         self._rowcount = -1
@@ -191,7 +194,9 @@ class _RustSqliteDbapiCursor:
             self._executing = False
 
     def _execute(self, query: str, params: Any) -> "_RustSqliteDbapiCursor":
-        rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(query, params)
+        rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(
+            query, params, invalid_text=self._invalid_text
+        )
         self._rowcount = rowcount
         if lastrowid is not None:
             self.lastrowid = lastrowid
@@ -239,19 +244,46 @@ class _RustSqliteDbapiCursor:
         if self._idx >= len(self._rows):
             return None
         row = self._rows[self._idx]
-        if self._converters:
+        if self._converters or self._invalid_text or self.connection.text_factory is not str:
             self._executing = True
             try:
+                conn = self.connection
                 values = list(row)
+                start = 0
                 for idx, converter in self._converters:
-                    if values[idx] is not None:
-                        data = self.connection._converter_bytes(values[idx])
+                    if start < idx and (self._invalid_text or conn.text_factory is not str):
+                        self._convert_text(values, start, idx)
+                    value = values[idx]
+                    if type(value) is int and value in (0, 1):
+                        values[idx] = converter((b"0", b"1")[value])
+                    elif value is not None:
+                        data = conn._converter_bytes(value)
                         values[idx] = converter(data) if data else None
+                    start = idx + 1
+                if start < len(row) and (self._invalid_text or conn.text_factory is not str):
+                    self._convert_text(values, start, len(row))
                 row = tuple(values)
             finally:
                 self._executing = False
         self._idx += 1
         return row
+
+    def _convert_text(self, values: list[Any], start: int, end: int) -> None:
+        for idx in range(start, end):
+            value = values[idx]
+            factory = self.connection.text_factory
+            if isinstance(value, str):
+                if factory is not str:
+                    values[idx] = factory(value.encode())
+            elif self._invalid_text and (self._idx, idx) in self._invalid_text:
+                if factory is str:
+                    column = self._invalid_text[self._idx, idx]
+                    limit = _SQLITE_DECODE_ERROR_BYTES
+                    message = b"Could not decode to UTF-8 column '%s' with text '%s'" % (
+                        column.encode(), value[:limit].partition(b"\0")[0]
+                    )
+                    raise Database.OperationalError(message[:limit].decode("ascii", errors="replace"))
+                values[idx] = factory(value)
 
     def fetchmany(self, size: Any = _DEFAULT_FETCH_SIZE) -> list[tuple[Any, ...]]:
         self._check_open()
@@ -261,7 +293,7 @@ class _RustSqliteDbapiCursor:
         if self._idx >= len(self._rows):
             return []
         end = min(self._idx + n, len(self._rows))
-        if self._converters:
+        if self._converters or self._invalid_text or self.connection.text_factory is not str:
             return list(islice(self, end - self._idx))
         out = self._rows[self._idx : end]
         self._idx = end
@@ -271,7 +303,7 @@ class _RustSqliteDbapiCursor:
         self._check_open()
         if self._idx >= len(self._rows):
             return []
-        if self._converters:
+        if self._converters or self._invalid_text or self.connection.text_factory is not str:
             return list(self)
         out = self._rows[self._idx :]
         self._idx = len(self._rows)
@@ -282,6 +314,7 @@ class _RustSqliteDbapiCursor:
         self._closed = True
         self._rowcount = self.rowcount
         self._converters.clear()
+        self._invalid_text.clear()
         self._rows = []
 
     def __iter__(self):
@@ -306,6 +339,7 @@ class _RustSqliteDbapiConnection:
     ) -> None:
         self._session = session
         self._detect_types = detect_types
+        self.text_factory: Any = str
         self._float_formatter: Database.Connection | None = None
         self._closed = False
 
