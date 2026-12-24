@@ -4804,9 +4804,9 @@ def _resolve_items_converters(
                 bool_mask.append(False)
                 if isinstance(scalar_meta.coerce_kind, tuple):
                     coercions.append((idx, scalar_meta.coerce_kind))
-                elif scalar_meta.coerce_kind in ("int", "float", "str", "json", "json_key") or (
-                    scalar_meta.coerce_kind in RICH_VALUE_KINDS
-                ):
+                elif scalar_meta.coerce_kind in (
+                    "int", "float", "str", "json", "json_key", "json_array"
+                ) or scalar_meta.coerce_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, scalar_meta.coerce_kind))
                 elif scalar_meta.coerce_kind is None and scalar_meta.value_kind == "json":
                     coercions.append((idx, "json_key"))
@@ -4829,6 +4829,7 @@ def _resolve_items_converters(
                     "str",
                     "json",
                     "json_key",
+                    "json_array",
                     "bool",
                 ) or agg_meta.coerce_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, agg_meta.coerce_kind))
