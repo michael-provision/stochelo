@@ -175,10 +175,11 @@ from stochelo.upserts import (
     _resolve_upsert_deferred_specs,
     _upsert_returns_supplied_pk,
     apply_bulk_create_results,
-    has_now_db_default_in_objs,
+    build_insert_returning_sql,
     iter_bulk_create_statements,
     needs_bulk_returning_plan,
     prepare_bulk_create_returning_group,
+    prepare_save_insert,
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
@@ -6728,6 +6729,31 @@ def _has_any_save_signals(cls: type[models.Model]) -> bool:
     )
 
 
+async def _async_insert_returning(
+    target: _AsyncExecTarget,
+    schema: ModelNativeSchema,
+    active_specs: tuple[FieldSpec, ...],
+    db_params: tuple[Any, ...],
+) -> list[tuple[FieldSpec, Any]] | None:
+    conn = target.conn
+    sql, ret_specs = build_insert_returning_sql(schema, conn, active_specs)
+    ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
+    params = _resolve_wire_params(db_params, conn)
+    if ret_meta is None or params is None:
+        return None
+    coercions, converters = ret_meta
+    rows = await _target_exec_write_returning(target, sql, params, coercions)
+    if rows is None:
+        return None
+    if not rows:
+        if target.last_short_circuited:
+            return []
+        raise RuntimeError("INSERT RETURNING did not return expected columns")
+    if converters:
+        rows = apply_row_converters(rows, list(converters), conn)
+    return list(zip(ret_specs, rows[0]))
+
+
 async def _async_create_on_target(
     target: _AsyncExecTarget,
     db_alias: str,
@@ -6782,7 +6808,7 @@ async def _async_create_on_target(
         all_values,
         fields_cache,
         include_pk,
-        omitted_now_entries,
+        omitted_entries,
         payload_reason,
     ) = prepare_create_payload(schema, kwargs)
     if not ok_payload or db_params is None or all_values is None:
@@ -6790,53 +6816,16 @@ async def _async_create_on_target(
 
     returning_pk = (not include_pk) and schema.pk_is_auto
 
-    if omitted_now_entries:
-        base_specs = (
-            schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
-        )
-        omitted_attnames = {s.attname for _, s in omitted_now_entries}
+    if schema.allowed_db_returning_field_objs:
+        base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        omitted_attnames = {s.attname for _, s in omitted_entries}
         active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
-        omitted_specs = tuple(s for _, s in omitted_now_entries)
-        ret_specs: list[FieldSpec] = []
-        if returning_pk:
-            ret_specs.append(schema.pk_spec)
-        ret_specs.extend(omitted_specs)
-        ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
-        if ret_meta is None:
-            return False, None, "non_primitive_or_converter"
-        ret_coercions_b, ret_converters = ret_meta
-        qn = conn.ops.quote_name
-        table_q = qn(schema.table)
-        if active_specs:
-            cols_sql = ", ".join(qn(s.column) for s in active_specs)
-            ph_sql = ", ".join(["%s"] * len(active_specs))
-            sql_str = f"INSERT INTO {table_q} ({cols_sql}) VALUES ({ph_sql})"
-            resolved_params = _resolve_wire_params(db_params, conn)
-            if resolved_params is None:
-                return False, None, "non_primitive_or_converter"
-        else:
-            sql_str = f"INSERT INTO {table_q} DEFAULT VALUES"
-            resolved_params = ()
-        ret_sql = ", ".join(qn(s.column) for s in ret_specs)
-        sql_str = f"{sql_str} RETURNING {ret_sql}"
-        wire_rows = await _target_exec_write_returning(
-            target,
-            sql_str,
-            resolved_params,
-            ret_coercions_b,
-        )
-        if wire_rows is None:
+        returned = await _async_insert_returning(target, schema, active_specs, db_params)
+        if returned is None:
             return False, None, "async_wire_exec_fallback"
-        if not wire_rows:
-            raise RuntimeError("INSERT RETURNING did not return expected columns")
-        if ret_converters:
-            wire_rows = apply_row_converters(wire_rows, list(ret_converters), conn)
         values_list = list(all_values)
-        idx_by_attname = {spec.attname: idx for idx, spec in omitted_now_entries}
-        if returning_pk:
-            idx_by_attname[schema.pk_spec.attname] = schema.pk_index
-        for rspec, rval in zip(ret_specs, wire_rows[0]):
-            values_list[idx_by_attname[rspec.attname]] = rval
+        for spec, value in returned:
+            values_list[schema.col_index_by_column[spec.column]] = value
         final_values = tuple(values_list)
     else:
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
@@ -8820,8 +8809,22 @@ async def patched_model_asave_impl(
         )
         returning_pk = (not include_pk) and schema.pk_is_auto
 
-        if schema.now_db_default_fields and has_now_db_default_in_objs([self], schema):
-            return await _fb("now_db_default")
+        pending_ins_defaults: list[tuple[str, Any]] = []
+        if schema.allowed_db_returning_field_objs:
+            prepared = prepare_save_insert(self, insert_specs, conn, pending_ins_defaults)
+            if prepared is None:
+                return await _fb("unsupported_filter_or_value")
+            returned = await _async_insert_returning(target, schema, *prepared)
+            if returned is None:
+                return await _fb("async_wire_exec_fallback")
+            for att, val in pending_ins_defaults:
+                self.__dict__[att] = val
+            for spec, value in returned:
+                setattr(self, spec.attname, value)
+            self._state.db = db_alias
+            self._state.adding = False
+            _record_target_wire_execution(target)
+            return
 
         insert_attnames = (
             schema.insert_attnames_with_pk if include_pk else schema.insert_attnames_without_pk
@@ -8834,7 +8837,6 @@ async def patched_model_asave_impl(
         ins_all_fast = (
             schema.all_fields_with_pk_fast if include_pk else schema.all_fields_without_pk_fast
         )
-        pending_ins_defaults: list[tuple[str, Any]] = []
         ins_params = _extract_instance_params_any(
             self,
             insert_specs,

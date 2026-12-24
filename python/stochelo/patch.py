@@ -233,9 +233,9 @@ from stochelo.telemetry import (
     suppress_telemetry,
 )
 from stochelo.upserts import (
+    _execute_native_insert,
     _is_nested_fallback,
     execute_bulk_create_returning_group,
-    execute_single_insert_with_now_defaults,
     native_bulk_create_with_conflicts,
     native_bulk_update,
     native_get_or_create,
@@ -8243,98 +8243,35 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         all_values,
         fields_cache,
         include_pk,
-        omitted_now_entries,
+        omitted_entries,
         payload_reason,
     ) = prepare_create_payload(schema, kwargs)
     if (
         not ok_payload
         or db_params is None
         or all_values is None
-        or (omitted_now_entries and not conn.features.can_return_columns_from_insert)
+        or (schema.allowed_db_returning_field_objs and not conn.features.can_return_columns_from_insert)
     ):
         record_fallback_execution(payload_reason or "unsupported_filter_or_value")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
-    returning_pk = (not include_pk) and schema.pk_is_auto
-
-    if omitted_now_entries:
-        base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
-        omitted_attnames = {s.attname for _, s in omitted_now_entries}
-        active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
-        omitted_specs = tuple(s for _, s in omitted_now_entries)
-        try:
-            returned_pairs = execute_single_insert_with_now_defaults(
-                schema, conn, active_specs, omitted_specs, db_params, returning_pk
-            )
-        except Exception as exc:
-            if conn.in_atomic_block:
-                conn.needs_rollback = True
-                conn.rollback_exc = exc
-            raise
-        values_list = list(all_values)
-        idx_by_attname = {spec.attname: idx for idx, spec in omitted_now_entries}
-        if returning_pk:
-            idx_by_attname[schema.pk_spec.attname] = schema.pk_index
-        for rspec, rval in returned_pairs:
-            values_list[idx_by_attname[rspec.attname]] = rval
-        final_values = tuple(values_list)
-    else:
-        sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
-        try:
-            wire_ok, wire_res = try_execute_wire_write(
-                conn, sql_str, db_params, returning_single=returning_pk
-            )
-            if wire_ok and wire_res is not None:
-                if returning_pk:
-                    _, ret_val = wire_res
-                    if ret_val is None:
-                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
-                    pk_idx = schema.pk_index
-                    if pk_idx == 0:
-                        final_values = (ret_val, *all_values[1:])
-                    else:
-                        values_list = list(all_values)
-                        values_list[pk_idx] = ret_val
-                        final_values = tuple(values_list)
-                else:
-                    final_values = all_values
-            else:
-                with conn.cursor() as cursor:
-                    cursor.execute(sql_str, resolve_db_params(db_params, conn))
-                    if returning_pk:
-                        row = cursor.fetchone()
-                        if row is None:
-                            raise RuntimeError("INSERT RETURNING did not return generated primary key")
-                        pk_idx = schema.pk_index
-                        if pk_idx == 0:
-                            final_values = (row[0], *all_values[1:])
-                        else:
-                            values_list = list(all_values)
-                            values_list[pk_idx] = row[0]
-                            final_values = tuple(values_list)
-                    else:
-                        final_values = all_values
-        except Exception as exc:
-            if conn.in_atomic_block:
-                conn.needs_rollback = True
-                conn.rollback_exc = exc
-            raise
-
-    instance = hydrate_single_model(
-        self.model,
-        ModelState,
-        db_alias,
-        schema.attnames,
-        final_values,
-        fields_cache if fields_cache else None,
-    )
-    if fields_cache:
-        for fk_name, rel_obj in fields_cache.items():
-            if rel_obj is not None:
-                fk_spec = schema.forward_fks_by_name.get(fk_name)
-                if fk_spec is not None and fk_spec.reverse_cache_name is not None:
-                    rel_obj._state.fields_cache[fk_spec.reverse_cache_name] = instance
+    try:
+        instance = _execute_native_insert(
+            schema,
+            db_alias,
+            conn,
+            db_params,
+            all_values,
+            fields_cache,
+            include_pk,
+            omitted_entries,
+        )
+    except Exception as exc:
+        if conn.in_atomic_block:
+            conn.needs_rollback = True
+            conn.rollback_exc = exc
+        raise
     record_native_execution()
     if post_save.receivers and not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
         post_save.send(
