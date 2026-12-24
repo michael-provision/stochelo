@@ -10616,7 +10616,6 @@ def prepare_bulk_create_rich_params(
     *,
     columnar: bool,
     check_empty_fields_cache: bool,
-    pending_defaults: list[tuple[Any, str, Any]] | None = None,
 ) -> tuple[Any, ...] | None:
     """Extracts and DB-preps bulk_create parameters when a model contains rich fields."""
     row_count = len(objs)
@@ -10637,17 +10636,7 @@ def prepare_bulk_create_rich_params(
                 return None
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
-                if (
-                    not spec.has_const_db_default
-                    or not spec.field.has_db_default()
-                    or getattr(raw_val, "expression", None) != spec.field._db_default_expression
-                ):
-                    return None
-                raw_val = resolve_const_db_default(spec)
-                if pending_defaults is not None:
-                    pending_defaults.append((obj, spec.attname, raw_val))
-                else:
-                    obj_dict[spec.attname] = raw_val
+                return None
             ok, db_param, _ = _prep_write_scalar(spec, raw_val)
             if not ok:
                 return None
