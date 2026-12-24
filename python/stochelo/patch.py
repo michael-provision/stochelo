@@ -136,6 +136,7 @@ from stochelo.bridge import (
 )
 from stochelo.cascade import (
     compile_joined_delete,
+    supports_native_delete_pk,
     try_native_cascade_delete,
     try_native_model_delete,
 )
@@ -9275,7 +9276,7 @@ def _try_native_proxy_model_delete(
     setattr(instance, concrete_cls._meta.pk.attname, None)
     record_native_execution()
     deleted_int = int(deleted) if deleted and deleted > 0 else 0
-    return True, (deleted_int, {model._meta.label: deleted_int} if deleted_int else {})
+    return True, (deleted_int, {model._meta.label: deleted_int})
 
 
 def _try_native_mti_update(
@@ -9514,15 +9515,18 @@ def _patched_model_delete(
             "%s object can't be deleted because its %s attribute is set "
             "to None." % (self._meta.object_name, self._meta.pk.attname)
         )
-    handled, res, reason = try_native_model_delete(self, using=using, keep_parents=keep_parents)
-    if handled and res is not None:
-        return res
-    if self.__class__._meta.proxy:
-        p_handled, p_res = _try_native_proxy_model_delete(
-            self, using=using, keep_parents=keep_parents
-        )
-        if p_handled and p_res is not None:
-            return p_res
+    if supports_native_delete_pk(self):
+        handled, res, reason = try_native_model_delete(self, using=using, keep_parents=keep_parents)
+        if handled and res is not None:
+            return res
+        if self.__class__._meta.proxy:
+            p_handled, p_res = _try_native_proxy_model_delete(
+                self, using=using, keep_parents=keep_parents
+            )
+            if p_handled and p_res is not None:
+                return p_res
+    else:
+        reason = "unsupported_delete_pk"
     if not _is_nested_fallback():
         record_fallback_execution(reason or "has_cascade_or_private_relations")
     with suppress_nested_fallback_telemetry():

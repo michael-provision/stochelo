@@ -101,7 +101,12 @@ from stochelo.bridge import (
     validate_bit_agg_features,
     validate_uuid_features,
 )
-from stochelo.cascade import _pk_is_supported_scalar, _prep_pk_param, compile_joined_delete
+from stochelo.cascade import (
+    _pk_is_supported_scalar,
+    _prep_pk_param,
+    compile_joined_delete,
+    supports_native_delete_pk,
+)
 from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
     _raise_combinator_compile_error,
@@ -9097,6 +9102,8 @@ async def patched_model_adelete_impl(
     model = self.__class__
     if model.delete is not models.Model.delete:
         return await _fb("custom_delete")
+    if not supports_native_delete_pk(self):
+        return await _fb("unsupported_delete_pk")
 
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
@@ -9118,7 +9125,16 @@ async def patched_model_adelete_impl(
     conn = target.conn
 
     raw_pk = getattr(self, schema.pk_spec.attname)
-    pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
+    try:
+        pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
+    except Exception as exc:
+        if ok_del:
+            if conn.in_atomic_block:
+                conn.needs_rollback = True
+                conn.rollback_exc = exc
+            if target.tx_state is not None:
+                target.tx_state.needs_rollback = True
+        raise
     resolved_params = _resolve_wire_params((pk_param,), conn)
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
@@ -9154,8 +9170,6 @@ async def patched_model_adelete_impl(
             if n > 0:
                 counts[label] = counts.get(label, 0) + n
                 total_deleted += n
-        if model._meta.label not in counts and total_deleted == 0:
-            counts = {model._meta.label: 0}
         setattr(self, model._meta.pk.attname, None)
         _record_target_wire_execution(target)
         return total_deleted, counts

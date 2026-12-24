@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import nullcontext
 import datetime
 import enum
@@ -6,6 +7,7 @@ import os
 import uuid
 import weakref
 
+from asgiref.sync import async_to_sync
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.apps.registry import Apps
@@ -160,6 +162,12 @@ class CfuIntPkLeaf(models.Model):
     class Meta:
         app_label = "contenttypes"
         db_table = "stochelo_cfu_int_pk_leaf"
+
+
+class CfuIntProxy(CfuIntPkLeaf):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
 
 
 class CfuIntPkRoot(models.Model):
@@ -459,6 +467,71 @@ def pg_unified_db(pg_db):
     finally:
         stochelo.close_direct_connections()
         _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("key", [[1], {}, models.Value("chosen")])
+@pytest.mark.parametrize("mode", ["sqlite", "postgres", "async"])
+def test_instance_delete_never_stringifies_an_expression_or_unhashable_key(request, key, mode):
+    alias = request.getfixturevalue("sqlite_db" if mode == "sqlite" else "pg_unified_db")
+    _clear_tables(alias)
+    rows = CfuLeafTextUuid.objects.using(alias)
+    rows.create(pk=str(key), label="literal")
+    rows.create(pk="chosen", label="selected")
+    obj = CfuLeafTextUuid(pk=key)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        delete = async_to_sync(obj.adelete) if mode == "async" else obj.delete
+        if isinstance(key, models.Value):
+            assert delete(using=alias) == (1, {obj._meta.label: 1})
+            assert obj.pk is None
+            assert not rows.filter(pk="chosen").exists()
+        else:
+            with pytest.raises(TypeError):
+                delete(using=alias)
+            assert obj.pk == key
+            assert rows.filter(pk="chosen").exists()
+    assert rows.get(pk=str(key)).label == "literal"
+
+
+@pytest.mark.parametrize("mode", ["sqlite", "postgres", "async"])
+def test_instance_delete_invalid_key_rolls_back_prior_writes(request, mode):
+    alias = request.getfixturevalue("sqlite_db" if mode == "sqlite" else "pg_unified_db")
+    _clear_tables(alias)
+    rows = CfuIntPkLeaf.objects.using(alias)
+    obj = CfuIntPkLeaf(pk="invalid")
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        delete = async_to_sync(obj.adelete) if mode == "async" else obj.delete
+        rows.create(pk=1)
+        with pytest.raises(ValueError):
+            delete(using=alias)
+        assert transaction.get_rollback(using=alias)
+    assert not rows.exists()
+    assert obj.pk == "invalid"
+
+
+def test_aatomic_delete_invalid_key_rolls_back_prior_writes(pg_unified_db):
+    alias = pg_unified_db
+    _clear_tables(alias)
+
+    async def write():
+        rows = CfuIntPkLeaf.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(pk=1)
+            with pytest.raises(ValueError):
+                await CfuIntPkLeaf(pk="invalid").adelete(using=alias)
+            with pytest.raises(TransactionManagementError):
+                await rows.acount()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(write())
+    assert not CfuIntPkLeaf.objects.using(alias).exists()
+
+
+def test_instance_delete_missing_proxy_returns_zero_for_its_model(sqlite_db):
+    _clear_tables(sqlite_db)
+    with stochelo.patch_django():
+        obj = CfuIntProxy(pk=99)
+        assert obj.delete(using=sqlite_db) == (0, {obj._meta.label: 0})
+        assert obj.pk is None
 
 
 def _run_cascade_pk_coercion_suite(alias: str) -> None:
