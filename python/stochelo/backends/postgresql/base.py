@@ -1540,6 +1540,9 @@ class _RustPgDbapiConnection:
         self._check_open()
         return self._session.in_transaction
 
+    def execute(self, query: Any, params: Any = None) -> _RustPgDbapiCursor:
+        return self.cursor().execute(query, params)
+
     def cursor(
         self,
         name: str | None = None,
@@ -1690,6 +1693,9 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         return pool
 
     def _get_pool_check(self) -> Any:
+        pool = (self.settings_dict.get("OPTIONS") or {}).get("pool")
+        if isinstance(pool, Mapping) and "check" in pool:
+            return pool["check"]
         return (
             SyncPgPool.check_connection
             if self.settings_dict.get("CONN_HEALTH_CHECKS")
@@ -1780,9 +1786,10 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 check=self._get_pool_check(),
             )
             self._stochelo_sync_pool = pool
-            session = pool.acquire()
-            self._stochelo_rust_session = session
-            return self._build_dbapi_connection(session, conn_params, pool=pool)
+            conn = pool.getconn()
+            conn._wrapper = self
+            self._stochelo_rust_session = conn._session
+            return conn
 
         self._stochelo_sync_pool = None
         session = RustPgSession(

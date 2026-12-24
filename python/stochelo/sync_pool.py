@@ -36,6 +36,7 @@ _SUPPORTED_POOL_OPTIONS = frozenset(
         "max_idle",
         "max_waiting",
         "max_prepared_statements",
+        "check",
         "name",
     }
     | _IGNORED_POOL_OPTIONS
@@ -145,6 +146,9 @@ def parse_sync_pool_config(
         raise ImproperlyConfigured(
             f"Unsupported OPTIONS['pool'] key(s): {', '.join(unknown)}."
         )
+
+    if raw_pool.get("check") is not None and not callable(raw_pool["check"]):
+        raise ImproperlyConfigured("Invalid pool option 'check': expected a callable or None.")
 
     has_min = "min_size" in raw_pool and raw_pool["min_size"] is not None
     has_max = "max_size" in raw_pool and raw_pool["max_size"] is not None
@@ -321,11 +325,8 @@ class SyncPgPool:
             if not ok:
                 _raise_pool_operational_error("connection health check failed")
 
-    def _check_session_alive(self, session: RustPgSession) -> bool:
-        if self._check is not None:
-            res = self._check(session)
-            return True if res is None else bool(res)
-        return self.is_session_usable(session)
+    def _has_custom_check(self) -> bool:
+        return self._check is not None and self._check is not SyncPgPool.check_connection
 
     def _warm_to_min_size(
         self,
@@ -465,13 +466,20 @@ class SyncPgPool:
                 self._cond.notify()
 
     def acquire(self, timeout: float | None = None) -> RustPgSession:
+        if not self._has_custom_check():
+            return self._acquire_session(timeout)
+        conn = self.getconn(timeout)
+        conn._closed = True
+        return conn._session
+
+    def _acquire_session(self, timeout: float | None, *, retry: bool = False) -> RustPgSession:
         if os.getpid() != self._owner_pid:
             _raise_pool_operational_error(
                 f"SyncPgPool created in PID {self._owner_pid} cannot be used in PID {os.getpid()}"
             )
         eff_timeout = self.config.timeout if timeout is None else float(timeout)
         deadline = time.monotonic() + eff_timeout
-        counted_request = False
+        counted_request = retry
         counted_queued = False
 
         while True:
@@ -539,7 +547,10 @@ class SyncPgPool:
             if candidate is not None:
                 alive = False
                 try:
-                    alive = self._check_session_alive(candidate.session)
+                    if self._has_custom_check():
+                        alive = not candidate.session.is_closed()
+                    else:
+                        alive = self.is_session_usable(candidate.session)
                 except Exception:
                     alive = False
                 except BaseException:
@@ -603,12 +614,44 @@ class SyncPgPool:
                 return session
 
     def getconn(self, timeout: float | None = None) -> Any:
-        session = self.acquire(timeout=timeout)
-        try:
-            return self._wrap_session(session)
-        except BaseException:
-            self.release(session, discard=True)
-            raise
+        check = self._check if self._has_custom_check() else None
+        eff_timeout = self.config.timeout if timeout is None else float(timeout)
+        deadline = time.monotonic() + eff_timeout
+        remaining = eff_timeout
+        delay = 0.0
+        while True:
+            session = self._acquire_session(remaining, retry=delay > 0)
+            try:
+                conn = self._wrap_session(session)
+            except BaseException:
+                self.release(session, discard=True)
+                raise
+            if check is None:
+                return conn
+            try:
+                conn._pool = None
+                check(conn)
+                if conn.closed:
+                    _raise_pool_operational_error("connection closed during pool check")
+                conn._pool = self
+                return conn
+            except BaseException as exc:
+                conn._closed = True
+                self.release(session, discard=True)
+                if not isinstance(exc, Exception):
+                    raise
+            with self._cond:
+                remaining = deadline - time.monotonic()
+                if delay and remaining > 0:
+                    self._cond.wait_for(lambda: self._closed, min(delay, remaining))
+                    remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._timeouts += 1
+                    self._requests_errors += 1
+                    _raise_pool_timeout_error(
+                        f"connection pool check timed out after {eff_timeout:.3f}s"
+                    )
+            delay = delay * 2 if delay else random.uniform(0.9, 1.1)
 
     def putconn(self, conn: Any) -> None:
         if conn is None:
@@ -671,7 +714,7 @@ class SyncPgPool:
                     continue
                 alive = False
                 try:
-                    alive = self._check_session_alive(entry.session)
+                    alive = self.is_session_usable(entry.session)
                 except Exception:
                     alive = False
                 if alive:
@@ -908,7 +951,7 @@ def get_or_create_sync_pool(
         isolation_level,
         prepare_threshold,
         config.cache_key(),
-        check,
+        id(check),
     )
     full_key = (pid, pool_key)
     with _REGISTRY_LOCK:
