@@ -771,6 +771,7 @@ class _RustPgCopy:
         self._has_loaders = False
 
     def __enter__(self) -> "_RustPgCopy":
+        self._cursor._reset_result()
         if not self._is_copy_in:
             self._chunks = iter(self._cursor._session.dbapi_copy_out(self._statement))
         return self
@@ -882,8 +883,24 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         q = self.last_query
         return q.encode("utf-8") if q is not None else None
 
+    def _reset_result(self) -> None:
+        self._rows.clear()
+        self._idx = 0
+        self._col_meta = None
+        self._description_cache = None
+        self.rowcount = -1
+        self._last_sql = None
+        self._last_params = None
+        self._last_query_cache = None
+
+    def _check_result(self) -> None:
+        self._check_open()
+        if self._col_meta is None:
+            raise psycopg.ProgrammingError("no result available")
+
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
         self._check_open()
+        self._reset_result()
         sql_str = self._to_query_text(query)
         exec_params = params
         if params and not _uses_server_side_binding(self._wrapper):
@@ -905,18 +922,14 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             text_loader=self.connection.load_text,
         )
         self.rowcount = rowcount
-        self._idx = 0
-        self._description_cache = None
-        if col_meta is None:
-            self._col_meta = None
-            self._rows = []
-        else:
-            self._col_meta = col_meta
+        self._col_meta = col_meta
+        if col_meta is not None:
             self._rows = rows
         return self
 
     def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
         self._check_open()
+        self._reset_result()
         sql_str = self._to_query_text(query)
         rows = list(param_list)
         if rows and isinstance(rows[0], Mapping):
@@ -929,16 +942,13 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             rowcount = 0
             for row in rows:
                 rowcount += self.execute(sql_str, row).rowcount
+            self._reset_result()
             self.rowcount = rowcount
         else:
             self.rowcount = self._session.dbapi_executemany(sql_str, rows)
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str
-        self._col_meta = None
-        self._description_cache = None
-        self._rows = []
-        self._idx = 0
         return self
 
     def copy(self, statement: Any, params: Any = None) -> _RustPgCopy:
@@ -950,7 +960,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         return _RustPgCopy(self, copy_sql)
 
     def fetchone(self) -> tuple[Any, ...] | None:
-        self._check_open()
+        self._check_result()
         if self._idx >= len(self._rows):
             return None
         row = self._rows[self._idx]
@@ -958,7 +968,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         return row
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-        self._check_open()
+        self._check_result()
         n = self.arraysize if size is None else size
         if n <= 0 or self._idx >= len(self._rows):
             return []
@@ -968,7 +978,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         return out
 
     def fetchall(self) -> list[tuple[Any, ...]]:
-        self._check_open()
+        self._check_result()
         if self._idx >= len(self._rows):
             return []
         out = self._rows[self._idx :]
