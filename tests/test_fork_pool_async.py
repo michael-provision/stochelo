@@ -25,6 +25,7 @@ if not settings.configured:
 from django.db import connections, models, transaction
 from django.db.models import Prefetch, QuerySet
 from django.test.utils import CaptureQueriesContext
+import psycopg
 import pytest
 
 import stochelo
@@ -32,6 +33,7 @@ from stochelo._native import (
     RustPgSession,
     RustSqliteSession,
     async_wire_exec_values_list,
+    async_wire_exec_write,
     wire_exec_values_list,
 )
 from stochelo.apps import apply_stochelo_settings, parse_stochelo_settings
@@ -651,6 +653,59 @@ def test_postgres_prefork_safety_sync_wire_and_async_pool(pg_setup):
             r["data"]["async_backend_pid"] for r in child_results
         }
         assert len(async_pids) == 3
+
+
+@pytest.mark.parametrize("returning", [False, True])
+def test_unnamed_write_lost_commit_response_is_not_replayed(pg_setup, returning):
+    cfg = _pg_cfg(options={"sslmode": "disable"})
+    if cfg["HOST"] not in ("localhost", "127.0.0.1", "::1"):
+        pytest.skip("The lost response test needs a local PostgreSQL server")
+    label = f"lost-response-{returning}"
+
+    async def forward_requests(reader, writer):
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+
+    async def drop_insert_response(client_reader, client_writer):
+        server_reader, server_writer = await asyncio.open_connection(cfg["HOST"], int(cfg["PORT"]))
+        sender = asyncio.create_task(forward_requests(client_reader, server_writer))
+        inserted = False
+        try:
+            while True:
+                header = await server_reader.readexactly(5)
+                payload = await server_reader.readexactly(int.from_bytes(header[1:], "big") - 4)
+                if header[:1] == b"C" and payload == b"INSERT 0 1\x00":
+                    inserted = True
+                if inserted:
+                    if header[:1] == b"Z":
+                        return
+                    continue
+                client_writer.write(header + payload)
+                await client_writer.drain()
+        finally:
+            sender.cancel()
+            client_writer.close()
+            server_writer.close()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    async def _run():
+        async with await asyncio.start_server(drop_insert_response, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            dsn, error = resolve_pg_dsn({**cfg, "HOST": "127.0.0.1", "PORT": str(port)})
+            assert error is None
+            sql = "INSERT INTO stochelo_w16_nolatest (label) VALUES (%s)"
+            if returning:
+                sql += " RETURNING id"
+            with pytest.raises(psycopg.OperationalError):
+                await asyncio.to_thread(async_wire_exec_write, dsn, sql, (label,), returning, None)
+
+    rows = W16NoLatest.objects.using(pg_setup[1]).filter(label=label)
+    try:
+        asyncio.run(_run())
+        assert rows.count() == 1
+    finally:
+        rows.delete()
 
 
 def test_async_pool_lifecycle_idle_lifetime_evictions_and_acquire_timeout(pg_setup):
