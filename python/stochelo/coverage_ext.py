@@ -938,18 +938,10 @@ def _prep_raw_sql_param(bridge: Any, val: Any) -> tuple[bool, Any]:
         if val.is_finite():
             return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "lit")
         return False, None
-    if type(val) is datetime.datetime:
-        return True, bridge.DeferredDbPrep(bridge._SYNTH_DATETIME_FIELD, val, "exact")
-    if type(val) is datetime.date:
-        return True, bridge.DeferredDbPrep(bridge._SYNTH_DATE_FIELD, val, "exact")
-    if type(val) is datetime.time:
-        if val.tzinfo is None:
-            return True, bridge.DeferredDbPrep(bridge._SYNTH_TIME_FIELD, val, "exact")
-        return False, None
-    if isinstance(val, uuid.UUID):
-        return True, bridge.DeferredDbPrep(bridge._SYNTH_UUID_FIELD, val, "exact")
-    if isinstance(val, datetime.timedelta):
-        return True, bridge.DeferredDbPrep(bridge._SYNTH_DURATION_FIELD, val, "exact")
+    if type(val) in (datetime.datetime, datetime.date, datetime.timedelta, uuid.UUID) or (
+        type(val) is datetime.time and val.tzinfo is None
+    ):
+        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
     return False, None
 
 
@@ -1299,7 +1291,7 @@ def build_ext_scalar_expr(
                 and res_kind not in ("json", "uuid", "decimal", "date", "datetime", "time", "duration")
             ):
                 return None, "has_annotations_or_expressions"
-            coerce_kind = res_kind
+            coerce_kind = res_kind if res_kind in ("int", "float") else ("raw_sql", expr)
         _record_lowered_raw_sql(raw_sql)
         return (
             bridge.ScalarExprMeta(

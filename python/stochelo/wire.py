@@ -1945,7 +1945,15 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
         resolved = tuple(resolved)
     if vendor == "sqlite" and resolved:
         for p in resolved:
-            if type(p) in (list, tuple):
+            if type(p) in (
+                list,
+                tuple,
+                datetime.date,
+                datetime.datetime,
+                datetime.time,
+                datetime.timedelta,
+                uuid.UUID,
+            ):
                 return None
     elif vendor == "postgresql" and resolved:
         if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:

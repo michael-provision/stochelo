@@ -5045,6 +5045,15 @@ def _resolve_items_converters(
                 if conv_entry is not None:
                     col_expr, combined = conv_entry
                     converters.append((idx, col_expr, combined))
+            elif (
+                isinstance(scalar_meta.coerce_kind, tuple)
+                and scalar_meta.coerce_kind[0] == "raw_sql"
+            ):
+                bool_mask.append(False)
+                expr = scalar_meta.coerce_kind[1]
+                combined = conn.ops.get_db_converters(expr) + expr.get_db_converters(conn)
+                if combined:
+                    converters.append((idx, expr, combined))
             elif scalar_meta.coerce_kind == "bool_cast":
                 bool_mask.append(False)
                 if is_sqlite:
