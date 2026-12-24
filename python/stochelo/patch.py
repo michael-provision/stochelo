@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import datetime
 from decimal import Decimal
@@ -8412,16 +8412,14 @@ def _patched_bulk_create(
     if conn.vendor == "postgresql" and not schema.file_fields and not needs_returning:
         if objs_with_pk and not objs_without_pk:
             step_single = batch_size if batch_size is not None else len(objs_with_pk)
-            with transaction.mark_for_rollback_on_error(using=db_alias):
-                if try_pg_copy_bulk_group(conn, schema, objs_with_pk, db_alias, step_single):
-                    record_native_execution(empty_short_circuit=False)
-                    return objs_list
+            if try_pg_copy_bulk_group(conn, schema, objs_with_pk, db_alias, step_single):
+                record_native_execution(empty_short_circuit=False)
+                return objs_list
         elif objs_without_pk and not objs_with_pk:
             step_single = batch_size if batch_size is not None else len(objs_without_pk)
-            with transaction.mark_for_rollback_on_error(using=db_alias):
-                if try_pg_unnest_bulk_group(conn, schema, objs_without_pk, db_alias, step_single):
-                    record_native_execution(empty_short_circuit=False)
-                    return objs_list
+            if try_pg_unnest_bulk_group(conn, schema, objs_without_pk, db_alias, step_single):
+                record_native_execution(empty_short_circuit=False)
+                return objs_list
 
     has_non_unnest_field = any(
         s.is_json
@@ -8532,21 +8530,13 @@ def _patched_bulk_create(
 
     step_with_pk = 1
     if objs_with_pk:
-        batch_fields_with = (
-            ([s.field for s in returning_plan_with.active_specs] or [schema.pk_spec.field])
-            if returning_plan_with is not None
-            else [s.field for s in schema.insert_fields_with_pk]
-        )
+        batch_fields_with = [s.field for s in schema.insert_fields_with_pk]
         max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
         step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
 
     step_without_pk = 1
     if objs_without_pk:
-        batch_fields_without = (
-            ([s.field for s in returning_plan_without.active_specs] or [schema.pk_spec.field])
-            if returning_plan_without is not None
-            else [s.field for s in schema.insert_fields_without_pk]
-        )
+        batch_fields_without = [s.field for s in schema.insert_fields_without_pk]
         max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
         step_without_pk = max(
             min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
@@ -8561,7 +8551,7 @@ def _patched_bulk_create(
     outer_ctx = (
         transaction.atomic(using=db_alias, savepoint=False)
         if total_batches > 1
-        else transaction.mark_for_rollback_on_error(using=db_alias)
+        else nullcontext()
     )
 
     with outer_ctx:

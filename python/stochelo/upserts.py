@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
@@ -394,20 +394,19 @@ def try_pg_direct_bulk_create_all(
     if not schema.pk_is_auto:
         if not meta.eligible_copy or n < _PG_BULK_MIN_COPY_ROWS:
             return False
-        with transaction.mark_for_rollback_on_error(using=db_alias):
-            with conn.wrap_database_errors:
-                ok = session.exec_fast_bulk_copy(
-                    meta.copy_sql,
-                    meta.copy_attnames,
-                    meta.copy_col_specs,
-                    objs_list,
-                    0,
-                    n,
-                    db_alias,
-                    use_tz,
-                    model_cls,
-                    meta.copy_pk_col_idx,
-                )
+        with conn.wrap_database_errors:
+            ok = session.exec_fast_bulk_copy(
+                meta.copy_sql,
+                meta.copy_attnames,
+                meta.copy_col_specs,
+                objs_list,
+                0,
+                n,
+                db_alias,
+                use_tz,
+                model_cls,
+                meta.copy_pk_col_idx,
+            )
         if not ok:
             return False
         record_copy_bulk_insert()
@@ -416,21 +415,20 @@ def try_pg_direct_bulk_create_all(
 
     if not meta.eligible_unnest:
         return False
-    with transaction.mark_for_rollback_on_error(using=db_alias):
-        with conn.wrap_database_errors:
-            ok = session.exec_fast_bulk_insert_unnest(
-                meta.unnest_sql,
-                meta.unnest_attnames,
-                meta.unnest_col_specs,
-                meta.pk_attname,
-                objs_list,
-                0,
-                n,
-                db_alias,
-                use_tz,
-                model_cls,
-                True,
-            )
+    with conn.wrap_database_errors:
+        ok = session.exec_fast_bulk_insert_unnest(
+            meta.unnest_sql,
+            meta.unnest_attnames,
+            meta.unnest_col_specs,
+            meta.pk_attname,
+            objs_list,
+            0,
+            n,
+            db_alias,
+            use_tz,
+            model_cls,
+            True,
+        )
     if not ok:
         return False
     record_external_wire_execution()
@@ -2086,21 +2084,13 @@ def native_bulk_create_with_conflicts(
 
     step_with_pk = 1
     if objs_with_pk:
-        batch_fields_with = (
-            ([s.field for s in returning_plan_with.active_specs] or [schema.pk_spec.field])
-            if returning_plan_with is not None
-            else [s.field for s in schema.insert_fields_with_pk]
-        )
+        batch_fields_with = [s.field for s in schema.insert_fields_with_pk]
         max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
         step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
 
     step_without_pk = 1
     if objs_without_pk:
-        batch_fields_without = (
-            ([s.field for s in returning_plan_without.active_specs] or [schema.pk_spec.field])
-            if returning_plan_without is not None
-            else [s.field for s in schema.insert_fields_without_pk]
-        )
+        batch_fields_without = [s.field for s in schema.insert_fields_without_pk]
         max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
         step_without_pk = max(
             min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
@@ -2115,7 +2105,7 @@ def native_bulk_create_with_conflicts(
     outer_ctx = (
         transaction.atomic(using=db_alias, savepoint=False)
         if total_batches > 1
-        else transaction.mark_for_rollback_on_error(using=db_alias)
+        else nullcontext()
     )
 
     with outer_ctx:
