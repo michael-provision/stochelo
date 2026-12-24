@@ -634,6 +634,59 @@ def test_pg_executemany_preserves_mixed_parameter_types(pg_pair):
             assert cursor.fetchall() == [(1.25, 1.0, 1), (2.5, 2.5, 2), (None, None, None)]
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_failed_autocommit_batch_rolls_back_earlier_writes(pg_pair, threshold):
+    from django.db import IntegrityError
+    from psycopg.pq import TransactionStatus
+
+    alias = "pg_batch_tx"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    try:
+        with connections[alias].cursor() as cursor:
+            conn = connections[alias].connection
+            cursor.execute("CREATE TEMP TABLE batch_tx (n integer PRIMARY KEY, items int[])")
+            insert = "INSERT INTO batch_tx(n) VALUES (%s)"
+            for statement, values in (
+                (insert, [(1,), (2,), (1,)]),
+                ("INSERT INTO batch_tx VALUES (%s, %s)", [(1, [1]), (2, [2]), (1, [3])]),
+            ):
+                with pytest.raises(IntegrityError) as exc:
+                    cursor.executemany(statement, values)
+                assert exc.value.__cause__.sqlstate == "23505"
+                assert conn.autocommit
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                cursor.execute("SELECT n FROM batch_tx")
+                assert cursor.fetchall() == []
+                cursor.executemany(statement, values[:2])
+                assert cursor.rowcount == 2
+                assert conn.autocommit
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                cursor.execute("SELECT n FROM batch_tx ORDER BY n")
+                assert cursor.fetchall() == [(1,), (2,)]
+                cursor.execute("TRUNCATE batch_tx")
+
+            cursor.execute("BEGIN")
+            cursor.executemany(insert, [(1,), (2,)])
+            assert conn.info.transaction_status == TransactionStatus.INTRANS
+            cursor.execute("ROLLBACK")
+
+            with transaction.atomic(using=alias):
+                cursor.execute("INSERT INTO batch_tx(n) VALUES (9)")
+                with pytest.raises(IntegrityError):
+                    with transaction.atomic(using=alias):
+                        cursor.executemany(insert, [(1,), (9,)])
+                cursor.execute("SELECT n FROM batch_tx")
+                assert cursor.fetchall() == [(9,)]
+                cursor.executemany(insert, [(3,), (4,)])
+                transaction.set_rollback(True, using=alias)
+            cursor.execute("SELECT n FROM batch_tx")
+            assert cursor.fetchall() == []
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_executemany_widened_oids(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 
