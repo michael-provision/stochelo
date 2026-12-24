@@ -968,7 +968,6 @@ def _run_mti_proxy_suite(stock_alias: str, test_alias: str) -> None:
         expect_native=True,
     )
 
-    # Explicit ancestor PK create and multi-parent MTI create / join traversal MUST fall back cleanly.
     with stochelo.patch_django():
         stochelo.reset_telemetry()
         base_only = W13BasePlace.objects.using(test_alias).create(name="PreExisting", city="Gouda")
@@ -976,9 +975,16 @@ def _run_mti_proxy_suite(stock_alias: str, test_alias: str) -> None:
         attached = W13Venue.objects.using(test_alias).create(
             w13baseplace_ptr=base_only, name="PreExisting", city="Gouda", capacity=80
         )
-        assert stochelo.get_telemetry().fallback_executions >= 1
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == 1
+        assert snap.fallback_executions == 0
         assert attached.pk == base_only.pk
 
+    saved = W13Venue.objects.using(stock_alias).get(pk=base_only.pk)
+    assert (saved.name, saved.city, saved.capacity) == ("PreExisting", "Gouda", 80)
+    assert W13BasePlace.objects.using(stock_alias).filter(name="PreExisting").count() == 1
+
+    with stochelo.patch_django():
         stochelo.reset_telemetry()
         multi = W13MultiParentChild.objects.using(test_alias).create(
             name="Dual", city="Leiden", alt_code="ALT1", notes="ok"
