@@ -4004,6 +4004,9 @@ pub mod py_wire {
                     SqliteValueRef::Text(bytes) => {
                         let s = std::str::from_utf8(bytes)
                             .map_err(|_| WireError::UnsupportedColumnType)?;
+                        if coercion == COERCE_DATE && parse_iso_datetime(s).is_some() {
+                            return coerce_null_to_py(py, coercion, cache);
+                        }
                         coerce_str_to_py(py, s, coercion, cache)
                     }
                     SqliteValueRef::Blob(bytes) => match coercion {
