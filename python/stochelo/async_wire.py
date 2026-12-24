@@ -871,13 +871,13 @@ def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
 
 
 def guard_async_fallback(method: Any) -> Any:
-    """Keep Django's synchronous fallback off a separate connection during aatomic()."""
+    """Keep synchronous fallbacks on the connection that owns the transaction."""
     is_write = getattr(method, "alters_data", False)
 
     @functools.wraps(method)
     def fallback(instance: Any, /, *args: Any, **kwargs: Any) -> Any:
         active = _ACTIVE_ASYNC_TX.get()
-        if active:
+        if active or is_direct_driver_enabled():
             if isinstance(instance, QuerySet):
                 alias = instance._db
                 if not alias:
@@ -890,12 +890,22 @@ def guard_async_fallback(method: Any) -> Any:
                 if not alias:
                     route = router.db_for_write if is_write else router.db_for_read
                     alias = route(type(instance), instance=instance)
-            active_state = active.get(alias)
+            active_state = active.get(alias) if active else None
             if active_state is not None and active_state.vendor != "sqlite":
                 raise NotSupportedError(
                     f"{method.__name__}() cannot fall back to a separate connection "
                     f"inside stochelo.aatomic() on {alias!r}."
                 )
+            if active_state is None:
+                conn = _get_same_thread_sync_conn(alias)
+                if conn is not None and (
+                    conn.in_atomic_block or (conn.connection is not None and not conn.autocommit)
+                ):
+                    raise NotSupportedError(
+                        f"{method.__name__}() cannot fall back to a separate connection "
+                        f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
+                        "so Django can reuse this connection."
+                    )
         return method(instance, *args, **kwargs)
 
     return fallback
