@@ -728,6 +728,43 @@ def test_pg_recover_invalidated_prepared_statements(pg_pair):
 
 
 @pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_undefined_operators_cannot_turn_into_writes(pg_pair, threshold, server_binding):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE operator_values (value text)")
+                for expression, values in (
+                    ("lower(%s)", [7]),
+                    ("%s || %s", [True, False]),
+                    ("concat_ws(%s, 'a', 'b')", [datetime.date(2026, 1, 1)]),
+                ):
+                    with pytest.raises(ProgrammingError) as exc:
+                        cur.execute("INSERT INTO operator_values SELECT " + expression, values)
+                    assert exc.value.__cause__.sqlstate == "42883"
+                cur.execute("SELECT * FROM operator_values")
+                assert cur.fetchall() == []
+                cur.execute("INSERT INTO operator_values SELECT lower((%s)::text)", [7])
+                cur.execute("SELECT * FROM operator_values")
+                assert cur.fetchall() == [("7",)]
+            with conn.chunked_cursor() as cur:
+                with pytest.raises(ProgrammingError) as exc:
+                    cur.execute("SELECT lower(%s)", [7])
+                assert exc.value.__cause__.sqlstate == "42883"
+            with conn.chunked_cursor() as cur:
+                cur.execute("SELECT lower((%s)::text)", [7])
+                assert cur.fetchall() == [("7",)]
+
+    run(stock)
+    run(unified)
+
+
+@pytest.mark.parametrize("threshold", [0, None])
 def test_pg_assignment_type_errors_do_not_retry_with_untyped_values(pg_pair, threshold):
     alias = "pg_assignment_types"
     cfg = _pg_cfg("stochelo.backends.postgresql")
