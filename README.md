@@ -107,6 +107,8 @@ async def publish_article(article_id: int):
 
 Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
 
+Nested `aatomic()` blocks on one connection must finish in order. Await a nested block before using its parent transaction again. A sibling task trying to use the parent while a savepoint is active gets `TransactionManagementError`. If the parent exits first, the transaction rolls back. Tasks can still run concurrent reads within the same block or open independent outer transactions.
+
 ## Safe Production Rollout
 
 `stochelo` includes built-in controls for gradual adoption and instant rollback:
