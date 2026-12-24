@@ -293,6 +293,23 @@ def test_native_bulk_update_basic_batches_nulls_fk_and_errors():
         assert stochelo.get_telemetry().native_executions >= 3
 
 
+@pytest.mark.parametrize("empty_filter", [False, True], ids=["none", "empty-in"])
+def test_empty_bulk_update_validates_before_committing_other_writes(empty_filter):
+    item = S8Item.objects.create(code="original", score=1)
+    item.score = "invalid"
+    with stochelo.patch_django():
+        rows = S8Item.objects.filter(pk__in=[]) if empty_filter else S8Item.objects.none()
+        with pytest.raises(ValueError, match="expected a number"), transaction.atomic():
+            S8Item.objects.filter(pk=item.pk).update(code="changed")
+            rows.bulk_update([item], ["score"])
+        with pytest.raises(FieldError):
+            item.score = F("missing")
+            rows.bulk_update([item], ["score"])
+
+    item.refresh_from_db()
+    assert (item.code, item.score) == ("original", 1)
+
+
 def test_bulk_update_obeys_sqlite_variable_limit_without_filters():
     items = S8Item.objects.bulk_create([S8Item(code=f"item{i}") for i in range(3)])
     for i, item in enumerate(items):

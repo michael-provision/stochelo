@@ -1646,10 +1646,6 @@ def native_bulk_update(
         field_objs=field_objs,
     )
 
-    if where_is_empty:
-        record_native_execution(empty_short_circuit=True)
-        return 0
-
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     effective_batch = _get_bulk_update_batch_size(
         conn, max_batch_size, batch_size, len(field_specs), len(extra_where_params)
@@ -1675,6 +1671,10 @@ def native_bulk_update(
         )
     if batches_params is None:
         return _fallback("unsupported_filter_or_value")
+
+    if where_is_empty:
+        record_native_execution(empty_short_circuit=True)
+        return 0
 
     field_columns = [spec.column for spec in field_specs]
     pg_cast = None
