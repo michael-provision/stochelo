@@ -74,6 +74,14 @@ class S8Pair(models.Model):
         ordering = ["id"]
 
 
+class S8CheckedRow(models.Model):
+    code = models.CharField(max_length=20, unique=True)
+    count = models.PositiveIntegerField()
+
+    class Meta:
+        app_label = "contenttypes"
+
+
 class S8ManualPk(models.Model):
     id = models.IntegerField(primary_key=True)
     name = models.CharField(max_length=64, default="init")
@@ -161,6 +169,7 @@ ALL_MODELS = (
     S8Owner,
     S8Item,
     S8Pair,
+    S8CheckedRow,
     S8ManualPk,
     S8DefaultOnly,
     S8AutoNow,
@@ -366,6 +375,38 @@ def test_upsert_applies_returned_key_for_conflicts_on_another_field():
     assert changed.pk == (existing.pk if django.VERSION >= (6, 1) else offered)
     assert not changed._state.adding
     assert list(S8Item.objects.values_list("pk", "score")) == [(existing.pk, 2)]
+
+
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_sqlite_ignore_conflicts_keeps_valid_rows(batch_size):
+    rows = [
+        S8CheckedRow(pk=1, code="invalid", count=-1),
+        S8CheckedRow(pk=2, code="first", count=7),
+        S8CheckedRow(code="first", count=8),
+        S8CheckedRow(code="missing", count=None),
+        S8CheckedRow(code="last", count=9),
+    ]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        result = S8CheckedRow.objects.bulk_create(
+            rows, ignore_conflicts=True, batch_size=batch_size
+        )
+        assert stochelo.get_telemetry().native_executions == 1
+    assert all(a is b for a, b in zip(rows, result, strict=True))
+    assert [obj.pk for obj in rows] == [1, 2, None, None, None]
+    assert [obj._state.adding for obj in rows] == [False, False, True, True, True]
+    assert list(S8CheckedRow.objects.order_by("pk").values_list("code", "count")) == [
+        ("first", 7), ("last", 9)
+    ]
+
+
+def test_sqlite_ignore_conflicts_still_raises_for_foreign_keys():
+    with stochelo.patch_django(), pytest.raises(IntegrityError):
+        S8Item.objects.bulk_create(
+            [S8Item(code="ok"), S8Item(code="invalid", owner_id=-1)],
+            ignore_conflicts=True,
+        )
+    assert not S8Item.objects.exists()
 
 
 def test_native_bulk_create_ignore_and_update_conflicts():

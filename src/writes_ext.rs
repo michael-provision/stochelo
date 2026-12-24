@@ -119,7 +119,11 @@ pub fn compile_upsert_sql(
         return String::new();
     }
     let mut sql = String::with_capacity(128 + columns.len() * 16 + row_count * columns.len() * 4);
-    sql.push_str("INSERT INTO ");
+    sql.push_str(if conflict_mode == "sqlite_ignore" {
+        "INSERT OR IGNORE INTO "
+    } else {
+        "INSERT INTO "
+    });
     quote_identifier(&mut sql, table);
     if columns.is_empty() {
         sql.push_str(" DEFAULT VALUES");
@@ -671,6 +675,12 @@ mod tests {
         let cols = vec!["code".to_string(), "score".to_string()];
         let unique = vec!["code".to_string()];
         let updates = vec!["score".to_string()];
+
+        let sqlite_ign = compile_upsert_sql("items", &cols, 2, "sqlite_ignore", &[], &[], None);
+        assert_eq!(
+            sqlite_ign,
+            "INSERT OR IGNORE INTO \"items\" (\"code\", \"score\") VALUES (%s, %s), (%s, %s)"
+        );
 
         let ign = compile_upsert_sql("items", &cols, 2, "ignore", &[], &[], None);
         assert_eq!(
