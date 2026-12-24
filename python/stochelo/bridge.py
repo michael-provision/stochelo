@@ -4171,7 +4171,7 @@ def build_native_scalar_expr(
                     ),
                     None,
                 )
-            if explicit_kind == "bool":
+            if explicit_kind == "bool" and iv in (0, 1):
                 return (
                     ScalarExprMeta(
                         native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(bool(iv)), "boolean"),
