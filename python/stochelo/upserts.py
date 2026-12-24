@@ -928,7 +928,7 @@ def _convert_returning_row(
             col_expr, combined = conv_entry
             for conv in combined:
                 val = conv(val, col_expr, conn)
-        elif is_bool and val is not None:
+        elif is_bool and val in (1, 0):
             val = bool(val)
         out.append(val)
     return out
@@ -3631,7 +3631,7 @@ def native_model_save(
                                                 col_expr, conv_fns = conv_entry
                                                 for fn in conv_fns:
                                                     r_val = fn(r_val, col_expr, conn)
-                                            elif is_bool_c and r_val is not None:
+                                            elif is_bool_c and r_val in (1, 0):
                                                 r_val = bool(r_val)
                                             setattr(instance, sp.attname, r_val)
                                         instance._state.db = db_alias

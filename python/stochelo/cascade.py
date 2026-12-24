@@ -221,7 +221,7 @@ def _hydrate_model_rows(
         )
     if any(bool_mask_t):
         rows = [
-            tuple((bool(v) if (b and v is not None) else v) for v, b in zip(row, bool_mask_t))
+            tuple((bool(v) if (b and v in (1, 0)) else v) for v, b in zip(row, bool_mask_t))
             for row in rows
         ]
     return [model.from_db(db_alias, schema.attnames, row) for row in rows]

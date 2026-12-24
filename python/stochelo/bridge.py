@@ -1127,10 +1127,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
         return str(val)
     if coerce_kind == "bool":
         return bool(val)
-    if coerce_kind == "bool_cast":
-        return (bool(val) if val in (1, 0) else val) if is_sqlite else val
-    if coerce_kind == "bool_sqlite":
-        return bool(val) if is_sqlite else val
+    if coerce_kind in ("bool_cast", "bool_sqlite"):
+        return bool(val) if is_sqlite and val in (1, 0) else val
     if coerce_kind == "decimal":
         if isinstance(val, Decimal):
             return val

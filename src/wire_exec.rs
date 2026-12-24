@@ -3969,6 +3969,33 @@ pub mod py_wire {
             let vref = self
                 .get_ref(idx)
                 .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+            let coercion = if coercion == COERCE_BOOL
+                && !matches!(vref, SqliteValueRef::Null | SqliteValueRef::Integer(0 | 1))
+            {
+                let declared_bool = self.as_ref().columns()[idx]
+                    .decl_type()
+                    .and_then(|kind| kind.split([' ', '(']).next())
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("bool"));
+                if declared_bool {
+                    let truth = match vref {
+                        SqliteValueRef::Blob(bytes) | SqliteValueRef::Text(bytes) => {
+                            if bytes.is_empty() {
+                                return unsafe { coerce_null_to_py(py, coercion, cache) };
+                            }
+                            bytes == b"1"
+                        }
+                        _ => false,
+                    };
+                    return unsafe { coerce_bool_to_py(py, truth, coercion, cache) };
+                }
+                match vref {
+                    SqliteValueRef::Real(0.0 | 1.0) => COERCE_BOOL,
+                    SqliteValueRef::Blob(_) => COERCE_BYTES,
+                    _ => COERCE_NONE,
+                }
+            } else {
+                coercion
+            };
             unsafe {
                 match vref {
                     SqliteValueRef::Null => coerce_null_to_py(py, coercion, cache),

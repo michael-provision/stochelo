@@ -7,23 +7,24 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 #[cfg(feature = "python")]
 #[inline]
-unsafe fn maybe_convert_bool_ptr(
+pub(crate) unsafe fn maybe_convert_bool_ptr(
+    py: Python<'_>,
     val_ptr: *mut ffi::PyObject,
     is_bool_col: bool,
-    py_true: *mut ffi::PyObject,
-    py_false: *mut ffi::PyObject,
-    py_none: *mut ffi::PyObject,
-) -> *mut ffi::PyObject {
-    if !is_bool_col || val_ptr == py_none {
-        return val_ptr;
+) -> PyResult<*mut ffi::PyObject> {
+    if !is_bool_col {
+        return Ok(val_ptr);
     }
-    let truth = unsafe { ffi::PyObject_IsTrue(val_ptr) };
-    if truth > 0 {
-        py_true
-    } else if truth == 0 {
-        py_false
+    let value = unsafe { pyo3::Borrowed::from_ptr(py, val_ptr) };
+    if value.is_none() || value.is_instance_of::<pyo3::types::PyBool>() {
+        return Ok(val_ptr);
+    }
+    if 1i32.into_pyobject(py)?.as_any().eq(value)?
+        || 0i32.into_pyobject(py)?.as_any().eq(value)?
+    {
+        Ok(value.is_truthy()?.into_pyobject(py)?.as_ptr())
     } else {
-        val_ptr
+        Ok(val_ptr)
     }
 }
 
@@ -45,9 +46,7 @@ pub fn hydrate_models<'py>(
     let key_state = PyString::intern(py, "_state");
     let key_db = PyString::intern(py, "db");
     let key_adding = PyString::intern(py, "adding");
-    let py_true = true.into_pyobject(py)?.to_owned();
     let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
 
     let model_new = model_cls.getattr("__new__")?;
     let state_new = state_cls.getattr("__new__")?;
@@ -73,24 +72,17 @@ pub fn hydrate_models<'py>(
             ffi::PyDict_SetItem(state_dict, key_adding.as_ptr(), py_false.as_ptr());
             ffi::Py_DECREF(state_dict);
 
-            let inst_dict = ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut());
-            if inst_dict.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), state.as_ptr());
+            let inst_dict = Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut()),
+            )?;
+            ffi::PyDict_SetItem(inst_dict.as_ptr(), key_state.as_ptr(), state.as_ptr());
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = bool_mask.get(col_idx).copied().unwrap_or(false);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
-                ffi::PyDict_SetItem(inst_dict, attname_ptrs[col_idx], val_ptr);
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
+                ffi::PyDict_SetItem(inst_dict.as_ptr(), attname_ptrs[col_idx], val_ptr);
             }
-            ffi::Py_DECREF(inst_dict);
         }
 
         result.append(instance)?;
@@ -110,9 +102,6 @@ pub fn hydrate_values<'py>(
     let row_count = rows.len();
     let field_count = field_names.len();
     let result = PyList::empty(py);
-    let py_true = true.into_pyobject(py)?.to_owned();
-    let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
 
     let mut key_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(field_count);
     for idx in 0..field_count {
@@ -127,13 +116,7 @@ pub fn hydrate_values<'py>(
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = bool_mask.get(col_idx).copied().unwrap_or(false);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
                 ffi::PyDict_SetItem(row_dict.as_ptr(), key_ptrs[col_idx], val_ptr);
             }
         }
@@ -153,9 +136,6 @@ pub fn hydrate_values_list<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let row_count = rows.len();
     let result = PyList::empty(py);
-    let py_true = true.into_pyobject(py)?.to_owned();
-    let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
 
     if flat {
         let is_bool = bool_mask.first().copied().unwrap_or(false);
@@ -164,13 +144,7 @@ pub fn hydrate_values_list<'py>(
             let row_tuple = row.cast::<PyTuple>()?;
             unsafe {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), 0);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
                 ffi::PyList_Append(result.as_ptr(), val_ptr);
             }
         }
@@ -207,25 +181,15 @@ pub fn hydrate_values_list<'py>(
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
         unsafe {
-            let out_tuple = ffi::PyTuple_New(field_count as isize);
-            if out_tuple.is_null() {
-                return Err(PyErr::fetch(py));
-            }
+            let out_tuple = Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(field_count as isize))?;
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = bool_mask[col_idx];
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
                 ffi::Py_INCREF(val_ptr);
-                ffi::PyTuple_SET_ITEM(out_tuple, col_idx as isize, val_ptr);
+                ffi::PyTuple_SET_ITEM(out_tuple.as_ptr(), col_idx as isize, val_ptr);
             }
-            ffi::PyList_Append(result.as_ptr(), out_tuple);
-            ffi::Py_DECREF(out_tuple);
+            ffi::PyList_Append(result.as_ptr(), out_tuple.as_ptr());
         }
     }
 
@@ -571,7 +535,6 @@ pub fn hydrate_models_with_relations<'py>(
     let key_db = PyString::intern(py, "db");
     let key_adding = PyString::intern(py, "adding");
     let key_fields_cache = PyString::intern(py, "fields_cache");
-    let py_true = true.into_pyobject(py)?.to_owned();
     let py_false = false.into_pyobject(py)?.to_owned();
     let py_none = py.None();
 
@@ -641,24 +604,17 @@ pub fn hydrate_models_with_relations<'py>(
             ffi::PyDict_SetItem(state_dict, key_fields_cache.as_ptr(), base_fields_cache.as_ptr());
             ffi::Py_DECREF(state_dict);
 
-            let inst_dict = ffi::PyObject_GenericGetDict(base_inst.as_ptr(), std::ptr::null_mut());
-            if inst_dict.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), base_state.as_ptr());
+            let inst_dict = Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_GenericGetDict(base_inst.as_ptr(), std::ptr::null_mut()),
+            )?;
+            ffi::PyDict_SetItem(inst_dict.as_ptr(), key_state.as_ptr(), base_state.as_ptr());
             for col_idx in 0..base_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = base_bool_mask.get(col_idx).copied().unwrap_or(false);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
-                ffi::PyDict_SetItem(inst_dict, base_attname_ptrs[col_idx], val_ptr);
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
+                ffi::PyDict_SetItem(inst_dict.as_ptr(), base_attname_ptrs[col_idx], val_ptr);
             }
-            ffi::Py_DECREF(inst_dict);
         }
 
         let mut hydrated_rels: Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyDict>)>> =
@@ -708,28 +664,20 @@ pub fn hydrate_models_with_relations<'py>(
                 );
                 ffi::Py_DECREF(r_state_dict);
 
-                let r_inst_dict =
-                    ffi::PyObject_GenericGetDict(rel_inst.as_ptr(), std::ptr::null_mut());
-                if r_inst_dict.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                ffi::PyDict_SetItem(r_inst_dict, key_state.as_ptr(), rel_state.as_ptr());
+                let r_inst_dict = Bound::from_owned_ptr_or_err(
+                    py,
+                    ffi::PyObject_GenericGetDict(rel_inst.as_ptr(), std::ptr::null_mut()),
+                )?;
+                ffi::PyDict_SetItem(r_inst_dict.as_ptr(), key_state.as_ptr(), rel_state.as_ptr());
                 for (local_idx, &att_ptr) in rel.attname_ptrs.iter().enumerate() {
                     let raw_ptr = ffi::PyTuple_GET_ITEM(
                         row_tuple.as_ptr(),
                         (rel.col_start + local_idx) as isize,
                     );
                     let is_bool = rel.bool_mask.get(local_idx).copied().unwrap_or(false);
-                    let val_ptr = maybe_convert_bool_ptr(
-                        raw_ptr,
-                        is_bool,
-                        py_true.as_ptr(),
-                        py_false.as_ptr(),
-                        py_none.as_ptr(),
-                    );
-                    ffi::PyDict_SetItem(r_inst_dict, att_ptr, val_ptr);
+                    let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
+                    ffi::PyDict_SetItem(r_inst_dict.as_ptr(), att_ptr, val_ptr);
                 }
-                ffi::Py_DECREF(r_inst_dict);
 
                 ffi::PyDict_SetItem(parent_cache_ptr, rel.fk_name_ptr, rel_inst.as_ptr());
             }
@@ -767,9 +715,7 @@ pub fn hydrate_and_group_by_key<'py>(
     let key_db = PyString::intern(py, "db");
     let key_adding = PyString::intern(py, "adding");
     let key_fields_cache = PyString::intern(py, "fields_cache");
-    let py_true = true.into_pyobject(py)?.to_owned();
     let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
 
     let model_new = model_cls.getattr("__new__")?;
     let state_new = state_cls.getattr("__new__")?;
@@ -809,24 +755,17 @@ pub fn hydrate_and_group_by_key<'py>(
             }
             ffi::Py_DECREF(state_dict);
 
-            let inst_dict = ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut());
-            if inst_dict.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), state.as_ptr());
+            let inst_dict = Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut()),
+            )?;
+            ffi::PyDict_SetItem(inst_dict.as_ptr(), key_state.as_ptr(), state.as_ptr());
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = bool_mask.get(col_idx).copied().unwrap_or(false);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
-                ffi::PyDict_SetItem(inst_dict, attname_ptrs[col_idx], val_ptr);
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
+                ffi::PyDict_SetItem(inst_dict.as_ptr(), attname_ptrs[col_idx], val_ptr);
             }
-            ffi::Py_DECREF(inst_dict);
 
             let bucket_ptr = ffi::PyDict_GetItem(grouped.as_ptr(), group_key_ptr);
             if bucket_ptr.is_null() {
@@ -855,9 +794,6 @@ pub fn hydrate_named_values_list<'py>(
     let row_count = rows.len();
     let result = PyList::empty(py);
     let tuple_new = py.import("builtins")?.getattr("tuple")?.getattr("__new__")?;
-    let py_true = true.into_pyobject(py)?.to_owned();
-    let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
     let has_bool = bool_mask.iter().any(|b| *b);
     let field_count = bool_mask.len();
 
@@ -887,23 +823,14 @@ pub fn hydrate_named_values_list<'py>(
             continue;
         }
         let out_tuple = unsafe {
-            let tup_ptr = ffi::PyTuple_New(field_count as isize);
-            if tup_ptr.is_null() {
-                return Err(PyErr::fetch(py));
-            }
+            let tup_ptr = Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(field_count as isize))?;
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    bool_mask[col_idx],
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, bool_mask[col_idx])?;
                 ffi::Py_INCREF(val_ptr);
-                ffi::PyTuple_SET_ITEM(tup_ptr, col_idx as isize, val_ptr);
+                ffi::PyTuple_SET_ITEM(tup_ptr.as_ptr(), col_idx as isize, val_ptr);
             }
-            Bound::from_owned_ptr(py, tup_ptr)
+            tup_ptr
         };
         let named_row = tuple_new.call1((tuple_cls, out_tuple))?;
         result.append(named_row)?;
@@ -932,7 +859,6 @@ pub fn hydrate_in_bulk<'py>(
     let key_state = PyString::intern(py, "_state");
     let key_db = PyString::intern(py, "db");
     let key_adding = PyString::intern(py, "adding");
-    let py_true = true.into_pyobject(py)?.to_owned();
     let py_false = false.into_pyobject(py)?.to_owned();
     let py_none = py.None();
 
@@ -960,28 +886,21 @@ pub fn hydrate_in_bulk<'py>(
             ffi::PyDict_SetItem(state_dict, key_adding.as_ptr(), py_false.as_ptr());
             ffi::Py_DECREF(state_dict);
 
-            let inst_dict = ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut());
-            if inst_dict.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            ffi::PyDict_SetItem(inst_dict, key_state.as_ptr(), state.as_ptr());
+            let inst_dict = Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut()),
+            )?;
+            ffi::PyDict_SetItem(inst_dict.as_ptr(), key_state.as_ptr(), state.as_ptr());
             let mut key_ptr: *mut ffi::PyObject = py_none.as_ptr();
             for col_idx in 0..field_count {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
                 let is_bool = bool_mask.get(col_idx).copied().unwrap_or(false);
-                let val_ptr = maybe_convert_bool_ptr(
-                    raw_ptr,
-                    is_bool,
-                    py_true.as_ptr(),
-                    py_false.as_ptr(),
-                    py_none.as_ptr(),
-                );
+                let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
                 if col_idx == key_col_idx {
                     key_ptr = val_ptr;
                 }
-                ffi::PyDict_SetItem(inst_dict, attname_ptrs[col_idx], val_ptr);
+                ffi::PyDict_SetItem(inst_dict.as_ptr(), attname_ptrs[col_idx], val_ptr);
             }
-            ffi::Py_DECREF(inst_dict);
 
             ffi::PyDict_SetItem(result.as_ptr(), key_ptr, instance.as_ptr());
         }

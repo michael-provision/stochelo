@@ -537,6 +537,70 @@ def test_sqlite_direct_driver_respects_live_type_registrations(tmp_path, monkeyp
         _unregister_db_alias(alias)
 
 
+@pytest.mark.parametrize("declared, flags", [("bool", 3), ("integer", 3), ("text", 3), ("bool", 0)])
+def test_sqlite_nonbinary_boolean_results_match_django(tmp_path, declared, flags):
+    path = str(tmp_path / "legacy.sqlite3")
+    stock = "s11_bool_stock"
+    unified = "s11_bool_unified"
+    for alias, engine in ((stock, "django.db.backends.sqlite3"), (unified, "stochelo.backends.sqlite3")):
+        _register_db_alias(alias, {"ENGINE": engine, "NAME": path, "OPTIONS": {"detect_types": flags}})
+
+    def read(alias):
+        orgs = S11Org.objects.using(alias).order_by("id")
+        obj = orgs.get(pk=1)
+        original = obj.verified
+        obj.verified = None
+        obj.refresh_from_db()
+        return (
+            original,
+            obj.verified,
+            [item.verified for item in orgs],
+            list(orgs.values_list("verified", flat=True)),
+            list(orgs.values("verified")),
+            list(orgs.annotate(peak=Max("verified")).values_list("peak", flat=True)),
+            orgs.filter(pk__lte=2).aggregate(low=Min("verified"), high=Max("verified")),
+        )
+
+    try:
+        with connections[stock].cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE stochelo_s11_org (id integer primary key, name text, region text, "
+                f"verified {declared})"
+            )
+            cursor.executemany(
+                "INSERT INTO stochelo_s11_org (verified) VALUES (%s)",
+                [(2,), (-1,), (1,), (0,), (None,), (1.5,), ("false",), (b"1",), (b"",)],
+            )
+        expected = repr(read(stock))
+        with stochelo.patch_django():
+            for alias in (stock, unified):
+                assert repr(read(alias)) == expected
+                with stochelo.direct_driver():
+                    assert repr(read(alias)) == expected
+    finally:
+        stochelo.close_direct_connections()
+        for alias in (stock, unified):
+            _unregister_db_alias(alias)
+
+
+def test_sqlite_boolean_converter_comparison_errors_propagate(sqlite_file_db, monkeypatch):
+    import sqlite3
+
+    class InvalidValue:
+        def __eq__(self, other):
+            raise ValueError("invalid flag")
+
+    alias, _ = sqlite_file_db
+    with stochelo.patch_django():
+        monkeypatch.setitem(sqlite3.converters, "BOOL", lambda data: Decimal(data.decode()))
+        orgs = S11Org.objects.using(alias)
+        assert type(orgs.first().verified) is bool
+        monkeypatch.setitem(sqlite3.converters, "BOOL", lambda data: InvalidValue())
+        for rows in (orgs.all(), orgs.values("verified"), orgs.values_list("verified")):
+            with pytest.raises(ValueError, match="invalid flag"):
+                list(rows)
+
+
 def test_sqlite_file_direct_wire_full_parity(sqlite_file_db):
     alias, seeded = sqlite_file_db
     _assert_full_read_parity(alias, seeded)

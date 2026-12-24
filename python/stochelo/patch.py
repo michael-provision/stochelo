@@ -5789,7 +5789,7 @@ def _execute_native_fetch_results(
                     r_list = list(row)
                     for bi in bool_indices:
                         v = r_list[bi]
-                        if v is not None:
+                        if v in (1, 0):
                             r_list[bi] = bool(v)
                     row = tuple(r_list)
                 packed_rows.append(
@@ -5805,7 +5805,7 @@ def _execute_native_fetch_results(
                     r_list = list(row)
                     for bi in bool_indices:
                         v = r_list[bi]
-                        if v is not None:
+                        if v in (1, 0):
                             r_list[bi] = bool(v)
                     row = tuple(r_list)
                 packed_rows.append(tuple(row[i] for i in sp0) if type(sp0) is tuple else row[sp0])
@@ -5817,7 +5817,7 @@ def _execute_native_fetch_results(
                     r_list = list(row)
                     for bi in bool_indices:
                         v = r_list[bi]
-                        if v is not None:
+                        if v in (1, 0):
                             r_list[bi] = bool(v)
                     row = tuple(r_list)
                 packed_rows.append(
@@ -5832,7 +5832,7 @@ def _execute_native_fetch_results(
                     r_list = list(row)
                     for bi in bool_indices:
                         v = r_list[bi]
-                        if v is not None:
+                        if v in (1, 0):
                             r_list[bi] = bool(v)
                     row = tuple(r_list)
                 packed_rows.append(
@@ -9288,7 +9288,7 @@ def _try_native_mti_refresh_from_db(
     final_row = rows_conv[0]
     for idx, sp in enumerate(target_specs):
         val = final_row[idx]
-        if bool_mask_t[idx] and val is not None:
+        if bool_mask_t[idx] and val in (1, 0):
             val = bool(val)
         inst_dict[sp.attname] = val
     for rel_field in cls._meta.related_objects + cls._meta.concrete_fields:

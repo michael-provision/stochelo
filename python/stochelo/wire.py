@@ -3330,7 +3330,7 @@ def _convert_dbapi_returning_rows(
                 col_expr, conv_fns = entry
                 for fn in conv_fns:
                     val = fn(val, col_expr, conn)
-            elif is_b and is_sqlite and val is not None:
+            elif is_b and is_sqlite and val in (1, 0):
                 val = bool(val)
             vals[idx] = val
         out.append(tuple(vals))
@@ -3386,7 +3386,7 @@ def _hydrate_fallback_select_rows(
             return res
         if is_sqlite and any(bool_mask_t) and rows:
             rows = [
-                tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask_t))
+                tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask_t))
                 for r in rows
             ]
         return _hydrate_wire_rows_from_db(
@@ -3423,7 +3423,7 @@ def _hydrate_fallback_select_rows(
     if iterable_cls is ModelIterable:
         if is_sqlite and any(bool_mask) and rows:
             rows = [
-                tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
+                tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask))
                 for r in rows
             ]
         if rel_offsets:
@@ -3476,17 +3476,17 @@ def _hydrate_fallback_select_rows(
         keys = qs._native_select_keys
         if is_sqlite and any(bool_mask) and rows:
             rows = [
-                tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
+                tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask))
                 for r in rows
             ]
         return [dict(zip(keys, row)) for row in rows]
     if iterable_cls is FlatValuesListIterable:
         if is_sqlite and bool_mask and bool_mask[0] and rows:
-            return [bool(row[0]) if row[0] is not None else None for row in rows]
+            return [bool(row[0]) if row[0] in (1, 0) else row[0] for row in rows]
         return [row[0] for row in rows]
     if is_sqlite and any(bool_mask) and rows:
         return [
-            tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
+            tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask))
             for r in rows
         ]
     return rows
@@ -5237,7 +5237,7 @@ def try_execute_wire_model_select(
             return res
         if conn.vendor == "sqlite" and any(bool_mask) and fb_rows:
             fb_rows = [
-                tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
+                tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask))
                 for r in fb_rows
             ]
         return _hydrate_wire_rows_from_db(
@@ -5448,7 +5448,7 @@ def try_execute_wire_rows(
                 rows = apply_row_converters(rows, fb_convs, conn)
             if conn.vendor == "sqlite" and any(bool_mask) and rows:
                 rows = [
-                    tuple(bool(v) if (b and v is not None) else v for v, b in zip(r, bool_mask))
+                    tuple(bool(v) if (b and v in (1, 0)) else v for v, b in zip(r, bool_mask))
                     for r in rows
                 ]
             return True, rows

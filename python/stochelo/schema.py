@@ -1680,7 +1680,7 @@ def hydrate_models_from_db(
             vals_l = list(row[:n_fields])
             for bi in base_bool_indices:
                 v = vals_l[bi]
-                if v is not None:
+                if v in (1, 0):
                     vals_l[bi] = bool(v)
             base_vals: Any = tuple(vals_l)
         else:
@@ -1717,7 +1717,7 @@ def hydrate_models_from_db(
                     rvals_l = list(row[col_start:col_end])
                     for bi in rel_bool_indices:
                         v = rvals_l[bi]
-                        if v is not None:
+                        if v in (1, 0):
                             rvals_l[bi] = bool(v)
                     rel_vals: Any = tuple(rvals_l)
                 else:
@@ -1734,7 +1734,7 @@ def hydrate_models_from_db(
         if ann_entries:
             for col_idx, alias, is_bool in ann_entries:
                 val = row[col_idx]
-                if is_bool and val is not None:
+                if is_bool and val in (1, 0):
                     val = bool(val)
                 setattr(obj, alias, val)
 
