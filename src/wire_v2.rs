@@ -47,15 +47,16 @@ use crate::wire_exec::{
     days_from_civil, decode_pg_binary_array_nd, decode_pg_binary_hstore, decode_pg_binary_range,
     decode_pg_binary_tsvector, encode_pg_binary_array_nd, encode_pg_binary_hstore,
     encode_pg_binary_range, encode_pg_inet, encode_pg_numeric_vec, format_pg_hstore_text,
-    format_pg_inet, format_pg_range_text_wire, is_valid_ymd, parse_iso_date, parse_iso_datetime,
+    format_pg_inet, format_pg_range_text_wire, is_pg_prepare_type_mismatch, is_valid_ymd,
+    parse_iso_date, parse_iso_datetime,
     parse_iso_time, parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_interval_to_dsu,
     pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid, push_pg_array_text_str,
     ymdhmsu_to_pg_micros, PgRawBytes, PgUnnamedParam, MICROS_PER_DAY,
 };
 use crate::wire_exec::{
-    bind_pg_params, build_pg_prepare_types, encode_wire_params_unnamed,
+    bind_pg_params, build_pg_prepare_types, can_retry_pg_text_equality, encode_wire_params_unnamed,
     encode_wire_params_untyped_text, infer_wire_param_oid, infer_wire_param_oids,
-    is_pg_prepare_type_mismatch, rewrite_django_sql, should_prepare_for_hits, WireDialect,
+    rewrite_django_sql, should_prepare_for_hits, WireDialect,
     WireError, WireParam,
 };
 
@@ -219,7 +220,6 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
     false
 }
 
-#[cfg(any(feature = "python", test))]
 fn trim_sql_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -249,7 +249,6 @@ fn trim_sql_comments(sql: &str) -> &str {
     &sql[i..]
 }
 
-#[cfg(any(feature = "python", test))]
 pub(crate) fn first_sql_keyword(sql: &str) -> &str {
     let trimmed = trim_sql_comments(sql);
     let end = trimmed
@@ -2372,6 +2371,7 @@ enum PgCoreConnectErr {
 #[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
 pub(crate) enum PgSqlMode {
     Django,
+    Dbapi,
     RawNoParam,
     Native,
 }
@@ -2955,7 +2955,7 @@ impl PgSessionCore {
         in_tx: &mut bool,
         tx_aborted: &mut bool,
         io_errored: &mut bool,
-        allow_untyped_retry: bool,
+        allow_text_equality_retry: bool,
     ) -> Result<&'a PgStmtEntry, Result<(usize, usize), postgres::Error>> {
         if stmts.contains(sql, mode, param_oids) {
             if let Some(csql) = control_batch {
@@ -2976,7 +2976,7 @@ impl PgSessionCore {
         let (pg_sql_owned, expected_params) = match mode {
             PgSqlMode::RawNoParam => (None, 0usize),
             PgSqlMode::Native => (None, param_oids.len()),
-            PgSqlMode::Django => {
+            PgSqlMode::Django | PgSqlMode::Dbapi => {
                 let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count != param_oids.len() {
                     return Err(Ok((count, param_oids.len())));
@@ -2987,7 +2987,9 @@ impl PgSessionCore {
         let pg_sql: &str = pg_sql_owned.as_deref().unwrap_or(sql);
         let prep_types = match mode {
             PgSqlMode::RawNoParam => Vec::new(),
-            PgSqlMode::Django | PgSqlMode::Native => build_pg_prepare_types(param_oids),
+            PgSqlMode::Django | PgSqlMode::Dbapi | PgSqlMode::Native => {
+                build_pg_prepare_types(param_oids)
+            }
         };
         if stmts.max_entries() > 0 && stmts.len() >= stmts.max_entries() {
             let evicted = stmts.evict_to(stmts.max_entries().saturating_sub(1));
@@ -3034,8 +3036,13 @@ impl PgSessionCore {
         } else {
             match runtime.block_on(client.prepare_typed(pg_sql, &prep_types)) {
                 Ok(s) => s,
-                Err(e) if allow_untyped_retry && !*in_tx && is_pg_prepare_type_mismatch(&e) => {
-                    match runtime.block_on(client.prepare(pg_sql)) {
+                Err(e)
+                    if allow_text_equality_retry
+                        && !*in_tx
+                        && can_retry_pg_text_equality(&e, pg_sql, param_oids) =>
+                {
+                    let types = vec![postgres::types::Type::TEXT; param_oids.len()];
+                    match runtime.block_on(client.prepare_typed(pg_sql, &types)) {
                         Ok(s) => s,
                         Err(e2) => {
                             apply_pg_error_state(&e2, in_tx, tx_aborted, io_errored);
@@ -3136,7 +3143,7 @@ impl PgSessionCore {
                 None
             }
             PgSqlMode::Native => None,
-            PgSqlMode::Django => {
+            PgSqlMode::Django | PgSqlMode::Dbapi => {
                 let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count != params.len() {
                     return Err(PgWireQueryErr::Fallback(WireError::ParamCountMismatch));
@@ -3208,11 +3215,11 @@ impl PgSessionCore {
                 self.record_unnamed_hit(sql, mode, oids_slice);
                 Ok(rows)
             }
-            Err(e) if !*in_tx && !params.is_empty() && is_pg_prepare_type_mismatch(&e) => {
+            Err(e) if !*in_tx && can_retry_pg_text_equality(&e, pg_sql, oids_slice) => {
                 let fallback = encode_wire_params_untyped_text(params)?;
                 let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fallback
                     .iter()
-                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                    .map(|(p, _)| (p as &(dyn ToSql + Sync), postgres::types::Type::TEXT))
                     .collect();
                 match runtime.block_on(client.query_typed(pg_sql, &fb_refs)) {
                     Ok(rows) => {
@@ -3707,11 +3714,11 @@ impl AsyncPgClientEntry {
             .collect();
         match self.client.query_typed(&pg_sql, &typed_refs).await {
             Ok(rows) => Ok(rows),
-            Err(e) if is_pg_prepare_type_mismatch(&e) => {
+            Err(e) if can_retry_pg_text_equality(&e, &pg_sql, &infer_wire_param_oids(params)) => {
                 let fallback = encode_wire_params_untyped_text(params)?;
                 let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fallback
                     .iter()
-                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                    .map(|(p, _)| (p as &(dyn ToSql + Sync), postgres::types::Type::TEXT))
                     .collect();
                 self.client
                     .query_typed(&pg_sql, &fb_refs)
@@ -3740,8 +3747,9 @@ impl AsyncPgClientEntry {
         } else {
             match self.client.prepare_typed(&pg_sql, &prep_types).await {
                 Ok(s) => Ok(s),
-                Err(e) if is_pg_prepare_type_mismatch(&e) => {
-                    self.client.prepare(&pg_sql).await.or(Err(e))
+                Err(e) if can_retry_pg_text_equality(&e, &pg_sql, param_oids) => {
+                    let types = vec![postgres::types::Type::TEXT; count];
+                    self.client.prepare_typed(&pg_sql, &types).await.or(Err(e))
                 }
                 Err(e) => Err(e),
             }
@@ -12366,7 +12374,7 @@ mod py_wire_v2 {
                     .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
                 let cached = guard
                     .stmts
-                    .get_mut(sql, PgSqlMode::Django, oids_slice)
+                    .get_mut(sql, PgSqlMode::Dbapi, oids_slice)
                     .map(|e| {
                         (
                             e.stmt.clone(),
@@ -12377,7 +12385,7 @@ mod py_wire_v2 {
                         )
                     });
                 let should =
-                    cached.is_some() || guard.should_prepare(sql, PgSqlMode::Django, oids_slice);
+                    cached.is_some() || guard.should_prepare(sql, PgSqlMode::Dbapi, oids_slice);
                 (should, cached)
             };
 
@@ -12461,7 +12469,7 @@ mod py_wire_v2 {
                                     timezone_name,
                                 );
                             }
-                            guard.record_unnamed_hit(sql, PgSqlMode::Django, oids_slice);
+                            guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
                             if !pg_rows.is_empty() {
                                 let col_meta =
                                     Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
@@ -12520,7 +12528,7 @@ mod py_wire_v2 {
                                 };
                             match runtime.block_on(client.simple_query(&rendered_sql)) {
                                 Ok(msgs) => {
-                                    guard.record_unnamed_hit(sql, PgSqlMode::Django, oids_slice);
+                                    guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
                                     Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
                                 }
                                 Err(err) => {
@@ -12576,7 +12584,7 @@ mod py_wire_v2 {
                                 client,
                                 stmts,
                                 sql,
-                                PgSqlMode::Django,
+                                PgSqlMode::Dbapi,
                                 oids_slice,
                                 ctrl.as_deref(),
                                 cur_needs_begin,
@@ -12601,7 +12609,7 @@ mod py_wire_v2 {
                                         client,
                                         stmts,
                                         sql,
-                                        PgSqlMode::Django,
+                                        PgSqlMode::Dbapi,
                                         oids_slice,
                                         retry_ctrl.as_deref(),
                                         retry_begin,
@@ -12821,7 +12829,7 @@ mod py_wire_v2 {
                                         client,
                                         stmts,
                                         sql,
-                                        PgSqlMode::Django,
+                                        PgSqlMode::Dbapi,
                                         oids_slice,
                                         None,
                                         false,
@@ -12888,7 +12896,7 @@ mod py_wire_v2 {
                                         client,
                                         stmts,
                                         sql,
-                                        PgSqlMode::Django,
+                                        PgSqlMode::Dbapi,
                                         oids_slice,
                                         None,
                                         false,
@@ -13007,7 +13015,7 @@ mod py_wire_v2 {
                     .inner
                     .lock()
                     .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-                guard.should_prepare(sql, PgSqlMode::Django, &param_oids)
+                guard.should_prepare(sql, PgSqlMode::Dbapi, &param_oids)
             };
 
             if !use_prepared {
@@ -13091,7 +13099,7 @@ mod py_wire_v2 {
                             total += affected as i64;
                         }
                         if !needs_per_row_types {
-                            guard.record_unnamed_hit(sql, PgSqlMode::Django, &param_oids);
+                            guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, &param_oids);
                         }
                         Ok(total)
                     })
@@ -13126,7 +13134,7 @@ mod py_wire_v2 {
                         client,
                         stmts,
                         sql,
-                        PgSqlMode::Django,
+                        PgSqlMode::Dbapi,
                         &param_oids,
                         ctrl.as_deref(),
                         cur_needs_begin,
@@ -19538,11 +19546,15 @@ impl PgSessionCore {
             for (idx, res) in query_results.into_iter().enumerate() {
                 match res {
                     Ok(rows) => out_rows.push(rows),
-                    Err(e) if !*in_tx && is_pg_prepare_type_mismatch(&e) => {
+                    Err(e)
+                        if !*in_tx && can_retry_pg_text_equality(
+                            &e, &prepared_unnamed[idx].0, oids_list[idx].as_slice(),
+                        ) =>
+                    {
                         let fallback = encode_wire_params_untyped_text(&queries[idx].1)?;
                         let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fallback
                             .iter()
-                            .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                            .map(|(p, _)| (p as &(dyn ToSql + Sync), postgres::types::Type::TEXT))
                             .collect();
                         match runtime.block_on(client.query_typed(
                             prepared_unnamed[idx].0.as_str(),
@@ -19675,8 +19687,13 @@ impl PgSessionCore {
                 {
                     match res {
                         Ok(stmt) => prepared_stmts.push((*idx, stmt, *count)),
-                        Err(e) if !*in_tx && is_pg_prepare_type_mismatch(&e) => {
-                            match runtime.block_on(client.prepare(pg_sql.as_str())) {
+                        Err(e)
+                            if !*in_tx && can_retry_pg_text_equality(
+                                &e, pg_sql, oids_list[*idx].as_slice(),
+                            ) =>
+                        {
+                            let types = vec![postgres::types::Type::TEXT; *count];
+                            match runtime.block_on(client.prepare_typed(pg_sql.as_str(), &types)) {
                                 Ok(stmt) => prepared_stmts.push((*idx, stmt, *count)),
                                 Err(e2) => {
                                     apply_pg_error_state(&e2, in_tx, tx_aborted, io_errored);

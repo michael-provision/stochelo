@@ -191,6 +191,30 @@ pub(crate) fn is_pg_prepare_type_mismatch(err: &postgres::Error) -> bool {
     })
 }
 
+pub(crate) fn can_retry_pg_text_equality(
+    err: &postgres::Error,
+    sql: &str,
+    param_oids: &[u32],
+) -> bool {
+    let Some(db) = err.as_db_error() else {
+        return false;
+    };
+    if !is_pg_prepare_type_mismatch(err)
+        || db.routine() != Some("op_error")
+        || !crate::wire_v2::first_sql_keyword(sql).eq_ignore_ascii_case("SELECT")
+        || param_oids.is_empty()
+        || !param_oids.iter().all(|oid| {
+            [Type::INT2.oid(), Type::INT4.oid(), Type::INT8.oid()].contains(oid)
+        })
+    {
+        return false;
+    }
+    let Some(postgres::error::ErrorPosition::Original(pos)) = db.position() else {
+        return false;
+    };
+    sql.chars().nth(pos.saturating_sub(1) as usize) == Some('=')
+}
+
 pub(crate) fn build_pg_prepare_types(param_oids: &[u32]) -> Vec<Type> {
     if param_oids.iter().all(|&oid| oid == 0) {
         Vec::new()
@@ -2891,11 +2915,11 @@ impl PgConnEntry {
             .collect();
         match client.query_typed(&pg_sql, &typed_refs) {
             Ok(rows) => Ok(rows),
-            Err(e) if is_pg_prepare_type_mismatch(&e) => {
+            Err(e) if can_retry_pg_text_equality(&e, &pg_sql, &infer_wire_param_oids(params)) => {
                 let fallback = encode_wire_params_untyped_text(params)?;
                 let fb_refs: Vec<(&(dyn ToSql + Sync), Type)> = fallback
                     .iter()
-                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
+                    .map(|(p, _)| (p as &(dyn ToSql + Sync), Type::TEXT))
                     .collect();
                 client
                     .query_typed(&pg_sql, &fb_refs)
@@ -2932,8 +2956,8 @@ impl PgConnEntry {
         } else {
             match client.prepare_typed(&pg_sql, &prep_types) {
                 Ok(s) => Ok(s),
-                Err(e) if is_pg_prepare_type_mismatch(&e) => {
-                    client.prepare(&pg_sql).or(Err(e))
+                Err(e) if can_retry_pg_text_equality(&e, &pg_sql, param_oids) => {
+                    client.prepare_typed(&pg_sql, &vec![Type::TEXT; count]).or(Err(e))
                 }
                 Err(e) => Err(e),
             }
