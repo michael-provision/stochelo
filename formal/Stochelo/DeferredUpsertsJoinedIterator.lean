@@ -7,7 +7,7 @@ namespace Stochelo.DeferredUpsertsJoinedIterator
 open Stochelo
 
 /-!
-# PR 20 Formal Semantics: Deferred Upserts, Deferred-Instance `Model.save()`,
+# Formal Semantics: Deferred Upserts, Deferred-Instance `Model.save()`,
 # and Chunked Joined/Annotated/Related `QuerySet.iterator()`
 
 Executable specifications for:

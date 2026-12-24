@@ -774,4 +774,13 @@ mod tests {
             "UPDATE \"my\"\"tbl\" SET \"c\"\"1\" = %s WHERE \"my\"\"tbl\".\"pk\"\"col\" = %s"
         );
     }
+
+    #[test]
+    fn quote_ident_preserves_prequoted_identifiers() {
+        let sql = compile_pk_update_sql("\"foo\"", "\"quoted_id\"", &["\"val\"".to_string()]);
+        assert_eq!(
+            sql,
+            "UPDATE \"foo\" SET \"val\" = %s WHERE \"foo\".\"quoted_id\" = %s"
+        );
+    }
 }

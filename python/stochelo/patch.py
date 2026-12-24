@@ -15,6 +15,7 @@ from typing import Any, Iterator
 import uuid
 from weakref import WeakSet, ref as _weakref_ref
 
+import django
 from django.conf import settings as _django_settings
 from django.core.exceptions import (
     EmptyResultSet,
@@ -124,6 +125,8 @@ from stochelo.bridge import (
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
+    validate_bit_agg_features,
+    validate_uuid_features,
 )
 from stochelo.cascade import (
     compile_joined_delete,
@@ -175,9 +178,12 @@ from stochelo.post_migrate_accel import (
 from stochelo.prefetch import native_prefetch_related_objects, run_native_prefetch_related
 from stochelo import shadow as _shadow
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
+    HAS_FETCH_MODES,
     JoinEdge,
     ModelNativeSchema,
     apply_bulk_auto_now_fields,
+    apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -327,6 +333,7 @@ _FAST_FILTER_TYPES = FastFilterTypes(
     _DATE_CLS,
     _DECIMAL_CLS,
     _flush_deferred_filter_for_rust,
+    django.VERSION >= (6, 1),
 )
 _FAST_AGG_TYPES = FastAggTypes(
     Count,
@@ -997,6 +1004,9 @@ def _init_native_qs_shell(
     qs._fields = None
     qs._defer_next_filter = False
     qs._deferred_filter = None
+    if HAS_FETCH_MODES:
+        qs._fetch_mode = DEFAULT_FETCH_MODE
+        qs._cloning_enabled = True
     qs._native_plan = plan
     qs._native_ops = ops
     qs._native_schema = schema
@@ -1250,6 +1260,8 @@ def _clone_native_queryset(
     d["_prefetch_done"] = False
     d["_defer_next_filter"] = False
     d["_deferred_filter"] = None
+    if HAS_FETCH_MODES:
+        d["_cloning_enabled"] = True
     lookups = qs._prefetch_related_lookups
     if lookups and type(lookups) is not tuple:
         d["_prefetch_related_lookups"] = lookups[:]
@@ -1404,6 +1416,12 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
         (
             field,
             related_objs,
+            tuple(
+                field.attname
+                if from_field == "self"
+                else qs.model._meta.get_field(from_field).attname
+                for from_field in field.from_fields
+            ),
             operator.attrgetter(
                 *[
                     (
@@ -1418,8 +1436,11 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
         for field, related_objs in known_map.items()
     ]
     for obj in objs:
-        for field, rel_objs, rel_getter in known:
+        obj_dict = obj.__dict__
+        for field, rel_objs, rel_attnames, rel_getter in known:
             if field.is_cached(obj):
+                continue
+            if HAS_FETCH_MODES and any(att not in obj_dict for att in rel_attnames):
                 continue
             rel_obj_id = rel_getter(obj)
             try:
@@ -1428,6 +1449,13 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
                 pass
             else:
                 setattr(obj, field.name, rel_obj)
+
+
+def _prepare_uuid_exec_plan(exec_plan: NativeQueryPlan, conn: Any) -> NativeQueryPlan:
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
+        return exec_plan.with_pg_legacy_uuid4()
+    return exec_plan
 
 
 def _can_execute_plan(
@@ -1494,6 +1522,10 @@ def _can_execute_plan(
         if annotations_chk:
             for ann in annotations_chk.values():
                 if ann.agg is not None:
+                    if ann.agg.bit_agg_name is not None:
+                        validate_bit_agg_features(
+                            ann.agg.bit_agg_name, ann.agg.bit_agg_has_default, conn
+                        )
                     if ann.agg.pg_only and conn.vendor != "postgresql":
                         return False, "has_annotations_or_expressions", None
                     if (
@@ -1558,6 +1590,9 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
             self._fields = None
             self._defer_next_filter = False
             self._deferred_filter = None
+            if HAS_FETCH_MODES:
+                self._fetch_mode = DEFAULT_FETCH_MODE
+                self._cloning_enabled = True
             init_plan, init_joins = make_initial_plan(schema)
             self._native_plan = init_plan
             if init_joins:
@@ -1616,6 +1651,17 @@ def _patched_chain(self: QuerySet) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["_chain"](target)
+    if HAS_FETCH_MODES and not getattr(self, "_cloning_enabled", True):
+        obj = self
+        if obj._sticky_filter:
+            if obj._query is None and obj._native_plan is not None:
+                obj._native_filter_is_sticky = True
+                obj._native_state_mask |= _MASK_STICKY_FILTER
+                obj._sticky_filter = False
+            else:
+                obj.query.filter_is_sticky = True
+                obj._sticky_filter = False
+        return obj
     if (
         type(self) is QuerySet
         and self._native_combinator_plan is None
@@ -1634,6 +1680,19 @@ def _patched_chain(self: QuerySet) -> QuerySet:
             obj.query.filter_is_sticky = True
             obj._sticky_filter = False
     return obj
+
+
+def _patched_fetch_mode(self: QuerySet, fetch_mode: Any) -> QuerySet:
+    if not _FAST_NATIVE_OK and _should_bypass_for_builder():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["fetch_mode"](target, fetch_mode)
+    clone = self._chain()
+    clone._fetch_mode = fetch_mode
+    return clone
 
 
 def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
@@ -3040,13 +3099,38 @@ def _execute_native_aggregate(
     agg_metas: list[AggregateItemMeta],
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    for m in agg_metas:
+        if m.kind == "agg" and m.native_agg is not None:
+            mu4, mu7, mu7s = m.native_agg.uuid_feature_flags()
+        elif m.native_expr is not None:
+            mu4, mu7, mu7s = m.native_expr.uuid_feature_flags()
+        else:
+            mu4 = mu7 = mu7s = False
+        u4 = u4 or mu4
+        u7 = u7 or mu7
+        u7s = u7s or mu7s
+    rewrite_legacy_u4 = bool((u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn))
+    if rewrite_legacy_u4:
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     elide_empty = all(m.elidable for m in agg_metas)
     if elide_empty and exec_plan.is_known_empty():
         record_native_execution(empty_short_circuit=True)
         return {m.alias: m.empty_default for m in agg_metas}
 
     rust_items: list[tuple[str, Any]] = [
-        ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
+        (
+            "agg",
+            m.native_agg.with_pg_legacy_uuid4() if rewrite_legacy_u4 else m.native_agg,
+        )
+        if m.kind == "agg"
+        else (
+            "expr",
+            (
+                m.alias,
+                m.native_expr.with_pg_legacy_uuid4() if rewrite_legacy_u4 else m.native_expr,
+            ),
+        )
         for m in agg_metas
     ]
     wire_ok, wire_result = try_execute_wire_plan_aggregate(
@@ -3404,6 +3488,8 @@ def _patched_aggregate_impl(
                 elidable=True,
                 pg_only=agg_meta.pg_only,
                 requires_distinct_multi_arg=agg_meta.requires_distinct_multi_arg,
+                bit_agg_name=agg_meta.bit_agg_name,
+                bit_agg_has_default=agg_meta.bit_agg_has_default,
             )
             if (
                 cache_key is not None
@@ -3471,6 +3557,10 @@ def _patched_aggregate_impl(
                     elidable=elidable,
                 )
             )
+
+    for m in agg_metas:
+        if m.bit_agg_name is not None:
+            validate_bit_agg_features(m.bit_agg_name, m.bit_agg_has_default, conn)
 
     if any(
         (m.pg_only and conn.vendor != "postgresql")
@@ -3543,7 +3633,19 @@ def prepare_aggregate_for_async(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     db_alias: str,
-) -> tuple[str, Any, list[tuple[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], tuple[Any, ...], bool] | None:
+) -> (
+    tuple[
+        str,
+        Any,
+        list[tuple[str, Any]],
+        tuple[str, ...],
+        tuple[tuple[str, str], ...],
+        tuple[Any, ...],
+        bool,
+        tuple[bool, bool, bool],
+    ]
+    | None
+):
     ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias)
     if not ok:
         recovered = _try_recover_clean_clone(qs)
@@ -3572,7 +3674,7 @@ def prepare_aggregate_for_async(
         return None
 
     if not args and not kwargs:
-        return ("empty", plan, [], (), (), (), True)
+        return ("empty", plan, [], (), (), (), True, (False, False, False))
 
     filtered_relations = qs._native_filtered_relations
     if not all_annotations and not filtered_relations:
@@ -3607,6 +3709,7 @@ def prepare_aggregate_for_async(
                 coerce_value_pairs,
                 empty_defaults,
                 elide_empty,
+                exec_plan.uuid_feature_flags(),
             )
 
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
@@ -3676,6 +3779,10 @@ def prepare_aggregate_for_async(
             )
             if agg_reason is not None or agg_meta is None:
                 return None
+            if agg_meta.bit_agg_name is not None:
+                validate_bit_agg_features(
+                    agg_meta.bit_agg_name, agg_meta.bit_agg_has_default, _conn
+                )
             if (agg_meta.pg_only and _conn.vendor != "postgresql") or (
                 agg_meta.requires_distinct_multi_arg
                 and not _conn.features.supports_aggregate_distinct_multiple_argument
@@ -3694,6 +3801,8 @@ def prepare_aggregate_for_async(
                     elidable=True,
                     pg_only=agg_meta.pg_only,
                     requires_distinct_multi_arg=agg_meta.requires_distinct_multi_arg,
+                    bit_agg_name=agg_meta.bit_agg_name,
+                    bit_agg_has_default=agg_meta.bit_agg_has_default,
                 )
             )
         else:
@@ -3751,6 +3860,17 @@ def prepare_aggregate_for_async(
         return None
 
     exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
+    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    for m in agg_metas:
+        if m.kind == "agg" and m.native_agg is not None:
+            mu4, mu7, mu7s = m.native_agg.uuid_feature_flags()
+        elif m.native_expr is not None:
+            mu4, mu7, mu7s = m.native_expr.uuid_feature_flags()
+        else:
+            mu4 = mu7 = mu7s = False
+        u4 = u4 or mu4
+        u7 = u7 or mu7
+        u7s = u7s or mu7s
     elide_empty = all(m.elidable for m in agg_metas)
     rust_items = [
         ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
@@ -3767,6 +3887,7 @@ def prepare_aggregate_for_async(
         coerce_value_pairs,
         empty_defaults,
         elide_empty,
+        (u4, u7, u7s),
     )
 
 
@@ -4819,7 +4940,12 @@ def _resolve_items_converters(
                 if isinstance(scalar_meta.coerce_kind, tuple):
                     coercions.append((idx, scalar_meta.coerce_kind))
                 elif scalar_meta.coerce_kind in (
-                    "int", "float", "str", "json", "json_key", "json_array"
+                    "int",
+                    "float",
+                    "str",
+                    "json",
+                    "json_key",
+                    "json_array",
                 ) or scalar_meta.coerce_kind in RICH_VALUE_KINDS:
                     coercions.append((idx, scalar_meta.coerce_kind))
                 elif scalar_meta.coerce_kind is None and scalar_meta.value_kind == "json":
@@ -5259,6 +5385,9 @@ def _execute_native_fetch_results(
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
+    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+    fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
+
     use_rust_hydrate = True
     if iterable_cls is ModelIterable:
         use_rust_hydrate = can_hydrate_model_natively(schema) and (
@@ -5283,6 +5412,7 @@ def _execute_native_fetch_results(
         is_deferred_active=is_deferred_active,
         db_alias=db_alias,
         limit_one_spec=limit_one_spec,
+        fetch_mode=fetch_mode,
     )
     if wire_ok:
         if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
@@ -5316,6 +5446,7 @@ def _execute_native_fetch_results(
         can_hydrate_natively=use_rust_hydrate,
         is_deferred_active=is_deferred_active,
         db_alias=db_alias,
+        fetch_mode=fetch_mode,
     )
     if wire_ok:
         if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
@@ -5390,6 +5521,7 @@ def _execute_native_fetch_results(
                 rows,
                 ann_aliases=ann_aliases,
                 rel_payload=rel_payload if rel_payload else None,
+                fetch_mode=fetch_mode,
             )
         elif rel_payload:
             results = hydrate_models_with_relations(
@@ -5401,6 +5533,11 @@ def _execute_native_fetch_results(
                 rel_payload,
                 rows,
             )
+            apply_fetch_mode_to_models(
+                results,
+                fetch_mode,
+                tuple((rp[0], rp[7]) for rp in rel_payload),
+            )
         else:
             results = hydrate_models(
                 self.model,
@@ -5410,6 +5547,7 @@ def _execute_native_fetch_results(
                 bool_mask,
                 rows,
             )
+            apply_fetch_mode_to_models(results, fetch_mode)
         if self._known_related_objects and results:
             _apply_known_related_objects(self, results)
     elif iterable_cls is ValuesIterable:
@@ -5759,6 +5897,7 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
 
 
 def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
+    plan = _prepare_uuid_exec_plan(plan, conn)
     wire_ok, wire_count = try_execute_wire_plan_count(conn, plan)
     if wire_ok:
         record_native_execution(
@@ -6026,6 +6165,7 @@ def _patched_count_impl(self: QuerySet) -> int:
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
+    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
     wire_ok, wire_exists = try_execute_wire_plan_exists(conn, exec_plan)
     if wire_ok:
         record_native_execution(
@@ -6388,6 +6528,7 @@ def _patched_get_impl(
                     conn = connections[db_alias]
                     if is_supported_native_vendor(conn):
                         use_rust_hydrate = can_hydrate_model_natively(schema)
+                        get_fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
                         if (
                             is_clean_base
                             and spec is schema.pk_spec
@@ -6399,6 +6540,7 @@ def _patched_get_impl(
                                 eq_val,
                                 db_alias,
                                 can_hydrate_natively=use_rust_hydrate,
+                                fetch_mode=get_fetch_mode,
                             )
                             if pk_ok:
                                 record_native_execution()
@@ -6435,6 +6577,7 @@ def _patched_get_impl(
                         if not is_clean_base or schema.default_ordering:
                             exec_plan = exec_plan.with_order_by([])
                         exec_plan = exec_plan.with_slice(0, MAX_GET_RESULTS)
+                        exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
                             conn,
@@ -6448,6 +6591,7 @@ def _patched_get_impl(
                             can_hydrate_natively=use_rust_hydrate,
                             is_deferred_active=False,
                             db_alias=db_alias,
+                            fetch_mode=get_fetch_mode,
                         )
                         if wire_ok:
                             results = wire_result
@@ -6481,6 +6625,7 @@ def _patched_get_impl(
                                 can_hydrate_natively=use_rust_hydrate,
                                 is_deferred_active=False,
                                 db_alias=db_alias,
+                                fetch_mode=get_fetch_mode,
                             )
                             if wire_ok:
                                 results = wire_result
@@ -6500,6 +6645,7 @@ def _patched_get_impl(
                                         schema.attnames,
                                         list(bool_mask_t),
                                         rows,
+                                        fetch_mode=get_fetch_mode,
                                     )
                                 else:
                                     results = hydrate_models(
@@ -6510,6 +6656,7 @@ def _patched_get_impl(
                                         list(bool_mask_t),
                                         rows,
                                     )
+                                    apply_fetch_mode_to_models(results, get_fetch_mode)
                         record_native_execution()
                         if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                             _on_native_read_success()
@@ -7177,6 +7324,7 @@ def _execute_native_explain(
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
+    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
     is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -7397,10 +7545,17 @@ def _patched_in_bulk_impl(
         _raise_django_api_error(
             TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
         )
-    if not issubclass(self._iterable_class, ModelIterable):
-        _raise_django_api_error(
-            TypeError("in_bulk() cannot be used with values() or values_list().")
-        )
+    iter_cls = self._iterable_class
+    is_model_iter = issubclass(iter_cls, ModelIterable)
+    if not is_model_iter:
+        if not HAS_FETCH_MODES:
+            _raise_django_api_error(
+                TypeError("in_bulk() cannot be used with values() or values_list().")
+            )
+        if not issubclass(iter_cls, (ValuesIterable, ValuesListIterable, FlatValuesListIterable)):
+            _raise_django_api_error(
+                TypeError(f"in_bulk() cannot be used with {iter_cls.__name__}.")
+            )
 
     opts = self.model._meta
     if field_name != "pk":
@@ -7442,6 +7597,63 @@ def _patched_in_bulk_impl(
 
     db_alias = _resolve_qs_db(self)
     conn_in_bulk = connections[db_alias]
+
+    if not is_model_iter:
+        selected_fields = self._native_select_keys
+        qs_vals: QuerySet = self
+
+        def _identity_obj(obj: Any) -> Any:
+            return obj
+
+        get_obj: Any = _identity_obj
+        if issubclass(iter_cls, ValuesIterable):
+            values_select = (
+                self._fields
+                if self._fields
+                else tuple(k for k in selected_fields if k not in self._native_annotations)
+            )
+            if field_name not in values_select:
+                qs_vals = qs_vals.values(field_name, *selected_fields)
+
+                def _pop_key_obj(obj: dict[str, Any]) -> dict[str, Any]:
+                    del obj[field_name]
+                    return obj
+
+                get_obj = _pop_key_obj
+            get_key: Any = operator.itemgetter(field_name)
+        elif issubclass(iter_cls, ValuesListIterable):
+            try:
+                field_index = selected_fields.index(field_name)
+            except ValueError:
+                field_index = 0
+                if issubclass(iter_cls, NamedValuesListIterable):
+                    qs_vals = qs_vals.values_list(field_name, *selected_fields, named=True)
+                else:
+                    qs_vals = qs_vals.values_list(field_name, *selected_fields)
+                    get_obj = operator.itemgetter(slice(1, None))
+            get_key = operator.itemgetter(field_index)
+        else:
+            values_select = self._fields if self._fields else selected_fields
+            if values_select == (field_name,):
+                get_key = _identity_obj
+            else:
+                qs_vals = qs_vals.values_list(field_name, *selected_fields)
+                get_key = operator.itemgetter(0)
+                get_obj = operator.itemgetter(1)
+
+        if id_tuple is not None:
+            batch_size = conn_in_bulk.ops.bulk_batch_size(list(opts.pk_fields), id_tuple)
+            if batch_size and batch_size < len(id_tuple):
+                rows_acc: list[Any] = []
+                for offset in range(0, len(id_tuple), batch_size):
+                    batch = id_tuple[offset : offset + batch_size]
+                    rows_acc.extend(qs_vals.filter(**{f"{field_name}__in": batch}))
+                return {get_key(obj): get_obj(obj) for obj in rows_acc}
+            target_vals = qs_vals.filter(**{f"{field_name}__in": id_tuple})
+        else:
+            target_vals = qs_vals._chain()
+        return {get_key(obj): get_obj(obj) for obj in target_vals}
+
     ok, _, conn = _can_execute_plan(self, db_alias=db_alias, conn=conn_in_bulk)
     field_spec = schema.fields_by_lookup_name.get(field_name)
     deferred = self._native_deferred
@@ -7501,8 +7713,10 @@ def _patched_in_bulk_impl(
                 )
             if fu_args is not None:
                 exec_plan = exec_plan.with_for_update(*fu_args)
+            exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+            ib_fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
             wire_ok, wire_objs = try_execute_wire_plan_models(
-                conn, schema, db_alias, exec_plan
+                conn, schema, db_alias, exec_plan, fetch_mode=ib_fetch_mode
             )
             if wire_ok and wire_objs is not None:
                 if not wire_objs and exec_plan.is_known_empty():
@@ -7525,7 +7739,7 @@ def _patched_in_bulk_impl(
                     _on_native_read_success()
                 return {}
             wire_ok, wire_objs = try_execute_wire_model_select(
-                conn, schema, db_alias, sql_str, params
+                conn, schema, db_alias, sql_str, params, fetch_mode=ib_fetch_mode
             )
             if wire_ok and wire_objs is not None:
                 if self._known_related_objects and wire_objs:
@@ -7556,8 +7770,11 @@ def _patched_in_bulk_impl(
                 key_idx,
                 rows,
             )
-            if self._known_related_objects and result:
-                _apply_known_related_objects(self, list(result.values()))
+            if result:
+                if ib_fetch_mode is not None and ib_fetch_mode is not DEFAULT_FETCH_MODE:
+                    apply_fetch_mode_to_models(list(result.values()), ib_fetch_mode)
+                if self._known_related_objects:
+                    _apply_known_related_objects(self, list(result.values()))
             record_native_execution()
             if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                 _on_native_read_success()
@@ -7581,6 +7798,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     if schema.is_mti:
         ok_mti, mti_obj = native_mti_create(self, schema, kwargs, sys.modules[__name__])
         if ok_mti:
+            if HAS_FETCH_MODES and mti_obj is not None:
+                mti_obj._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
             return mti_obj
         record_fallback_execution("model_inheritance_or_proxy")
         with suppress_nested_fallback_telemetry():
@@ -7642,6 +7861,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 update_fields=None,
                 orig_save=_ORIG_MODEL_METHODS.get("save", models.Model.save),
             )
+        if HAS_FETCH_MODES:
+            obj._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         return obj
 
     fast_res = try_fast_create_instance_and_params(
@@ -7690,6 +7911,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 raw=False,
                 using=db_alias,
             )
+        if HAS_FETCH_MODES:
+            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         return instance
 
     (
@@ -7800,6 +8023,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             raw=False,
             using=db_alias,
         )
+    if HAS_FETCH_MODES:
+        instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
     return instance
 
 
@@ -8416,8 +8641,9 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     if wrapped_f is not _EMPTY_SETTING
                     else bool(_django_settings.USE_TZ)
                 )
+                fast_plan = _prepare_uuid_exec_plan(plan, conn_f)
                 fast_res = fast_save_meta.prepare_fast_update(
-                    plan,
+                    fast_plan,
                     kwargs,
                     conn_f.vendor,
                     None,
@@ -8476,6 +8702,20 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
         return _ORIG_METHODS["update"](self, **kwargs)
+
+    u4, u7, u7s = plan.uuid_feature_flags()
+    for _col, val in assignments:
+        if type(val) is NativeExpr:
+            vu4, vu7, vu7s = val.uuid_feature_flags()
+            u4 = u4 or vu4
+            u7 = u7 or vu7
+            u7s = u7s or vu7s
+    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
+        plan = plan.with_pg_legacy_uuid4()
+        assignments = [
+            (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
+            for col, val in assignments
+        ]
 
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
     if is_empty:
@@ -8540,6 +8780,20 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
+
+    u4, u7, u7s = plan.uuid_feature_flags()
+    for _col, val in assignments:
+        if type(val) is NativeExpr:
+            vu4, vu7, vu7s = val.uuid_feature_flags()
+            u4 = u4 or vu4
+            u7 = u7 or vu7
+            u7s = u7s or vu7s
+    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
+        plan = plan.with_pg_legacy_uuid4()
+        assignments = [
+            (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
+            for col, val in assignments
+        ]
 
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
     if is_empty:
@@ -8641,6 +8895,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             return _ORIG_METHODS["delete"](self)
 
     if plan.has_joins():
+        plan = _prepare_uuid_exec_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
             if not _is_nested_fallback():
                 record_fallback_execution("has_joins_or_relations")
@@ -8648,6 +8903,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 return _ORIG_METHODS["delete"](self)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
+        plan = _prepare_uuid_exec_plan(plan, conn)
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         self._result_cache = None
@@ -8711,10 +8967,12 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
         return _ORIG_METHODS["_raw_delete"](self, using)
 
     if plan.has_joins():
+        plan = _prepare_uuid_exec_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
             return _ORIG_METHODS["_raw_delete"](self, using)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
+        plan = _prepare_uuid_exec_plan(plan, conn)
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -9917,6 +10175,8 @@ def install(
         "aget_or_create": _patched_aget_or_create,
         "aupdate_or_create": _patched_aupdate_or_create,
     }
+    if HAS_FETCH_MODES and "fetch_mode" in QuerySet.__dict__:
+        targets["fetch_mode"] = _patched_fetch_mode
 
     for name, replacement in targets.items():
         orig = QuerySet.__dict__[name]
@@ -9953,6 +10213,15 @@ def install(
     _ORIG_PREFETCH_FUNCS["query"] = django_query.prefetch_related_objects
     models.prefetch_related_objects = _patched_prefetch_related_objects_fn
     django_query.prefetch_related_objects = _patched_prefetch_related_objects_fn
+    from django.db.models.fields import related_descriptors as _rel_desc_mod
+
+    if hasattr(_rel_desc_mod, "prefetch_related_objects"):
+        _ORIG_PREFETCH_FUNCS["related_descriptors"] = _rel_desc_mod.prefetch_related_objects
+        _rel_desc_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
+    _ct_fields_mod = sys.modules.get("django.contrib.contenttypes.fields")
+    if _ct_fields_mod is not None and hasattr(_ct_fields_mod, "prefetch_related_objects"):
+        _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
+        _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
     if accelerate_post_migrate:
         install_post_migrate_accel()
@@ -10007,6 +10276,14 @@ def uninstall() -> None:
 
     models.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["models"]
     django_query.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["query"]
+    if "related_descriptors" in _ORIG_PREFETCH_FUNCS:
+        from django.db.models.fields import related_descriptors as _rel_desc_mod
+
+        _rel_desc_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["related_descriptors"]
+    if "contenttypes_fields" in _ORIG_PREFETCH_FUNCS:
+        _ct_fields_mod = sys.modules.get("django.contrib.contenttypes.fields")
+        if _ct_fields_mod is not None:
+            _ct_fields_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["contenttypes_fields"]
     _ORIG_PREFETCH_FUNCS.clear()
 
     for name, original in _ORIG_MODEL_METHODS.items():

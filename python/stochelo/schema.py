@@ -16,7 +16,36 @@ from django.db.backends.utils import format_number as _format_decimal_number
 from django.db.models import lookups as django_lookups
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
+try:
+    from django.db.models.deletion import SKIP_COLLECTION as DELETION_SKIP_COLLECTION
+except ImportError:
+    DELETION_SKIP_COLLECTION = frozenset({DO_NOTHING})
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Value
+try:
+    from django.db.models.expressions import JSONNull as JSONNullCls
+except ImportError:
+    JSONNullCls = None
+try:
+    from django.db.models.fetch_modes import FETCH_ONE as DEFAULT_FETCH_MODE
+    HAS_FETCH_MODES = True
+except ImportError:
+    DEFAULT_FETCH_MODE = None
+    HAS_FETCH_MODES = False
+try:
+    from django.db.models.functions import UUID4 as UUID4Cls, UUID7 as UUID7Cls
+except ImportError:
+    UUID4Cls = None
+    UUID7Cls = None
+try:
+    from django.db.models.aggregates import (
+        BitAnd as BitAndCls,
+        BitOr as BitOrCls,
+        BitXor as BitXorCls,
+    )
+except ImportError:
+    BitAndCls = None
+    BitOrCls = None
+    BitXorCls = None
 from django.db.models.fields import related_lookups
 from django.db.models.fields.related_descriptors import (
     ForeignKeyDeferredAttribute,
@@ -26,6 +55,10 @@ from django.db.models.fields.related_descriptors import (
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
 from django.db.models.functions import JSONObject, Now
 from django.db.models.query import ModelIterable
+try:
+    from django.db.models.query import _get_from_db as _django_get_from_db
+except ImportError:
+    _django_get_from_db = None
 from django.db.models.query_utils import DeferredAttribute, RegisterLookupMixin
 from django.db.models.signals import (
     post_delete,
@@ -81,7 +114,10 @@ _PgArrayField = (
     if (
         _ImportedPgArrayField is not None
         and getattr(_ImportedPgArrayField, "__module__", "") == "django.contrib.postgres.fields.array"
-        and hasattr(_ImportedPgArrayField, "get_placeholder")
+        and (
+            hasattr(_ImportedPgArrayField, "get_placeholder")
+            or hasattr(_ImportedPgArrayField, "get_placeholder_sql")
+        )
     )
     else None
 )
@@ -230,6 +266,7 @@ class FieldSpec:
     const_db_default: Any = None
     const_db_default_mutable: bool = False
     has_now_db_default: bool = False
+    expr_db_default_kind: str | None = None
     field_class_lookups_fn: Any = None
     field_dict: dict[str, Any] | None = None
 
@@ -869,20 +906,30 @@ def _is_standard_pg_search_vector_field(field: models.Field) -> bool:
 
 
 def _has_custom_placeholder(field: models.Field) -> bool:
-    gp = getattr(type(field), "get_placeholder", None)
-    if gp is None:
-        return False
-    pg_array_gp = (
-        getattr(_PgArrayField, "get_placeholder", None) if _PgArrayField is not None else None
-    )
-    if pg_array_gp is not None and gp is pg_array_gp:
-        return not _is_standard_pg_array_field(field)
-    pg_range_gp = (
-        getattr(_PgRangeField, "get_placeholder", None) if _PgRangeField is not None else None
-    )
-    if pg_range_gp is not None and gp is pg_range_gp:
-        return not _is_standard_pg_range_field(field)
-    return gp is not models.BinaryField.get_placeholder
+    cls = type(field)
+    for attr in ("get_placeholder_sql", "get_placeholder"):
+        gp = getattr(cls, attr, None)
+        if gp is None:
+            continue
+        pg_array_gp = (
+            getattr(_PgArrayField, attr, None) if _PgArrayField is not None else None
+        )
+        if pg_array_gp is not None and gp is pg_array_gp:
+            if not _is_standard_pg_array_field(field):
+                return True
+            continue
+        pg_range_gp = (
+            getattr(_PgRangeField, attr, None) if _PgRangeField is not None else None
+        )
+        if pg_range_gp is not None and gp is pg_range_gp:
+            if not _is_standard_pg_range_field(field):
+                return True
+            continue
+        bin_gp = getattr(models.BinaryField, attr, None)
+        if bin_gp is not None and gp is bin_gp:
+            continue
+        return True
+    return False
 
 
 def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None]:
@@ -980,9 +1027,20 @@ def _normalize_const_pg_array(base_field: models.Field, value: Any) -> tuple[boo
     return False, None
 
 
+def is_json_null(val: Any) -> bool:
+    if JSONNullCls is not None and isinstance(val, JSONNullCls):
+        return True
+    if type(val) is Value and val.value is None:
+        out_f = getattr(val, "_output_field_or_none", None)
+        return isinstance(out_f, models.JSONField)
+    return False
+
+
 def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     db_def = getattr(field, "db_default", models.NOT_PROVIDED)
     if db_def is models.NOT_PROVIDED:
+        return False, None, False
+    if is_json_null(db_def):
         return False, None, False
     is_pg_arr = _is_standard_pg_array_field(field)
     if field.primary_key or (not _is_standard_field_class(field) and not is_pg_arr):
@@ -994,7 +1052,10 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
             return False, None, False
         return (bool(field.null), None, False)
     if isinstance(field, models.ForeignKey):
-        return False, None, False
+        target = getattr(field, "target_field", None)
+        if target is None or not _is_standard_field_class(target):
+            return False, None, False
+        field = target
     if isinstance(db_def, (BaseExpression, Combinable)):
         if (
             type(db_def) is JSONObject
@@ -1094,15 +1155,47 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     return (False, None, False)
 
 
-def _is_now_db_default_field(field: models.Field) -> bool:
-    if field.primary_key or isinstance(field, models.ForeignKey):
-        return False
+def _expr_db_default_kind(field: models.Field) -> str | None:
+    if isinstance(field, models.ForeignKey):
+        return None
     if not _is_standard_field_class(field):
-        return False
-    if not isinstance(field, (models.DateTimeField, models.DateField)):
-        return False
+        return None
     db_def = getattr(field, "db_default", models.NOT_PROVIDED)
-    return type(db_def) is Now
+    if db_def is models.NOT_PROVIDED:
+        return None
+    if isinstance(field, (models.DateTimeField, models.DateField)):
+        if not field.primary_key and type(db_def) is Now:
+            return "now"
+        return None
+    if isinstance(field, models.UUIDField):
+        if (
+            UUID4Cls is not None
+            and type(db_def) is UUID4Cls
+            and not getattr(db_def, "extra", None)
+            and not getattr(db_def, "source_expressions", None)
+        ):
+            return "uuid4"
+        if (
+            UUID7Cls is not None
+            and type(db_def) is UUID7Cls
+            and not getattr(db_def, "extra", None)
+            and not getattr(db_def, "source_expressions", None)
+        ):
+            return "uuid7"
+        return None
+    if isinstance(field, models.JSONField):
+        if (
+            not field.primary_key
+            and is_json_null(db_def)
+            and getattr(field, "decoder", None) is None
+        ):
+            return "json_null"
+        return None
+    return None
+
+
+def _is_now_db_default_field(field: models.Field) -> bool:
+    return _expr_db_default_kind(field) is not None
 
 
 def _has_now_db_default(field: models.Field) -> bool:
@@ -1245,7 +1338,10 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     auto_now = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now", False))
     auto_now_add = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now_add", False))
     has_const_db_default, const_db_default, const_db_default_mutable = _extract_const_db_default(field)
-    has_now_db_default = _has_now_db_default(field)
+    expr_db_default_kind = (
+        None if (auto_now or auto_now_add) else _expr_db_default_kind(field)
+    )
+    has_now_db_default = expr_db_default_kind is not None
     if is_fast_int:
         fast_type_tag = 1
     elif is_fast_str:
@@ -1302,6 +1398,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         const_db_default=const_db_default,
         const_db_default_mutable=const_db_default_mutable,
         has_now_db_default=has_now_db_default,
+        expr_db_default_kind=expr_db_default_kind,
         field_class_lookups_fn=field_class_lookups_fn,
         field_dict=field.__dict__,
     )
@@ -1384,6 +1481,63 @@ def is_standard_base_manager(model: type[models.Model]) -> bool:
     return True
 
 
+def resolve_model_from_db(model_cls: type[models.Model], fetch_mode: Any = None) -> Any:
+    if HAS_FETCH_MODES and _django_get_from_db is not None:
+        eff_mode = DEFAULT_FETCH_MODE if fetch_mode is None else fetch_mode
+        return _django_get_from_db(model_cls, eff_mode)
+    return model_cls.from_db
+
+
+def apply_fetch_mode_to_models(
+    objs: list[Any],
+    fetch_mode: Any,
+    rel_chain: list[tuple[str, int | None]] | tuple[tuple[str, int | None], ...] | None = None,
+    *,
+    base_peers: list[Any] | None = None,
+    rel_peers: list[list[Any]] | None = None,
+) -> None:
+    if not HAS_FETCH_MODES or fetch_mode is None or fetch_mode is DEFAULT_FETCH_MODE or not objs:
+        return
+    track_peers = bool(getattr(fetch_mode, "track_peers", False))
+    peers = base_peers if (track_peers and base_peers is not None) else ([] if track_peers else None)
+    r_peers: list[list[Any]] | None = None
+    if track_peers and rel_chain:
+        r_peers = rel_peers if rel_peers is not None else [[] for _ in rel_chain]
+    wref = weakref.ref
+    if not rel_chain:
+        if track_peers and peers is not None:
+            for obj in objs:
+                st = obj._state
+                st.fetch_mode = fetch_mode
+                peers.append(wref(obj))
+                st.peers = peers
+        else:
+            for obj in objs:
+                obj._state.fetch_mode = fetch_mode
+        return
+    for obj in objs:
+        st = obj._state
+        st.fetch_mode = fetch_mode
+        if track_peers and peers is not None:
+            peers.append(wref(obj))
+            st.peers = peers
+        hydrated_rels: list[Any] = []
+        for idx, (cache_name, parent_rel_idx) in enumerate(rel_chain):
+            parent_obj = obj if parent_rel_idx is None else hydrated_rels[parent_rel_idx]
+            if parent_obj is None:
+                hydrated_rels.append(None)
+                continue
+            rel_obj = parent_obj._state.fields_cache.get(cache_name)
+            hydrated_rels.append(rel_obj)
+            if rel_obj is not None:
+                rst = rel_obj._state
+                rst.fetch_mode = fetch_mode
+                if track_peers and r_peers is not None:
+                    rp = r_peers[idx]
+                    rp.append(wref(rel_obj))
+                    rst.peers = rp
+
+
 def hydrate_models_from_db(
     model_cls: type[models.Model],
     db_alias: str,
@@ -1405,13 +1559,23 @@ def hydrate_models_from_db(
         ]
     ]
     | None = None,
+    fetch_mode: Any = None,
+    base_peers: list[Any] | None = None,
+    rel_peers: list[list[Any]] | None = None,
 ) -> list[Any]:
     if not rows:
         return []
 
     n_fields = len(field_attnames)
     field_names_list = list(field_attnames)
-    from_db = model_cls.from_db
+    eff_fetch_mode = (
+        (DEFAULT_FETCH_MODE if fetch_mode is None else fetch_mode) if HAS_FETCH_MODES else None
+    )
+    track_peers = bool(
+        HAS_FETCH_MODES and eff_fetch_mode is not None and getattr(eff_fetch_mode, "track_peers", False)
+    )
+    peers = base_peers if (track_peers and base_peers is not None) else ([] if track_peers else None)
+    from_db = resolve_model_from_db(model_cls, eff_fetch_mode)
     base_bool_indices = tuple(i for i in range(n_fields) if bool_mask[i])
 
     ann_entries: tuple[tuple[int, str, bool], ...] = (
@@ -1421,10 +1585,10 @@ def hydrate_models_from_db(
     )
 
     prepared_rels: list[
-        tuple[str, Any, list[str], int, int, int, str | None, int | None, tuple[int, ...]]
+        tuple[str, Any, list[str], int, int, int, str | None, int | None, tuple[int, ...], list[Any] | None]
     ] = []
     if rel_payload:
-        for (
+        for rel_i, (
             cache_name,
             rel_cls,
             rel_attnames,
@@ -1433,13 +1597,18 @@ def hydrate_models_from_db(
             pk_col_offset,
             rev_cache_name,
             parent_rel_idx,
-        ) in rel_payload:
+        ) in enumerate(rel_payload):
             rel_len = len(rel_attnames)
             rel_bool_indices = tuple(i for i in range(rel_len) if rel_bool[i])
+            rp = (
+                (rel_peers[rel_i] if (rel_peers is not None and rel_i < len(rel_peers)) else [])
+                if track_peers
+                else None
+            )
             prepared_rels.append(
                 (
                     cache_name,
-                    rel_cls.from_db,
+                    resolve_model_from_db(rel_cls, eff_fetch_mode),
                     list(rel_attnames),
                     col_start,
                     col_start + rel_len,
@@ -1447,9 +1616,11 @@ def hydrate_models_from_db(
                     rev_cache_name,
                     parent_rel_idx,
                     rel_bool_indices,
+                    rp,
                 )
             )
 
+    wref = weakref.ref
     out: list[Any] = []
     for row in rows:
         if base_bool_indices:
@@ -1463,6 +1634,9 @@ def hydrate_models_from_db(
             base_vals = row[:n_fields]
 
         obj = from_db(db_alias, field_names_list, base_vals)
+        if track_peers and peers is not None:
+            peers.append(wref(obj))
+            obj._state.peers = peers
 
         if prepared_rels:
             hydrated_rels: list[Any] = []
@@ -1476,6 +1650,7 @@ def hydrate_models_from_db(
                 rev_cache_name,
                 parent_rel_idx,
                 rel_bool_indices,
+                rp,
             ) in prepared_rels:
                 parent_obj = obj if parent_rel_idx is None else hydrated_rels[parent_rel_idx]
                 if parent_obj is None:
@@ -1495,6 +1670,9 @@ def hydrate_models_from_db(
                 else:
                     rel_vals = row[col_start:col_end]
                 rel_obj = rel_from_db(db_alias, rel_field_names, rel_vals)
+                if track_peers and rp is not None:
+                    rp.append(wref(rel_obj))
+                    rel_obj._state.peers = rp
                 parent_obj._state.fields_cache[cache_name] = rel_obj
                 if rev_cache_name is not None:
                     rel_obj._state.fields_cache[rev_cache_name] = parent_obj
@@ -1883,6 +2061,11 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             "_fields": None,
             "_defer_next_filter": False,
             "_deferred_filter": None,
+            **(
+                {"_fetch_mode": DEFAULT_FETCH_MODE, "_cloning_enabled": True}
+                if HAS_FETCH_MODES
+                else {}
+            ),
             "_native_plan": base_plan,
             "_native_ops": _OPS_EMPTY,
             "_native_schema": schema,
@@ -2301,7 +2484,7 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     if any(hasattr(field, "bulk_related_objects") for field in opts.private_fields):
         return False, "has_cascade_or_private_relations"
     if any(
-        rel.field.remote_field.on_delete is not DO_NOTHING
+        rel.field.remote_field.on_delete not in DELETION_SKIP_COLLECTION
         for rel in get_candidate_relations_to_delete(opts)
     ):
         return False, "has_cascade_or_private_relations"

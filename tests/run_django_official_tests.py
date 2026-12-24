@@ -19,8 +19,8 @@ DEFAULT_SUITES = [
 def run_suite_subprocess(suites: list[str], *, strangler_enabled: bool) -> dict:
     if not DJANGO_TESTS_DIR.exists():
         raise SystemExit(
-            f"Django 6.0.11 tests not found at {DJANGO_TESTS_DIR}. "
-            "Clone with: git clone --depth 1 --branch 6.0.11 --filter=blob:none --sparse "
+            f"Django tests not found at {DJANGO_TESTS_DIR}. "
+            "Clone with: git clone --depth 1 -b 6.0.11 --filter=blob:none --sparse "
             "https://github.com/django/django.git vendor/django && "
             "git -C vendor/django sparse-checkout set tests django"
         )
@@ -108,7 +108,7 @@ print("STRANGLER_REPORT_JSON:" + json.dumps(result))
 
 def main() -> None:
     suites = sys.argv[1:] or DEFAULT_SUITES
-    print(f"Running official Django 6.0.11 suites: {suites}")
+    print(f"Running official Django suites: {suites}")
     stock = run_suite_subprocess(suites, strangler_enabled=False)
     print(f"[stock]     failures={stock['failures']} ({stock['ran_summary']})")
     strangled = run_suite_subprocess(suites, strangler_enabled=True)

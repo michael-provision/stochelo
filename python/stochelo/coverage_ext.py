@@ -259,6 +259,13 @@ from stochelo._native import (
     hydrate_values,
     hydrate_values_list,
 )
+from stochelo.schema import (
+    HAS_FETCH_MODES,
+    UUID4Cls as _UUID4,
+    UUID7Cls as _UUID7,
+    apply_fetch_mode_to_models,
+    is_json_null as _is_json_null,
+)
 from stochelo.telemetry import record_fallback_execution, record_native_execution
 
 DATE_TRANSFORM_PARTS = frozenset(
@@ -404,7 +411,7 @@ _PG_CONTRIB_EXPR_TYPES = tuple(
     )
     if cls is not None
 )
-_SLICE12_EXPR_TYPES = (
+_EXT_SCALAR_EXPR_TYPES = (
     *EXTRACT_FUNC_MAP.keys(),
     Extract,
     *TRUNC_FUNC_MAP.keys(),
@@ -412,6 +419,7 @@ _SLICE12_EXPR_TYPES = (
     TruncDate,
     TruncTime,
     Now,
+    *(t for t in (_UUID4, _UUID7) if t is not None),
     Repeat,
     Reverse,
     StrIndex,
@@ -603,8 +611,8 @@ def _is_generic_standard_func(expr: Any) -> bool:
     return isinstance(fn_name, str) and bool(_VALID_SQL_FUNC_RE.match(fn_name))
 
 
-def is_slice12_expr(expr: Any) -> bool:
-    return type(expr) in _SLICE12_EXPR_TYPES or _is_generic_standard_func(expr)
+def is_ext_scalar_expr(expr: Any) -> bool:
+    return type(expr) in _EXT_SCALAR_EXPR_TYPES or _is_generic_standard_func(expr)
 
 
 def sql_uses_sqlite_custom_udf(sql_str: str) -> bool:
@@ -700,7 +708,7 @@ def make_initial_plan(schema: Any) -> tuple[NativeQueryPlan, dict[str, Any]]:
     return plan, joins
 
 
-def build_slice12_scalar_expr(
+def build_ext_scalar_expr(
     bridge: Any,
     schema: Any,
     expr: Any,
@@ -731,6 +739,77 @@ def build_slice12_scalar_expr(
                 is_col=False,
                 nullable=False,
                 coerce_kind="datetime",
+            ),
+            None,
+        )
+
+    if _UUID4 is not None and expr_type is _UUID4:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != _UUID4.template
+            or getattr(expr, "source_expressions", None)
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "uuid":
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.uuid4(),
+                value_kind="uuid",
+                is_col=False,
+                nullable=False,
+                coerce_kind="uuid",
+            ),
+            None,
+        )
+
+    if _UUID7 is not None and expr_type is _UUID7:
+        if getattr(expr, "extra", None) or expr.template != _UUID7.template:
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "uuid":
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None) or []
+        if len(src_exprs) > 1:
+            return None, "has_annotations_or_expressions"
+        if len(src_exprs) == 1:
+            shift_meta, shift_reason = bridge.build_native_scalar_expr(
+                schema,
+                src_exprs[0],
+                annotations,
+                required_joins,
+                allow_multi_valued=allow_multi_valued,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
+            )
+            if (
+                shift_reason is not None
+                or shift_meta is None
+                or shift_meta.contains_window
+                or shift_meta.value_kind not in ("duration", "null")
+            ):
+                return None, shift_reason or "has_annotations_or_expressions"
+            return (
+                bridge.ScalarExprMeta(
+                    native_expr=NativeExpr.uuid7(shift_meta.native_expr),
+                    value_kind="uuid",
+                    is_col=False,
+                    nullable=shift_meta.nullable,
+                    coerce_kind="uuid",
+                    contains_agg=shift_meta.contains_agg,
+                    ungrouped_col_refs=shift_meta.ungrouped_col_refs,
+                ),
+                None,
+            )
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.uuid7(None),
+                value_kind="uuid",
+                is_col=False,
+                nullable=False,
+                coerce_kind="uuid",
             ),
             None,
         )
@@ -3081,13 +3160,25 @@ def build_json_path_filter(
             raise ValueError("Cannot use None as a query value")
         path = segments[:-1]
         if isinstance(value, (BaseExpression, Combinable)):
+            if _is_json_null(value):
+                pg_val: Any = (
+                    bridge.DeferredDbPrep(target, None, last)
+                    if getattr(target, "encoder", None) is not None
+                    else "null"
+                )
+                ctor = (
+                    NativeFilter.json_contains
+                    if last == "contains"
+                    else NativeFilter.json_contained_by
+                )
+                return ctor(spec.column, path, pg_val, join_key), None
             if type(value) is Value:
                 explicit_of = bridge._get_explicit_output_field(value)
                 inner_val = value.value
                 if inner_val is None:
                     if explicit_of is None or not isinstance(explicit_of, models.JSONField):
                         return None, "has_annotations_or_expressions"
-                    pg_val: Any = (
+                    pg_val = (
                         bridge.DeferredDbPrep(target, None, last)
                         if getattr(target, "encoder", None) is not None
                         else "null"
@@ -3155,7 +3246,15 @@ def build_json_path_filter(
         return ctor(spec.column, path, pg_val, join_key), None
 
     if isinstance(value, (BaseExpression, Combinable)):
-        return None, "has_annotations_or_expressions"
+        if (
+            _is_json_null(value)
+            and last not in ("has_key", "has_keys", "has_any_keys", "isnull", "gt", "gte", "lt", "lte", "in")
+            and last not in _JSON_KEY_TEXT_LOOKUP_CLASSES
+            and last not in _UNSUPPORTED_JSON_TERMINAL_LOOKUPS
+        ):
+            value = None
+        else:
+            return None, "has_annotations_or_expressions"
 
     if last == "has_key":
         if is_nested and KeyTransform.get_class_lookups().get("has_key") is not None:
@@ -5076,6 +5175,17 @@ def _stream_native_iterator(
     model_cls = qs.model
     select_keys = qs._native_select_keys
     prefetch_lookups = tuple(qs._prefetch_related_lookups) if qs._prefetch_related_lookups else ()
+    fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
+    track_peers = bool(fetch_mode is not None and getattr(fetch_mode, "track_peers", False))
+    iter_base_peers: list[Any] | None = [] if track_peers else None
+    iter_rel_chain: tuple[tuple[str, int | None], ...] = (
+        tuple((edge.cache_name, parent_rel_idx) for _jk, edge, _cs, parent_rel_idx, _ts in rel_offsets)
+        if rel_offsets
+        else ()
+    )
+    iter_rel_peers: list[list[Any]] | None = (
+        [[] for _ in iter_rel_chain] if (track_peers and iter_rel_chain) else None
+    )
 
     def _hydrate_batch(rows: list[tuple[Any, ...]]) -> list[Any]:
         if converters:
@@ -5092,6 +5202,9 @@ def _stream_native_iterator(
                     rows,
                     ann_aliases=ann_aliases,
                     rel_payload=rel_payload if rel_payload else None,
+                    fetch_mode=fetch_mode,
+                    base_peers=iter_base_peers,
+                    rel_peers=iter_rel_peers,
                 )
             elif rel_payload:
                 batch = hydrate_models_with_relations(
@@ -5103,6 +5216,14 @@ def _stream_native_iterator(
                     rel_payload,
                     rows,
                 )
+                if fetch_mode is not None and batch:
+                    apply_fetch_mode_to_models(
+                        batch,
+                        fetch_mode,
+                        iter_rel_chain,
+                        base_peers=iter_base_peers,
+                        rel_peers=iter_rel_peers,
+                    )
             else:
                 batch = hydrate_models(
                     model_cls,
@@ -5112,6 +5233,12 @@ def _stream_native_iterator(
                     bool_mask,
                     rows,
                 )
+                if fetch_mode is not None and batch:
+                    apply_fetch_mode_to_models(
+                        batch,
+                        fetch_mode,
+                        base_peers=iter_base_peers,
+                    )
             if qs._known_related_objects and batch:
                 patch_mod._apply_known_related_objects(qs, batch)
             if prefetch_lookups and batch:
@@ -5294,6 +5421,14 @@ def _stream_native_iterator(
                                 if not batch:
                                     break
                                 if iterable_cls is ModelIterable:
+                                    if fetch_mode is not None:
+                                        apply_fetch_mode_to_models(
+                                            batch,
+                                            fetch_mode,
+                                            iter_rel_chain if iter_rel_chain else None,
+                                            base_peers=iter_base_peers,
+                                            rel_peers=iter_rel_peers,
+                                        )
                                     if qs._known_related_objects:
                                         patch_mod._apply_known_related_objects(qs, batch)
                                     if prefetch_lookups:

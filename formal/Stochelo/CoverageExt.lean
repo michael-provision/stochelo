@@ -4,7 +4,7 @@ import Stochelo.Compiler
 namespace Stochelo
 
 /-!
-# Slice 12 Formal Semantics: Date/Time Extracts, JSON Path Traversal, Concrete MTI Joins,
+# Formal Semantics: Date/Time Extracts, JSON Path Traversal, Concrete MTI Joins,
 # Chunked Iterator Streaming, `ExpressionWrapper(Q(...))`, and SQLite Decimal `HAVING`
 
 Executable specifications for:
@@ -16,7 +16,7 @@ Executable specifications for:
 - `iterator(chunk_size)` streaming chunk partition (`chunkList`)
 - `ExpressionWrapper(Q(...))` boolean coercion over SQL 3VL
 - Scaled decimal `HAVING` comparison order preservation
-- Slice 12 strangler router predicate
+- Extended coverage routing predicate
 -/
 
 /-! ### 1. Date / Time Component Extraction -/
@@ -205,9 +205,9 @@ def evalBoolWrapperStrict (schema : TableSchema) (node : FilterNode) (row : Row)
 def scalePow10 (scale : Nat) : Int :=
   Int.ofNat (10 ^ scale)
 
-/-! ### 7. Slice 12 Strangler Router -/
+/-! ### 7. Extended Coverage Router -/
 
-structure Slice12RouteRequest where
+structure CoverageExtRouteRequest where
   supportedVendor : Bool
   validSchemaOrLinearMti : Bool
   readOnlyIfMti : Bool
@@ -218,12 +218,12 @@ structure Slice12RouteRequest where
   standardModelHydration : Bool
   deriving DecidableEq, Repr
 
-inductive Slice12RouteDecision where
+inductive CoverageExtRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice12 (req : Slice12RouteRequest) : Slice12RouteDecision :=
+def routeCoverageExt (req : CoverageExtRouteRequest) : CoverageExtRouteDecision :=
   if req.supportedVendor &&
      req.validSchemaOrLinearMti &&
      req.readOnlyIfMti &&

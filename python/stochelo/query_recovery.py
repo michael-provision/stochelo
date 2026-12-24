@@ -20,6 +20,8 @@ from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY, _push_op
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
+    HAS_FETCH_MODES,
     JoinEdge,
     ModelNativeSchema,
     build_mti_target_parent_edges,
@@ -711,6 +713,9 @@ def _make_blank_shell(qs: QuerySet) -> QuerySet:
     shell._prefetch_done = False
     shell._known_related_objects = qs._known_related_objects
     shell._iterable_class = ModelIterable
+    if HAS_FETCH_MODES:
+        shell._fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+        shell._cloning_enabled = True
     shell._fields = None
     shell._defer_next_filter = False
     shell._deferred_filter = None
@@ -769,7 +774,7 @@ def collect_unrestricted_select_related(
     max_depth: int | None = None,
 ) -> tuple[dict[str, JoinEdge] | None, list[str], str | None]:
     """Recursively collect non-nullable forward FK/O2O joins for no-arg
-    `select_related()`, matching Django 6.0.11 `SQLCompiler.get_related_selections`
+    `select_related()`, matching Django `SQLCompiler.get_related_selections`
     with `restricted=False` and `max_depth=sql.Query.max_depth` (default 5).
 
     Emits joins in DFS pre-order so every parent join key precedes all of its

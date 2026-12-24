@@ -4,9 +4,9 @@ import Stochelo.Proofs
 namespace Stochelo
 
 /-!
-# Slice 12 Machine-Checked Proofs (`CoverageExtProofs.lean`)
+# Extended Coverage Machine-Checked Proofs (`CoverageExtProofs.lean`)
 
-12 machine-checked theorems covering every Slice 12 invariant:
+12 machine-checked theorems covering date/time extracts, JSON paths, MTI joins, chunk streaming, boolean wrappers, and decimal comparisons:
 1. `extract_null_propagation`
 2. `extract_range_bounds`
 3. `truncDate_preserves_ymd`
@@ -18,7 +18,7 @@ namespace Stochelo
 9. `iterChunkList_chunk_bounds`
 10. `exprWrapper_q_2vl_sound`
 11. `decimal_scaled_cmp_preserves_order`
-12. `routeSlice12_sound`
+12. `routeCoverageExt_sound`
 -/
 
 -- Theorem 1: Date/time component extractions propagate SQL NULL (`none`).
@@ -280,9 +280,9 @@ theorem decimal_scaled_cmp_preserves_order (a b : Int) (scale : Nat) :
     · intro h
       rw [h]
 
--- Theorem 12: Slice 12 strangler router bidirectional soundness.
-theorem routeSlice12_sound (req : Slice12RouteRequest) :
-    routeSlice12 req = .native ↔
+-- Theorem 12: Extended coverage router bidirectional soundness.
+theorem routeCoverageExt_sound (req : CoverageExtRouteRequest) :
+    routeCoverageExt req = .native ↔
       req.supportedVendor = true ∧
       req.validSchemaOrLinearMti = true ∧
       req.readOnlyIfMti = true ∧
@@ -291,7 +291,7 @@ theorem routeSlice12_sound (req : Slice12RouteRequest) :
       req.positiveChunkSizeIfIterator = true ∧
       req.prefetchHasChunkSizeIfIterator = true ∧
       req.standardModelHydration = true := by
-  unfold routeSlice12
+  unfold routeCoverageExt
   cases req
   simp
 

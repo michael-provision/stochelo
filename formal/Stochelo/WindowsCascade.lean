@@ -4,7 +4,7 @@ import Stochelo.Compiler
 namespace Stochelo
 
 /-!
-# Slice 10 Formal Semantics: Window Functions, Greatest/Least, and Cascade Deletion
+# Formal Semantics: Window Functions, Greatest/Least, and Cascade Deletion
 
 Executable specifications for:
 - `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()`, `FIRST_VALUE()`, `LAST_VALUE()`
@@ -12,7 +12,7 @@ Executable specifications for:
 - Dialect-aware `GREATEST` / `LEAST` (SQLite `MAX`/`MIN` null propagation vs PostgreSQL null skipping)
 - Extended scalar functions (`ABS`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTR`, `REPLACE`)
 - Multi-table FK cascade deletion (`CASCADE`, `SET_NULL`, `PROTECT`, `RESTRICT`)
-- Slice 10 strangler routing predicate
+- Window functions and cascade deletion routing predicate
 -/
 
 /-- `ROW_NUMBER()` over a partition produces `1, 2, ..., k`. -/
@@ -257,9 +257,9 @@ def restrictCheck
     | some pid => delPks.contains pid && !(cascadedChildPks.contains p.1)
     | none => false)
 
-/-! ### Slice 10 Strangler Router -/
+/-! ### Window Functions and Cascade Deletion Router -/
 
-structure Slice10RouteRequest where
+structure WindowsCascadeRouteRequest where
   supportedVendor : Bool
   concreteNonProxyGraph : Bool
   supportedWindowOrFuncOnly : Bool
@@ -271,12 +271,12 @@ structure Slice10RouteRequest where
   noNonNullableCycle : Bool
   deriving DecidableEq, Repr
 
-inductive Slice10RouteDecision where
+inductive WindowsCascadeRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice10 (req : Slice10RouteRequest) : Slice10RouteDecision :=
+def routeWindowsCascade (req : WindowsCascadeRouteRequest) : WindowsCascadeRouteDecision :=
   if req.supportedVendor &&
      req.concreteNonProxyGraph &&
      req.supportedWindowOrFuncOnly &&

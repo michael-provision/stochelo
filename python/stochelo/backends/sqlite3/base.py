@@ -458,7 +458,31 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
                     pass
         self._stochelo_rust_session = session
         conn = _RustSqliteDbapiConnection(session)
-        register_functions(conn)
+        _native_fns = frozenset({"UUIDV4", "UUIDV7"})
+        _native_aggs = frozenset({"BIT_AND", "BIT_OR", "BIT_XOR"})
+
+        class _RegisterProxy:
+            __slots__ = ("_inner",)
+
+            def __init__(self, inner: _RustSqliteDbapiConnection) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, params: Any = None) -> Any:
+                return self._inner.execute(sql, params)
+
+            def create_function(
+                self, name: str, nargs: int, func: Any, *, deterministic: bool = False
+            ) -> None:
+                if name in _native_fns and nargs == 0:
+                    return
+                self._inner.create_function(name, nargs, func, deterministic=deterministic)
+
+            def create_aggregate(self, name: str, nargs: int, agg_cls: Any) -> None:
+                if name in _native_aggs and nargs == 1:
+                    return
+                self._inner.create_aggregate(name, nargs, agg_cls)
+
+        register_functions(_RegisterProxy(conn))
 
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA legacy_alter_table = OFF")

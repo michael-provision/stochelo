@@ -3,7 +3,7 @@ import Stochelo.CoverageExt
 namespace Stochelo
 
 /-!
-# PR 13 Formal Semantics: JSON `has_keys` / `has_any_keys`, Chained Transform Lookups,
+# Formal Semantics: JSON `has_keys` / `has_any_keys`, Chained Transform Lookups,
 # `Now()`, `Trunc*`, and Text/Math Functions
 
 Executable specifications for:

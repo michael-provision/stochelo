@@ -4,7 +4,7 @@ import Stochelo.WireRichTypes
 namespace Stochelo
 
 /-!
-# PR 15 Formal Semantics: Nested JSON Key Lookups, Validated Rich-String Writes,
+# Formal Semantics: Nested JSON Key Lookups, Validated Rich-String Writes,
 # and Process/Schema Wire Metadata Caching
 
 Executable specifications for:

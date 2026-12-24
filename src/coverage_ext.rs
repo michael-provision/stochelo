@@ -176,6 +176,7 @@ pub enum PgLiteralType {
     Time,
     Uuid,
     Interval,
+    Jsonb,
 }
 
 impl PgLiteralType {
@@ -192,6 +193,7 @@ impl PgLiteralType {
             "time" => Some(Self::Time),
             "uuid" => Some(Self::Uuid),
             "interval" => Some(Self::Interval),
+            "jsonb" => Some(Self::Jsonb),
             _ => None,
         }
     }
@@ -209,6 +211,7 @@ impl PgLiteralType {
             Self::Time => "time",
             Self::Uuid => "uuid",
             Self::Interval => "interval",
+            Self::Jsonb => "jsonb",
         }
     }
 }
@@ -808,6 +811,10 @@ pub enum CoverageExtExpr {
         right: Box<ScalarExpr>,
     },
     Now,
+    Uuid4 {
+        pg_legacy: bool,
+    },
+    Uuid7(Option<Box<ScalarExpr>>),
     Repeat {
         expr: Box<ScalarExpr>,
         number: Box<ScalarExpr>,
@@ -1113,7 +1120,8 @@ impl CoverageExtExpr {
             | Self::PgTypeCast { expr, .. }
             | Self::ArrayLen(expr)
             | Self::Collate { expr, .. } => expr.subquery_depth(),
-            Self::Now => 0,
+            Self::Now | Self::Uuid4 { .. } => 0,
+            Self::Uuid7(shift) => shift.as_deref().map_or(0, ScalarExpr::subquery_depth),
             Self::Repeat { expr, number } => expr.subquery_depth().max(number.subquery_depth()),
             Self::StrIndex { expr, substr } => expr.subquery_depth().max(substr.subquery_depth()),
             Self::Mod { left, right, .. }
@@ -1189,7 +1197,8 @@ impl CoverageExtExpr {
             | Self::PgRangeFunc { expr, .. }
             | Self::PgHStoreFunc { expr, .. }
             | Self::PgCastExpr { expr, .. } => expr.contains_agg(),
-            Self::Now => false,
+            Self::Now | Self::Uuid4 { .. } => false,
+            Self::Uuid7(shift) => shift.as_deref().is_some_and(ScalarExpr::contains_agg),
             Self::Repeat { expr, number } => expr.contains_agg() || number.contains_agg(),
             Self::StrIndex { expr, substr } => expr.contains_agg() || substr.contains_agg(),
             Self::Mod { left, right, .. }
@@ -1245,7 +1254,12 @@ impl CoverageExtExpr {
             | Self::PgRangeFunc { expr, .. }
             | Self::PgHStoreFunc { expr, .. }
             | Self::PgCastExpr { expr, .. } => expr.collect_ungrouped_col_refs(out),
-            Self::Now => {}
+            Self::Now | Self::Uuid4 { .. } => {}
+            Self::Uuid7(shift) => {
+                if let Some(s) = shift {
+                    s.collect_ungrouped_col_refs(out);
+                }
+            }
             Self::Repeat { expr, number } => {
                 expr.collect_ungrouped_col_refs(out);
                 number.collect_ungrouped_col_refs(out);
@@ -1323,7 +1337,8 @@ impl CoverageExtExpr {
             | Self::PgRangeFunc { expr, .. }
             | Self::PgHStoreFunc { expr, .. }
             | Self::PgCastExpr { expr, .. } => expr.contains_json_object(),
-            Self::Now => false,
+            Self::Now | Self::Uuid4 { .. } => false,
+            Self::Uuid7(shift) => shift.as_deref().is_some_and(ScalarExpr::contains_json_object),
             Self::Repeat { expr, number } => {
                 expr.contains_json_object() || number.contains_json_object()
             }
@@ -1521,7 +1536,10 @@ pub fn coverage_ext_expr_can_be_null(
         | CoverageExtExpr::PgTypeCast { expr, .. }
         | CoverageExtExpr::ArrayLen(expr)
         | CoverageExtExpr::Collate { expr, .. } => scalar_expr_can_be_null(schema, joins, expr),
-        CoverageExtExpr::Now => false,
+        CoverageExtExpr::Now | CoverageExtExpr::Uuid4 { .. } => false,
+        CoverageExtExpr::Uuid7(shift) => shift
+            .as_deref()
+            .is_some_and(|s| scalar_expr_can_be_null(schema, joins, s)),
         CoverageExtExpr::Repeat { expr, number } => {
             scalar_expr_can_be_null(schema, joins, expr)
                 || scalar_expr_can_be_null(schema, joins, number)
@@ -2760,6 +2778,31 @@ pub(crate) fn render_coverage_ext_expr(
                 out.push_str("STATEMENT_TIMESTAMP()");
             }
         },
+        CoverageExtExpr::Uuid4 { pg_legacy } => match dialect {
+            Dialect::Postgres if *pg_legacy => {
+                out.push_str("GEN_RANDOM_UUID()");
+            }
+            Dialect::Sqlite | Dialect::Postgres => {
+                out.push_str("UUIDV4()");
+            }
+        },
+        CoverageExtExpr::Uuid7(shift) => {
+            out.push_str("UUIDV7(");
+            if let Some(s) = shift {
+                render_scalar_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    s,
+                );
+            }
+            out.push(')');
+        }
         CoverageExtExpr::Repeat { expr: inner, number } => {
             out.push_str("REPEAT(");
             render_scalar_expr_ctx(
@@ -4814,7 +4857,12 @@ pub fn visit_coverage_ext_expr_mut(
         | CoverageExtExpr::PgTypeCast { expr: inner, .. }
         | CoverageExtExpr::ArrayLen(inner)
         | CoverageExtExpr::Collate { expr: inner, .. } => on_scalar(inner),
-        CoverageExtExpr::Now => {}
+        CoverageExtExpr::Now | CoverageExtExpr::Uuid4 { .. } => {}
+        CoverageExtExpr::Uuid7(shift) => {
+            if let Some(s) = shift {
+                on_scalar(s);
+            }
+        }
         CoverageExtExpr::Repeat { expr, number } => {
             on_scalar(expr);
             on_scalar(number);
@@ -5025,7 +5073,10 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
             | CoverageExtExpr::PgTypeCast { expr, .. }
             | CoverageExtExpr::ArrayLen(expr)
             | CoverageExtExpr::Collate { expr, .. } => find_sqlite_compile_error_in_scalar(expr),
-            CoverageExtExpr::Now => None,
+            CoverageExtExpr::Now | CoverageExtExpr::Uuid4 { .. } => None,
+            CoverageExtExpr::Uuid7(shift) => shift
+                .as_deref()
+                .and_then(find_sqlite_compile_error_in_scalar),
             CoverageExtExpr::Repeat { expr, number } => {
                 find_sqlite_compile_error_in_scalar(expr)
                     .or_else(|| find_sqlite_compile_error_in_scalar(number))
@@ -5162,7 +5213,11 @@ pub fn find_sqlite_compile_error_in_agg(agg: &AggSpec) -> Option<SqliteCompileEr
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
         | AggFunc::AvgDistinct(expr) => find_sqlite_compile_error_in_scalar(expr),
-        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => find_sqlite_compile_error_in_scalar(expr),
+        AggFunc::BoolAnd(expr)
+        | AggFunc::BoolOr(expr)
+        | AggFunc::BitAnd(expr)
+        | AggFunc::BitOr(expr)
+        | AggFunc::BitXor(expr) => find_sqlite_compile_error_in_scalar(expr),
         AggFunc::StringAgg {
             expr,
             delimiter,
@@ -5322,6 +5377,517 @@ pub fn find_sqlite_compile_error_in_plan(
                 OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
             })
         })
+}
+
+pub fn merge_uuid_flags(a: (bool, bool, bool), b: (bool, bool, bool)) -> (bool, bool, bool) {
+    (a.0 || b.0, a.1 || b.1, a.2 || b.2)
+}
+
+pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
+    let mut acc = (false, false, false);
+    match expr {
+        ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
+            CoverageExtExpr::Uuid4 { .. } => acc.0 = true,
+            CoverageExtExpr::Uuid7(shift) => {
+                acc.1 = true;
+                if let Some(s) = shift {
+                    acc.2 = true;
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(s));
+                }
+            }
+            CoverageExtExpr::Now => {}
+            CoverageExtExpr::DateExtract { expr, .. }
+            | CoverageExtExpr::TruncDate { expr, .. }
+            | CoverageExtExpr::TruncTime { expr, .. }
+            | CoverageExtExpr::DateTrunc { expr, .. }
+            | CoverageExtExpr::Reverse(expr)
+            | CoverageExtExpr::Chr(expr)
+            | CoverageExtExpr::PgTypeCast { expr, .. }
+            | CoverageExtExpr::ArrayLen(expr)
+            | CoverageExtExpr::Collate { expr, .. }
+            | CoverageExtExpr::PgHStoreKey { expr, .. }
+            | CoverageExtExpr::PgRangeFunc { expr, .. }
+            | CoverageExtExpr::PgHStoreFunc { expr, .. }
+            | CoverageExtExpr::PgCastExpr { expr, .. } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+            }
+            CoverageExtExpr::Repeat { expr, number } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(number));
+            }
+            CoverageExtExpr::StrIndex { expr, substr } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(substr));
+            }
+            CoverageExtExpr::Mod { left, right, .. }
+            | CoverageExtExpr::Power { left, right }
+            | CoverageExtExpr::DurationArith { left, right, .. }
+            | CoverageExtExpr::TemporalSub { left, right, .. }
+            | CoverageExtExpr::PgSearchVectorConcat { left, right }
+            | CoverageExtExpr::PgSearchQueryCombine { left, right, .. }
+            | CoverageExtExpr::PgTrigram { left, right, .. } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(left));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(right));
+            }
+            CoverageExtExpr::BoolFilter(node) => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_filter(node));
+            }
+            CoverageExtExpr::MathFunc { args, .. }
+            | CoverageExtExpr::TextFunc { args, .. }
+            | CoverageExtExpr::GenericFunc { args, .. } => {
+                for a in args {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+                }
+            }
+            CoverageExtExpr::PgSearchVector {
+                items,
+                config,
+                weight,
+            } => {
+                for (e, _) in items {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(e));
+                }
+                if let Some(c) = config {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(c));
+                }
+                if let Some(w) = weight {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(w));
+                }
+            }
+            CoverageExtExpr::PgSearchQuery { value, config, .. } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(value));
+                if let Some(c) = config {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(c));
+                }
+            }
+            CoverageExtExpr::PgSearchRank {
+                vector,
+                query,
+                normalization,
+                ..
+            } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(vector));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(query));
+                if let Some(n) = normalization {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(n));
+                }
+            }
+        },
+        ScalarExpr::BinOp { left, right, .. } => {
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(left));
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(right));
+        }
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+            for a in args {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+            }
+        }
+        ScalarExpr::UnaryFunc { arg, .. }
+        | ScalarExpr::CastNumeric(arg)
+        | ScalarExpr::Neg(arg)
+        | ScalarExpr::OuterExpr { expr: arg, .. } => {
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(arg));
+        }
+        ScalarExpr::NullIf { a, b } => {
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(b));
+        }
+        ScalarExpr::Case { branches, default } => {
+            for (c, r) in branches {
+                acc = merge_uuid_flags(acc, uuid_flags_in_filter(c));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(r));
+            }
+            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(default));
+        }
+        ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
+            acc = merge_uuid_flags(acc, uuid_flags_in_subquery(subq));
+        }
+        ScalarExpr::Agg(agg) => {
+            acc = merge_uuid_flags(acc, uuid_flags_in_agg(agg));
+        }
+        ScalarExpr::ExtFunc(func) => match func.as_ref() {
+            crate::windows::ExtFuncExpr::Abs(e)
+            | crate::windows::ExtFuncExpr::Trim(e)
+            | crate::windows::ExtFuncExpr::LTrim(e)
+            | crate::windows::ExtFuncExpr::RTrim(e)
+            | crate::windows::ExtFuncExpr::Cast { expr: e, .. } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(e));
+            }
+            crate::windows::ExtFuncExpr::Left { expr, length }
+            | crate::windows::ExtFuncExpr::Right { expr, length } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(length));
+            }
+            crate::windows::ExtFuncExpr::Substr { expr, pos, length } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(pos));
+                if let Some(l) = length {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(l));
+                }
+            }
+            crate::windows::ExtFuncExpr::Replace {
+                expr,
+                text,
+                replacement,
+            } => {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(text));
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(replacement));
+            }
+            crate::windows::ExtFuncExpr::Greatest(args)
+            | crate::windows::ExtFuncExpr::Least(args) => {
+                for a in args {
+                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+                }
+            }
+        },
+        ScalarExpr::JsonObject(pairs) => {
+            for (_, v) in pairs {
+                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(v));
+            }
+        }
+        ScalarExpr::Window(_)
+        | ScalarExpr::Col(_)
+        | ScalarExpr::OuterCol { .. }
+        | ScalarExpr::Lit(_)
+        | ScalarExpr::JsonExtract { .. } => {}
+    }
+    acc
+}
+
+pub fn uuid_flags_in_agg(agg: &AggSpec) -> (bool, bool, bool) {
+    let mut acc = match &agg.func {
+        AggFunc::CountStar => (false, false, false),
+        AggFunc::Count { expr, .. }
+        | AggFunc::Sum(expr)
+        | AggFunc::SumDistinct(expr)
+        | AggFunc::Min(expr)
+        | AggFunc::Max(expr)
+        | AggFunc::Avg(expr)
+        | AggFunc::AvgDistinct(expr) => uuid_flags_in_scalar(expr),
+        AggFunc::BoolAnd(expr)
+        | AggFunc::BoolOr(expr)
+        | AggFunc::BitAnd(expr)
+        | AggFunc::BitOr(expr)
+        | AggFunc::BitXor(expr) => uuid_flags_in_scalar(expr),
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            order_by,
+            ..
+        } => {
+            let mut f = merge_uuid_flags(uuid_flags_in_scalar(expr), uuid_flags_in_scalar(delimiter));
+            for o in order_by {
+                match &o.target {
+                    OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
+                    OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+            f
+        }
+        AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
+            let mut f = uuid_flags_in_scalar(expr);
+            for o in order_by {
+                match &o.target {
+                    OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
+                    OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+            f
+        }
+    };
+    if let Some(flt) = &agg.filter {
+        acc = merge_uuid_flags(acc, uuid_flags_in_filter(flt));
+    }
+    acc
+}
+
+pub fn uuid_flags_in_filter(node: &FilterNode) -> (bool, bool, bool) {
+    match node {
+        FilterNode::CoverageExt(ext) => match ext.as_ref() {
+            CoverageExtFilter::ExprInList { lhs, .. }
+            | CoverageExtFilter::ExprRange { lhs, .. }
+            | CoverageExtFilter::ExprTextLookup { lhs, .. }
+            | CoverageExtFilter::PgArrayExprLookup { lhs, .. } => uuid_flags_in_scalar(lhs),
+            CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => merge_uuid_flags(
+                merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_scalar(lo)),
+                uuid_flags_in_scalar(hi),
+            ),
+            CoverageExtFilter::ExprTextLookupExpr { lhs, rhs, .. }
+            | CoverageExtFilter::PgBinaryOp { lhs, rhs, .. } => {
+                merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_scalar(rhs))
+            }
+            CoverageExtFilter::PgSearchMatch { vector, query, .. } => {
+                merge_uuid_flags(uuid_flags_in_scalar(vector), uuid_flags_in_scalar(query))
+            }
+            CoverageExtFilter::DecimalAggCmp { agg, .. } => uuid_flags_in_agg(agg),
+            CoverageExtFilter::JsonLookup { op, .. } => match op {
+                JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
+                    uuid_flags_in_scalar(rhs)
+                }
+                _ => (false, false, false),
+            },
+            CoverageExtFilter::PgArrayLookup { .. }
+            | CoverageExtFilter::TupleCmp { .. }
+            | CoverageExtFilter::TupleIn { .. } => (false, false, false),
+        },
+        FilterNode::ExprCmp { lhs, rhs, .. } => {
+            let mut f = uuid_flags_in_scalar(lhs);
+            if let Some(r) = rhs {
+                f = merge_uuid_flags(f, uuid_flags_in_scalar(r));
+            }
+            f
+        }
+        FilterNode::ExprInSubquery { lhs, subq, .. } => {
+            merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_subquery(subq))
+        }
+        FilterNode::AggCmp { agg, .. } => uuid_flags_in_agg(agg),
+        FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
+            uuid_flags_in_subquery(subq)
+        }
+        FilterNode::And(a, b) | FilterNode::Or(a, b) => {
+            merge_uuid_flags(uuid_flags_in_filter(a), uuid_flags_in_filter(b))
+        }
+        FilterNode::Not(inner) => uuid_flags_in_filter(inner),
+        FilterNode::Atom { .. }
+        | FilterNode::CombinatorSubquery { .. }
+        | FilterNode::AlwaysTrue
+        | FilterNode::AlwaysFalse => (false, false, false),
+    }
+}
+
+pub fn uuid_flags_in_subquery(subq: &SubqueryPlan) -> (bool, bool, bool) {
+    let mut f = uuid_flags_in_filter(&subq.filter);
+    f = merge_uuid_flags(f, uuid_flags_in_filter(&subq.having));
+    for j in &subq.joins {
+        if let Some(eo) = &j.extra_on {
+            f = merge_uuid_flags(f, uuid_flags_in_filter(eo));
+        }
+    }
+    for item in &subq.select_items {
+        match item {
+            SelectItem::Col(_) => {}
+            SelectItem::Expr { expr, .. } => f = merge_uuid_flags(f, uuid_flags_in_scalar(expr)),
+            SelectItem::Agg(agg) => f = merge_uuid_flags(f, uuid_flags_in_agg(agg)),
+        }
+    }
+    for g in &subq.group_by {
+        if let GroupByTerm::Expr(e) = g {
+            f = merge_uuid_flags(f, uuid_flags_in_scalar(e));
+        }
+    }
+    for o in &subq.order_by {
+        match &o.target {
+            OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
+            OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+        }
+    }
+    f
+}
+
+pub fn rewrite_uuid4_pg_legacy_in_scalar(expr: &mut ScalarExpr) {
+    match expr {
+        ScalarExpr::CoverageExt(ext) => {
+            if let CoverageExtExpr::Uuid4 { pg_legacy } = ext.as_mut() {
+                *pg_legacy = true;
+                return;
+            }
+            visit_coverage_ext_expr_mut(
+                ext.as_mut(),
+                &mut rewrite_uuid4_pg_legacy_in_scalar,
+                &mut rewrite_uuid4_pg_legacy_in_filter,
+            );
+        }
+        ScalarExpr::BinOp { left, right, .. } => {
+            rewrite_uuid4_pg_legacy_in_scalar(left);
+            rewrite_uuid4_pg_legacy_in_scalar(right);
+        }
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+            for a in args {
+                rewrite_uuid4_pg_legacy_in_scalar(a);
+            }
+        }
+        ScalarExpr::UnaryFunc { arg, .. }
+        | ScalarExpr::CastNumeric(arg)
+        | ScalarExpr::Neg(arg)
+        | ScalarExpr::OuterExpr { expr: arg, .. } => rewrite_uuid4_pg_legacy_in_scalar(arg),
+        ScalarExpr::NullIf { a, b } => {
+            rewrite_uuid4_pg_legacy_in_scalar(a);
+            rewrite_uuid4_pg_legacy_in_scalar(b);
+        }
+        ScalarExpr::Case { branches, default } => {
+            for (c, r) in branches {
+                rewrite_uuid4_pg_legacy_in_filter(c);
+                rewrite_uuid4_pg_legacy_in_scalar(r);
+            }
+            rewrite_uuid4_pg_legacy_in_scalar(default);
+        }
+        ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
+            rewrite_uuid4_pg_legacy_in_subquery(subq);
+        }
+        ScalarExpr::Agg(agg) => rewrite_uuid4_pg_legacy_in_agg(agg),
+        ScalarExpr::ExtFunc(func) => match func.as_mut() {
+            crate::windows::ExtFuncExpr::Abs(e)
+            | crate::windows::ExtFuncExpr::Trim(e)
+            | crate::windows::ExtFuncExpr::LTrim(e)
+            | crate::windows::ExtFuncExpr::RTrim(e)
+            | crate::windows::ExtFuncExpr::Cast { expr: e, .. } => {
+                rewrite_uuid4_pg_legacy_in_scalar(e);
+            }
+            crate::windows::ExtFuncExpr::Left { expr, length }
+            | crate::windows::ExtFuncExpr::Right { expr, length } => {
+                rewrite_uuid4_pg_legacy_in_scalar(expr);
+                rewrite_uuid4_pg_legacy_in_scalar(length);
+            }
+            crate::windows::ExtFuncExpr::Substr { expr, pos, length } => {
+                rewrite_uuid4_pg_legacy_in_scalar(expr);
+                rewrite_uuid4_pg_legacy_in_scalar(pos);
+                if let Some(l) = length {
+                    rewrite_uuid4_pg_legacy_in_scalar(l);
+                }
+            }
+            crate::windows::ExtFuncExpr::Replace {
+                expr,
+                text,
+                replacement,
+            } => {
+                rewrite_uuid4_pg_legacy_in_scalar(expr);
+                rewrite_uuid4_pg_legacy_in_scalar(text);
+                rewrite_uuid4_pg_legacy_in_scalar(replacement);
+            }
+            crate::windows::ExtFuncExpr::Greatest(args)
+            | crate::windows::ExtFuncExpr::Least(args) => {
+                for a in args {
+                    rewrite_uuid4_pg_legacy_in_scalar(a);
+                }
+            }
+        },
+        ScalarExpr::JsonObject(pairs) => {
+            for (_, v) in pairs {
+                rewrite_uuid4_pg_legacy_in_scalar(v);
+            }
+        }
+        ScalarExpr::Window(_)
+        | ScalarExpr::Col(_)
+        | ScalarExpr::OuterCol { .. }
+        | ScalarExpr::Lit(_)
+        | ScalarExpr::JsonExtract { .. } => {}
+    }
+}
+
+pub fn rewrite_uuid4_pg_legacy_in_agg(agg: &mut AggSpec) {
+    match &mut agg.func {
+        AggFunc::CountStar => {}
+        AggFunc::Count { expr, .. }
+        | AggFunc::Sum(expr)
+        | AggFunc::SumDistinct(expr)
+        | AggFunc::Min(expr)
+        | AggFunc::Max(expr)
+        | AggFunc::Avg(expr)
+        | AggFunc::AvgDistinct(expr) => rewrite_uuid4_pg_legacy_in_scalar(expr),
+        AggFunc::BoolAnd(expr)
+        | AggFunc::BoolOr(expr)
+        | AggFunc::BitAnd(expr)
+        | AggFunc::BitOr(expr)
+        | AggFunc::BitXor(expr) => rewrite_uuid4_pg_legacy_in_scalar(expr),
+        AggFunc::StringAgg {
+            expr,
+            delimiter,
+            order_by,
+            ..
+        } => {
+            rewrite_uuid4_pg_legacy_in_scalar(expr);
+            rewrite_uuid4_pg_legacy_in_scalar(delimiter);
+            for o in order_by {
+                match &mut o.target {
+                    OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
+                    OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+        }
+        AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
+            rewrite_uuid4_pg_legacy_in_scalar(expr);
+            for o in order_by {
+                match &mut o.target {
+                    OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
+                    OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
+                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(flt) = &mut agg.filter {
+        rewrite_uuid4_pg_legacy_in_filter(flt);
+    }
+}
+
+pub fn rewrite_uuid4_pg_legacy_in_filter(node: &mut FilterNode) {
+    match node {
+        FilterNode::CoverageExt(ext) => {
+            visit_coverage_ext_filter_mut(
+                ext.as_mut(),
+                &mut rewrite_uuid4_pg_legacy_in_scalar,
+                &mut rewrite_uuid4_pg_legacy_in_agg,
+                &mut |_| {},
+            );
+        }
+        FilterNode::ExprCmp { lhs, rhs, .. } => {
+            rewrite_uuid4_pg_legacy_in_scalar(lhs);
+            if let Some(r) = rhs {
+                rewrite_uuid4_pg_legacy_in_scalar(r);
+            }
+        }
+        FilterNode::ExprInSubquery { lhs, subq, .. } => {
+            rewrite_uuid4_pg_legacy_in_scalar(lhs);
+            rewrite_uuid4_pg_legacy_in_subquery(subq);
+        }
+        FilterNode::AggCmp { agg, .. } => rewrite_uuid4_pg_legacy_in_agg(agg),
+        FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
+            rewrite_uuid4_pg_legacy_in_subquery(subq);
+        }
+        FilterNode::And(a, b) | FilterNode::Or(a, b) => {
+            rewrite_uuid4_pg_legacy_in_filter(a);
+            rewrite_uuid4_pg_legacy_in_filter(b);
+        }
+        FilterNode::Not(inner) => rewrite_uuid4_pg_legacy_in_filter(inner),
+        FilterNode::Atom { .. }
+        | FilterNode::CombinatorSubquery { .. }
+        | FilterNode::AlwaysTrue
+        | FilterNode::AlwaysFalse => {}
+    }
+}
+
+pub fn rewrite_uuid4_pg_legacy_in_subquery(subq: &mut SubqueryPlan) {
+    rewrite_uuid4_pg_legacy_in_filter(&mut subq.filter);
+    rewrite_uuid4_pg_legacy_in_filter(&mut subq.having);
+    for j in &mut subq.joins {
+        if let Some(eo) = &mut j.extra_on {
+            rewrite_uuid4_pg_legacy_in_filter(eo);
+        }
+    }
+    for item in &mut subq.select_items {
+        match item {
+            SelectItem::Col(_) => {}
+            SelectItem::Expr { expr, .. } => rewrite_uuid4_pg_legacy_in_scalar(expr),
+            SelectItem::Agg(agg) => rewrite_uuid4_pg_legacy_in_agg(agg),
+        }
+    }
+    for g in &mut subq.group_by {
+        if let GroupByTerm::Expr(e) = g {
+            rewrite_uuid4_pg_legacy_in_scalar(e);
+        }
+    }
+    for o in &mut subq.order_by {
+        match &mut o.target {
+            OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
+            OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
+            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6608,7 +7174,7 @@ mod tests {
     }
 
     #[test]
-    fn wave14_duration_temporal_tz_and_expr_lookups_sqlite_and_pg() {
+    fn duration_temporal_tz_and_expr_lookups_sqlite_and_pg() {
         let schema = sample_schema();
         let items = vec![
             SelectItem::Expr {

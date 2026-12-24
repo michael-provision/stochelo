@@ -58,9 +58,12 @@ from stochelo.bridge import (
     resolve_db_params,
 )
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
+    HAS_FETCH_MODES,
     FieldSpec,
     ModelNativeSchema,
     apply_bulk_auto_now_fields,
+    apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
     can_native_bulk_create,
@@ -69,9 +72,9 @@ from stochelo.schema import (
     get_fast_create_meta,
     get_fast_save_meta,
     get_native_schema,
-    resolve_field_converter,
     has_standard_save_internals,
     hydrate_models_from_db,
+    is_json_null,
     is_standard_base_manager,
     is_standard_insert_base_manager,
     resolve_colref_converters,
@@ -810,6 +813,8 @@ def _extract_instance_params_any(
                 pending_defaults.append((spec.attname, raw_val))
             else:
                 inst_dict[spec.attname] = raw_val
+        if spec.is_json and is_json_null(raw_val) and pending_defaults is not None:
+            pending_defaults.append((spec.attname, None))
         ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
         if not ok:
             return None
@@ -1063,7 +1068,7 @@ def prepare_bulk_create_now_group(
         row_values.append(rvals)
 
     ret_specs_list: list[FieldSpec] = []
-    if want_pk_returning and want_now_returning:
+    if want_pk_returning and want_now_returning and schema.pk_spec not in returning_now_specs:
         ret_specs_list.append(schema.pk_spec)
     if want_now_returning:
         ret_specs_list.extend(returning_now_specs)
@@ -1102,7 +1107,18 @@ def execute_bulk_create_now_group(
         else ""
     )
     ret_sql = f" RETURNING {', '.join(qn(s.column) for s in ret_specs)}" if ret_specs else ""
-    now_expr_sql = "DEFAULT" if conn.vendor == "postgresql" else _SQLITE_NOW_DEFAULT_SQL
+    sqlite_mixed_sql_by_col: dict[int, str] = {}
+    if mixed_col_indices and conn.vendor == "sqlite":
+        for ci in mixed_col_indices:
+            kind = active_specs[ci].expr_db_default_kind
+            if kind == "uuid4":
+                sqlite_mixed_sql_by_col[ci] = "UUIDV4()"
+            elif kind == "uuid7":
+                sqlite_mixed_sql_by_col[ci] = "UUIDV7()"
+            elif kind == "json_null":
+                sqlite_mixed_sql_by_col[ci] = "'null'"
+            else:
+                sqlite_mixed_sql_by_col[ci] = _SQLITE_NOW_DEFAULT_SQL
 
     converted_returned_rows: list[Any] = []
     resolved_convs: list[Any] | None = None
@@ -1127,9 +1143,13 @@ def execute_bulk_create_now_group(
                     row_ph_strs: list[str] = []
                     for rvals in chunk_rows:
                         phs: list[str] = []
-                        for val in rvals:
+                        for col_i, val in enumerate(rvals):
                             if val is _NOW_DEFAULT_MARKER:
-                                phs.append(now_expr_sql)
+                                phs.append(
+                                    "DEFAULT"
+                                    if conn.vendor == "postgresql"
+                                    else sqlite_mixed_sql_by_col[col_i]
+                                )
                             else:
                                 phs.append("%s")
                                 chunk_params.append(val)
@@ -1243,6 +1263,12 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
         (
             field_obj,
             related_objs,
+            tuple(
+                field_obj.attname
+                if from_field == "self"
+                else qs.model._meta.get_field(from_field).attname
+                for from_field in field_obj.from_fields
+            ),
             operator.attrgetter(
                 *[
                     (
@@ -1257,8 +1283,11 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
         for field_obj, related_objs in known_map.items()
     ]
     for obj in objs:
-        for field_obj, rel_objs, rel_getter in known:
+        obj_dict = obj.__dict__
+        for field_obj, rel_objs, rel_attnames, rel_getter in known:
             if field_obj.is_cached(obj):
+                continue
+            if HAS_FETCH_MODES and any(att not in obj_dict for att in rel_attnames):
                 continue
             rel_obj_id = rel_getter(obj)
             try:
@@ -1284,7 +1313,7 @@ def _get_bulk_update_batch_size(
     if conn.vendor == "postgresql" and (
         async_wire
         or _is_unified_conn(conn)
-        or conn.settings_dict["OPTIONS"].get("server_side_binding") is True
+        or (conn.settings_dict.get("OPTIONS") or {}).get("server_side_binding") is True
     ):
         limit = _PG_MAX_BIND_PARAMS if limit is None else min(limit, _PG_MAX_BIND_PARAMS)
     if limit is None:
@@ -1442,6 +1471,7 @@ def _execute_upsert_lookup(
     filter_params: tuple[Any, ...] | None,
     use_for_update: bool,
     hydrate_specs: tuple[FieldSpec, ...] | None,
+    fetch_mode: Any = None,
 ) -> list[Any]:
     if is_pk_fast:
         wire_ok, wire_objs = try_execute_wire_get_pk(
@@ -1450,6 +1480,7 @@ def _execute_upsert_lookup(
             pk_val,
             db_alias,
             selected_specs=hydrate_specs,
+            fetch_mode=fetch_mode,
         )
         if wire_ok and wire_objs is not None:
             return wire_objs
@@ -1460,6 +1491,7 @@ def _execute_upsert_lookup(
             db_alias,
             lookup_plan,
             selected_specs=hydrate_specs,
+            fetch_mode=fetch_mode,
         )
         if wire_ok and wire_objs is not None:
             return wire_objs
@@ -1482,6 +1514,7 @@ def _execute_upsert_lookup(
         sql_sel,
         resolved_params,
         selected_specs=hydrate_specs,
+        fetch_mode=fetch_mode,
     )
     if wire_ok and wire_objs is not None:
         return wire_objs
@@ -1491,7 +1524,13 @@ def _execute_upsert_lookup(
     if not rows:
         return []
     return _hydrate_fetched_rows(
-        schema, write_meta, db_alias, conn, rows, selected_specs=hydrate_specs
+        schema,
+        write_meta,
+        db_alias,
+        conn,
+        rows,
+        selected_specs=hydrate_specs,
+        fetch_mode=fetch_mode,
     )
 
 
@@ -2137,7 +2176,9 @@ def _prepare_exact_lookup_kwargs(
         if spec.is_json:
             if spec.field.get_lookup("exact") is not JSONExact:
                 return False, None, None
-            if isinstance(val, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            if is_json_null(val):
+                val = None
+            elif isinstance(val, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
                 return False, None, None
             target = spec.field.target_field if spec.is_foreign_key else spec.field
             if target.encoder is None and not _is_valid_json_value(val):
@@ -2186,6 +2227,7 @@ def _hydrate_fetched_rows(
     conn: Any,
     rows: list[tuple[Any, ...]],
     selected_specs: tuple[FieldSpec, ...] | None = None,
+    fetch_mode: Any = None,
 ) -> list[Any]:
     if selected_specs is None:
         attnames = schema.attnames
@@ -2215,7 +2257,7 @@ def _hydrate_fetched_rows(
             if converters:
                 rows = apply_row_converters(rows, converters, conn)
     if can_hydrate_model_natively(schema):
-        return hydrate_models(
+        res = hydrate_models(
             schema.model,
             ModelState,
             db_alias,
@@ -2223,12 +2265,15 @@ def _hydrate_fetched_rows(
             bool_mask,
             rows,
         )
+        apply_fetch_mode_to_models(res, fetch_mode)
+        return res
     return hydrate_models_from_db(
         schema.model,
         db_alias,
         attnames,
         bool_mask,
         rows,
+        fetch_mode=fetch_mode,
     )
 
 
@@ -2368,6 +2413,8 @@ def _create_instance_for_upsert(
                     raw=False,
                     using=db_alias,
                 )
+            if HAS_FETCH_MODES:
+                instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
             return instance
 
         (
@@ -2408,6 +2455,8 @@ def _create_instance_for_upsert(
                 raw=False,
                 using=db_alias,
             )
+        if HAS_FETCH_MODES:
+            instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         return instance
 
     reverse_o2o = frozenset(resolved).intersection(cls._meta._reverse_one_to_one_field_names)
@@ -2579,6 +2628,7 @@ def native_get_or_create(
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
     write_meta = _get_write_meta(schema)
+    qs_fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
     if lookup_is_empty:
         hydrated: list[Any] = []
     else:
@@ -2596,6 +2646,7 @@ def native_get_or_create(
             filter_params=filter_params,
             use_for_update=False,
             hydrate_specs=hydrate_specs,
+            fetch_mode=qs_fetch_mode,
         )
 
     if len(hydrated) == 1:
@@ -2637,6 +2688,7 @@ def native_get_or_create(
             filter_params=filter_params,
             use_for_update=False,
             hydrate_specs=hydrate_specs,
+            fetch_mode=qs_fetch_mode,
         )
         if len(retry_objs) == 1:
             _apply_known_related_objects(qs, retry_objs)
@@ -2808,6 +2860,7 @@ def native_update_or_create(
         if not ok_plan:
             return _fallback(lookup_reason or "unsupported_filter_or_value")
 
+    uoc_fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
     with transaction.atomic(using=db_alias):
         if lookup_is_empty:
             hydrated_uoc: list[Any] = []
@@ -2826,6 +2879,7 @@ def native_update_or_create(
                 filter_params=filter_params,
                 use_for_update=use_for_update,
                 hydrate_specs=hydrate_specs,
+                fetch_mode=uoc_fetch_mode,
             )
 
         obj = None
@@ -2868,6 +2922,7 @@ def native_update_or_create(
                     filter_params=filter_params,
                     use_for_update=use_for_update,
                     hydrate_specs=hydrate_specs,
+                    fetch_mode=uoc_fetch_mode,
                 )
                 if len(retry_uoc_objs) == 1:
                     _apply_known_related_objects(qs, retry_uoc_objs)
@@ -3554,8 +3609,9 @@ def native_model_save(
                                     conn.vendor, expr_assigns
                                 )
                                 if not is_empty_e:
+                                    qn_ret = conn.ops.quote_name
                                     ret_cols_sql = ", ".join(
-                                        conn.ops.quote_name(sp.column) for sp in expr_specs
+                                        qn_ret(sp.column) for sp in expr_specs
                                     )
                                     sql_with_ret = f"{sql_expr_upd} RETURNING {ret_cols_sql}"
                                     with transaction.mark_for_rollback_on_error(using=db_alias):

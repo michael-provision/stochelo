@@ -1464,6 +1464,51 @@ pub(crate) fn render_agg_expr_ctx(
             );
             out.push(')');
         }
+        AggFunc::BitAnd(expr) => {
+            out.push_str("BIT_AND(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BitOr(expr) => {
+            out.push_str("BIT_OR(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
+        AggFunc::BitXor(expr) => {
+            out.push_str("BIT_XOR(");
+            render_scalar_expr_ctx(
+                out,
+                params,
+                dialect,
+                schema,
+                base_qualifier,
+                joins,
+                outer_ctx,
+                subq_counter,
+                expr,
+            );
+            out.push(')');
+        }
     }
     if let Some(filter_box) = &agg.filter {
         let simplified = filter_box.as_ref().clone().simplify();
@@ -6942,7 +6987,7 @@ mod tests {
             ]
         );
 
-        // 3. Negated HAVING on nullable Sum omits IS NOT NULL guard (matches Django 6.0.11 3VL).
+        // 3. Negated HAVING on nullable Sum omits IS NOT NULL guard (matches Django 3VL).
         let sum_agg = AggSpec {
             alias: "s".to_string(),
             func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
@@ -7096,7 +7141,7 @@ mod tests {
     }
 
     #[test]
-    fn pr21_expr_aggregates_clause_param_ordering() {
+    fn expr_aggregates_clause_param_ordering() {
         let mut parent_nulls = HashMap::new();
         parent_nulls.insert("id".to_string(), false);
         parent_nulls.insert("text".to_string(), true);
@@ -7328,7 +7373,7 @@ mod tests {
     }
 
     #[test]
-    fn pr21_json_extract_and_bool_filter_sqlite_and_pg() {
+    fn json_extract_and_bool_filter_sqlite_and_pg() {
         let mut parent_nulls = HashMap::new();
         parent_nulls.insert("id".to_string(), false);
         parent_nulls.insert("metadata".to_string(), true);
@@ -7494,7 +7539,7 @@ mod tests {
     }
 
     #[test]
-    fn pr25_distinct_on_alias_count_and_case_with_agg_cond() {
+    fn distinct_on_alias_count_and_case_with_agg_cond() {
         let schema = sample_schema();
         let s2_expr = ScalarExpr::BinOp {
             op: ArithOp::Add,
@@ -7589,7 +7634,7 @@ mod tests {
     }
 
     #[test]
-    fn pr29_outer_expr_scoping_distinct_extra_order_and_nulls_order() {
+    fn outer_expr_scoping_distinct_extra_order_and_nulls_order() {
         let schema = sample_schema();
         let child_schema = TableSchema {
             table: "children".to_string(),
@@ -7819,7 +7864,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave10_json_object_sqlite_and_postgres() {
+    fn json_object_sqlite_and_postgres() {
         let mut nullable = HashMap::new();
         nullable.insert("id".to_string(), false);
         nullable.insert("name".to_string(), false);
@@ -8085,6 +8130,7 @@ mod tests {
             "SELECT \"books\".\"id\", \"j1\".\"name\" FROM \"books\" LEFT OUTER JOIN \"authors\" AS \"j1\" ON (\"books\".\"author_id\" = \"j1\".\"id\") ORDER BY \"books\".\"id\" ASC FOR NO KEY UPDATE OF \"books\" SKIP LOCKED"
         );
     }
+
     #[test]
     fn quote_identifier_preserves_prequoted_and_escapes_embedded_quotes() {
         let quote = |s: &str| {

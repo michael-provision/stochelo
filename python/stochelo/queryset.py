@@ -4,6 +4,7 @@ from django.db.models.manager import BaseManager
 from django.db.models.query import QuerySet
 
 from stochelo import patch
+from stochelo.schema import HAS_FETCH_MODES
 
 
 class StocheloQuerySet(QuerySet):
@@ -72,6 +73,8 @@ class StocheloQuerySet(QuerySet):
             patch._ORIG_METHODS.setdefault("union", QuerySet.union)
             patch._ORIG_METHODS.setdefault("intersection", QuerySet.intersection)
             patch._ORIG_METHODS.setdefault("difference", QuerySet.difference)
+            if HAS_FETCH_MODES and hasattr(QuerySet, "fetch_mode"):
+                patch._ORIG_METHODS.setdefault("fetch_mode", QuerySet.fetch_mode)
             patch._patched_init(self, model=model, query=query, using=using, hints=hints)
 
     @property
@@ -251,6 +254,10 @@ class StocheloQuerySet(QuerySet):
 
     def difference(self, *other_qs):
         return patch._patched_difference(self, *other_qs)
+
+    if HAS_FETCH_MODES and hasattr(QuerySet, "fetch_mode"):
+        def fetch_mode(self, fetch_mode):
+            return patch._patched_fetch_mode(self, fetch_mode)
 
 
 class StocheloManager(BaseManager.from_queryset(StocheloQuerySet)):

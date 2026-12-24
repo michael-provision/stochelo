@@ -132,6 +132,7 @@ def _is_standard_perm_model_and_manager(perm_model: type[models.Model]) -> bool:
 def _analyze_post_migrate_receivers(
     stock_create_ct: Any,
     stock_create_perm: Any,
+    stock_rename_perm: Any = None,
 ) -> tuple[bool, bool, bool, bool]:
     if stock_create_ct is None and stock_create_perm is None:
         return False, False, False, False
@@ -174,6 +175,9 @@ def _analyze_post_migrate_receivers(
             if r_senderkey != NONE_ID or is_async or has_perm:
                 return False, False, False, False
             has_perm = True
+        elif stock_rename_perm is not None and resolved is stock_rename_perm:
+            if r_senderkey != NONE_ID or is_async:
+                return False, False, False, False
         else:
             has_other = True
 
@@ -348,9 +352,14 @@ def _emit_post_migrate_batched(
     stock_create_perm = (
         getattr(auth_mgmt, "create_permissions", None) if auth_mgmt is not None else None
     )
+    stock_rename_perm = (
+        getattr(auth_mgmt, "rename_permissions_after_model_rename", None)
+        if auth_mgmt is not None
+        else None
+    )
 
     ok_recv, has_ct_recv, has_perm_recv, has_other_recvs = _analyze_post_migrate_receivers(
-        stock_create_ct, stock_create_perm
+        stock_create_ct, stock_create_perm, stock_rename_perm
     )
     if not ok_recv:
         return _fallback()

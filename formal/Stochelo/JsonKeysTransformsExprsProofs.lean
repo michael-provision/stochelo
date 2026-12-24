@@ -3,9 +3,9 @@ import Stochelo.JsonKeysTransformsExprs
 namespace Stochelo
 
 /-!
-# PR 13 Machine-Checked Proofs (`JsonKeysTransformsExprsProofs.lean`)
+# JSON Keys, Transforms & Expressions Machine-Checked Proofs (`JsonKeysTransformsExprsProofs.lean`)
 
-14 machine-checked theorems covering every PR 13 invariant:
+14 machine-checked theorems covering JSON key checks, chained transforms, temporal functions, and text/math expressions:
 1. `evalJsonHasKeys_iff_all`
 2. `evalJsonHasAnyKeys_iff_any`
 3. `evalJsonHasKeys_null_and_non_object`

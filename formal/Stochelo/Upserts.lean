@@ -133,7 +133,7 @@ def planModelSave (req : ModelSaveRequest) : ModelSaveOutcome :=
     else
       .inserted
 
-structure Slice8WriteRouteRequest where
+structure UpsertWriteRouteRequest where
   supportedVendor : Bool
   concreteNonProxyModel : Bool
   standardSaveAndManager : Bool
@@ -142,12 +142,12 @@ structure Slice8WriteRouteRequest where
   validOptionsAndValues : Bool
   deriving DecidableEq, Repr
 
-inductive Slice8WriteRouteDecision where
+inductive UpsertWriteRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice8Write (req : Slice8WriteRouteRequest) : Slice8WriteRouteDecision :=
+def routeUpsertWrite (req : UpsertWriteRouteRequest) : UpsertWriteRouteDecision :=
   if req.supportedVendor &&
      req.concreteNonProxyModel &&
      req.standardSaveAndManager &&

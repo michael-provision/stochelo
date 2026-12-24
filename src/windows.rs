@@ -340,7 +340,11 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
             | crate::coverage_ext::CoverageExtExpr::Collate { expr, .. } => {
                 scalar_window_flags(expr)
             }
-            crate::coverage_ext::CoverageExtExpr::Now => (false, false, false),
+            crate::coverage_ext::CoverageExtExpr::Now
+            | crate::coverage_ext::CoverageExtExpr::Uuid4 { .. } => (false, false, false),
+            crate::coverage_ext::CoverageExtExpr::Uuid7(shift) => shift
+                .as_deref()
+                .map_or((false, false, false), scalar_window_flags),
             crate::coverage_ext::CoverageExtExpr::Repeat { expr, number } => {
                 merge_flags(scalar_window_flags(expr), scalar_window_flags(number))
             }
@@ -432,7 +436,11 @@ pub fn agg_window_flags(agg: &AggSpec) -> (bool, bool, bool) {
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
         | AggFunc::AvgDistinct(expr) => scalar_window_flags(expr),
-        AggFunc::BoolAnd(expr) | AggFunc::BoolOr(expr) => scalar_window_flags(expr),
+        AggFunc::BoolAnd(expr)
+        | AggFunc::BoolOr(expr)
+        | AggFunc::BitAnd(expr)
+        | AggFunc::BitOr(expr)
+        | AggFunc::BitXor(expr) => scalar_window_flags(expr),
         AggFunc::StringAgg {
             expr,
             delimiter,

@@ -652,7 +652,7 @@ def test_multihop_bug1_and_bug2_stochelo_matches_lean_oracle(db_alias):
         ~Q(writer__publisher__name="P1") & Q(writer__publisher__name="P1")
     )
 
-    # Stock Django 6.0.11 drops NULL-FK row V3 on both multi-hop queries.
+    # Stock Django drops NULL-FK row V3 on both multi-hop queries.
     assert [
         v.title
         for v in UpstreamBugVolume.objects.using(db_alias)

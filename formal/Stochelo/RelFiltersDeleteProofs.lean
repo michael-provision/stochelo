@@ -3,7 +3,7 @@ import Stochelo.RelFiltersDelete
 namespace Stochelo
 
 /-!
-# PR #2 Formal Proofs: Sticky/Deferred Filters, Joined Delete, and Signal Cascade Delete
+# Formal Proofs: Sticky/Deferred Filters, Joined Delete, and Signal Cascade Delete
 
 Machine-checked Lean 4 proofs establishing:
 1. Sticky-filter no-op equivalence when existing multi-valued joins are empty.

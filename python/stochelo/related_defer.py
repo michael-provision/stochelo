@@ -93,11 +93,11 @@ def build_select_mask(
     deferred: tuple[frozenset[str], bool],
     filtered_relations: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[Any, dict[Any, Any]]]:
-    """Build Django 6.0.11's select_mask tree for `(field_names, is_defer)`.
+    """Build Django's select_mask tree for `(field_names, is_defer)`.
 
     Returns `(True, select_mask)` when natively handled (with an empty dict meaning
     all fields are selected), or `(False, {})` when fallback is required.
-    Raises `FieldDoesNotExist` / `FieldError` identically to stock Django 6.0.11.
+    Raises `FieldDoesNotExist` / `FieldError` identically to stock Django.
     """
     field_names, is_defer = deferred
     if not field_names:
@@ -139,7 +139,7 @@ def resolve_deferred_projection(
     """Resolve concrete field projections for the base model and every
     `select_related` join edge (arbitrary depth, forward FK/O2O and reverse O2O).
 
-    Matches Django 6.0.11 `Query.get_select_mask()` + `select_related_descend()`
+    Matches Django `Query.get_select_mask()` + `select_related_descend()`
     + `SQLCompiler.get_default_columns()`, raising exact `FieldError` and
     `FieldDoesNotExist` exceptions natively.
     """

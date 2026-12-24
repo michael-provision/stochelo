@@ -234,7 +234,7 @@ def test_use_tz_utc_datetime_extracts_native_and_non_utc_falls_back():
         assert snap.fallback_executions == 0, f"Unexpected UTC USE_TZ fallbacks: {snap}"
         assert snap.native_executions == 3
 
-        # Activating a non-UTC timezone runs natively in Wave 14 with exact Django parity.
+        # Activating a non-UTC timezone runs natively with exact Django parity.
         stochelo.reset_telemetry()
         with timezone.override("America/New_York"):
             res = list(

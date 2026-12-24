@@ -6,11 +6,11 @@ namespace Stochelo
 /-- Theorem 1: High-precision `DecimalField` (including `max_digits > 38` and
 `decimal_places > 30`), `GenericIPAddressField`, and `DurationField` NEVER fall back out
 of direct wire routing on either SQLite or PostgreSQL for any valid positive `max_digits`. -/
-theorem selectPr18WirePlan_no_fallback
+theorem selectDecimalIpWirePlan_no_fallback
     (d : WireDialect) (maxDigits dp : Nat) (hMdPos : maxDigits > 0) :
-    (selectPr18WirePlan d (.decimal maxDigits dp)).isSome = true ∧
-    selectPr18WirePlan d .genericIp = some (.direct .none) ∧
-    selectPr18WirePlan d .duration = some (.direct .duration) := by
+    (selectDecimalIpWirePlan d (.decimal maxDigits dp)).isSome = true ∧
+    selectDecimalIpWirePlan d .genericIp = some (.direct .none) ∧
+    selectDecimalIpWirePlan d .duration = some (.direct .duration) := by
   have hNe : (maxDigits == 0) = false := by
     cases maxDigits with
     | zero => omega
@@ -18,12 +18,12 @@ theorem selectPr18WirePlan_no_fallback
   refine ⟨?_, rfl, rfl⟩
   cases d with
   | postgres =>
-    simp [selectPr18WirePlan, hMdPos]
+    simp [selectDecimalIpWirePlan, hMdPos]
   | sqlite =>
-    simp only [selectPr18WirePlan, hNe, Bool.false_eq_true, ↓reduceIte]
+    simp only [selectDecimalIpWirePlan, hNe, Bool.false_eq_true, ↓reduceIte]
     split <;> rfl
 
-/-- Theorem 2: On SQLite, evaluating the selected PR18 wire plan for ANY valid
+/-- Theorem 2: On SQLite, evaluating the selected decimal wire plan for ANY valid
 `DecimalField(max_digits, decimal_places)`, whether fast direct quantization
 (`max_digits <= 38 ∧ decimal_places <= 30`) or high-precision hybrid wire
 (`max_digits > 38 ∨ decimal_places > 30`), produces the exact same `QuantizedDecimal`
@@ -31,7 +31,7 @@ result as Django's `decimal.Context(prec=max_digits)` converter on every cell. -
 theorem sqlite_decimal_wire_plan_eq_django
     (maxDigits dp : Nat) (hMdPos : maxDigits > 0) (cell : SqliteDecimalCell) :
     ∃ plan,
-      selectPr18WirePlan .sqlite (.decimal maxDigits dp) = some plan ∧
+      selectDecimalIpWirePlan .sqlite (.decimal maxDigits dp) = some plan ∧
       evalSqliteDecimalPlan plan maxDigits cell =
         some (djangoSqliteDecimalConvert maxDigits dp cell) := by
   have hNe : (maxDigits == 0) = false := by
@@ -40,7 +40,7 @@ theorem sqlite_decimal_wire_plan_eq_django
     | succ _ => rfl
   by_cases hBound : dp ≤ maxWireSqliteDecimalPlaces ∧ maxDigits ≤ maxWireSqliteDecimalDigits
   · refine ⟨.direct (.decimalQuantized dp), ?_, ?_⟩
-    · simp [selectPr18WirePlan, hNe, hBound.1, hBound.2]
+    · simp [selectDecimalIpWirePlan, hNe, hBound.1, hBound.2]
     · cases cell <;> rfl
   · refine ⟨.hybridSqliteDecimal maxDigits dp, ?_, rfl⟩
     have hCond :
@@ -53,14 +53,14 @@ theorem sqlite_decimal_wire_plan_eq_django
       · rfl
       · exfalso
         exact hBound ⟨of_decide_eq_true h1, of_decide_eq_true h2⟩
-    simp [selectPr18WirePlan, hNe, hCond]
+    simp [selectDecimalIpWirePlan, hNe, hCond]
 
 /-- Theorem 3: High-precision SQLite `DecimalField` (`max_digits > 38` or `decimal_places > 30`)
 routes specifically to the hybrid wire plan preserving Django's `Context(prec=max_digits)`. -/
 theorem sqlite_high_prec_decimal_routes_hybrid
     (maxDigits dp : Nat) (hMdPos : maxDigits > 0)
     (hHigh : maxDigits > maxWireSqliteDecimalDigits ∨ dp > maxWireSqliteDecimalPlaces) :
-    selectPr18WirePlan .sqlite (.decimal maxDigits dp) =
+    selectDecimalIpWirePlan .sqlite (.decimal maxDigits dp) =
       some (.hybridSqliteDecimal maxDigits dp) := by
   have hNe : (maxDigits == 0) = false := by
     cases maxDigits with
@@ -69,10 +69,10 @@ theorem sqlite_high_prec_decimal_routes_hybrid
   rcases hHigh with hMd | hDp
   · have hF : decide (maxDigits ≤ maxWireSqliteDecimalDigits) = false := by
       exact decide_eq_false (Nat.not_le.mpr hMd)
-    simp [selectPr18WirePlan, hNe, hF]
+    simp [selectDecimalIpWirePlan, hNe, hF]
   · have hF : decide (dp ≤ maxWireSqliteDecimalPlaces) = false := by
       exact decide_eq_false (Nat.not_le.mpr hDp)
-    simp [selectPr18WirePlan, hNe, hF]
+    simp [selectDecimalIpWirePlan, hNe, hF]
 
 /-- Theorem 4: SQLite `GenericIPAddressField` wire decoding is exact identity on every
 string and preserves `NULL`. -/

@@ -1,0 +1,844 @@
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+import types
+import uuid
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-psycopg-pool-compat-test",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.db import (
+    DataError,
+    OperationalError,
+    ProgrammingError,
+    connections,
+    models,
+    transaction,
+)
+from django.db.backends.postgresql.base import Cursor as DjangoPgCursor
+from django.db.backends.postgresql.base import ServerBindingCursor
+from django.db.backends.postgresql.psycopg_any import IsolationLevel
+from django.db.models import Value
+from django.db.models.functions import Coalesce
+import psycopg
+from psycopg.pq import ConnStatus, TransactionStatus
+import pytest
+
+from stochelo._native import RustPgSession
+from stochelo.backends.postgresql.base import (
+    DatabaseWrapper as StocheloPgDatabaseWrapper,
+    _RustPgConnectionInfo,
+    _RustPgDbapiConnection,
+)
+from stochelo.sync_pool import (
+    SyncPgPool,
+    SyncPoolConfig,
+    close_sync_pools,
+    reset_sync_pool_stats,
+)
+
+
+def _pg_dsn(*, port: str | None = None, dbname: str | None = None, connect_timeout: str | None = None) -> str:
+    host = os.environ.get("PGHOST", "localhost")
+    eff_port = port if port is not None else os.environ.get("PGPORT", "5432")
+    eff_db = dbname if dbname is not None else POSTGRES_TEST_DATABASE
+    user = os.environ.get("PGUSER", "")
+    password = os.environ.get("PGPASSWORD", "")
+    parts = [f"host='{host}'", f"port='{eff_port}'", f"dbname='{eff_db}'"]
+    if user:
+        parts.append(f"user='{user}'")
+    if password:
+        parts.append(f"password='{password}'")
+    if connect_timeout is not None:
+        parts.append(f"connect_timeout='{connect_timeout}'")
+    return " ".join(parts)
+
+
+def _pg_available() -> bool:
+    try:
+        conn = psycopg.connect(_pg_dsn(), connect_timeout=2, autocommit=True)
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _pg_available(),
+    reason="PostgreSQL test database is not reachable",
+)
+
+
+def _pg_settings_dict(
+    *,
+    options: dict | None = None,
+    conn_max_age: int = 0,
+    conn_health_checks: bool = False,
+    port: str | None = None,
+    name: str | None = None,
+) -> dict:
+    return {
+        "ENGINE": "stochelo.backends.postgresql",
+        "NAME": name if name is not None else POSTGRES_TEST_DATABASE,
+        "USER": os.environ.get("PGUSER", ""),
+        "PASSWORD": os.environ.get("PGPASSWORD", ""),
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": port if port is not None else os.environ.get("PGPORT", "5432"),
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": conn_max_age,
+        "CONN_HEALTH_CHECKS": conn_health_checks,
+        "TIME_ZONE": None,
+        "OPTIONS": dict(options or {}),
+    }
+
+
+def _register_alias(
+    alias: str,
+    *,
+    options: dict | None = None,
+    conn_max_age: int = 0,
+    conn_health_checks: bool = False,
+) -> None:
+    if alias in connections.databases:
+        try:
+            connections[alias].close()
+        except Exception:
+            pass
+    close_sync_pools(alias=alias)
+    connections.databases[alias] = _pg_settings_dict(
+        options=options,
+        conn_max_age=conn_max_age,
+        conn_health_checks=conn_health_checks,
+    )
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+
+
+def _unregister_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            conn = connections[alias]
+            conn.close()
+            if hasattr(conn, "close_pool"):
+                conn.close_pool()
+    except Exception:
+        pass
+    close_sync_pools(alias=alias)
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+    connections.databases.pop(alias, None)
+
+
+def _raw_pg_connect() -> psycopg.Connection:
+    return psycopg.connect(_pg_dsn(), autocommit=True)
+
+
+class W23FailoverItem(models.Model):
+    label = models.CharField(max_length=64)
+    counter = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w23_failover_item"
+        managed = False
+
+
+class W23ReporterRow(models.Model):
+    first_name = models.CharField(max_length=30, default="")
+    last_name = models.CharField(max_length=30, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w23_reporter_row"
+        managed = False
+
+
+class W23PersonRow(models.Model):
+    first_name = models.CharField(max_length=20)
+    last_name = models.CharField(max_length=20)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w23_person_row"
+        managed = False
+
+
+def test_sync_pool_psycopg_pool_facade_properties_open_getconn_putconn_and_context():
+    cfg = SyncPoolConfig(
+        min_size=2,
+        max_size=4,
+        timeout=5.0,
+        max_lifetime=120.0,
+        max_idle=60.0,
+        max_waiting=3,
+        name="stochelo-primary-pool",
+    )
+    pool = SyncPgPool(
+        alias="w23_facade",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=cfg,
+    )
+    other_pool = SyncPgPool(
+        alias="w23_other",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=2),
+    )
+    try:
+        assert pool.timeout == 5.0
+        assert pool.min_size == 2
+        assert pool.max_size == 4
+        assert pool.max_lifetime == 120.0
+        assert pool.max_idle == 60.0
+        assert pool.max_waiting == 3
+        assert pool.name == "stochelo-primary-pool"
+        assert pool.closed is False
+
+        pool.open()
+        stats_after_open = pool.get_stats()
+        assert stats_after_open["pool_min"] == 2
+        assert stats_after_open["pool_max"] == 4
+        assert stats_after_open["pool_size"] == 2
+        assert stats_after_open["pool_available"] == 2
+        assert stats_after_open["creates"] == 2
+        assert stats_after_open["connections_num"] == 2
+        assert stats_after_open["connections_errors"] == 0
+
+        # Calling open() again is idempotent when min_size sessions already exist.
+        pool.open(wait=True, timeout=5.0)
+        assert pool.get_stats()["creates"] == 2
+        assert pool.get_stats()["pool_available"] == 2
+
+        conn = pool.getconn(timeout=2.0)
+        assert isinstance(conn, _RustPgDbapiConnection)
+        assert conn._pool is pool
+        assert conn.broken is False
+        assert conn.closed is False
+        assert isinstance(conn.info, _RustPgConnectionInfo)
+        assert conn.info.status == ConnStatus.OK
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert conn.info.vendor == "PostgreSQL"
+        assert conn.info.encoding == "utf-8"
+        assert conn.info.server_version >= 140000
+        assert conn.info.backend_pid > 0
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT 40 + 2, pg_backend_pid()")
+            val, pid = cur.fetchone()
+            assert val == 42
+            assert pid == conn.info.backend_pid
+
+        stats_checked_out = pool.get_stats()
+        assert stats_checked_out["active"] == 1
+        assert stats_checked_out["pool_available"] == 1
+        assert stats_checked_out["pool_size"] == 2
+        assert stats_checked_out["requests_num"] == 1
+
+        # Returning to the wrong pool raises ValueError without closing conn.
+        with pytest.raises(ValueError, match="does not belong"):
+            other_pool.putconn(conn)
+        assert conn.closed is False
+
+        # putconn() followed by duplicate putconn() and close() must not double-release.
+        pool.putconn(conn)
+        assert conn.closed is True
+        assert conn.broken is True
+        assert conn.info.status == ConnStatus.BAD
+        assert conn.info.transaction_status == TransactionStatus.UNKNOWN
+        releases_after_first = pool.get_stats()["releases"]
+        assert releases_after_first == 1
+
+        # Re-check out the same underlying session, then call stale handle putconn/close.
+        conn_reused = pool.getconn(timeout=2.0)
+        assert conn_reused.info.backend_pid == pid
+        pool.putconn(conn)
+        conn.close()
+        assert pool.get_stats()["releases"] == releases_after_first
+        assert pool.get_stats()["active"] == 1
+        assert conn_reused.closed is False
+
+        # Close via conn.close(), then call putconn() -> still single release.
+        conn_reused.close()
+        pool.putconn(conn_reused)
+        assert pool.get_stats()["releases"] == releases_after_first + 1
+        assert pool.get_stats()["active"] == 0
+        assert pool.get_stats()["pool_available"] == 2
+
+        # Context manager checkout and automatic return.
+        with pool.connection(timeout=2.0) as ctx_conn:
+            assert ctx_conn._pool is pool
+            assert ctx_conn.info.status == ConnStatus.OK
+            with ctx_conn.cursor() as cur:
+                cur.execute("SELECT 123")
+                assert cur.fetchone() == (123,)
+        assert ctx_conn.closed is True
+        assert pool.get_stats()["active"] == 0
+        assert pool.get_stats()["pool_available"] == 2
+
+        # Raw RustPgSession acquired via acquire() is also accepted by putconn().
+        raw_sess = pool.acquire(timeout=2.0)
+        assert isinstance(raw_sess, RustPgSession)
+        pool.putconn(raw_sess)
+        assert pool.get_stats()["active"] == 0
+        assert pool.get_stats()["pool_available"] == 2
+
+        pool.close()
+        assert pool.closed is True
+        assert pool.get_stats()["pool_size"] == 0
+        assert pool.get_stats()["pool_available"] == 0
+
+        with pytest.raises(psycopg.OperationalError, match="closed"):
+            pool.open()
+        with pytest.raises(psycopg.OperationalError, match="closed"):
+            pool.getconn(timeout=0.5)
+        with pytest.raises(psycopg.OperationalError, match="closed"):
+            pool.check()
+    finally:
+        pool.close()
+        other_pool.close()
+
+
+def test_sync_pool_timeout_pooltimeout_connections_errors_and_pop_stats(monkeypatch):
+    # 1. Timeout raises OperationalError normally, and PoolTimeout when psycopg_pool is present.
+    pool = SyncPgPool(
+        alias="w23_timeout",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1, timeout=0.08),
+    )
+    try:
+        held = pool.getconn(timeout=2.0)
+        try:
+            with pytest.raises(psycopg.OperationalError, match="timed out"):
+                pool.getconn(timeout=0.06)
+
+            fake_mod = types.ModuleType("psycopg_pool")
+
+            class FakePoolTimeout(psycopg.OperationalError):
+                pass
+
+            fake_mod.PoolTimeout = FakePoolTimeout
+            monkeypatch.setitem(sys.modules, "psycopg_pool", fake_mod)
+
+            with pytest.raises(FakePoolTimeout, match="timed out") as exc_info:
+                pool.getconn(timeout=0.06)
+            assert isinstance(exc_info.value, psycopg.OperationalError)
+        finally:
+            pool.putconn(held)
+
+        stats = pool.get_stats()
+        assert stats["timeouts"] == 2
+        assert stats["requests_errors"] == 2
+        assert stats["requests_queued"] >= 2
+        assert stats["requests_num"] == 3
+        assert stats["active"] == 0
+        assert stats["pool_available"] == 1
+
+        popped = pool.pop_stats()
+        assert popped["timeouts"] == 2
+        assert popped["requests_errors"] == 2
+        assert popped["requests_num"] == 3
+        assert popped["pool_size"] == 1
+        assert popped["pool_available"] == 1
+
+        after_pop = pool.get_stats()
+        assert after_pop["timeouts"] == 0
+        assert after_pop["requests_errors"] == 0
+        assert after_pop["requests_num"] == 0
+        assert after_pop["requests_queued"] == 0
+        assert after_pop["acquires"] == 0
+        assert after_pop["releases"] == 0
+        assert after_pop["creates"] == 0
+        assert after_pop["connections_num"] == 0
+        assert after_pop["connections_errors"] == 0
+        assert after_pop["pool_size"] == 1
+        assert after_pop["pool_available"] == 1
+    finally:
+        pool.close()
+
+    # 2. Bad DSN increments connections_errors without leaking active slots.
+    bad_pool = SyncPgPool(
+        alias="w23_bad_dsn",
+        dsn=_pg_dsn(port="1", dbname="nonexistent_w23_db", connect_timeout="1"),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=1, max_size=2, timeout=1.0),
+    )
+    try:
+        # open(wait=False) records the error in connections_errors without raising.
+        bad_pool.open(wait=False, timeout=2.0)
+        s1 = bad_pool.get_stats()
+        assert s1["connections_errors"] >= 1
+        assert s1["connections_num"] >= 1
+        assert s1["active"] == 0
+
+        # getconn() increments connections_errors and requests_errors and raises OperationalError.
+        with pytest.raises(psycopg.OperationalError):
+            bad_pool.getconn(timeout=1.0)
+        s2 = bad_pool.get_stats()
+        assert s2["connections_errors"] == s1["connections_errors"] + 1
+        assert s2["requests_errors"] >= 1
+        assert s2["active"] == 0
+
+        # open(wait=True) raises OperationalError and increments connections_errors again.
+        with pytest.raises(psycopg.OperationalError):
+            bad_pool.open(wait=True, timeout=2.0)
+        s3 = bad_pool.get_stats()
+        assert s3["connections_errors"] == s2["connections_errors"] + 1
+        assert s3["active"] == 0
+    finally:
+        bad_pool.close()
+
+    # 3. Concurrent waiter increments requests_waiting and requests_queued cleanly.
+    wait_pool = SyncPgPool(
+        alias="w23_wait_stats",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1, timeout=3.0),
+    )
+    try:
+        held = wait_pool.getconn(timeout=2.0)
+        got_val: list[int] = []
+        wait_err: list[BaseException] = []
+
+        def waiter():
+            try:
+                with wait_pool.connection(timeout=3.0) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 77")
+                        got_val.append(cur.fetchone()[0])
+            except BaseException as exc:
+                wait_err.append(exc)
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if wait_pool.get_stats()["requests_waiting"] >= 1:
+                break
+            time.sleep(0.01)
+        assert wait_pool.get_stats()["requests_waiting"] == 1
+        wait_pool.putconn(held)
+        t.join(timeout=3.0)
+        assert not wait_err
+        assert got_val == [77]
+        final_stats = wait_pool.get_stats()
+        assert final_stats["requests_waiting"] == 0
+        assert final_stats["requests_queued"] >= 1
+        assert final_stats["active"] == 0
+        assert final_stats["pool_available"] == 1
+    finally:
+        wait_pool.close()
+
+
+def test_sync_pool_check_after_pg_terminate_backend_and_broken_putconn_discard():
+    pool = SyncPgPool(
+        alias="w23_check",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=2, max_size=4, timeout=5.0),
+    )
+    admin = _raw_pg_connect()
+    try:
+        pool.open()
+        c1 = pool.getconn()
+        c2 = pool.getconn()
+        pid1 = c1.info.backend_pid
+        pid2 = c2.info.backend_pid
+        assert pid1 != pid2
+        pool.putconn(c1)
+        pool.putconn(c2)
+        assert pool.get_stats()["pool_available"] == 2
+
+        # Kill one idle backend and invoke pool.check().
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid1,))
+        time.sleep(0.05)
+
+        pool.check()
+        stats = pool.get_stats()
+        assert stats["discards"] >= 1
+        assert stats["pool_size"] == 2
+        assert stats["pool_available"] == 2
+
+        # Both idle sessions after check() must be alive and must not include pid1.
+        fresh1 = pool.getconn()
+        fresh2 = pool.getconn()
+        try:
+            fresh_pids = {fresh1.info.backend_pid, fresh2.info.backend_pid}
+            assert pid1 not in fresh_pids
+            assert pid2 in fresh_pids
+            for c in (fresh1, fresh2):
+                with c.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    assert cur.fetchone() == (1,)
+        finally:
+            pool.putconn(fresh1)
+            pool.putconn(fresh2)
+
+        # Explicitly broken connection returned via putconn() is discarded rather than recycled.
+        discards_before = pool.get_stats()["discards"]
+        broken_conn = pool.getconn()
+        broken_pid = broken_conn.info.backend_pid
+        broken_conn._broken = True
+        assert broken_conn.broken is True
+        assert broken_conn.info.status == ConnStatus.BAD
+        pool.putconn(broken_conn)
+        assert pool.get_stats()["discards"] == discards_before + 1
+        assert pool.get_stats()["pool_available"] == 1
+
+        # Next two checkouts cannot return the discarded broken_pid.
+        n1 = pool.getconn()
+        n2 = pool.getconn()
+        try:
+            assert broken_pid not in {n1.info.backend_pid, n2.info.backend_pid}
+        finally:
+            pool.putconn(n1)
+            pool.putconn(n2)
+    finally:
+        pool.close()
+        admin.close()
+
+
+def test_dbapi_connection_info_status_broken_and_transaction_status_transitions():
+    alias = f"w23_diag_{uuid.uuid4().hex[:8]}"
+    _register_alias(alias, options={"pool": {"min_size": 0, "max_size": 2}})
+    admin = _raw_pg_connect()
+    try:
+        wrapper = connections[alias]
+        wrapper.ensure_connection()
+        raw_conn = wrapper.connection
+        assert isinstance(raw_conn, _RustPgDbapiConnection)
+        assert raw_conn._pool is wrapper.pool
+        assert raw_conn.broken is False
+        assert raw_conn.closed is False
+        assert raw_conn.info.status == ConnStatus.OK
+        assert raw_conn.info.transaction_status == TransactionStatus.IDLE
+        assert raw_conn.info.vendor == "PostgreSQL"
+        assert raw_conn.info.encoding == "utf-8"
+        assert raw_conn.info.parameter_status("client_encoding") == "UTF8"
+        assert raw_conn.info.server_version >= 140000
+        pid = raw_conn.info.backend_pid
+        assert pid > 0
+
+        # IDLE -> INTRANS -> INERROR -> IDLE via rollback.
+        raw_conn.autocommit = False
+        with raw_conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+            assert raw_conn.info.transaction_status == TransactionStatus.INTRANS
+            assert raw_conn.info.status == ConnStatus.OK
+
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("SELECT 1 / 0")
+            assert raw_conn.info.transaction_status == TransactionStatus.INERROR
+            assert raw_conn.info.status == ConnStatus.OK
+            assert raw_conn.broken is False
+
+        raw_conn.rollback()
+        assert raw_conn.info.transaction_status == TransactionStatus.IDLE
+
+        # INTRANS -> SAVEPOINT -> INERROR -> ROLLBACK TO SAVEPOINT -> INTRANS -> COMMIT -> IDLE.
+        with raw_conn.cursor() as cur:
+            cur.execute("SELECT 2")
+            assert raw_conn.info.transaction_status == TransactionStatus.INTRANS
+            cur.execute("SAVEPOINT sp_w23")
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute("SELECT 1 / 0")
+            assert raw_conn.info.transaction_status == TransactionStatus.INERROR
+            cur.execute("ROLLBACK TO SAVEPOINT sp_w23")
+            assert raw_conn.info.transaction_status == TransactionStatus.INTRANS
+        raw_conn.commit()
+        assert raw_conn.info.transaction_status == TransactionStatus.IDLE
+
+        # Mid-request pg_terminate_backend transitions status to BAD and broken to True.
+        raw_conn.autocommit = True
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        time.sleep(0.05)
+        with pytest.raises(OperationalError):
+            with wrapper.cursor() as cur:
+                cur.execute("SELECT 1")
+        assert raw_conn.broken is True
+        assert raw_conn.closed is True
+        assert raw_conn.info.status == ConnStatus.BAD
+        assert raw_conn.info.transaction_status == TransactionStatus.UNKNOWN
+        assert wrapper.is_usable() is False
+
+        wrapper.close()
+
+        # Fresh checkout after disconnect is healthy again.
+        wrapper.ensure_connection()
+        new_raw = wrapper.connection
+        assert new_raw.info.status == ConnStatus.OK
+        assert new_raw.info.transaction_status == TransactionStatus.IDLE
+        assert new_raw.broken is False
+        assert new_raw.info.backend_pid != pid
+        wrapper.close()
+        assert new_raw.info.status == ConnStatus.BAD
+        assert new_raw.info.transaction_status == TransactionStatus.UNKNOWN
+        assert new_raw.broken is True
+    finally:
+        _unregister_alias(alias)
+        admin.close()
+
+
+class _ResilientFailoverWrapper(StocheloPgDatabaseWrapper):
+    def __init__(self, settings_dict, alias="default"):
+        super().__init__(settings_dict, alias=alias)
+        self.getconn_count = 0
+        self.putconn_count = 0
+        self.detected_broken_count = 0
+        self.observed_error_counts: list[int] = []
+
+    def get_new_connection(self, conn_params):
+        pool = self.pool
+        assert pool is not None
+        pool.open()
+        before_errs = pool.get_stats()["connections_errors"]
+        try:
+            conn = pool.getconn(timeout=pool.timeout)
+        except Exception:
+            after_errs = pool.get_stats()["connections_errors"]
+            self.observed_error_counts.append(after_errs - before_errs)
+            raise
+        self.getconn_count += 1
+        assert conn._pool is pool
+        assert conn.info.status == ConnStatus.OK
+        assert not conn.broken
+        return conn
+
+    def _close(self):
+        conn = self.connection
+        if conn is not None:
+            if conn.broken or conn.info.status != ConnStatus.OK:
+                self.detected_broken_count += 1
+            owning_pool = getattr(conn, "_pool", None)
+            if owning_pool is not None:
+                owning_pool.putconn(conn)
+                self.putconn_count += 1
+                # Also exercise calling super()._close() to prove no double-release occurs.
+                super()._close()
+                return
+        super()._close()
+
+
+def test_custom_resilient_failover_database_wrapper_subclass_end_to_end():
+    alias = f"w23_resilient_{uuid.uuid4().hex[:8]}"
+    bad_alias = f"w23_resilient_bad_{uuid.uuid4().hex[:8]}"
+    admin = _raw_pg_connect()
+    reset_sync_pool_stats()
+    try:
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_failover_item")
+        admin.execute(
+            """
+            CREATE TABLE stochelo_w23_failover_item (
+                id serial PRIMARY KEY,
+                label varchar(64) NOT NULL,
+                counter int NOT NULL DEFAULT 0
+            )
+            """
+        )
+
+        # 1. Verify connections_errors growth detection on an unreachable endpoint.
+        bad_cfg = _pg_settings_dict(
+            options={"pool": {"min_size": 0, "max_size": 2, "timeout": 1.0}, "connect_timeout": 1},
+            port="1",
+            name="nonexistent_failover_db",
+        )
+        bad_wrapper = _ResilientFailoverWrapper(bad_cfg, alias=bad_alias)
+        try:
+            with pytest.raises(OperationalError):
+                bad_wrapper.ensure_connection()
+            assert bad_wrapper.observed_error_counts == [1]
+            assert bad_wrapper.pool.get_stats()["connections_errors"] == 1
+        finally:
+            bad_wrapper.close_pool()
+
+        # 2. Healthy primary lifecycle with ORM queries, atomic() rollback, and pg_terminate_backend recovery.
+        cfg = _pg_settings_dict(
+            options={"pool": {"min_size": 2, "max_size": 4, "timeout": 5.0}},
+            conn_health_checks=True,
+        )
+        wrapper = _ResilientFailoverWrapper(cfg, alias=alias)
+        connections.databases[alias] = cfg
+        setattr(connections._connections, alias, wrapper)
+
+        item = W23FailoverItem.objects.using(alias).create(label="initial", counter=1)
+        assert wrapper.is_usable() is True
+        assert wrapper._stochelo_rust_session is wrapper.connection._session
+        assert wrapper.connection.info.status == ConnStatus.OK
+        assert wrapper.connection.info.transaction_status == TransactionStatus.IDLE
+        first_pid = wrapper.connection.info.backend_pid
+        wrapper.close()
+
+        assert wrapper._stochelo_rust_session is None
+        assert wrapper.connection is None
+        assert wrapper.getconn_count == 1
+        assert wrapper.putconn_count == 1
+        assert wrapper.pool.get_stats()["releases"] == 1
+        assert wrapper.pool.get_stats()["pool_available"] == 2
+
+        # Atomic transaction commit + savepoint rollback work through the custom wrapper.
+        with transaction.atomic(using=alias):
+            W23FailoverItem.objects.using(alias).filter(pk=item.pk).update(counter=10)
+            try:
+                with transaction.atomic(using=alias):
+                    W23FailoverItem.objects.using(alias).create(label="rolled-back", counter=99)
+                    raise RuntimeError("abort nested savepoint")
+            except RuntimeError:
+                pass
+        assert W23FailoverItem.objects.using(alias).get(pk=item.pk).counter == 10
+        assert W23FailoverItem.objects.using(alias).filter(label="rolled-back").count() == 0
+
+        # Kill active backend mid-request and verify broken detection + clean failover recovery.
+        active_pid = wrapper.connection.info.backend_pid
+        admin.execute("SELECT pg_terminate_backend(%s)", (active_pid,))
+        time.sleep(0.05)
+
+        with pytest.raises(OperationalError):
+            list(W23FailoverItem.objects.using(alias).all())
+
+        assert wrapper.connection.broken is True
+        assert wrapper.connection.info.status == ConnStatus.BAD
+        assert wrapper.is_usable() is False
+        discards_before = wrapper.pool.get_stats()["discards"]
+        wrapper.close()
+        assert wrapper.detected_broken_count == 1
+        assert wrapper.pool.get_stats()["discards"] == discards_before + 1
+        assert wrapper._stochelo_rust_session is None
+
+        # Next ORM query acquires a healthy connection and succeeds.
+        fetched = W23FailoverItem.objects.using(alias).get(pk=item.pk)
+        assert fetched.label == "initial"
+        assert fetched.counter == 10
+        assert wrapper.connection.info.backend_pid != active_pid
+        assert wrapper.connection.info.status == ConnStatus.OK
+        assert not wrapper.connection.broken
+        wrapper.close()
+        assert wrapper.pool.get_stats()["active"] == 0
+    finally:
+        _unregister_alias(alias)
+        _unregister_alias(bad_alias)
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_failover_item")
+        admin.close()
+
+
+def test_bulk_create_unnest_parametrized_db_type_and_server_side_binding_regressions():
+    alias = f"w23_django_parity_{uuid.uuid4().hex[:8]}"
+    _register_alias(alias, options={})
+    admin = _raw_pg_connect()
+    try:
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_reporter_row")
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_person_row")
+        admin.execute(
+            """
+            CREATE TABLE stochelo_w23_reporter_row (
+                id serial PRIMARY KEY,
+                first_name varchar(30) NOT NULL DEFAULT '',
+                last_name varchar(30) NOT NULL DEFAULT ''
+            )
+            """
+        )
+        admin.execute(
+            """
+            CREATE TABLE stochelo_w23_person_row (
+                id serial PRIMARY KEY,
+                first_name varchar(20) NOT NULL,
+                last_name varchar(20) NOT NULL
+            )
+            """
+        )
+
+        # 1. BulkCreateUnnestTests.test_parametrized_db_type:
+        # Exceeding varchar(30) during multi-row bulk_create must raise DataError.
+        with pytest.raises(DataError):
+            W23ReporterRow.objects.using(alias).bulk_create(
+                [
+                    W23ReporterRow(),
+                    W23ReporterRow(first_name="a" * 31),
+                ]
+            )
+        assert W23ReporterRow.objects.using(alias).count() == 0
+
+        # 2. ServerSideCursorsPostgres.test_server_side_binding:
+        p0 = W23PersonRow.objects.using(alias).create(first_name="a", last_name="a")
+        p1 = W23PersonRow.objects.using(alias).create(first_name="b", last_name="b")
+
+        conn = connections[alias]
+
+        def perform_iterator_query():
+            qs = (
+                W23PersonRow.objects.using(alias)
+                .order_by(Coalesce("first_name", Value("")))
+                .distinct()
+                .iterator()
+            )
+            assert list(qs) == [p0, p1]
+
+        conn.settings_dict["OPTIONS"] = {}
+        perform_iterator_query()
+
+        conn.settings_dict["OPTIONS"] = {"server_side_binding": False}
+        perform_iterator_query()
+
+        conn.settings_dict["OPTIONS"] = {"server_side_binding": True}
+        with pytest.raises(ProgrammingError):
+            perform_iterator_query()
+
+        # 3. Connection / Cursor / Pool metadata parity checks used by Django's backends tests.
+        conn.settings_dict["OPTIONS"] = {}
+        conn.close()
+        with conn.cursor() as cur:
+            assert cur.closed is False
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+        assert cur.closed is True
+        assert conn.connection.isolation_level is None
+        assert conn.connection.cursor_factory is DjangoPgCursor
+        assert conn.connection.info.encoding == "utf-8"
+        conn.close()
+
+        conn.settings_dict["OPTIONS"] = {
+            "isolation_level": IsolationLevel.SERIALIZABLE,
+            "server_side_binding": True,
+        }
+        conn.connect()
+        assert conn.connection.isolation_level == IsolationLevel.SERIALIZABLE
+        assert conn.connection.cursor_factory is ServerBindingCursor
+        conn.close()
+
+        # Health-check pool attribute parity (_check is None vs callable).
+        conn.settings_dict["OPTIONS"] = {"pool": True}
+        conn.settings_dict["CONN_HEALTH_CHECKS"] = False
+        assert conn.pool._check is None
+        conn.close_pool()
+
+        conn.settings_dict["CONN_HEALTH_CHECKS"] = True
+        assert conn.pool._check is SyncPgPool.check_connection
+        conn.close_pool()
+    finally:
+        _unregister_alias(alias)
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_reporter_row")
+        admin.execute("DROP TABLE IF EXISTS stochelo_w23_person_row")
+        admin.close()

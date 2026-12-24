@@ -165,8 +165,8 @@ def evalReverseFkGroupCount
     let nonNullChildPks := matching.filter (fun c => !(c childPkCol).isNull)
     (p, Int.ofNat nonNullChildPks.length))
 
-/-- Slice 5 strangler routing request for multi-hop joins, reverse FKs, and `prefetch_related`. -/
-structure Slice5RouteRequest where
+/-- Routing request for multi-hop joins, reverse FKs, and `prefetch_related`. -/
+structure MultiHopRouteRequest where
   supportedVendor : Bool
   concreteNonProxyModels : Bool
   allEdgesAcyclic : Bool
@@ -176,12 +176,12 @@ structure Slice5RouteRequest where
   standardHydration : Bool
   deriving DecidableEq, Repr
 
-inductive Slice5RouteDecision where
+inductive MultiHopRouteDecision where
   | native
   | fallbackDjango
   deriving DecidableEq, Repr
 
-def routeSlice5Query (req : Slice5RouteRequest) : Slice5RouteDecision :=
+def routeMultiHopQuery (req : MultiHopRouteRequest) : MultiHopRouteDecision :=
   if req.supportedVendor &&
      req.concreteNonProxyModels &&
      req.allEdgesAcyclic &&
