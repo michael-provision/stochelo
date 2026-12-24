@@ -1310,6 +1310,82 @@ def test_sqlite_invalid_bindings_never_write_partial_rows(placeholders, params):
         assert session.dbapi_execute("SELECT * FROM t", None)[0] == [(1, None)]
 
 
+@pytest.mark.parametrize("detect_types", [0, 1, 2, 3])
+def test_sqlite_column_converters_follow_django_options(monkeypatch, tmp_path, detect_types):
+    monkeypatch.setitem(sqlite3.converters, "CUSTOM", lambda data: ("declared", data))
+    monkeypatch.setitem(sqlite3.converters, "TAG", lambda data: ("tag", data))
+
+    def read(engine):
+        alias = "w20_sqlite_converters"
+        _register_alias(alias, {
+            "ENGINE": engine,
+            "NAME": str(tmp_path / engine),
+            "OPTIONS": {"detect_types": detect_types},
+        })
+        try:
+            with connections[alias].cursor() as cursor:
+                cursor.execute("CREATE TABLE t (flag bool, label custom(10))")
+                cursor.execute("INSERT INTO t VALUES (2, 'a'), (1, ''), (0, NULL), (NULL, X'FF')")
+                cursor.execute(
+                    'SELECT flag, label, label AS "tagged[tAg]", label AS "other [unknown]" '
+                    "FROM t ORDER BY rowid"
+                )
+                return cursor.description, cursor.fetchone(), cursor.fetchmany(2), cursor.fetchall()
+        finally:
+            _unregister_alias(alias)
+
+    assert read("stochelo.backends.sqlite3") == read("django.db.backends.sqlite3")
+
+
+def test_sqlite_column_converters_run_on_fetch_and_allow_retry(monkeypatch):
+    seen = []
+
+    def convert(data):
+        seen.append(data)
+        if len(seen) == 2:
+            raise ValueError("retry")
+        return data.upper()
+
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        monkeypatch.setitem(sqlite3.converters, "CUSTOM", convert)
+        cur = conn.execute('SELECT \'one\' AS "label [custom]" UNION ALL SELECT \'two\'')
+        monkeypatch.delitem(sqlite3.converters, "CUSTOM")
+        assert seen == []
+        assert next(cur) == (b"ONE",)
+        with pytest.raises(ValueError, match="retry"):
+            cur.fetchall()
+        assert cur.fetchone() == (b"TWO",)
+        assert seen == [b"one", b"two", b"two"]
+        assert cur.execute('SELECT 3 AS "n [custom]"').fetchall() == [(3,)]
+
+
+def test_sqlite_float_converters_receive_sqlite_bytes(monkeypatch):
+    monkeypatch.setitem(sqlite3.converters, "RAW", bytes)
+    sql = 'SELECT 0.1 AS "val [raw]" UNION ALL SELECT 1.0 / 3 UNION ALL SELECT 1e20'
+    with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as reference:
+        expected = reference.execute(sql).fetchall()
+    monkeypatch.setitem(sqlite3.adapters, (float, sqlite3.PrepareProtocol), lambda v: "adapted")
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        assert conn.execute(sql).fetchall() == expected
+
+
+@pytest.mark.parametrize("flag, error", [(None, TypeError), (1 << 32, OverflowError)])
+def test_sqlite_invalid_detect_types_does_not_create_database(tmp_path, flag, error):
+    alias = "w20_sqlite_invalid_detect_types"
+    path = tmp_path / "bad.sqlite"
+    _register_alias(alias, {
+        "ENGINE": "stochelo.backends.sqlite3",
+        "NAME": str(path),
+        "OPTIONS": {"detect_types": flag},
+    })
+    try:
+        with pytest.raises(error):
+            connections[alias].ensure_connection()
+        assert not path.exists()
+    finally:
+        _unregister_alias(alias)
+
+
 def test_sqlite_registered_adapters_preserve_storage_types(monkeypatch):
     class Amount:
         def __str__(self):

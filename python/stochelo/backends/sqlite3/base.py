@@ -1,7 +1,7 @@
 import _thread
 from collections.abc import Mapping
 from contextlib import closing
-from itertools import chain
+from itertools import chain, islice
 from operator import index
 import os
 from sqlite3 import dbapi2 as Database
@@ -23,7 +23,6 @@ from django.db.backends.sqlite3.operations import (
     DatabaseOperations as DjangoSQLiteDatabaseOperations,
 )
 from django.utils.asyncio import async_unsafe
-from django.utils.dateparse import parse_date, parse_datetime, parse_time
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo._native import RustSqliteSession
@@ -64,61 +63,26 @@ def _is_debug_or_logged(conn: Any) -> bool:
     return bool(conn.queries_logged)
 
 
-def _convert_bool(val: Any) -> Any:
-    if val is None or isinstance(val, bool):
-        return val
-    if isinstance(val, (bytes, bytearray)):
-        return val == b"1"
-    if isinstance(val, str):
-        return val == "1"
-    return bool(val)
+_DEFAULT_DETECT_TYPES = Database.PARSE_DECLTYPES | Database.PARSE_COLNAMES
 
 
-def _convert_date(val: Any) -> Any:
-    if isinstance(val, str):
-        return parse_date(val)
-    if isinstance(val, (bytes, bytearray)):
-        return parse_date(val.decode())
-    return val
+def _extract_col_name_and_converter(raw_name: str, decl_type: str | None, detect_types: int):
+    converter = None
+    name = raw_name
+    if detect_types & Database.PARSE_COLNAMES and "[" in raw_name:
+        name, _, tag = raw_name.partition("[")
+        name = name.removesuffix(" ")
+        tag, closed, _ = tag.partition("]")
+        if closed:
+            converter = Database.converters.get(tag.rsplit("[", 1)[-1].upper())
+    if converter is None and detect_types & Database.PARSE_DECLTYPES and decl_type:
+        base_type = decl_type.partition("(")[0].partition(" ")[0]
+        converter = Database.converters.get(base_type.upper())
+    return name, converter
 
 
-def _convert_time(val: Any) -> Any:
-    if isinstance(val, str):
-        return parse_time(val)
-    if isinstance(val, (bytes, bytearray)):
-        return parse_time(val.decode())
-    return val
-
-
-def _convert_datetime(val: Any) -> Any:
-    if isinstance(val, str):
-        return parse_datetime(val)
-    if isinstance(val, (bytes, bytearray)):
-        return parse_datetime(val.decode())
-    return val
-
-
-_SQLITE_CONVERTERS = {
-    "bool": _convert_bool,
-    "date": _convert_date,
-    "time": _convert_time,
-    "datetime": _convert_datetime,
-    "timestamp": _convert_datetime,
-}
-
-
-def _extract_col_name_and_converter(raw_name: str, decl_type: str | None):
-    conv = None
-    col_name = raw_name
-    bracket = raw_name.find(" [")
-    if bracket != -1 and raw_name.endswith("]"):
-        type_tag = raw_name[bracket + 2 : -1].strip().lower()
-        col_name = raw_name[:bracket]
-        conv = _SQLITE_CONVERTERS.get(type_tag)
-    if conv is None and decl_type:
-        base_type = decl_type.split("(")[0].split()[0].strip().lower()
-        conv = _SQLITE_CONVERTERS.get(base_type)
-    return col_name, conv
+class _UnadaptedFloat(float):
+    pass
 
 
 _DEFAULT_FETCH_SIZE = object()
@@ -168,6 +132,7 @@ class _RustSqliteDbapiCursor:
         self._idx: int = 0
         self._closed: bool = False
         self._executing = False
+        self._converters: list[tuple[int, Any]] = []
 
     @property
     def arraysize(self) -> int:
@@ -196,6 +161,7 @@ class _RustSqliteDbapiCursor:
 
     def _clear_result(self) -> None:
         self.description = None
+        self._converters.clear()
         self._rows = []
         self._idx = 0
         self._rowcount = -1
@@ -234,26 +200,16 @@ class _RustSqliteDbapiCursor:
             return self
 
         desc_entries = []
-        active_convs: list[tuple[int, Any]] = []
         for idx, (raw_name, decl_type) in enumerate(col_meta):
-            col_name, conv = _extract_col_name_and_converter(raw_name, decl_type)
+            col_name, conv = _extract_col_name_and_converter(
+                raw_name, decl_type, self.connection._detect_types
+            )
             desc_entries.append((col_name, None, None, None, None, None, None))
             if conv is not None:
-                active_convs.append((idx, conv))
+                self._converters.append((idx, conv))
 
         self.description = tuple(desc_entries)
-        if active_convs and rows:
-            converted: list[tuple[Any, ...]] = []
-            for row in rows:
-                vals = list(row)
-                for idx, conv in active_convs:
-                    val = vals[idx]
-                    if val is not None:
-                        vals[idx] = conv(val)
-                converted.append(tuple(vals))
-            self._rows = converted
-        else:
-            self._rows = rows
+        self._rows = rows
         return self
 
     def executemany(self, query: str, param_list: Any) -> "_RustSqliteDbapiCursor":
@@ -283,6 +239,17 @@ class _RustSqliteDbapiCursor:
         if self._idx >= len(self._rows):
             return None
         row = self._rows[self._idx]
+        if self._converters:
+            self._executing = True
+            try:
+                values = list(row)
+                for idx, converter in self._converters:
+                    if values[idx] is not None:
+                        data = self.connection._converter_bytes(values[idx])
+                        values[idx] = converter(data) if data else None
+                row = tuple(values)
+            finally:
+                self._executing = False
         self._idx += 1
         return row
 
@@ -294,6 +261,8 @@ class _RustSqliteDbapiCursor:
         if self._idx >= len(self._rows):
             return []
         end = min(self._idx + n, len(self._rows))
+        if self._converters:
+            return list(islice(self, end - self._idx))
         out = self._rows[self._idx : end]
         self._idx = end
         return out
@@ -302,6 +271,8 @@ class _RustSqliteDbapiCursor:
         self._check_open()
         if self._idx >= len(self._rows):
             return []
+        if self._converters:
+            return list(self)
         out = self._rows[self._idx :]
         self._idx = len(self._rows)
         return out
@@ -310,6 +281,7 @@ class _RustSqliteDbapiCursor:
         self._check_open(closing=True)
         self._closed = True
         self._rowcount = self.rowcount
+        self._converters.clear()
         self._rows = []
 
     def __iter__(self):
@@ -329,9 +301,26 @@ class _RustSqliteDbapiCursor:
 
 
 class _RustSqliteDbapiConnection:
-    def __init__(self, session: RustSqliteSession) -> None:
+    def __init__(
+        self, session: RustSqliteSession, *, detect_types: int = _DEFAULT_DETECT_TYPES
+    ) -> None:
         self._session = session
+        self._detect_types = detect_types
+        self._float_formatter: Database.Connection | None = None
         self._closed = False
+
+    def _converter_bytes(self, value: Any) -> bytes:
+        if isinstance(value, bytes):
+            return value
+        if isinstance(value, float):
+            if self._float_formatter is None:
+                self._float_formatter = Database.connect(
+                    ":memory:", cached_statements=1, check_same_thread=False
+                )
+            return self._float_formatter.execute(
+                "SELECT CAST(? AS BLOB)", (_UnadaptedFloat(value),)
+            ).fetchone()[0]
+        return str(value).encode()
 
     def _check_open(self) -> None:
         if self._closed:
@@ -355,6 +344,9 @@ class _RustSqliteDbapiConnection:
 
     def close(self) -> None:
         self._session.close()
+        if self._float_formatter is not None:
+            self._float_formatter.close()
+            self._float_formatter = None
         self._closed = True
 
     @property
@@ -525,6 +517,9 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         if conn_params.get("factory") is not None:
             self._stochelo_rust_session = None
             return super().get_new_connection(conn_params)
+        detect_types = index(conn_params.get("detect_types", _DEFAULT_DETECT_TYPES))
+        if not -(1 << 31) <= detect_types < (1 << 31):
+            raise OverflowError("Python int too large to convert to C int")
         raw_db = conn_params["database"]
         db_path = os.fspath(raw_db)
         uri = bool(conn_params.get("uri", True))
@@ -553,7 +548,7 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
                 except (Database.Error, AttributeError):
                     pass
         self._stochelo_rust_session = session
-        conn = _RustSqliteDbapiConnection(session)
+        conn = _RustSqliteDbapiConnection(session, detect_types=detect_types)
         _native_fns = frozenset({"UUIDV4", "UUIDV7"})
         _native_aggs = frozenset({"BIT_AND", "BIT_OR", "BIT_XOR"})
 
