@@ -20,7 +20,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import ImproperlyConfigured
-from django.db import OperationalError, connections, models, transaction
+from django.db import DataError, OperationalError, connections, models, transaction
 from django.db.models import Avg, Count, Sum
 import pytest
 
@@ -363,6 +363,44 @@ def test_pgbouncer_prepare_threshold_none_creates_zero_prepared_statements(pg_re
     finally:
         _unregister_alias(alias)
         _unregister_alias(stock_alias)
+
+
+@pytest.mark.parametrize(
+    "options, threshold",
+    [
+        ({"server_side_binding": True}, None),
+        ({"server_side_binding": True, "prepare_threshold": 0}, 0),
+        ({"server_side_binding": True, "prepare_threshold": 3}, 3),
+        ({"server_side_binding": False}, 0),
+    ],
+)
+def test_server_binding_respects_django_prepare_default(pg_ready, options, threshold):
+    alias = "w15_pg_server_binding"
+    _register_alias(alias, _pg_cfg(options=options))
+    try:
+        conn = connections[alias]
+        with conn.cursor() as cur:
+            for _ in range(8):
+                cur.execute(
+                    "UPDATE stochelo_w15_order SET code=%s WHERE id=%s", ["warm", -1]
+                )
+                assert cur.rowcount == 0
+            if threshold is None:
+                with pytest.raises(DataError):
+                    cur.execute(
+                        "UPDATE stochelo_w15_order SET code=%s WHERE id=%s", ["x" * 65, -1]
+                    )
+            for _ in range(5):
+                cur.execute("SELECT qty FROM stochelo_w15_order WHERE id=%s", [-1])
+                assert cur.fetchone() is None
+            cur.execute(
+                "SELECT count(*) FROM pg_prepared_statements "
+                "WHERE statement LIKE 'SELECT qty FROM stochelo_w15_order%'"
+            )
+            assert cur.fetchone() == (int(threshold is not None),)
+        assert resolve_pg_prepare_threshold(conn.settings_dict) == (threshold, None)
+    finally:
+        _unregister_alias(alias)
 
 
 def test_prepare_threshold_positive_transitions_and_discard_all_resets(pg_ready):
