@@ -2045,11 +2045,10 @@ def native_bulk_create_with_conflicts(
             if params_without_pk is None:
                 return _fallback("unsupported_filter_or_value")
 
-    conflict_mode = (
-        "ignore"
-        if on_conflict == OnConflict.IGNORE
-        else ("update" if on_conflict == OnConflict.UPDATE else "")
-    )
+    if on_conflict == OnConflict.IGNORE:
+        conflict_mode = "sqlite_ignore" if conn.vendor == "sqlite" else "ignore"
+    else:
+        conflict_mode = "update" if on_conflict == OnConflict.UPDATE else ""
     unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
     update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
 
