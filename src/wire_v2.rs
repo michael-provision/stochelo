@@ -1872,8 +1872,15 @@ pub(crate) fn is_pg_stale_plan_or_prepare_err(e: &postgres::Error) -> bool {
     if is_pg_prepare_type_mismatch(e) {
         return true;
     }
-    e.code()
-        .is_some_and(|c| matches!(c.code(), "0A000" | "26000" | "42P05"))
+    e.as_db_error().is_some_and(|db| {
+        db.where_().is_none()
+            && matches!(
+                (db.code().code(), db.routine()),
+                ("0A000", Some("RevalidateCachedQuery" | "RevalidateCachedPlan"))
+                    | ("26000", Some("FetchPreparedStatement" | "exec_bind_message"))
+                    | ("42P05", Some("StorePreparedStatement"))
+            )
+    })
 }
 
 #[cfg(feature = "python")]
@@ -1881,6 +1888,7 @@ pub(crate) fn is_pg_stale_plan_or_prepare_err(e: &postgres::Error) -> bool {
 pub(crate) fn is_pg_no_binary_output_err(e: &postgres::Error) -> bool {
     e.as_db_error().is_some_and(|db_err| {
         db_err.code().code() == "42883"
+            && db_err.where_().is_none()
             && db_err
                 .message()
                 .contains("no binary output function available")

@@ -18,7 +18,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import DataError, InterfaceError, ProgrammingError, connections, models, transaction
+from django.db import DatabaseError, DataError, InterfaceError, ProgrammingError, connections, models, transaction
 from django.db.models import Max, Value
 from django.db.models.functions import Substr
 import psycopg
@@ -504,6 +504,91 @@ def test_pg_float_strings_cannot_store_silent_overflow_or_underflow(pg_pair, thr
             )
             cursor.execute("SELECT * FROM float_input")
             assert cursor.fetchall() == [(float("inf"), float("-inf"), [1.25, None])]
+    finally:
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize(
+    "code, rejection",
+    [
+        ("0A000", "RAISE EXCEPTION 'rejected write' USING ERRCODE = '0A000'"),
+        ("26000", "RAISE EXCEPTION 'rejected write' USING ERRCODE = '26000'"),
+        ("42P05", "RAISE EXCEPTION 'rejected write' USING ERRCODE = '42P05'"),
+        ("42883", "RAISE EXCEPTION 'rejected write' USING ERRCODE = '42883'"),
+        ("42883", "RAISE EXCEPTION 'no binary output function available' USING ERRCODE = '42883'"),
+        ("42883", "PERFORM pg_temp.missing_function(n)"),
+    ],
+)
+def test_pg_rejected_write_is_never_retried_as_a_stale_plan(pg_pair, threshold, code, rejection):
+    alias = "pg_rejected_write"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        for db in (pg_pair[0], alias):
+            with connections[db].cursor() as cursor:
+                cursor.execute("CREATE TEMP TABLE rejected_write (n int)")
+                cursor.execute("CREATE TEMP SEQUENCE write_attempts")
+                cursor.execute(
+                    f"""
+                    CREATE FUNCTION pg_temp.reject_first(n int) RETURNS int LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF nextval('pg_temp.write_attempts') = 1 THEN
+                            {rejection};
+                        END IF;
+                        RETURN n;
+                    END $$
+                    """
+                )
+                with pytest.raises(DatabaseError) as exc:
+                    cursor.execute("INSERT INTO rejected_write VALUES (pg_temp.reject_first(%s))", (7,))
+                assert exc.value.__cause__.sqlstate == code
+                cursor.execute("SELECT last_value, (SELECT count(*) FROM rejected_write) FROM write_attempts")
+                assert cursor.fetchone() == (1, 0)
+                cursor.execute("DROP FUNCTION pg_temp.reject_first(int)")
+                cursor.execute("DROP SEQUENCE pg_temp.write_attempts")
+                cursor.execute("DROP TABLE pg_temp.rejected_write")
+    finally:
+        _unregister_alias(alias)
+
+
+def test_pg_recover_invalidated_prepared_statements(pg_pair):
+    alias = "pg_invalidated_statement"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": 0, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[alias].cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE plan_rows (n int)")
+            cursor.execute("INSERT INTO plan_rows VALUES (1)")
+            cursor.execute(
+                """
+                CREATE FUNCTION pg_temp.extend_table() RETURNS int LANGUAGE plpgsql AS $$
+                BEGIN
+                    ALTER TABLE plan_rows ADD COLUMN v int DEFAULT 2;
+                    RETURN 1;
+                END $$
+                """
+            )
+            cursor.execute(
+                """
+                CREATE FUNCTION pg_temp.discard_statements() RETURNS int LANGUAGE plpgsql AS $$
+                BEGIN
+                    DEALLOCATE ALL;
+                    RETURN 1;
+                END $$
+                """
+            )
+            query = "SELECT * FROM plan_rows WHERE n = %s"
+            cursor.execute(query, (1,))
+            assert cursor.fetchall() == [(1,)]
+            cursor.execute("SELECT pg_temp.extend_table()")
+            cursor.execute(query, (1,))
+            assert cursor.fetchall() == [(1, 2)]
+            cursor.execute("SELECT pg_temp.discard_statements()")
+            cursor.execute(query, (1,))
+            assert cursor.fetchall() == [(1, 2)]
     finally:
         _unregister_alias(alias)
 
