@@ -559,6 +559,44 @@ def test_pg_json_uses_registered_loader(pg_pair, threshold):
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("direct", [False, True], ids=["cursor", "direct"])
+@pytest.mark.parametrize(
+    "field, valid, invalid",
+    [
+        ("unit", "ok", "x" * 65),
+        ("small_code", 7, 32768),
+        ("amount", Decimal("1.00"), Decimal("99999999999999.9999995")),
+    ],
+    ids=["text", "int", "decimal"],
+)
+def test_warm_update_checks_values_even_when_no_rows_match(pg_pair, direct, field, valid, invalid):
+    stock, unified, _ = pg_pair
+
+    def update(alias, value):
+        if direct:
+            return PtiRecord.objects.using(alias).filter(pk=-1).update(**{field: value})
+        with connections[alias].cursor() as cursor:
+            cursor.execute(
+                f'UPDATE stochelo_pti_record SET "{field}" = %s WHERE id = %s',
+                [value, -1],
+            )
+            return cursor.rowcount
+
+    with pytest.raises(DataError):
+        update(stock, invalid)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for _ in range(8):
+            assert update(unified, valid) == 0
+        records = PtiRecord.objects.using(unified)
+        with transaction.atomic(using=unified):
+            with pytest.raises(DataError), transaction.atomic(using=unified):
+                records.update(active=False)
+                update(unified, invalid)
+            assert records.filter(active=True).count() == 2
+            assert update(unified, valid) == 0
+
+
 def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
 

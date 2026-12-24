@@ -450,10 +450,12 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
     if i > kw_start && is_pg_client_bind_keyword(&sql[kw_start..i]) {
         return true;
     }
-    if !has_untyped && !bytes.contains(&b'$') && !bytes.contains(&b';') {
+    let mut update_assignment = sql[kw_start..i].eq_ignore_ascii_case("UPDATE");
+    if !has_untyped && !update_assignment && !bytes.contains(&b'$') && !bytes.contains(&b';') {
         return false;
     }
     let mut call_depth = 0usize;
+    let mut assignment_depth = 0usize;
     let mut j = 0usize;
     let mut saw_semi = false;
     while j < len {
@@ -540,6 +542,15 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
         } else if b == b';' {
             saw_semi = true;
             j += 1;
+        } else if update_assignment && assignment_depth == 0 && call_depth == 0 && b == b'=' {
+            j += 1;
+            let mut pos = skip_pg_ws_and_comments(bytes, j);
+            while bytes.get(pos) == Some(&b'(') {
+                pos = skip_pg_ws_and_comments(bytes, pos + 1);
+            }
+            if bytes.get(pos) == Some(&b'%') {
+                return true;
+            }
         } else if has_untyped && b == b'%' {
             if bytes.get(j + 1) == Some(&b'%') {
                 j += 2;
@@ -577,10 +588,19 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
                 _ => {}
             }
             j += 1;
-        } else if has_untyped && (b.is_ascii_alphabetic() || b == b'_')
+        } else if update_assignment && b == b'(' {
+            assignment_depth += 1;
+            j += 1;
+        } else if update_assignment && b == b')' {
+            assignment_depth = assignment_depth.saturating_sub(1);
+            j += 1;
+        } else if (has_untyped || update_assignment) && (b.is_ascii_alphabetic() || b == b'_')
             && let Some((name, end)) = read_pg_keyword(sql, j)
         {
-            if let Some(pos) = pg_untyped_argument_start(sql, name, end) {
+            if update_assignment && assignment_depth == 0 && name.eq_ignore_ascii_case("WHERE") {
+                update_assignment = false;
+            }
+            if has_untyped && let Some(pos) = pg_untyped_argument_start(sql, name, end) {
                 call_depth = 1;
                 j = pos;
             } else {
@@ -12031,7 +12051,8 @@ mod py_wire_v2 {
                                 });
                         }
                         let skip_prepare = kw.eq_ignore_ascii_case("EXPLAIN")
-                            || kw.eq_ignore_ascii_case("EXECUTE");
+                            || kw.eq_ignore_ascii_case("EXECUTE")
+                            || (client_binding && kw.eq_ignore_ascii_case("UPDATE"));
                         if skip_prepare || !guard.should_prepare(sql, PgSqlMode::RawNoParam, &[]) {
                             let autocommit = guard.autocommit;
                             let needs_begin = !autocommit && !guard.in_tx;
@@ -21402,6 +21423,23 @@ mod tests {
     fn sqlite_session_core_records_owner_pid() {
         let core = SqliteSessionCore::open(":memory:", true, 5000).unwrap();
         assert_eq!(core.owner_pid, std::process::id());
+    }
+
+    #[test]
+    fn update_assignment_parameters_use_client_binding() {
+        assert!(pg_needs_client_side_binding(
+            r#"/* trace */ UPDATE "where" SET "label" = /* input */ (%s) WHERE id = %s"#
+        ));
+        assert!(pg_needs_client_side_binding(
+            "UPDATE target SET total=(SELECT n FROM source WHERE k=1), code=%s WHERE id=%s"
+        ));
+        assert!(!pg_needs_client_side_binding(
+            "UPDATE target SET n = CAST(CASE WHEN id=%s THEN %s END AS int) WHERE n = %s"
+        ));
+        assert!(!pg_needs_client_side_binding(
+            "UPDATE target SET n = n + 1 WHERE id=%s"
+        ));
+        assert!(!pg_needs_client_side_binding("SELECT * FROM target WHERE n=%s"));
     }
 
     #[test]

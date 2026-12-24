@@ -11084,6 +11084,53 @@ def _expr_references_mti_parent(schema: ModelNativeSchema, node: Any) -> bool:
     return False
 
 
+def needs_pg_update_validation(
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+    conn: Any,
+) -> bool:
+    if conn.vendor != "postgresql" or conn.settings_dict["OPTIONS"].get("server_side_binding") is True:
+        return False
+    for name, value in kwargs.items():
+        if type(value) is Value:
+            value = value.value
+        if value is None:
+            continue
+        spec = schema.fields_by_lookup_name.get(name)
+        if spec is None or not (spec.is_fast_str or spec.is_fast_int or spec.is_decimal):
+            continue
+        if type(value) not in (str, int, float, Decimal, uuid.UUID):
+            if isinstance(value, (str, int, Decimal, models.Model)):
+                return True
+            continue
+        if spec.is_fast_str:
+            field = spec.field.target_field if spec.is_foreign_key else spec.field
+            if field.max_length is not None and len(str(value)) > field.max_length:
+                return True
+        elif spec.is_fast_int:
+            if type(value) is not int:
+                return True
+            low = spec.int_min if spec.int_min is not None else I64_MIN
+            high = spec.int_max if spec.int_max is not None else I64_MAX
+            if not low <= value <= high:
+                return True
+        elif spec.is_decimal:
+            field = spec.field.target_field if spec.is_foreign_key else spec.field
+            if field.max_digits is None or field.decimal_places is None:
+                continue
+            if type(value) not in (Decimal, int):
+                return True
+            number = value if type(value) is Decimal else Decimal(value)
+            if not number.is_finite():
+                return True
+            limit = field.max_digits - field.decimal_places
+            if number.adjusted() >= limit:
+                return True
+            if number.adjusted() == limit - 1 and number.as_tuple().exponent < -field.decimal_places:
+                return True
+    return False
+
+
 def prepare_update_assignments(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],

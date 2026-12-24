@@ -122,6 +122,7 @@ from stochelo.bridge import (
     mask_unselected_annotations,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
+    needs_pg_update_validation,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -284,6 +285,7 @@ from stochelo.oplog import (
 from stochelo.wire import (
     LazyCursor,
     is_debug_or_logged,
+    is_direct_driver_enabled,
     is_supported_native_vendor,
     register_fork_handler,
     try_execute_wire_aggregate,
@@ -9611,6 +9613,35 @@ def _patched_model_delete(
         return _ORIG_MODEL_METHODS["delete"](self, using=using, keep_parents=keep_parents)
 
 
+def _execute_queryset_update(
+    qs: QuerySet,
+    schema: ModelNativeSchema,
+    values: dict[str, Any],
+    conn: Any,
+    sql_str: str,
+    params: tuple[Any, ...],
+) -> int:
+    try:
+        wire_ok, wire_res = False, None
+        if is_direct_driver_enabled() and not needs_pg_update_validation(schema, values, conn):
+            wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+        if wire_ok and wire_res is not None:
+            rows_affected = wire_res[0]
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(params, conn))
+                rows_affected = cursor.rowcount
+    except Exception as exc:
+        if conn.in_atomic_block:
+            conn.needs_rollback = True
+            conn.rollback_exc = exc
+        raise
+
+    qs._result_cache = None
+    record_native_execution()
+    return int(rows_affected)
+
+
 def _patched_update(self: QuerySet, **kwargs) -> int:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
@@ -9808,22 +9839,9 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                         self._result_cache = None
                         record_native_execution(empty_short_circuit=True)
                         return 0
-                    try:
-                        wire_ok, wire_res = try_execute_wire_write(conn_f, sql_str_f, params_f)
-                        if wire_ok and wire_res is not None:
-                            rows_affected = wire_res[0]
-                        else:
-                            with conn_f.cursor() as cursor:
-                                cursor.execute(sql_str_f, resolve_db_params(params_f, conn_f))
-                                rows_affected = cursor.rowcount
-                    except Exception as exc:
-                        if conn_f.in_atomic_block:
-                            conn_f.needs_rollback = True
-                            conn_f.rollback_exc = exc
-                        raise
-                    self._result_cache = None
-                    record_native_execution()
-                    return int(rows_affected)
+                    return _execute_queryset_update(
+                        self, schema, kwargs, conn_f, sql_str_f, params_f
+                    )
 
     assign_subquery_dbs: set[str] = set()
     assignments, reason = prepare_update_assignments(
@@ -9874,23 +9892,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         record_native_execution(empty_short_circuit=True)
         return 0
 
-    try:
-        wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
-        if wire_ok and wire_res is not None:
-            rows_affected = wire_res[0]
-        else:
-            with conn.cursor() as cursor:
-                cursor.execute(sql_str, resolve_db_params(params, conn))
-                rows_affected = cursor.rowcount
-    except Exception as exc:
-        if conn.in_atomic_block:
-            conn.needs_rollback = True
-            conn.rollback_exc = exc
-        raise
-
-    self._result_cache = None
-    record_native_execution()
-    return int(rows_affected)
+    return _execute_queryset_update(self, schema, kwargs, conn, sql_str, params)
 
 
 def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> Any:

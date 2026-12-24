@@ -93,6 +93,7 @@ from stochelo.bridge import (
     prepare_count_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
+    needs_pg_update_validation,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_related_fields_for_bulk,
@@ -2695,11 +2696,22 @@ async def _target_exec_aggregate(
     return res
 
 
+def _bind_async_pg_update(sql_str: str, params: tuple[Any, ...]) -> tuple[str, tuple[()]]:
+    from psycopg._queries import PostgresClientQuery
+    from psycopg.adapt import Transformer
+
+    query = PostgresClientQuery(Transformer())
+    query.convert(sql_str, params)
+    return query.query.decode().replace("%", "%%"), ()
+
+
 async def _target_exec_write(
     target: _AsyncExecTarget,
     sql_str: str,
     params: tuple[Any, ...],
     returning_single: bool = False,
+    *,
+    client_binding: bool = False,
 ) -> tuple[int, Any] | None:
     target.last_short_circuited = False
     obs = target.obs
@@ -2719,6 +2731,9 @@ async def _target_exec_write(
                 target.dsn, s, p, returning_single, target.prepare_threshold
             )
             c_state, c_lock = None, None
+        if client_binding:
+            execute = rust_fn
+            rust_fn = lambda s, p: execute(*_bind_async_pg_update(s, p))
         fetch_mode = "write_returning_single" if returning_single else "write_rowcount"
         status, res = await _run_async_wrapped_exec(
             target,
@@ -2742,7 +2757,9 @@ async def _target_exec_write(
             return res
         return None
 
-    async def _raw() -> tuple[int, Any] | None:
+    async def _raw(sql_str: str, params: tuple[Any, ...]) -> tuple[int, Any] | None:
+        if client_binding:
+            sql_str, params = _bind_async_pg_update(sql_str, params)
         if target.kind == "aatomic":
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
@@ -2776,9 +2793,9 @@ async def _target_exec_write(
             )
 
     res = (
-        await _run_async_debug_only(target, sql_str, params, _raw())
+        await _run_async_debug_only(target, sql_str, params, _raw(sql_str, params))
         if obs.queries_logged
-        else await _raw()
+        else await _raw(sql_str, params)
     )
     if res is not None:
         target.wire_execs += 1
@@ -7121,7 +7138,9 @@ async def patched_aupdate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aupdate(self, **kwargs)
 
-    wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
+    wire_res = await _target_exec_write(
+        target, sql_str, resolved_params, client_binding=needs_pg_update_validation(schema, kwargs, conn)
+    )
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_aupdate(self, **kwargs)
