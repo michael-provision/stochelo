@@ -4,6 +4,8 @@ from contextlib import closing
 import gc
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import weakref
@@ -155,6 +157,44 @@ def _drop_tables_pg(alias: str) -> None:
     tbls = ", ".join(f'"{m._meta.db_table}"' for m in ALL_MODELS)
     with conn.cursor() as cur:
         cur.execute(f"DROP TABLE IF EXISTS {tbls} CASCADE")
+
+
+def test_sqlite_executemany_generator_can_read_earlier_rows_on_same_connection():
+    script = """
+from stochelo._native import RustSqliteSession
+from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
+
+conn = _RustSqliteDbapiConnection(RustSqliteSession(":memory:"))
+conn.execute("CREATE TABLE t (x INTEGER)")
+
+def rows():
+    for _ in range(3):
+        yield {"x": conn.execute("SELECT COUNT(*) FROM t").fetchone()[0]}
+
+cur = conn.cursor()
+cur.executemany("INSERT INTO t VALUES (%(x)s)", rows())
+assert cur.rowcount == 3
+assert conn.execute("SELECT x FROM t ORDER BY x").fetchall() == [(0,), (1,), (2,)]
+conn.rollback()
+assert conn.execute("SELECT * FROM t").fetchall() == []
+conn.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
+def test_sqlite_executemany_generator_failure_keeps_earlier_rows_rollbackable():
+    def rows():
+        yield (1,)
+        raise ValueError("interrupted")
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        with pytest.raises(ValueError) as exc:
+            session.dbapi_executemany("INSERT INTO t VALUES (?)", rows())
+        assert str(exc.value) == "interrupted"
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(1,)]
+        session.rollback()
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == []
 
 
 def test_pg_truncate_and_setval_parsers_unit():
