@@ -231,7 +231,7 @@ pub(crate) fn first_sql_keyword(sql: &str) -> &str {
     }
     let trimmed = &sql[i..];
     let end = trimmed
-        .find(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
+        .find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
         .unwrap_or(trimmed.len());
     &trimmed[..end]
 }

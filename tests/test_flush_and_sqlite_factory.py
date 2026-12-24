@@ -547,6 +547,43 @@ def test_pg_200_table_reset_sequences_flush_benchmark():
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT/*trace*/ INTO t VALUES (2)",
+        "/* trace */ DELETE/*tag*/FROM t",
+        "UPDATE--tag\n t SET x = 2",
+        'UPDATE"t" SET x = 2',
+        "REPLACE/*tag*/INTO t VALUES (2)",
+    ],
+)
+def test_sqlite_write_keyword_boundaries_preserve_rollback(tmp_path, sql):
+    path = str(tmp_path / "writes.sqlite3")
+    with closing(RustSqliteSession(path)) as session, closing(sqlite3.connect(path)) as reader:
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        session.dbapi_execute("INSERT INTO t VALUES (1)", None)
+        session.commit()
+        _, _, count, _ = session.dbapi_execute(sql, None)
+        assert session.in_transaction
+        assert count == 1
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] != [(1,)]
+        session.rollback()
+        assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("isolation", ["IMMEDIATE", None])
+def test_sqlite_tagged_executemany_respects_isolation_level(isolation):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.isolation_level = isolation
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        count = session.dbapi_executemany("INSERT/*tag*/INTO t VALUES (?)", [(1,), (2,)])
+        assert count == 2
+        assert session.in_transaction == (isolation is not None)
+        session.rollback()
+        expected = [(1,), (2,)] if isolation is None else []
+        assert session.dbapi_execute("SELECT x FROM t ORDER BY x", None)[0] == expected
+
+
 class _TrackedSqliteConnection(sqlite3.Connection):
     created_instances: int = 0
     cursor_calls: int = 0
