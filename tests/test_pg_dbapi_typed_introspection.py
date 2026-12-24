@@ -1,6 +1,5 @@
 import datetime
 from decimal import Decimal
-import json
 import os
 import uuid
 
@@ -380,12 +379,47 @@ def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
                 assert u_row[0] == s_row[0], (label, u_row[0], s_row[0])
                 if label in ("bytes", "bytearray", "memoryview"):
                     assert bytes(u_row[1]) == bytes(s_row[1]), label
-                elif label in ("jsonb", "json"):
-                    s_parsed = json.loads(s_row[1]) if isinstance(s_row[1], str) else s_row[1]
-                    u_parsed = json.loads(u_row[1]) if isinstance(u_row[1], str) else u_row[1]
-                    assert u_parsed == s_parsed, (label, u_row[1], s_row[1])
                 else:
                     assert u_row[1] == s_row[1], (label, u_row[1], s_row[1])
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_json_uses_registered_loader(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pg_json_results"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    queries = (
+        ("SELECT %s::json, %s::jsonb", (Json({"x": [True, None]}), Jsonb({"n": 1}))),
+        ("SELECT json_build_object('x', 2), array_to_json(ARRAY[1, 2]), 'null'::json", None),
+        ("""SELECT ARRAY[['"hi"'::json, 'false'::json], ['null'::json, NULL]]""", None),
+        ("SELECT json_build_object('x', 2), ARRAY['1'::json, NULL], point(1, 2)", None),
+    )
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, params in queries:
+                sc.execute(query, params)
+                uc.execute(query, params)
+                assert uc.fetchone() == sc.fetchone(), query
+        with connections[alias].chunked_cursor() as cursor:
+            cursor.execute("SELECT json_build_object('x', 1), ARRAY['true'::json, NULL]")
+            assert cursor.fetchone() == ({"x": 1}, [True, None])
+
+        class CustomLoader(psycopg.adapt.Loader):
+            def load(self, data):
+                return "custom-" + bytes(data).decode()
+
+        conn = connections[alias]
+        conn.close()
+        conn.ensure_connection()
+        conn.connection.adapters.register_loader("json", CustomLoader)
+        for open_cursor in (conn.cursor, conn.chunked_cursor):
+            with open_cursor() as cursor:
+                cursor.execute("SELECT '2'::json, ARRAY['4'::json, NULL], 'false'::jsonb")
+                assert cursor.fetchmany(1) == [("custom-2", ["custom-4", None], "false")]
+    finally:
+        _unregister_alias(alias)
 
 
 def test_pg_typed_prepare_where_in_case_any_limit_and_cache_separation(pg_pair):
@@ -486,6 +520,22 @@ def test_pg_timestamp_array_values_follow_session_timezone(pg_pair):
                     sc.execute("SELECT ARRAY[%s::timestamptz, %s::timestamptz]::text", values)
                     uc.execute("SELECT %s::timestamptz[]::text", (values,))
                     assert uc.fetchone() == sc.fetchone()
+                for values, expected in (
+                    ([winter, None], "timestamp without time zone[]"),
+                    ([utc, None], "timestamp with time zone[]"),
+                    ([[utc, None], [winter, None]], "timestamp with time zone[]"),
+                ):
+                    uc.execute("SELECT pg_typeof(%s)::text", (values,))
+                    assert uc.fetchone() == (expected,)
+                uc.execute(
+                    "SELECT %s::timestamptz[]::text",
+                    ([[utc, None], [winter, None]],),
+                )
+                sc.execute(
+                    "SELECT ARRAY[[%s::timestamptz, NULL], [%s::timestamptz, NULL]]::text",
+                    (utc, winter),
+                )
+                assert uc.fetchone() == sc.fetchone()
         finally:
             for alias in (stock, unified):
                 connections[alias].close()
@@ -665,6 +715,34 @@ def test_pg_noparam_select_cache_ddl_invalidation_and_direct_wire_writes(pg_pair
         assert wsnap.direct_wire_fallbacks == 0, wsnap
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_date_time_strings_use_server_parsing(pg_pair, threshold):
+    stock, _, _ = pg_pair
+    alias = "pg_temporal_strings"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold, "server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for query, value in (
+                ("SELECT %s::date", "20250201"),
+                ("SELECT %s::date", "2025-04-20 23:45:00"),
+                ("SELECT %s::time", "12:35 PM"),
+                ("SELECT %s::time", "01:23:45.1234567"),
+                ("SELECT %s::date[]", [["20240229", None]]),
+                ("SELECT %s::time[]", ["03:45 PM", "12:22:33.1234567", None]),
+            ):
+                sc.execute(query, (value,))
+                uc.execute(query, (value,))
+                assert uc.fetchone() == sc.fetchone(), (query, value)
+            for query, value in (("SELECT %s::date", "2025-02-29"), ("SELECT %s::time", "25:00")):
+                with pytest.raises(DataError) as exc:
+                    uc.execute(query, (value,))
+                assert exc.value.__cause__.sqlstate == "22008"
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_timestamp_strings_follow_session_timezone(pg_pair):
     from django.test.utils import override_settings
 
@@ -780,6 +858,31 @@ def test_pg_cursor_copy_round_trips_like_stock(pg_pair):
             cursor.execute("SELECT count(*) FROM stochelo_copy")
             assert cursor.fetchone() == (2,)
             cursor.execute("DROP TABLE stochelo_copy")
+
+
+def test_pg_unrepresentable_temporal_results_raise_data_error(pg_pair):
+    queries = (
+        "SELECT 'infinity'::date",
+        "SELECT '24:00:00'::time",
+        "SELECT '24:00:00+03'::timetz",
+        "SELECT '10000-01-01'::timestamp",
+        "SELECT '-infinity'::timestamptz",
+        "SELECT interval '1000000000 days'",
+        "SELECT ARRAY['infinity'::date, NULL]",
+        "SELECT ARRAY['24:00'::time]",
+        "SELECT tsrange('2001-01-01', 'infinity')",
+        "SELECT 'infinity'::date, point(1, 2)",
+        "SELECT '24:00'::time, point(1, 2)",
+        "SELECT ARRAY['-infinity'::timestamptz], point(1, 2)",
+    )
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cursor:
+            for query in queries:
+                with pytest.raises(DataError):
+                    cursor.execute(query)
+                    cursor.fetchone()
+            cursor.execute("SELECT '9999-12-31'::date, '23:59:59.999999'::time")
+            assert cursor.fetchone() == (datetime.date.max, datetime.time.max)
 
 
 def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):

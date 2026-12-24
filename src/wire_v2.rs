@@ -4188,7 +4188,8 @@ mod py_wire_v2 {
         WireRelationSpec, WireRow,
     };
     use crate::wire_exec::{
-        bind_pg_params, widen_pg_float4, PgNumeric, WireDialect, WireError, WireParam, COERCE_NONE,
+        bind_pg_params, is_pg_temporal_type, widen_pg_float4, PgNumeric, WireDialect, WireError,
+        WireParam, COERCE_NONE,
     };
     use crate::NativeQueryPlan;
 
@@ -7238,14 +7239,21 @@ mod py_wire_v2 {
         }
     }
 
-    fn ensure_pg_text_has_no_nul(py: Python<'_>, text: &str) -> PyResult<()> {
-        if !text.as_bytes().contains(&0) {
-            return Ok(());
+    fn pg_data_error(py: Python<'_>, message: &'static str) -> PyErr {
+        match py.import("psycopg").and_then(|pg| pg.call_method1("DataError", (message,))) {
+            Ok(error) => PyErr::from_value(error),
+            Err(error) => error,
         }
-        let data_error = py.import("psycopg")?.getattr("DataError")?;
-        Err(PyErr::from_value(data_error.call1((
-            "PostgreSQL text fields cannot contain NUL (0x00) bytes",
-        ))?))
+    }
+
+    fn ensure_pg_text_has_no_nul(py: Python<'_>, text: &str) -> PyResult<()> {
+        if text.as_bytes().contains(&0) {
+            return Err(pg_data_error(
+                py,
+                "PostgreSQL text fields cannot contain NUL (0x00) bytes",
+            ));
+        }
+        Ok(())
     }
 
     fn bind_pg_dbapi_statement_param(
@@ -7253,13 +7261,12 @@ mod py_wire_v2 {
         obj: &Bound<'_, PyAny>,
         ty: &PgType,
     ) -> PyResult<PgDbapiBoundParam> {
-        if matches!(*ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+        if is_pg_temporal_type(ty)
             && let Ok(py_str) = obj.cast::<PyString>()
         {
             let text = py_str.to_str()?;
-            if !text.contains('\0') {
-                return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
-            }
+            ensure_pg_text_has_no_nul(py, text)?;
+            return Ok(PgDbapiBoundParam::TextFmt(text.to_owned()));
         }
         if *ty == PgType::TSTZ_RANGE
             && let Ok(range) = extract_wire_param_item(py, obj, false)
@@ -7568,12 +7575,12 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
-                if matches!(*elem_ty, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+                if is_pg_temporal_type(elem_ty)
                     && infer_pg_param_oid_py(obj)? != ty.oid()
                     && let Ok(array) = extract_wire_param_item(py, obj, true)
                     && let Some(text) = array
-                        .timestamp_array_text(elem_ty)
-                        .map_err(|_| PyValueError::new_err("invalid timestamp array"))?
+                        .temporal_array_text(elem_ty)
+                        .map_err(|_| PyValueError::new_err("invalid temporal array"))?
                 {
                     return Ok(PgDbapiBoundParam::TextFmt(text));
                 }
@@ -7865,7 +7872,7 @@ mod py_wire_v2 {
                 let shifted = us.checked_sub(days * MICROS_PER_DAY)?;
                 pg_micros_to_ymdhmsu(shifted).map(|parts| (days, parts))
             })
-            .ok_or_else(|| PyValueError::new_err("timestamptz out of range"))?;
+            .ok_or_else(|| pg_data_error(py, "timestamptz out of range"))?;
         let Some(target_tz) = target_tz else {
             let tzinfo = use_tz.then_some(utc);
             return Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, tzinfo)?.into_any());
@@ -7889,6 +7896,7 @@ mod py_wire_v2 {
         raw: &[u8],
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match elem_oid {
             16 if raw.len() == 1 => {
@@ -7920,8 +7928,11 @@ mod py_wire_v2 {
                 Ok(s.into_pyobject(py)?.into_any())
             }
             114 => {
-                let s = String::from_utf8_lossy(raw).into_owned();
-                Ok(s.into_pyobject(py)?.into_any())
+                let s = String::from_utf8_lossy(raw);
+                match text_loader {
+                    Some(loader) => loader.call1((elem_oid, s.as_ref())),
+                    None => Ok(s.as_ref().into_pyobject(py)?.into_any()),
+                }
             }
             3802 => {
                 let payload = if raw.first() == Some(&1u8) {
@@ -7956,13 +7967,13 @@ mod py_wire_v2 {
             1082 if raw.len() == 4 => {
                 let days = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let (y, m, d) = pg_days_to_ymd(days)
-                    .ok_or_else(|| PyValueError::new_err("date out of range"))?;
+                    .ok_or_else(|| pg_data_error(py, "date out of range"))?;
                 Ok(PyDate::new(py, y, m, d)?.into_any())
             }
             1083 if raw.len() == 8 => {
                 let us = i64::from_be_bytes(raw.try_into().unwrap());
                 if !(0..MICROS_PER_DAY).contains(&us) {
-                    return Err(PyValueError::new_err("time out of range"));
+                    return Err(pg_data_error(py, "time out of range"));
                 }
                 let total_secs = (us / 1_000_000) as u64;
                 let micro = (us % 1_000_000) as u32;
@@ -7974,7 +7985,7 @@ mod py_wire_v2 {
             1114 if raw.len() == 8 => {
                 let us = i64::from_be_bytes(raw.try_into().unwrap());
                 let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
-                    .ok_or_else(|| PyValueError::new_err("timestamp out of range"))?;
+                    .ok_or_else(|| pg_data_error(py, "timestamp out of range"))?;
                 Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
             }
             1184 if raw.len() == 8 => {
@@ -7986,7 +7997,7 @@ mod py_wire_v2 {
                 let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
                 let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
                 let (d, s, u) = pg_interval_to_dsu(days, us, months)
-                    .ok_or_else(|| PyValueError::new_err("interval out of timedelta range"))?;
+                    .ok_or_else(|| pg_data_error(py, "interval out of timedelta range"))?;
                 Ok(PyDelta::new(py, d, s, u, false)?.into_any())
             }
             26 if raw.len() == 4 => {
@@ -8062,7 +8073,7 @@ mod py_wire_v2 {
             }
             let fbytes = &raw[pos..pos + flen];
             pos += flen;
-            let py_val = decode_pg_dbapi_scalar_raw(py, field_oid, fbytes, use_tz, tz)?;
+            let py_val = decode_pg_dbapi_scalar_raw(py, field_oid, fbytes, use_tz, tz, None)?;
             let s: String = if py_val.is_instance_of::<PyBool>() {
                 if py_val.extract::<bool>()? {
                     "t".to_owned()
@@ -8087,6 +8098,7 @@ mod py_wire_v2 {
         idx: usize,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let col = &row.columns()[idx];
         let ty = unwrap_pg_domain(col.type_());
@@ -8164,7 +8176,7 @@ mod py_wire_v2 {
                     Some(raw) if raw.0.len() == 4 => {
                         let days = i32::from_be_bytes([raw.0[0], raw.0[1], raw.0[2], raw.0[3]]);
                         let (y, m, d) = pg_days_to_ymd(days)
-                            .ok_or_else(|| PyValueError::new_err("date out of range"))?;
+                            .ok_or_else(|| pg_data_error(py, "date out of range"))?;
                         Ok(PyDate::new(py, y, m, d)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8176,7 +8188,7 @@ mod py_wire_v2 {
                     Some(raw) if raw.0.len() == 8 => {
                         let us = i64::from_be_bytes(raw.0.try_into().unwrap());
                         if !(0..MICROS_PER_DAY).contains(&us) {
-                            return Err(PyValueError::new_err("time out of range"));
+                            return Err(pg_data_error(py, "time out of range"));
                         }
                         let total_secs = (us / 1_000_000) as u64;
                         let micro = (us % 1_000_000) as u32;
@@ -8195,7 +8207,7 @@ mod py_wire_v2 {
                         let us = i64::from_be_bytes(raw.0[0..8].try_into().unwrap());
                         let zone_secs = i32::from_be_bytes(raw.0[8..12].try_into().unwrap());
                         if !(0..MICROS_PER_DAY).contains(&us) {
-                            return Err(PyValueError::new_err("timetz out of range"));
+                            return Err(pg_data_error(py, "timetz out of range"));
                         }
                         let total_secs = (us / 1_000_000) as u64;
                         let micro = (us % 1_000_000) as u32;
@@ -8219,7 +8231,7 @@ mod py_wire_v2 {
                             return decode_pg_timestamptz(py, us, use_tz, tz);
                         }
                         let (y, m, d, h, min, s, micro) = pg_micros_to_ymdhmsu(us)
-                            .ok_or_else(|| PyValueError::new_err("timestamp out of range"))?;
+                            .ok_or_else(|| pg_data_error(py, "timestamp out of range"))?;
                         Ok(PyDateTime::new(py, y, m, d, h, min, s, micro, None)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8242,7 +8254,7 @@ mod py_wire_v2 {
                         let days = i32::from_be_bytes(raw.0[8..12].try_into().unwrap());
                         let months = i32::from_be_bytes(raw.0[12..16].try_into().unwrap());
                         let (d, s, u) = pg_interval_to_dsu(days, us, months)
-                            .ok_or_else(|| PyValueError::new_err("interval out of timedelta range"))?;
+                            .ok_or_else(|| pg_data_error(py, "interval out of timedelta range"))?;
                         Ok(PyDelta::new(py, d, s, u, false)?.into_any())
                     }
                     Some(raw) => Ok(PyBytes::new(py, &raw.0).into_any()),
@@ -8251,10 +8263,9 @@ mod py_wire_v2 {
             PgType::JSON => {
                 match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(|e| pg_err_to_py(py, e))? {
                     None => Ok(py.None().into_bound(py)),
-                    Some(raw) => {
-                        let s = String::from_utf8_lossy(&raw.0).into_owned();
-                        Ok(s.into_pyobject(py)?.into_any())
-                    }
+                    Some(raw) => decode_pg_dbapi_scalar_raw(
+                        py, ty.oid(), &raw.0, use_tz, tz, text_loader,
+                    ),
                 }
             }
             PgType::JSONB => {
@@ -8302,7 +8313,7 @@ mod py_wire_v2 {
                                     None => flat.push(py.None().into_bound(py)),
                                     Some(bytes) => {
                                         let py_el = decode_pg_dbapi_scalar_raw(
-                                            py, elem_oid, bytes, use_tz, tz,
+                                            py, elem_oid, bytes, use_tz, tz, text_loader,
                                         )?;
                                         flat.push(py_el);
                                     }
@@ -8370,11 +8381,11 @@ mod py_wire_v2 {
                             };
                             let lb_obj = match lb_bytes {
                                 None => py.None().into_bound(py),
-                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz, None)?,
                             };
                             let ub_obj = match ub_bytes {
                                 None => py.None().into_bound(py),
-                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz)?,
+                                Some(b) => decode_pg_dbapi_scalar_raw(py, sub_oid, b, use_tz, tz, None)?,
                             };
                             let bounds = match (lb_inc, ub_inc) {
                                 (true, true) => "[]",
@@ -8661,6 +8672,10 @@ mod py_wire_v2 {
             return Ok(py.None().into_bound(py));
         };
         let ty = unwrap_pg_domain(ty);
+        let load_temporal = || match text_loader {
+            Some(loader) => loader.call1((ty.oid(), s)),
+            None => Ok(s.into_pyobject(py)?.into_any()),
+        };
         match *ty {
             PgType::BOOL => {
                 let b = matches!(s, "t" | "true" | "TRUE" | "1");
@@ -8702,11 +8717,11 @@ mod py_wire_v2 {
             },
             PgType::DATE => match parse_iso_date(s) {
                 Some((y, m, d)) => Ok(PyDate::new(py, y, m, d)?.into_any()),
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             PgType::TIME => match parse_iso_time(s) {
                 Some((h, m, sec, us)) => Ok(PyTime::new(py, h, m, sec, us, None)?.into_any()),
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             PgType::TIMESTAMP | PgType::TIMESTAMPTZ => match parse_iso_datetime(s) {
                 Some(dt) => {
@@ -8769,7 +8784,7 @@ mod py_wire_v2 {
                         .into_any())
                     }
                 }
-                None => Ok(s.into_pyobject(py)?.into_any()),
+                None => load_temporal(),
             },
             _ => {
                 if let PgKind::Array(elem_ty) = ty.kind()
@@ -8809,7 +8824,6 @@ mod py_wire_v2 {
                                 | PgType::BPCHAR
                                 | PgType::NAME
                                 | PgType::UNKNOWN
-                                | PgType::JSON
                                 | PgType::JSONB
                         ) =>
                     {
@@ -8943,6 +8957,7 @@ mod py_wire_v2 {
         col_meta: Arc<Vec<PgColDesc>>,
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
+        text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
         let col_count = col_meta.len();
         let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
@@ -8957,7 +8972,7 @@ mod py_wire_v2 {
             }
             let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
             for idx in 0..col_count {
-                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz)?;
+                let py_val = decode_pg_dbapi_cell(py, row, idx, use_tz, tz, text_loader)?;
                 unsafe {
                     ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
                 }
@@ -11586,7 +11601,7 @@ mod py_wire_v2 {
                 return match outcome {
                     DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -11896,7 +11911,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
                     DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                         decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -12084,7 +12099,7 @@ mod py_wire_v2 {
                         Ok((PyList::empty(py), None, affected as i64))
                     }
                     DbapiOutcome::Rows(cm, pg_rows) => {
-                        decode_pg_dbapi_rows(py, &pg_rows, cm, use_tz, tz)
+                        decode_pg_dbapi_rows(py, &pg_rows, cm, use_tz, tz, text_loader)
                     }
                 };
             }
@@ -12292,7 +12307,7 @@ mod py_wire_v2 {
             match outcome {
                 DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
                 DbapiOutcome::Rows(col_meta, pg_rows) => {
-                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)
+                    decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)
                 }
                 DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
                     decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
@@ -14066,7 +14081,7 @@ mod py_wire_v2 {
                 WriteOutcome::Affected(affected) => Ok(Some((affected as i64, py.None()))),
                 WriteOutcome::Returning(rows) => {
                     let ret_val = match rows.first() {
-                        Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
+                        Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None, None)?.unbind(),
                         None => py.None(),
                     };
                     Ok(Some((rows.len() as i64, ret_val)))
@@ -15493,7 +15508,7 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (name, count, use_tz=false, tz=None))]
+        #[pyo3(signature = (name, count, use_tz=false, tz=None, text_loader=None))]
         fn fetch_server_cursor<'py>(
             &self,
             py: Python<'py>,
@@ -15501,6 +15516,7 @@ mod py_wire_v2 {
             count: i64,
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -15581,7 +15597,7 @@ mod py_wire_v2 {
             }
             let col_meta = Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
             let (rows_list, out_meta, _rc) =
-                decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz)?;
+                decode_pg_dbapi_rows(py, &pg_rows, col_meta, use_tz, tz, text_loader)?;
             Ok((rows_list, out_meta))
         }
 
@@ -16629,7 +16645,7 @@ mod py_wire_v2 {
             Ok(super::AsyncWriteOutcome::Affected(n)) => Ok(Some((n as i64, py.None()))),
             Ok(super::AsyncWriteOutcome::Returning(rows)) => {
                 let ret_val = match rows.first() {
-                    Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None)?.unbind(),
+                    Some(row) => decode_pg_dbapi_cell(py, row, 0, false, None, None)?.unbind(),
                     None => py.None(),
                 };
                 Ok(Some((rows.len() as i64, ret_val)))

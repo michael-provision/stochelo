@@ -454,21 +454,21 @@ def _resolve_wrapper_tz(wrapper: "DatabaseWrapper | None") -> tuple[bool, Any]:
     return False, _resolve_session_zoneinfo(tz_name)
 
 
+class _DatetimeListDumper(ListDumper):
+    def _find_list_element(self, values: list[Any], format: PyFormat) -> Any:
+        sample = super()._find_list_element(values, format)
+        if type(sample) is datetime.datetime and sample.utcoffset() is None:
+            for item in self._flatiter(values, set()):
+                if type(item) is datetime.datetime and item.utcoffset() is not None:
+                    return item
+        return sample
+
+
 class _PsycopgAdaptContext:
     connection = None
 
     def __init__(self, adapters: AdaptersMap) -> None:
         self.adapters = adapters
-
-
-class _TzAwareListDumper(ListDumper):
-    def _find_list_element(self, L: list[Any], format: Any) -> Any:
-        el = super()._find_list_element(L, format)
-        if type(el) is datetime.datetime and el.tzinfo is None:
-            for item in self._flatiter(L, set()):
-                if type(item) is datetime.datetime and item.tzinfo is not None:
-                    return item
-        return el
 
 
 def _has_client_only_params(params: Any) -> bool:
@@ -1313,7 +1313,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         if remaining > 0 and not self._exhausted:
             use_tz, tz = self._resolve_tz()
             rows, col_meta = self._session.fetch_server_cursor(
-                self.name, remaining, use_tz=use_tz, tz=tz
+                self.name, remaining, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
             )
             record_server_side_cursor_fetch()
             if col_meta is not None and self._col_meta is None:
@@ -1346,7 +1346,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             return None
         use_tz, tz = self._resolve_tz()
         rows, col_meta = self._session.fetch_server_cursor(
-            self.name, 1, use_tz=use_tz, tz=tz
+            self.name, 1, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
         )
         record_server_side_cursor_fetch()
         if col_meta is not None and self._col_meta is None:
@@ -1418,7 +1418,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         step = max(int(self.itersize), 1)
         use_tz, tz = self._resolve_tz()
         rows, col_meta = self._session.fetch_server_cursor(
-            self.name, step, use_tz=use_tz, tz=tz
+            self.name, step, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
         )
         record_server_side_cursor_fetch()
         if col_meta is not None and self._col_meta is None:
@@ -1473,16 +1473,13 @@ class _RustPgDbapiConnection:
         self._owner_pid = os.getpid()
         self._info = _RustPgConnectionInfo(session, self)
         self.adapters = AdaptersMap(psycopg.adapters if adapters is None else adapters)
+        if self.adapters.get_dumper(list, PyFormat.AUTO) is ListDumper:
+            self.adapters.register_dumper(list, _DatetimeListDumper)
         self.adapt_context = _PsycopgAdaptContext(self.adapters)
         self._text_transformer: Transformer | None = None
 
     def compose_client_sql(self, sql_str: str, params: Any) -> str:
-        context = self.adapt_context
-        if self.adapters.get_dumper(list, PyFormat.TEXT) is ListDumper:
-            adapters = AdaptersMap(self.adapters)
-            adapters.register_dumper(list, _TzAwareListDumper)
-            context = _PsycopgAdaptContext(adapters)
-        query = PostgresClientQuery(Transformer(context))
+        query = PostgresClientQuery(Transformer(self.adapt_context))
         query.convert(sql_str, params)
         return query.query.decode()
 
