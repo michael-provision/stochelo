@@ -4541,7 +4541,7 @@ mod py_wire_v2 {
         private::BytesMut, FromSql, IsNull, Kind as PgKind, ToSql, Type as PgType,
     };
     use postgres::Row as PgRow;
-    use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
+    use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTimeoutError, PyValueError};
     use pyo3::ffi;
     use pyo3::prelude::*;
     use pyo3::sync::PyOnceLock;
@@ -5770,36 +5770,66 @@ mod py_wire_v2 {
         Ok(result)
     }
 
+    fn sqlite_programming_err_to_py(py: Python<'_>, msg: String) -> PyErr {
+        match py
+            .import("sqlite3")
+            .and_then(|m| m.call_method1("ProgrammingError", (msg,)))
+        {
+            Ok(value) => PyErr::from_value(value),
+            Err(err) => err,
+        }
+    }
+
     fn bind_sqlite_params(
         py: Python<'_>,
         stmt: &mut rusqlite::Statement<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let Some(p) = params else {
-            return Ok(());
+        let expected = stmt.parameter_count();
+        let count_error = |given: usize| {
+            sqlite_programming_err_to_py(
+                py,
+                format!(
+                    "Incorrect number of bindings supplied. The current statement uses {expected}, and there are {given} supplied."
+                ),
+            )
         };
-        if p.is_none() {
-            return Ok(());
-        }
+        let Some(p) = params.filter(|p| !p.is_none()) else {
+            return if expected == 0 {
+                Ok(())
+            } else {
+                Err(count_error(0))
+            };
+        };
         if let Ok(mapping) = p.cast::<PyMapping>() {
-            let items = mapping.items()?;
-            for item in items.iter() {
-                let pair = item.cast::<PyTuple>()?;
-                let k: String = pair.get_item(0)?.extract()?;
-                let v = py_to_sqlite_value(py, &pair.get_item(1)?)?;
-                let named = format!(":{k}");
-                if let Some(idx) = stmt
-                    .parameter_index(&named)
-                    .map_err(|e| sqlite_err_to_py(py, e))?
-                {
-                    stmt.raw_bind_parameter(idx, v)
-                        .map_err(|e| sqlite_err_to_py(py, e))?;
-                }
+            for idx in 1..=expected {
+                let name = stmt.parameter_name(idx).ok_or_else(|| {
+                    sqlite_programming_err_to_py(
+                        py,
+                        format!("Binding {idx} has no name, but you supplied a dictionary (which has only names)."),
+                    )
+                })?;
+                let key = &name[1..];
+                let value = mapping.get_item(key).map_err(|err| {
+                    if err.is_instance_of::<PyKeyError>(py) {
+                        sqlite_programming_err_to_py(
+                            py,
+                            format!("You did not supply a value for binding parameter :{key}."),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+                stmt.raw_bind_parameter(idx, py_to_sqlite_value(py, &value)?)
+                    .map_err(|e| sqlite_err_to_py(py, e))?;
             }
             return Ok(());
         }
         let seq = p.cast::<PySequence>()?;
         let len = seq.len()?;
+        if len != expected {
+            return Err(count_error(len));
+        }
         for idx in 0..len {
             let item = seq.get_item(idx)?;
             let val = py_to_sqlite_value(py, &item)?;
