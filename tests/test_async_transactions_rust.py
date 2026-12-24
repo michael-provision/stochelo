@@ -800,6 +800,112 @@ def test_aatomic_select_for_update_locks_nowait_skip_locked_of_and_outside_error
     asyncio.run(_run())
 
 
+def test_aatomic_overlapping_siblings_cannot_rollback_each_others_writes(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        entered = asyncio.Event()
+        attempted = asyncio.Event()
+        rolled_back = asyncio.Event()
+
+        async def rollback_first():
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await categories.acreate(slug="first", title="roll back")
+                    entered.set()
+                    await attempted.wait()
+                    raise ValueError("roll back first")
+            except ValueError:
+                pass
+            finally:
+                entered.set()
+                rolled_back.set()
+
+        async def overlap():
+            await entered.wait()
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await categories.acreate(slug="second", title="commit")
+                    attempted.set()
+                    await rolled_back.wait()
+            finally:
+                attempted.set()
+
+        async with stochelo.aatomic(using=alias):
+            results = await asyncio.gather(rollback_first(), overlap(), return_exceptions=True)
+            assert await categories.acount() == 0
+            assert results[0] is None
+            assert isinstance(results[1], TransactionManagementError)
+            async with stochelo.aatomic(using=alias):
+                await categories.acreate(slug="second", title="commit")
+                assert await asyncio.gather(categories.acount(), categories.aexists()) == [1, True]
+        assert await stochelo.alist(categories.values_list("slug", flat=True)) == ["second"]
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_rejects_queries_from_outside_the_current_savepoint(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        entered = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def nested():
+            async with stochelo.aatomic(using=alias):
+                await categories.acreate(slug="nested", title="commit")
+                entered.set()
+                await leave.wait()
+
+        async with stochelo.aatomic(using=alias):
+            child = asyncio.create_task(nested())
+            child.add_done_callback(lambda _: entered.set())
+            await entered.wait()
+            try:
+                with pytest.raises(TransactionManagementError):
+                    await categories.acreate(slug="sibling", title="outside savepoint")
+            finally:
+                leave.set()
+                await child
+            assert await categories.acount() == 1
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
+def test_aatomic_rolls_back_if_a_nested_task_outlives_the_outer_block(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def _run():
+        categories = AsyncTxCategory.objects.using(alias)
+        entered = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def nested():
+            async with stochelo.aatomic(using=alias):
+                await categories.acreate(slug="unfinished", title="roll back")
+                entered.set()
+                await leave.wait()
+
+        try:
+            with pytest.raises(TransactionManagementError):
+                async with stochelo.aatomic(using=alias):
+                    child = asyncio.create_task(nested())
+                    child.add_done_callback(lambda _: entered.set())
+                    await entered.wait()
+        finally:
+            leave.set()
+            outcome = await asyncio.gather(child, return_exceptions=True)
+        assert isinstance(outcome[0], TransactionManagementError)
+        assert await categories.acount() == 0
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(_run())
+
+
 def test_aatomic_concurrent_8_tasks_strict_isolation(pg_aliases):
     alias = pg_aliases["uni"]
 

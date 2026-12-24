@@ -444,8 +444,15 @@ class _AsyncTxState:
     tx: Any
     depth: int = 1
     savepoint_seq: int = 0
-    savepoint_stack: list[str | None] = field(default_factory=list)
     needs_rollback: bool = False
+    active_scope: object | None = None
+    local_scope: contextvars.ContextVar[object | None] = field(
+        default_factory=lambda: contextvars.ContextVar("stochelo_savepoint", default=None)
+    )
+
+    def restore_scope(self, token: contextvars.Token) -> None:
+        self.local_scope.reset(token)
+        self.active_scope = self.local_scope.get()
 
 
 _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
@@ -455,7 +462,12 @@ _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
 
 def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     active = _ACTIVE_ASYNC_TX.get()
-    return active.get(db_alias) if active else None
+    state = active.get(db_alias) if active else None
+    if state is not None and state.local_scope.get() is not state.active_scope:
+        raise TransactionManagementError(
+            "Cannot use this transaction from outside its current aatomic() block."
+        )
+    return state
 
 
 def guard_async_fallback(method: Any) -> Any:
@@ -504,7 +516,9 @@ class AsyncAtomic:
         self.using = using
         self.savepoint = savepoint
         self.durable = durable
-        self._task_frames: dict[int, list[tuple[bool, str, _AsyncTxState, Any]]] = {}
+        self._task_frames: dict[
+            int, list[tuple[bool, str | None, _AsyncTxState, contextvars.Token]]
+        ] = {}
 
     def __call__(self, func: Any) -> Any:
         @functools.wraps(func)
@@ -522,7 +536,7 @@ class AsyncAtomic:
         db_alias = self.using or DEFAULT_DB_ALIAS
         task_key = id(asyncio.current_task())
         active_map = _ACTIVE_ASYNC_TX.get()
-        existing = active_map.get(db_alias) if active_map else None
+        existing = _get_active_async_tx(db_alias)
 
         if existing is not None:
             if self.durable:
@@ -533,16 +547,20 @@ class AsyncAtomic:
                 raise TransactionManagementError(
                     "Cannot enter nested aatomic() on a closed transaction."
                 )
-            if self.savepoint and not existing.needs_rollback:
-                existing.savepoint_seq += 1
-                sid = f"stochelo_sp_{existing.savepoint_seq}"
-                with existing.conn.wrap_database_errors:
-                    await _await_tx_op(existing.tx, "savepoint_async", sid)
-                existing.savepoint_stack.append(sid)
-            else:
-                existing.savepoint_stack.append(None)
+            sid = None
+            existing.active_scope = object()
+            token = existing.local_scope.set(existing.active_scope)
+            try:
+                if self.savepoint and not existing.needs_rollback:
+                    existing.savepoint_seq += 1
+                    sid = f"stochelo_sp_{existing.savepoint_seq}"
+                    with existing.conn.wrap_database_errors:
+                        await _await_tx_op(existing.tx, "savepoint_async", sid)
+            except BaseException:
+                existing.restore_scope(token)
+                raise
             existing.depth += 1
-            self._task_frames.setdefault(task_key, []).append((False, db_alias, existing, None))
+            self._task_frames.setdefault(task_key, []).append((False, sid, existing, token))
             return existing
 
         from stochelo.patch import is_installed
@@ -575,7 +593,7 @@ class AsyncAtomic:
         new_map = dict(active_map) if active_map else {}
         new_map[db_alias] = tx_state
         cv_token = _ACTIVE_ASYNC_TX.set(new_map)
-        self._task_frames.setdefault(task_key, []).append((True, db_alias, tx_state, cv_token))
+        self._task_frames.setdefault(task_key, []).append((True, None, tx_state, cv_token))
         return tx_state
 
     async def __aexit__(
@@ -588,47 +606,19 @@ class AsyncAtomic:
         frames = self._task_frames.get(task_key)
         if not frames:
             return False
-        is_outer, _db_alias, tx_state, cv_token = frames.pop()
+        is_outer, sid, tx_state, cv_token = frames.pop()
         if not frames:
             self._task_frames.pop(task_key, None)
 
-        if not is_outer:
-            tx_state.depth -= 1
-            sid = tx_state.savepoint_stack.pop()
-            if exc_type is None and not tx_state.needs_rollback:
-                if sid is not None:
-                    try:
-                        with tx_state.conn.wrap_database_errors:
-                            await _await_tx_op(tx_state.tx, "release_savepoint_async", sid)
-                    except Exception:
-                        try:
-                            await _await_tx_op(
-                                tx_state.tx, "rollback_to_savepoint_async", sid, True
-                            )
-                        except BaseException:
-                            tx_state.needs_rollback = True
-                        raise
-            else:
-                tx_state.needs_rollback = False
-                if sid is None:
-                    tx_state.needs_rollback = True
-                elif tx_state.tx.is_broken or tx_state.tx.is_closed:
-                    tx_state.needs_rollback = True
-                else:
-                    try:
-                        with tx_state.conn.wrap_database_errors:
-                            await _await_tx_op(
-                                tx_state.tx, "rollback_to_savepoint_async", sid, True
-                            )
-                    except BaseException:
-                        tx_state.needs_rollback = True
-                        if exc_type is None:
-                            raise
-            return False
-
+        invalid_scope = tx_state.local_scope.get() is not tx_state.active_scope or (
+            not is_outer and tx_state.tx.is_closed
+        )
         try:
+            if not is_outer and not invalid_scope:
+                return await self._exit_savepoint(tx_state, sid, exc_type)
             should_commit = (
-                exc_type is None
+                not invalid_scope
+                and exc_type is None
                 and not tx_state.needs_rollback
                 and not tx_state.tx.tx_aborted
                 and not tx_state.tx.is_broken
@@ -657,9 +647,53 @@ class AsyncAtomic:
                 finally:
                     if not tx_state.tx.is_closed:
                         tx_state.tx.discard_sync()
+                if exc_type is None and invalid_scope:
+                    raise TransactionManagementError(
+                        "An aatomic() block exited while a nested task was still active."
+                    )
         finally:
-            if cv_token is not None:
+            if is_outer:
                 _ACTIVE_ASYNC_TX.reset(cv_token)
+            else:
+                tx_state.depth -= 1
+                tx_state.restore_scope(cv_token)
+        return False
+
+    @staticmethod
+    async def _exit_savepoint(
+        tx_state: _AsyncTxState,
+        sid: str | None,
+        exc_type: type[BaseException] | None,
+    ) -> bool:
+        if exc_type is None and not tx_state.needs_rollback:
+            if sid is not None:
+                try:
+                    with tx_state.conn.wrap_database_errors:
+                        await _await_tx_op(tx_state.tx, "release_savepoint_async", sid)
+                except Exception:
+                    try:
+                        await _await_tx_op(
+                            tx_state.tx, "rollback_to_savepoint_async", sid, True
+                        )
+                    except BaseException:
+                        tx_state.needs_rollback = True
+                    raise
+        else:
+            tx_state.needs_rollback = False
+            if sid is None:
+                tx_state.needs_rollback = True
+            elif tx_state.tx.is_broken or tx_state.tx.is_closed:
+                tx_state.needs_rollback = True
+            else:
+                try:
+                    with tx_state.conn.wrap_database_errors:
+                        await _await_tx_op(
+                            tx_state.tx, "rollback_to_savepoint_async", sid, True
+                        )
+                except BaseException:
+                    tx_state.needs_rollback = True
+                    if exc_type is None:
+                        raise
         return False
 
 
