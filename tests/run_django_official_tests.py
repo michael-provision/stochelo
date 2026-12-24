@@ -1,7 +1,9 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 DJANGO_TESTS_DIR = ROOT / "vendor" / "django" / "tests"
@@ -30,12 +32,10 @@ import io
 import json
 import os
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, {str(DJANGO_TESTS_DIR)!r})
 os.chdir({str(DJANGO_TESTS_DIR)!r})
-os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 os.environ["DJANGO_SETTINGS_MODULE"] = "test_sqlite"
 
 import stochelo
@@ -87,11 +87,13 @@ result = {{
 }}
 print("STRANGLER_REPORT_JSON:" + json.dumps(result))
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", runner_code],
-        capture_output=True,
-        text=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="stochelo_sqlite_tests_") as temp_dir:
+        proc = subprocess.run(
+            [sys.executable, "-c", runner_code],
+            env={**os.environ, "TMPDIR": temp_dir},
+            capture_output=True,
+            text=True,
+        )
     report = None
     for line in proc.stdout.splitlines():
         if line.startswith("STRANGLER_REPORT_JSON:"):
