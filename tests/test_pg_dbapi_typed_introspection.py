@@ -772,6 +772,46 @@ def test_direct_postgres_writes_keep_parameter_types_on_operator_errors(pg_pair,
 
 
 @pytest.mark.parametrize("threshold", [0, None])
+def test_direct_reads_cannot_change_postgres_operators(pg_pair, threshold):
+    from stochelo import _native
+    from stochelo.wire import resolve_pg_dsn
+
+    _, unified, _ = pg_pair
+    dsn, error = resolve_pg_dsn(connections[unified].settings_dict)
+    assert error is None and dsn
+    try:
+        with closing(_native.RustPgSession(dsn, prepare_threshold=threshold)) as session:
+            session.autocommit = True
+
+            def reads(sql, params):
+                args = (sql, params, b"\x04", False)
+                return [
+                    session.exec_values_list(*args),
+                    _native.wire_exec_values_list("postgresql", dsn, *args, threshold),
+                    _native.async_wire_exec_values_list(dsn, *args, threshold),
+                ]
+
+            for expression, params in (
+                ("lower(%s)", (7,)),
+                ("%s || %s", (True, False)),
+                ("%s || %s", (1, 2)),
+                ("%s = %s", (True, 1)),
+                ("true = %s", (1,)),
+                ("%s %% %s", (0.1, 0.1)),
+            ):
+                assert reads(f"SELECT ({expression})::text", params) == [None] * 3
+
+            sql = "SELECT t FROM (VALUES ('π'::text), ('7')) AS x(t) WHERE t = %s"
+            assert reads(sql, (7,)) == [[("7",)]] * 3
+            with pytest.raises(psycopg.errors.UndefinedFunction):
+                session.dbapi_execute(sql, (7,))
+            assert reads("SELECT lower(%s::text)", (7,)) == [[("7",)]] * 3
+    finally:
+        _native.async_wire_close_pools()
+        _native.wire_close_connections()
+
+
+@pytest.mark.parametrize("threshold", [0, None])
 def test_pg_client_binding_unknown_arguments(pg_pair, threshold):
     stock, unified, _ = pg_pair
 
