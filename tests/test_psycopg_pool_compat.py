@@ -490,6 +490,51 @@ def test_sync_pool_timeout_pooltimeout_connections_errors_and_pop_stats(monkeypa
         wait_pool.close()
 
 
+def test_returned_connection_and_cursors_cannot_touch_reused_session():
+    pool = SyncPgPool(
+        alias="pool_reuse",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        first = pool.getconn()
+        pid = first.info.backend_pid
+        cursor = first.cursor()
+        copy = cursor.copy("COPY (SELECT 1) TO STDOUT")
+        previous = first.cursor(name="reused", withhold=True)
+        previous.execute("SELECT 1")
+        pool.putconn(first)
+
+        with pool.connection() as current:
+            assert current.info.backend_pid == pid
+            with current.cursor(name="reused", withhold=True) as named:
+                named.execute("SELECT 2")
+                previous.close()
+                assert named.fetchone() == (2,)
+
+            current.autocommit = False
+            with current.cursor() as active:
+                active.execute("SELECT 3")
+                for operation in (first.cursor, first.commit, first.rollback):
+                    with pytest.raises(psycopg.OperationalError, match="connection is closed"):
+                        operation()
+                with pytest.raises(psycopg.OperationalError, match="connection is closed"):
+                    first.autocommit = True
+                with pytest.raises(psycopg.OperationalError, match="connection is closed"):
+                    cursor.execute("SELECT 4")
+                with pytest.raises(psycopg.OperationalError, match="connection is closed"):
+                    with copy:
+                        pass
+                assert current.in_transaction
+                assert active.fetchone() == (3,)
+                current.rollback()
+        assert pool.get_stats()["active"] == 0
+    finally:
+        pool.close()
+
+
 def test_sync_pool_check_after_pg_terminate_backend_and_broken_putconn_discard():
     pool = SyncPgPool(
         alias="w23_check",

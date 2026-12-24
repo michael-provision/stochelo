@@ -215,6 +215,9 @@ def test_column_namedtuple_and_lazy_cursor_description():
         _session = _FakeSession()
         load_text = None
 
+        def _check_open(self):
+            pass
+
     class _FakeWrapper:
         timezone = datetime.timezone.utc
 
