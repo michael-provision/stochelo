@@ -4809,6 +4809,8 @@ mod py_wire_v2 {
             rusqlite::Error::SqliteFailure(ffi_err, _) => match ffi_err.code {
                 SqliteErrorCode::ConstraintViolation => "IntegrityError",
                 SqliteErrorCode::TypeMismatch => "InterfaceError",
+                SqliteErrorCode::TooBig => "DataError",
+                SqliteErrorCode::OutOfMemory => return pyo3::exceptions::PyMemoryError::new_err(()),
                 SqliteErrorCode::AuthorizationForStatementDenied => "DatabaseError",
                 SqliteErrorCode::DatabaseBusy
                 | SqliteErrorCode::DatabaseLocked
@@ -5094,29 +5096,17 @@ mod py_wire_v2 {
             let b: Vec<u8> = obj.extract()?;
             return Ok(SqliteValue::Blob(b));
         }
-        let type_name = obj.get_type().name()?.to_string();
-        if type_name == "memoryview" {
-            let b: Vec<u8> = obj.call_method0("tobytes")?.extract()?;
-            return Ok(SqliteValue::Blob(b));
+        Ok(SqliteValue::Blob(sqlite_buffer_bytes(obj)?.extract()?))
+    }
+
+    fn sqlite_buffer_bytes<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let view = pyo3::types::PyMemoryView::from(obj)?;
+        if !view.getattr("c_contiguous")?.is_truthy()? {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "memoryview: underlying buffer is not C-contiguous",
+            ));
         }
-        if type_name == "datetime" {
-            let s: String = obj.call_method1("isoformat", (" ",))?.extract()?;
-            return Ok(SqliteValue::Text(s));
-        }
-        if type_name == "date" || type_name == "time" {
-            let s: String = obj.call_method0("isoformat")?.extract()?;
-            return Ok(SqliteValue::Text(s));
-        }
-        if type_name == "Decimal" {
-            let s: String = obj.str()?.extract()?;
-            return Ok(SqliteValue::Text(s));
-        }
-        if type_name == "UUID" {
-            let s: String = obj.getattr("hex")?.extract()?;
-            return Ok(SqliteValue::Text(s));
-        }
-        let s: String = obj.str()?.extract()?;
-        Ok(SqliteValue::Text(s))
+        view.call_method0("tobytes")
     }
 
     fn sqlite_value_ref_to_py<'py>(
@@ -5153,6 +5143,39 @@ mod py_wire_v2 {
         }
     }
 
+    fn sqlite_callback_args<'py>(
+        py: Python<'py>,
+        ctx: &SqliteFuncContext<'_>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let mut args = Vec::with_capacity(ctx.len());
+        for i in 0..ctx.len() {
+            let arg = match ctx.get_raw(i) {
+                SqliteValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                    .map_err(|_| PyValueError::new_err("invalid SQLite text"))?
+                    .into_pyobject(py)?
+                    .into_any(),
+                value => sqlite_value_ref_to_py(py, value)?,
+            };
+            args.push(arg);
+        }
+        PyTuple::new(py, args)
+    }
+
+    fn sqlite_callback_error(
+        py: Python<'_>,
+        err: PyErr,
+        message: &'static str,
+    ) -> rusqlite::Error {
+        let code = if err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+            rusqlite::ffi::SQLITE_TOOBIG
+        } else if err.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) {
+            rusqlite::ffi::SQLITE_NOMEM
+        } else {
+            return rusqlite::Error::UserFunctionError(message.into());
+        };
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+    }
+
     struct PySqliteAggregate {
         cls: AssertUnwindSafe<Py<PyAny>>,
     }
@@ -5163,12 +5186,13 @@ mod py_wire_v2 {
             _ctx: &mut SqliteFuncContext<'_>,
         ) -> rusqlite::Result<AssertUnwindSafe<Py<PyAny>>> {
             Python::attach(|py| {
-                let inst = self
-                    .cls
-                    .0
-                    .call0(py)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                Ok(AssertUnwindSafe(inst))
+                self.cls.0.call0(py).map(AssertUnwindSafe).map_err(|err| {
+                    sqlite_callback_error(
+                        py,
+                        err,
+                        "user-defined aggregate's '__init__' method raised error",
+                    )
+                })
             })
         }
 
@@ -5178,20 +5202,16 @@ mod py_wire_v2 {
             acc: &mut AssertUnwindSafe<Py<PyAny>>,
         ) -> rusqlite::Result<()> {
             Python::attach(|py| {
-                let nargs = ctx.len();
-                let mut py_args = Vec::with_capacity(nargs);
-                for idx in 0..nargs {
-                    let vref = ctx.get_raw(idx);
-                    let py_val = sqlite_value_ref_to_py(py, vref)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                    py_args.push(py_val.unbind());
-                }
-                let tuple = PyTuple::new(py, py_args)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                acc.0
-                    .call_method1(py, "step", tuple)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                Ok(())
+                sqlite_callback_args(py, ctx)
+                    .and_then(|args| acc.0.call_method1(py, "step", args))
+                    .map(|_| ())
+                    .map_err(|err| {
+                        sqlite_callback_error(
+                            py,
+                            err,
+                            "user-defined aggregate's 'step' method raised error",
+                        )
+                    })
             })
         }
 
@@ -5204,12 +5224,16 @@ mod py_wire_v2 {
                 let Some(inst) = acc else {
                     return Ok(SqliteValue::Null);
                 };
-                let res = inst
-                    .0
+                inst.0
                     .call_method0(py, "finalize")
-                    .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                py_to_sqlite_value(py, res.bind(py))
-                    .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
+                    .and_then(|res| py_to_sqlite_value(py, res.bind(py)))
+                    .map_err(|err| {
+                        sqlite_callback_error(
+                            py,
+                            err,
+                            "user-defined aggregate's 'finalize' method raised error",
+                        )
+                    })
             })
         }
     }
@@ -5898,13 +5922,7 @@ mod py_wire_v2 {
                 return Ok(adapted);
             }
             if unsafe { ffi::PyObject_CheckBuffer(adapted.as_ptr()) } != 0 {
-                let view = pyo3::types::PyMemoryView::from(&adapted)?;
-                if !view.getattr("c_contiguous")?.is_truthy()? {
-                    return Err(pyo3::exceptions::PyBufferError::new_err(
-                        "memoryview: underlying buffer is not C-contiguous",
-                    ));
-                }
-                return view.call_method0("tobytes");
+                return sqlite_buffer_bytes(&adapted);
             }
             let ty = adapted.get_type().name()?;
             Err(sqlite_programming_err_to_py(
@@ -6295,21 +6313,12 @@ mod py_wire_v2 {
             let func_wrap = AssertUnwindSafe(func);
             conn.create_scalar_function(name, nargs, flags, move |ctx| {
                 Python::attach(|py| {
-                    let arg_count = ctx.len();
-                    let mut py_args = Vec::with_capacity(arg_count);
-                    for idx in 0..arg_count {
-                        let py_val = sqlite_value_ref_to_py(py, ctx.get_raw(idx))
-                            .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                        py_args.push(py_val.unbind());
-                    }
-                    let tuple = PyTuple::new(py, py_args)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                    let res = func_wrap
-                        .0
-                        .call1(py, tuple)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-                    py_to_sqlite_value(py, res.bind(py))
-                        .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
+                    sqlite_callback_args(py, ctx)
+                        .and_then(|args| func_wrap.0.call1(py, args))
+                        .and_then(|res| py_to_sqlite_value(py, res.bind(py)))
+                        .map_err(|err| {
+                            sqlite_callback_error(py, err, "user-defined function raised exception")
+                        })
                 })
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
