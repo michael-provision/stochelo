@@ -170,6 +170,9 @@ jobs:
             tests/test_django61_orm_parity.py \
             tests/test_debug_queries_direct_wire.py \
             tests/test_expression_and_relation_parity.py \
+            tests/test_async_debug_wrappers_and_sqlite_aatomic.py \
+            tests/test_aggregation_and_window_parity.py \
+            tests/test_composite_pk_and_inheritance_parity.py \
             tests/test_differential_lean_oracle.py \
             tests/test_postgres_test_database.py \
             tests/test_production_readiness.py
@@ -196,7 +199,8 @@ jobs:
             many_to_one_null one_to_one reverse_lookup defer defer_regress \
             select_for_update distinct_on_fields model_fields many_to_many \
             m2m_regress m2m_recursive m2m_through m2m_intermediary \
-            proxy_models proxy_model_inheritance filtered_relation composite_pk \
+            proxy_models proxy_model_inheritance model_inheritance_regress \
+            filtered_relation composite_pk \
             contenttypes_tests schema from_db_value custom_lookups \
             field_subclassing force_insert_update m2m_signals m2m_multiple \
             m2m_through_regress raw_query extra_regress foreign_object
@@ -330,6 +334,9 @@ jobs:
             tests/test_debug_queries_direct_wire.py \
             tests/test_async_transactions_rust.py \
             tests/test_expression_and_relation_parity.py \
+            tests/test_async_debug_wrappers_and_sqlite_aatomic.py \
+            tests/test_aggregation_and_window_parity.py \
+            tests/test_composite_pk_and_inheritance_parity.py \
             tests/test_upstream_django_bugs.py
           do
             echo "=== Running $suite ==="
@@ -348,7 +355,8 @@ jobs:
             select_related select_related_onetoone prefetch_related \
             bulk_create update delete aggregation expressions \
             expressions_case expressions_window defer select_for_update \
-            distinct_on_fields many_to_many proxy_models transactions \
+            distinct_on_fields many_to_many proxy_models model_inheritance_regress \
+            transactions \
             filtered_relation async composite_pk model_fields queries \
             contenttypes_tests migrations postgres_tests from_db_value \
             custom_lookups field_subclassing force_insert_update m2m_signals \

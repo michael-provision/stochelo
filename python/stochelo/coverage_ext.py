@@ -13,7 +13,11 @@ from django.db import NotSupportedError, connections, models, transaction
 from django.db.models.sql import compiler as django_sql_compiler
 from django.db.transaction import TransactionManagementError
 from django.db.models import Q
-from django.db.models.aggregates import Aggregate
+from django.db.models.aggregates import Aggregate, AggregateFilter, StdDev, Variance
+try:
+    from django.db.models.aggregates import AnyValue as _DjangoAnyValue
+except ImportError:
+    _DjangoAnyValue = None
 from django.db.models.base import ModelState
 from django.db.models.expressions import (
     BaseExpression,
@@ -111,6 +115,7 @@ from django.db.models.functions import (
     RPad,
     RTrim,
     Radians,
+    Random,
     Repeat,
     Reverse,
     Round,
@@ -317,6 +322,7 @@ DATETIME_TRANSFORM_PARTS = frozenset(
     }
 )
 TIME_TRANSFORM_PARTS = frozenset({"hour", "minute", "second"})
+DURATION_TRANSFORM_PARTS = frozenset({"day", "hour", "minute", "second"})
 EXTRACT_FUNC_MAP: dict[type, str] = {
     ExtractYear: "year",
     ExtractIsoYear: "iso_year",
@@ -457,6 +463,7 @@ _EXT_SCALAR_EXPR_TYPES = (
     *_UNARY_NUMERIC_MATH_MAP.keys(),
     *_UNARY_PRESERVE_MATH_MAP.keys(),
     Pi,
+    Random,
     ATan2,
     Log,
     Round,
@@ -466,12 +473,33 @@ _EXT_SCALAR_EXPR_TYPES = (
     *_UNARY_HASH_TEXT_MAP.keys(),
     Collate,
     RawSQL,
+    StdDev,
+    Variance,
+    *((_DjangoAnyValue,) if _DjangoAnyValue is not None else ()),
     *((_DjangoJSONArray,) if _DjangoJSONArray is not None else ()),
     *_PG_CONTRIB_EXPR_TYPES,
 )
 _RAW_SQL_FUNC_PREFIX = "\x1f__stochelo_raw_sql__:"
+_EXT_AGG_FUNC_PREFIX = "\x1f__stochelo_ext_agg__:"
+_EXT_AGG_FILTERED_FUNC_PREFIX = "\x1f__stochelo_ext_agg_filtered__:"
 _JSON_ARRAY_FUNC_NAME = "__stochelo_json_array__"
 _JSON_EXPR_EXTRACT_FUNC_NAME = "__stochelo_json_extract__"
+_RANDOM_FUNC_NAME = "__stochelo_random__"
+_ANY_VALUE_SCALAR_KINDS = frozenset(
+    {
+        "int",
+        "float",
+        "str",
+        "bool",
+        "decimal",
+        "date",
+        "datetime",
+        "time",
+        "uuid",
+        "duration",
+        "json",
+    }
+)
 _TUPLE_CMP_LOOKUP_MAP: dict[type, str] = {
     cls: name
     for cls, name in (
@@ -610,6 +638,12 @@ _SQLITE_WIRE_UNSAFE_MARKERS = (
     "SIN(",
     "SQRT(",
     "TAN(",
+    "STDDEV_POP(",
+    "STDDEV_SAMP(",
+    "VAR_POP(",
+    "VAR_SAMP(",
+    "ANY_VALUE(",
+    "RAND(",
 )
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
@@ -673,8 +707,40 @@ def _is_generic_standard_func(expr: Any) -> bool:
     return isinstance(fn_name, str) and bool(_VALID_SQL_FUNC_RE.match(fn_name))
 
 
+def _is_generic_standard_agg_func(expr: Any) -> bool:
+    if type(expr) is not Func:
+        return False
+    if (
+        not getattr(expr, "contains_aggregate", False)
+        or getattr(expr, "set_returning", False)
+        or getattr(expr, "contains_over_clause", False)
+    ):
+        return False
+    inst_dict = getattr(expr, "__dict__", {})
+    if (
+        "as_sql" in inst_dict
+        or "as_sqlite" in inst_dict
+        or "as_postgresql" in inst_dict
+        or "resolve_expression" in inst_dict
+    ):
+        return False
+    if getattr(expr, "template", None) != "%(function)s(%(expressions)s)":
+        return False
+    if getattr(expr, "arg_joiner", None) != ", ":
+        return False
+    extra = getattr(expr, "extra", None) or {}
+    if not isinstance(extra, dict) or any(k != "function" for k in extra):
+        return False
+    fn_name = extra.get("function", getattr(expr, "function", None))
+    return isinstance(fn_name, str) and bool(_VALID_SQL_FUNC_RE.match(fn_name))
+
+
 def is_ext_scalar_expr(expr: Any) -> bool:
-    return type(expr) in _EXT_SCALAR_EXPR_TYPES or _is_generic_standard_func(expr)
+    return (
+        type(expr) in _EXT_SCALAR_EXPR_TYPES
+        or _is_generic_standard_func(expr)
+        or _is_generic_standard_agg_func(expr)
+    )
 
 
 def sql_uses_sqlite_custom_udf(sql_str: str) -> bool:
@@ -903,6 +969,248 @@ def build_json_expr_extract_meta(
     )
 
 
+def _build_ext_aggregate_expr(
+    bridge: Any,
+    schema: Any,
+    expr: Any,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    *,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+    allow_aggregates: bool,
+) -> tuple[Any, str | None]:
+    if not allow_aggregates:
+        return None, "has_annotations_or_expressions"
+    expr_type = type(expr)
+    is_any_value = _DjangoAnyValue is not None and expr_type is _DjangoAnyValue
+    is_stddev = expr_type is StdDev
+    is_variance = expr_type is Variance
+    if not (is_any_value or is_stddev or is_variance):
+        return None, "has_annotations_or_expressions"
+    if (
+        getattr(expr, "extra", None)
+        or expr.template != expr_type.template
+        or bool(getattr(expr, "distinct", False))
+        or getattr(expr, "order_by", None) is not None
+    ):
+        return None, "has_annotations_or_expressions"
+    fn_name = getattr(expr, "function", None)
+    if is_stddev and fn_name not in ("STDDEV_POP", "STDDEV_SAMP"):
+        return None, "has_annotations_or_expressions"
+    if is_variance and fn_name not in ("VAR_POP", "VAR_SAMP"):
+        return None, "has_annotations_or_expressions"
+    if is_any_value and fn_name != "ANY_VALUE":
+        return None, "has_annotations_or_expressions"
+
+    src_exprs = getattr(expr, "source_expressions", None)
+    if not src_exprs or len(src_exprs) != 1:
+        return None, "has_annotations_or_expressions"
+
+    explicit_out = bridge._get_explicit_output_field(expr)
+    explicit_kind: str | None = None
+    if explicit_out is not None:
+        if isinstance(explicit_out, models.DecimalField) and explicit_out.decimal_places is not None:
+            return None, "has_annotations_or_expressions"
+        explicit_kind = bridge._output_field_value_kind(explicit_out)
+        if explicit_kind is None:
+            return None, "has_annotations_or_expressions"
+
+    local_joins: dict[str, Any] = {}
+    src_meta, src_reason = bridge.build_native_scalar_expr(
+        schema,
+        src_exprs[0],
+        annotations,
+        local_joins,
+        allow_other_col=is_any_value,
+        allow_multi_valued=True,
+        outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
+        allow_aggregates=False,
+        filter_annotations=annotations,
+    )
+    if (
+        src_reason is not None
+        or src_meta is None
+        or src_meta.contains_window
+        or src_meta.contains_agg
+    ):
+        return None, src_reason or "has_annotations_or_expressions"
+
+    if is_any_value:
+        src_kind = src_meta.value_kind
+        src_coerce = src_meta.coerce_kind
+        if src_kind == "other" and src_meta.is_col and src_meta.col_ref is not None:
+            c_jk, c_col = src_meta.col_ref
+            if c_jk is None:
+                c_spec = schema.fields_by_column.get(c_col)
+            elif c_jk in local_joins:
+                c_spec = local_joins[c_jk].target_schema.fields_by_column.get(c_col)
+            elif c_jk in required_joins:
+                c_spec = required_joins[c_jk].target_schema.fields_by_column.get(c_col)
+            else:
+                c_spec = None
+            if c_spec is not None and bridge._is_standard_json_field(c_spec):
+                src_kind = "json"
+                src_coerce = "json"
+        if src_kind not in _ANY_VALUE_SCALAR_KINDS:
+            return None, "has_annotations_or_expressions"
+        if explicit_kind is not None:
+            if explicit_kind == src_kind or (
+                explicit_kind in ("int", "float", "decimal")
+                and src_kind in ("int", "float", "decimal")
+            ):
+                target_kind = explicit_kind
+            else:
+                return None, "has_annotations_or_expressions"
+        else:
+            target_kind = src_kind
+        if target_kind == "bool":
+            coerce_kind: Any = "bool_sqlite"
+        elif target_kind == "json":
+            coerce_kind = src_coerce or "json"
+        elif target_kind in ("int", "float", "str") or target_kind in bridge.RICH_VALUE_KINDS:
+            coerce_kind = target_kind
+        else:
+            coerce_kind = None
+    else:
+        if src_meta.value_kind not in ("int", "float", "decimal"):
+            return None, "has_annotations_or_expressions"
+        if explicit_kind is not None:
+            if explicit_kind not in ("int", "float", "decimal"):
+                return None, "has_annotations_or_expressions"
+            target_kind = explicit_kind
+        else:
+            target_kind = "decimal" if src_meta.value_kind == "decimal" else "float"
+        coerce_kind = target_kind
+
+    native_agg_filter: NativeFilter | None = None
+    raw_filter = getattr(expr, "filter", None)
+    if raw_filter is not None:
+        if (
+            not isinstance(raw_filter, AggregateFilter)
+            or len(raw_filter.source_expressions) != 1
+        ):
+            return None, "has_annotations_or_expressions"
+        cond_expr = raw_filter.source_expressions[0]
+        wf, hf, flt_joins, flt_reason, flt_empty = bridge.build_native_filter(
+            schema,
+            (cond_expr,),
+            {},
+            annotations=annotations,
+            under_negation=False,
+            existing_multi_valued_joins=frozenset(),
+            outer_ctx=outer_ctx,
+            allow_antijoin=False,
+            subquery_dbs=subquery_dbs,
+            for_join_on=True,
+        )
+        if flt_reason is not None or hf is not None:
+            return None, flt_reason or "has_annotations_or_expressions"
+        if not flt_empty and wf is not None:
+            native_agg_filter = wf
+            bridge._record_edges(local_joins, list(flt_joins.values()))
+
+    if native_agg_filter is not None:
+        agg_native = NativeExpr.generic_func(
+            f"{_EXT_AGG_FILTERED_FUNC_PREFIX}{fn_name}",
+            [src_meta.native_expr, NativeExpr.bool_filter(native_agg_filter)],
+        )
+    else:
+        agg_native = NativeExpr.generic_func(
+            f"{_EXT_AGG_FUNC_PREFIX}{fn_name}",
+            [src_meta.native_expr],
+        )
+
+    result_native = agg_native
+    res_nullable = True
+    res_ungrouped: tuple[Any, ...] = ()
+
+    raw_default = getattr(expr, "default", None)
+    if raw_default is not None:
+        if isinstance(raw_default, DatabaseDefault):
+            return None, "has_annotations_or_expressions"
+        if isinstance(raw_default, (BaseExpression, Combinable, QuerySet, Q)):
+            def_meta, def_reason = bridge.build_native_scalar_expr(
+                schema,
+                raw_default,
+                annotations,
+                local_joins,
+                allow_other_col=False,
+                allow_multi_valued=False,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=True,
+                filter_annotations=annotations,
+            )
+            if def_reason is not None or def_meta is None or def_meta.contains_window:
+                return None, def_reason or "has_annotations_or_expressions"
+            if def_meta.value_kind != "null":
+                compatible = def_meta.value_kind == target_kind or (
+                    target_kind in ("int", "float", "decimal")
+                    and def_meta.value_kind in ("int", "float", "decimal")
+                )
+                if not compatible:
+                    return None, "has_annotations_or_expressions"
+            result_native = NativeExpr.coalesce([agg_native, def_meta.native_expr])
+            res_nullable = def_meta.nullable
+            res_ungrouped = def_meta.ungrouped_col_refs
+        else:
+            if target_kind == "int" and type(raw_default) is not int:
+                return None, "has_annotations_or_expressions"
+            if target_kind == "str" and not isinstance(raw_default, str):
+                return None, "has_annotations_or_expressions"
+            if target_kind == "json":
+                if not bridge._is_valid_json_value(raw_default):
+                    return None, "has_annotations_or_expressions"
+                def_lit_expr = NativeExpr.pg_type_cast(
+                    NativeExpr.lit(json.dumps(raw_default)), "jsonb"
+                )
+            elif (
+                target_kind == "float"
+                and isinstance(raw_default, Decimal)
+                and raw_default.is_finite()
+            ):
+                fv = float(raw_default)
+                if not math.isfinite(fv):
+                    return None, "has_annotations_or_expressions"
+                def_lit_expr = NativeExpr.lit(fv)
+            elif (
+                target_kind == "decimal"
+                and type(raw_default) is float
+                and math.isfinite(raw_default)
+            ):
+                ok_def, prepped_def = bridge._prep_kind_value(
+                    "decimal", raw_default, allow_str=True
+                )
+                if not ok_def:
+                    return None, "has_annotations_or_expressions"
+                def_lit_expr = NativeExpr.lit(prepped_def)
+            else:
+                ok_def, prepped_def = bridge._prep_kind_value(
+                    target_kind, raw_default, allow_str=False
+                )
+                if not ok_def:
+                    return None, "has_annotations_or_expressions"
+                def_lit_expr = NativeExpr.lit(prepped_def)
+            result_native = NativeExpr.coalesce([agg_native, def_lit_expr])
+            res_nullable = False
+
+    bridge._record_edges(required_joins, list(local_joins.values()))
+    return (
+        bridge.ScalarExprMeta(
+            native_expr=result_native,
+            value_kind=target_kind,
+            is_col=False,
+            nullable=res_nullable,
+            coerce_kind=coerce_kind,
+            contains_agg=True,
+            ungrouped_col_refs=res_ungrouped,
+        ),
+        None,
+    )
+
+
 def build_ext_scalar_expr(
     bridge: Any,
     schema: Any,
@@ -916,6 +1224,42 @@ def build_ext_scalar_expr(
     allow_aggregates: bool = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
+
+    if expr_type in (StdDev, Variance) or (
+        _DjangoAnyValue is not None and expr_type is _DjangoAnyValue
+    ):
+        return _build_ext_aggregate_expr(
+            bridge,
+            schema,
+            expr,
+            annotations,
+            required_joins,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+            allow_aggregates=allow_aggregates,
+        )
+
+    if expr_type is Random:
+        if (
+            getattr(expr, "extra", None)
+            or expr.template != Random.template
+            or expr.function != Random.function
+            or getattr(expr, "source_expressions", None)
+        ):
+            return None, "has_annotations_or_expressions"
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None and bridge._output_field_value_kind(explicit_out) != "float":
+            return None, "has_annotations_or_expressions"
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=NativeExpr.generic_func(_RANDOM_FUNC_NAME, []),
+                value_kind="float",
+                is_col=False,
+                nullable=False,
+                coerce_kind="float",
+            ),
+            None,
+        )
 
     if expr_type is RawSQL:
         raw_sql = getattr(expr, "sql", None)
@@ -1193,6 +1537,10 @@ def build_ext_scalar_expr(
             if part not in TIME_TRANSFORM_PARTS:
                 return None, "has_annotations_or_expressions"
             source_kind = "time"
+        elif arg_meta.value_kind == "duration":
+            if part not in DURATION_TRANSFORM_PARTS:
+                return None, "has_annotations_or_expressions"
+            source_kind = "duration"
         else:
             return None, "has_annotations_or_expressions"
         hw, he, hb = bridge._merge_win_flags(arg_meta)
@@ -2799,6 +3147,102 @@ def build_ext_scalar_expr(
                 has_bounded_value_range=hb,
                 contains_agg=arg_meta.contains_agg,
                 ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+            ),
+            None,
+        )
+
+    if _is_generic_standard_agg_func(expr):
+        if not allow_aggregates or allow_multi_valued:
+            return None, "has_annotations_or_expressions"
+        extra = getattr(expr, "extra", None) or {}
+        fn_name = extra.get("function", getattr(expr, "function", None))
+        if not isinstance(fn_name, str) or not _VALID_SQL_FUNC_RE.match(fn_name):
+            return None, "has_annotations_or_expressions"
+        src_exprs = getattr(expr, "source_expressions", None)
+        if not src_exprs:
+            return None, "has_annotations_or_expressions"
+        local_joins: dict[str, Any] = {}
+        arg_metas: list[Any] = []
+        for sub_expr in src_exprs:
+            am, a_reason = bridge.build_native_scalar_expr(
+                schema,
+                sub_expr,
+                annotations,
+                local_joins,
+                allow_other_col=True,
+                allow_multi_valued=True,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allow_aggregates=False,
+                filter_annotations=annotations,
+            )
+            if (
+                a_reason is not None
+                or am is None
+                or am.contains_window
+                or am.contains_agg
+            ):
+                return None, a_reason or "has_annotations_or_expressions"
+            arg_metas.append(am)
+        explicit_out = bridge._get_explicit_output_field(expr)
+        if explicit_out is not None:
+            if (
+                isinstance(explicit_out, models.DecimalField)
+                and explicit_out.decimal_places is not None
+            ):
+                return None, "has_annotations_or_expressions"
+            res_kind = bridge._output_field_value_kind(explicit_out)
+            if res_kind is None:
+                return None, "has_annotations_or_expressions"
+        elif fn_name.upper() == "COUNT":
+            res_kind = "int"
+        else:
+            non_null_kinds = {
+                m.value_kind
+                for m in arg_metas
+                if m.value_kind not in ("null", "other", "pg_array")
+            }
+            if len(non_null_kinds) != 1 or any(
+                m.value_kind in ("other", "pg_array") for m in arg_metas
+            ):
+                return None, "has_annotations_or_expressions"
+            res_kind = next(iter(non_null_kinds))
+        native = NativeExpr.generic_func(
+            f"{_EXT_AGG_FUNC_PREFIX}{fn_name}",
+            [m.native_expr for m in arg_metas],
+        )
+        if res_kind == "decimal":
+            native = NativeExpr.cast_numeric(native)
+        bridge._record_edges(required_joins, list(local_joins.values()))
+        return (
+            bridge.ScalarExprMeta(
+                native_expr=native,
+                value_kind=res_kind,
+                is_col=False,
+                nullable=(fn_name.upper() != "COUNT"),
+                coerce_kind=(
+                    "count"
+                    if fn_name.upper() == "COUNT" and res_kind == "int"
+                    else (
+                        res_kind
+                        if res_kind
+                        in (
+                            "int",
+                            "float",
+                            "str",
+                            "bool",
+                            "decimal",
+                            "date",
+                            "datetime",
+                            "time",
+                            "uuid",
+                            "json",
+                        )
+                        else None
+                    )
+                ),
+                contains_agg=True,
+                ungrouped_col_refs=(),
             ),
             None,
         )

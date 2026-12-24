@@ -60,7 +60,7 @@ from django.db.models.query import (
 from django.db.models.query_utils import FilteredRelation
 from django.db.models.sql.query import EXPLAIN_OPTIONS_PATTERN
 from django.utils.functional import empty as _EMPTY_SETTING
-from django.db.models.signals import post_save
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
@@ -99,6 +99,7 @@ from stochelo.bridge import (
     _lookup_class_is_standard,
     _mv_edge_entry,
     _mv_edges_overlap,
+    _prep_write_scalar,
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -109,6 +110,7 @@ from stochelo.bridge import (
     build_native_order_by,
     build_native_scalar_expr,
     build_native_select_fields,
+    build_native_select_fields_with_packs,
     can_project_post_agg_values,
     coerce_output_value,
     commit_uncommitted_file_fields,
@@ -184,6 +186,8 @@ from stochelo.schema import (
     HAS_FETCH_MODES,
     JoinEdge,
     ModelNativeSchema,
+    _field_supports_native_insert,
+    _signal_has_listeners,
     apply_bulk_auto_now_fields,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
@@ -195,7 +199,9 @@ from stochelo.schema import (
     get_fast_save_meta,
     get_native_schema,
     get_rust_schema_meta,
+    has_standard_save_internals,
     hydrate_models_from_db,
+    is_standard_base_manager,
     logical_parent_join_key,
     resolve_colref_converters,
     resolve_const_db_default,
@@ -203,6 +209,8 @@ from stochelo.schema import (
     resolve_mti_join_key,
 )
 from stochelo.related_defer import (
+    _lookup_parent_relation_field as _lookup_defer_parent_rel,
+    build_select_mask as _build_defer_select_mask_tree,
     resolve_deferred_projection as _resolve_related_deferred_projection,
 )
 from stochelo.query_recovery import (
@@ -877,6 +885,7 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_select_keys": None,
     "_native_select_refs": None,
     "_native_select_items": (),
+    "_native_tuple_packs": None,
     "_native_joins": _EMPTY_DICT,
     "_native_order_joins": _EMPTY_DICT,
     "_native_filtered_relations": _EMPTY_DICT,
@@ -2943,6 +2952,7 @@ def _apply_native_annotate(
     if self._fields is not None:
         keys_list = list(self._native_select_keys)
         items_list = list(self._native_select_items)
+        packs_list = list(self._native_tuple_packs) if self._native_tuple_packs is not None else None
         if select:
             for alias in incoming:
                 if alias in added_fr_aliases:
@@ -2956,15 +2966,26 @@ def _apply_native_annotate(
                 if alias in keys_list:
                     if self._iterable_class is ValuesIterable:
                         idx = keys_list.index(alias)
-                        items_list[idx] = new_item
+                        if packs_list is not None:
+                            new_sql_idx = len(items_list)
+                            items_list.append(new_item)
+                            packs_list[idx] = (alias, new_sql_idx)
+                        else:
+                            items_list[idx] = new_item
                     elif self._iterable_class is NamedValuesListIterable:
                         return _fallback("has_annotations_or_expressions")
                     else:
                         keys_list.append(alias)
+                        new_sql_idx = len(items_list)
                         items_list.append(new_item)
+                        if packs_list is not None:
+                            packs_list.append((alias, new_sql_idx))
                 else:
                     keys_list.append(alias)
+                    new_sql_idx = len(items_list)
                     items_list.append(new_item)
+                    if packs_list is not None:
+                        packs_list.append((alias, new_sql_idx))
 
         if next_has_agg:
             group_terms: list[tuple[str, Any]] = []
@@ -3095,6 +3116,8 @@ def _apply_native_annotate(
     clone._native_group_by = next_group_by
     clone._native_select_keys = new_select_keys
     clone._native_select_items = new_select_items
+    if self._fields is not None and self._native_tuple_packs is not None:
+        clone._native_tuple_packs = tuple(packs_list) if packs_list is not None else None
     if subquery_dbs:
         clone._native_subquery_dbs = self._native_subquery_dbs | frozenset(subquery_dbs)
     new_ann_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
@@ -4143,6 +4166,10 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
                 clone = self._chain()
                 _materialize_django_query(clone, "has_joins_or_relations")
                 return _ORIG_METHODS["select_related"](clone, *fields)
+            if "__" not in f:
+                fk_direct = schema.forward_fks_by_name.get(f)
+                if fk_direct is not None and fk_direct.is_parent_link:
+                    continue
             parts = f.split("__")
             edges, _, _, _, reason = resolve_join_path(
                 schema,
@@ -4486,6 +4513,7 @@ def _try_fast_local_values_clone(
         (qs._native_state_mask & _MASK_VALUES_FAST_DISQUALIFY)
         or qs._native_has_agg_annotations
         or qs._native_group_by
+        or qs._native_tuple_packs is not None
     ):
         return None
     schema = qs._native_schema
@@ -4639,7 +4667,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
 
     plan = target_qs._native_plan
     annotations: dict[str, AnnotationMeta] = target_qs._native_annotations
-    keys, select_items, required_joins, reason = build_native_select_fields(
+    keys, select_items, required_joins, tuple_packs, reason = build_native_select_fields_with_packs(
         target_qs._native_schema,
         eff_fields,
         annotations,
@@ -4697,6 +4725,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     clone._native_select_keys = keys
     clone._native_select_refs = col_refs
     clone._native_select_items = select_items
+    clone._native_tuple_packs = tuple_packs
     if merged_joins:
         clone._native_joins = merged_joins
         clone._native_state_mask |= _MASK_JOINS
@@ -4803,9 +4832,10 @@ def _patched_values_list(
         keys = (schema.concrete_fields[0].attname,)
         select_items: tuple[tuple[str, Any], ...] = (("col", schema.select_refs[0]),)
         required_joins: dict[str, JoinEdge] = {}
+        tuple_packs = None
         reason = None
     else:
-        keys, select_items, required_joins, reason = build_native_select_fields(
+        keys, select_items, required_joins, tuple_packs, reason = build_native_select_fields_with_packs(
             target_qs._native_schema,
             eff_fields,
             annotations,
@@ -4884,6 +4914,7 @@ def _patched_values_list(
     clone._native_select_keys = keys
     clone._native_select_refs = col_refs
     clone._native_select_items = select_items
+    clone._native_tuple_packs = tuple_packs
     if merged_joins:
         clone._native_joins = merged_joins
         clone._native_state_mask |= _MASK_JOINS
@@ -5093,6 +5124,93 @@ def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> N
     native_prefetch_related_objects(model_instances, *related_lookups)
 
 
+def _resolve_mti_reverse_deferred_projection(
+    schema: ModelNativeSchema,
+    deferred: tuple[frozenset[str], bool],
+    select_related_keys: tuple[str, ...],
+    joins_by_key: dict[str, JoinEdge],
+    *,
+    select_related_restricted: bool = True,
+    filtered_relations: dict[str, Any] | None = None,
+) -> tuple[bool, tuple[Any, ...] | None, dict[str, tuple[Any, ...]] | None]:
+    _, is_defer = deferred
+    ok_mask, select_mask = _build_defer_select_mask_tree(
+        schema.model, deferred, filtered_relations
+    )
+    if not ok_mask:
+        return False, None, None
+    if not select_mask:
+        return (
+            True,
+            schema.concrete_fields,
+            {jk: joins_by_key[jk].target_schema.concrete_fields for jk in select_related_keys},
+        )
+    base_specs = tuple(s for s in schema.concrete_fields if s.field in select_mask)
+    base_attnames = {s.attname for s in base_specs}
+    if any(pks.attname not in base_attnames for pks in schema.pk_specs):
+        return False, None, None
+
+    mask_by_join_key: dict[str, dict[Any, Any]] = {}
+    specs_by_jk: dict[str | None, tuple[Any, ...]] = {None: base_specs}
+    rel_specs_by_key: dict[str, tuple[Any, ...]] = {}
+    active_fr = filtered_relations or {}
+
+    for jk in select_related_keys:
+        edge = joins_by_key[jk]
+        parent_jk = logical_parent_join_key(edge.parent_join_key, joins_by_key)
+        if parent_jk is None:
+            parent_opts = schema.model._meta
+            parent_mask = select_mask
+        else:
+            parent_opts = joins_by_key[parent_jk].target_schema.model._meta
+            parent_mask = mask_by_join_key.get(parent_jk, {})
+
+        if parent_jk is None and jk in active_fr:
+            fr_meta = active_fr[jk]
+            if len(fr_meta.edges) != 1:
+                return False, None, None
+            rel_field = parent_opts.get_field(fr_meta.relation_name)
+            rel_mask = parent_mask.get((jk, rel_field)) or {}
+        else:
+            seg = jk.rsplit("__", 1)[-1]
+            try:
+                rel_field = _lookup_defer_parent_rel(parent_opts, seg)
+            except FieldDoesNotExist:
+                return False, None, None
+            if select_related_restricted and parent_mask and rel_field not in parent_mask:
+                raise FieldError(
+                    f"Field {rel_field.model._meta.object_name}.{rel_field.name} cannot be both "
+                    "deferred and traversed using select_related at the same time."
+                )
+            rel_mask = parent_mask.get(rel_field) or {}
+
+        mask_by_join_key[jk] = rel_mask
+        t_schema = edge.target_schema
+        if edge.is_parent_link_reverse:
+            parent_schema = schema if parent_jk is None else joins_by_key[parent_jk].target_schema
+            parent_field_objs = {s.field for s in parent_schema.concrete_fields}
+            selected_field_set = {s.field for s in specs_by_jk.get(parent_jk, ())}
+            for s in t_schema.concrete_fields:
+                if s.field not in parent_field_objs and (not rel_mask or s.field in rel_mask):
+                    selected_field_set.add(s.field)
+            t_specs = tuple(s for s in t_schema.concrete_fields if s.field in selected_field_set)
+            t_attnames = {s.attname for s in t_specs}
+            if any(pks.attname not in t_attnames for pks in t_schema.pk_specs):
+                return False, None, None
+        elif not rel_mask:
+            t_specs = t_schema.concrete_fields
+        else:
+            selected_field_set = {s.field for s in t_schema.concrete_fields if s.field in rel_mask}
+            t_specs = tuple(s for s in t_schema.concrete_fields if s.field in selected_field_set)
+            t_attnames = {s.attname for s in t_specs}
+            if any(pks.attname not in t_attnames for pks in t_schema.pk_specs):
+                return False, None, None
+        rel_specs_by_key[jk] = t_specs
+        specs_by_jk[jk] = t_specs
+
+    return True, base_specs, rel_specs_by_key
+
+
 def _resolve_deferred_projection(
     schema: ModelNativeSchema,
     deferred: tuple[frozenset[str], bool],
@@ -5102,6 +5220,19 @@ def _resolve_deferred_projection(
     select_related_restricted: bool = True,
     filtered_relations: dict[str, Any] | None = None,
 ) -> tuple[bool, tuple[Any, ...] | None, dict[str, tuple[Any, ...]] | None]:
+    if (
+        bool(deferred[0])
+        and select_related_keys
+        and any(joins_by_key[jk].is_parent_link_reverse for jk in select_related_keys)
+    ):
+        return _resolve_mti_reverse_deferred_projection(
+            schema,
+            deferred,
+            select_related_keys,
+            joins_by_key,
+            select_related_restricted=select_related_restricted,
+            filtered_relations=filtered_relations,
+        )
     return _resolve_related_deferred_projection(
         schema,
         deferred,
@@ -5404,7 +5535,7 @@ def _execute_native_fetch_results(
     else:
         exec_items = self._native_select_items
         exec_plan = plan
-        if is_debug_or_logged(conn):
+        if self._native_tuple_packs is None and is_debug_or_logged(conn):
             exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if (
@@ -5437,29 +5568,31 @@ def _execute_native_fetch_results(
             )
         )
 
-    wire_ok, wire_result = try_execute_wire_plan_select(
-        self,
-        conn,
-        schema,
-        iterable_cls,
-        exec_plan,
-        exec_items,
-        joins_by_key,
-        ann_aliases,
-        rel_offsets,
-        can_hydrate_natively=use_rust_hydrate,
-        is_deferred_active=is_deferred_active,
-        db_alias=db_alias,
-        limit_one_spec=limit_one_spec,
-        fetch_mode=fetch_mode,
-    )
-    if wire_ok:
-        if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
-            _apply_known_related_objects(self, wire_result)
-        record_native_execution(
-            empty_short_circuit=(not wire_result and exec_plan.is_known_empty())
+    tuple_packs = self._native_tuple_packs
+    if tuple_packs is None:
+        wire_ok, wire_result = try_execute_wire_plan_select(
+            self,
+            conn,
+            schema,
+            iterable_cls,
+            exec_plan,
+            exec_items,
+            joins_by_key,
+            ann_aliases,
+            rel_offsets,
+            can_hydrate_natively=use_rust_hydrate,
+            is_deferred_active=is_deferred_active,
+            db_alias=db_alias,
+            limit_one_spec=limit_one_spec,
+            fetch_mode=fetch_mode,
         )
-        return wire_result
+        if wire_ok:
+            if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
+                _apply_known_related_objects(self, wire_result)
+            record_native_execution(
+                empty_short_circuit=(not wire_result and exec_plan.is_known_empty())
+            )
+            return wire_result
 
     if limit_one_spec is not None:
         is_empty, sql_str, params = exec_plan.compile_select_limit_one(
@@ -5471,27 +5604,28 @@ def _execute_native_fetch_results(
         record_native_execution(empty_short_circuit=True)
         return []
 
-    wire_ok, wire_result = try_execute_wire_select(
-        self,
-        conn,
-        schema,
-        iterable_cls,
-        sql_str,
-        params,
-        exec_items,
-        joins_by_key,
-        ann_aliases,
-        rel_offsets,
-        can_hydrate_natively=use_rust_hydrate,
-        is_deferred_active=is_deferred_active,
-        db_alias=db_alias,
-        fetch_mode=fetch_mode,
-    )
-    if wire_ok:
-        if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
-            _apply_known_related_objects(self, wire_result)
-        record_native_execution()
-        return wire_result
+    if tuple_packs is None:
+        wire_ok, wire_result = try_execute_wire_select(
+            self,
+            conn,
+            schema,
+            iterable_cls,
+            sql_str,
+            params,
+            exec_items,
+            joins_by_key,
+            ann_aliases,
+            rel_offsets,
+            can_hydrate_natively=use_rust_hydrate,
+            is_deferred_active=is_deferred_active,
+            db_alias=db_alias,
+            fetch_mode=fetch_mode,
+        )
+        if wire_ok:
+            if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
+                _apply_known_related_objects(self, wire_result)
+            record_native_execution()
+            return wire_result
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))
@@ -5589,6 +5723,70 @@ def _execute_native_fetch_results(
             apply_fetch_mode_to_models(results, fetch_mode)
         if self._known_related_objects and results:
             _apply_known_related_objects(self, results)
+    elif tuple_packs is not None:
+        bool_indices = tuple(i for i, b in enumerate(bool_mask) if b)
+        packed_rows: list[Any] = []
+        if iterable_cls is ValuesIterable:
+            pack_keys = tuple(k for k, _ in tuple_packs)
+            pack_specs = tuple(sp for _, sp in tuple_packs)
+            for row in rows:
+                if bool_indices:
+                    r_list = list(row)
+                    for bi in bool_indices:
+                        v = r_list[bi]
+                        if v is not None:
+                            r_list[bi] = bool(v)
+                    row = tuple(r_list)
+                packed_rows.append(
+                    {
+                        k: (tuple(row[i] for i in sp) if type(sp) is tuple else row[sp])
+                        for k, sp in zip(pack_keys, pack_specs)
+                    }
+                )
+        elif iterable_cls is FlatValuesListIterable:
+            sp0 = tuple_packs[0][1]
+            for row in rows:
+                if bool_indices:
+                    r_list = list(row)
+                    for bi in bool_indices:
+                        v = r_list[bi]
+                        if v is not None:
+                            r_list[bi] = bool(v)
+                    row = tuple(r_list)
+                packed_rows.append(tuple(row[i] for i in sp0) if type(sp0) is tuple else row[sp0])
+        elif iterable_cls is NamedValuesListIterable:
+            tuple_cls = create_namedtuple_class(*self._native_select_keys)
+            pack_specs = tuple(sp for _, sp in tuple_packs)
+            for row in rows:
+                if bool_indices:
+                    r_list = list(row)
+                    for bi in bool_indices:
+                        v = r_list[bi]
+                        if v is not None:
+                            r_list[bi] = bool(v)
+                    row = tuple(r_list)
+                packed_rows.append(
+                    tuple_cls(
+                        *(tuple(row[i] for i in sp) if type(sp) is tuple else row[sp] for sp in pack_specs)
+                    )
+                )
+        else:
+            pack_specs = tuple(sp for _, sp in tuple_packs)
+            for row in rows:
+                if bool_indices:
+                    r_list = list(row)
+                    for bi in bool_indices:
+                        v = r_list[bi]
+                        if v is not None:
+                            r_list[bi] = bool(v)
+                    row = tuple(r_list)
+                packed_rows.append(
+                    tuple(
+                        tuple(row[i] for i in sp) if type(sp) is tuple else row[sp]
+                        for sp in pack_specs
+                    )
+                )
+        results = packed_rows
     elif iterable_cls is ValuesIterable:
         results = hydrate_values(
             self._native_select_keys,
@@ -5927,6 +6125,11 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["iterator"](target, chunk_size=chunk_size)
+
+    if self._native_tuple_packs is not None:
+        if self._query is None or is_tracked_query(self._query):
+            _materialize_django_query(self, "has_joins_or_relations")
+        return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
 
     recovered = _try_recover_clean_clone(self)
     target_qs = recovered if recovered is not None else self
@@ -6818,7 +7021,8 @@ def _try_direct_first_or_last(
 
     schema: ModelNativeSchema = self._native_schema
     is_ordered = plan.is_ordered()
-    if plan.has_group_by() and not is_ordered:
+    preserves_order = _first_last_preserves_ordering(self, is_ordered)
+    if plan.has_group_by() and not preserves_order:
         return False, None
 
     iterable_cls = self._iterable_class
@@ -6885,7 +7089,7 @@ def _try_direct_first_or_last(
     ):
         return False, None
 
-    if is_ordered:
+    if preserves_order:
         limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] = (None, is_last)
     elif schema.is_composite_pk:
         return False, None
@@ -6942,6 +7146,19 @@ def _patched_first(self: QuerySet) -> Any:
             _release_read_probe_if_held()
 
 
+_DJANGO_61_FIRST_LAST = django.VERSION >= (6, 1)
+
+
+def _first_last_preserves_ordering(qs: QuerySet, is_ordered: bool) -> bool:
+    if is_ordered:
+        return True
+    if not _DJANGO_61_FIRST_LAST:
+        return False
+    if qs._query is not None and not is_tracked_query(qs._query):
+        return not qs._query.default_ordering
+    return bool(getattr(qs, "_native_order_explicit", False))
+
+
 def _patched_first_impl(self: QuerySet) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
         comb_res = execute_combinator_first(self)
@@ -6962,11 +7179,20 @@ def _patched_first_impl(self: QuerySet) -> Any:
     if handled:
         return res
     is_ordered = self.ordered
-    if plan.has_group_by() and not is_ordered:
-        return _ORIG_METHODS["first"](self)
-    if is_ordered and self._result_cache is not None:
+    preserves_order = _first_last_preserves_ordering(self, is_ordered)
+    if plan.has_group_by() and not preserves_order:
+        schema_fl = self._native_schema
+        pk_refs_fl = (
+            {(pks.parent_join_key, pks.column) for pks in schema_fl.pk_specs}
+            if schema_fl is not None
+            else set()
+        )
+        gb_refs_fl = {p for k, p in self._native_group_by if k == "col"}
+        if not pk_refs_fl or not pk_refs_fl.issubset(gb_refs_fl):
+            return _ORIG_METHODS["first"](self)
+    if preserves_order and self._result_cache is not None:
         return self._result_cache[0] if self._result_cache else None
-    queryset = self if is_ordered else self.order_by("pk")
+    queryset = self if preserves_order else self.order_by("pk")
     for obj in queryset[:1]:
         return obj
     return None
@@ -7023,9 +7249,18 @@ def _patched_last_impl(self: QuerySet) -> Any:
     if handled:
         return res
     is_ordered = self.ordered
-    if plan.has_group_by() and not is_ordered:
-        return _ORIG_METHODS["last"](self)
-    queryset = self.reverse() if is_ordered else self.order_by("-pk")
+    preserves_order = _first_last_preserves_ordering(self, is_ordered)
+    if plan.has_group_by() and not preserves_order:
+        schema_ll = self._native_schema
+        pk_refs_ll = (
+            {(pks.parent_join_key, pks.column) for pks in schema_ll.pk_specs}
+            if schema_ll is not None
+            else set()
+        )
+        gb_refs_ll = {p for k, p in self._native_group_by if k == "col"}
+        if not pk_refs_ll or not pk_refs_ll.issubset(gb_refs_ll):
+            return _ORIG_METHODS["last"](self)
+    queryset = self.reverse() if preserves_order else self.order_by("-pk")
     for obj in queryset[:1]:
         return obj
     return None
@@ -7347,7 +7582,7 @@ def _execute_native_explain(
     else:
         exec_items = self._native_select_items
         exec_plan = plan
-        if is_debug_or_logged(conn):
+        if self._native_tuple_packs is None and is_debug_or_logged(conn):
             exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if (schema.default_ordering_edges and not self._native_order_explicit) or self._native_order_joins:
@@ -7840,6 +8075,11 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             if HAS_FETCH_MODES and mti_obj is not None:
                 mti_obj._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
             return mti_obj
+        ok_mti_gen, mti_obj_gen = _try_native_mti_create(self, schema, kwargs)
+        if ok_mti_gen:
+            if HAS_FETCH_MODES and mti_obj_gen is not None:
+                mti_obj_gen._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
+            return mti_obj_gen
         record_fallback_execution("model_inheritance_or_proxy")
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
@@ -8530,6 +8770,694 @@ def _patched_update_or_create(
     )
 
 
+def _collect_mti_save_hierarchy(
+    schema: ModelNativeSchema,
+) -> dict[type[models.Model], ModelNativeSchema] | None:
+    concrete_cls = schema._concrete_model
+    schemas_by_model: dict[type[models.Model], ModelNativeSchema] = {}
+    stack: list[type[models.Model]] = [concrete_cls]
+    while stack:
+        cur = stack.pop()
+        if cur in schemas_by_model:
+            continue
+        cur_schema = schema if cur is schema.model else get_native_schema(cur)
+        if cur_schema is None or cur_schema.is_composite_pk:
+            return None
+        opts = cur._meta
+        if opts.order_with_respect_to is not None or opts.select_on_save:
+            return None
+        if not is_standard_base_manager(cur):
+            return None
+        for spec in cur_schema.local_concrete_fields:
+            if (
+                spec.is_generated
+                or spec.is_file
+                or spec.has_now_db_default
+                or not _field_supports_native_insert(spec.field)
+            ):
+                return None
+        if opts.db_returning_fields and any(
+            f != opts.pk and f not in cur_schema.const_db_default_field_objs
+            for f in opts.db_returning_fields
+        ):
+            return None
+        schemas_by_model[cur] = cur_schema
+        for parent_model, ptr_field in opts.parents.items():
+            if ptr_field is None or parent_model._meta.abstract or parent_model._meta.proxy:
+                return None
+            stack.append(parent_model)
+    return schemas_by_model
+
+
+def _try_native_mti_model_save(
+    instance: models.Model,
+    schema: ModelNativeSchema,
+    *,
+    force_insert: Any = False,
+    force_update: bool = False,
+    using: str | None = None,
+    update_fields: Any = None,
+) -> bool:
+    if _is_nested_fallback():
+        return False
+    origin = instance.__class__
+    concrete_cls = schema._concrete_model
+    if (
+        not has_standard_save_internals(origin)
+        or origin._save_parents is not models.Model._save_parents
+        or getattr(origin._validate_force_insert, "__func__", None)
+        is not getattr(models.Model._validate_force_insert, "__func__", None)
+        or origin._prepare_related_fields_for_save is not models.Model._prepare_related_fields_for_save
+    ):
+        return False
+    if (
+        not concrete_cls._meta.auto_created
+        and pre_save.receivers
+        and _signal_has_listeners(pre_save, origin, schema._model_weakref)
+    ):
+        return False
+    schemas_by_model = _collect_mti_save_hierarchy(schema)
+    if schemas_by_model is None:
+        return False
+
+    if using:
+        db_alias = using
+    elif not router.routers:
+        db_alias = instance._state.db or _DEFAULT_DB_ALIAS
+    else:
+        db_alias = router.db_for_write(origin, instance=instance)
+    conn = connections[db_alias]
+    if not is_supported_native_vendor(conn):
+        return False
+
+    instance._prepare_related_fields_for_save(operation_name="save")
+    if force_insert and (force_update or update_fields):
+        raise ValueError("Cannot force both insert and updating in model saving.")
+
+    deferred_non_generated_fields = {
+        f.attname
+        for f in origin._meta.concrete_fields
+        if f.attname not in instance.__dict__ and f.generated is False
+    }
+    resolved_update_fields: frozenset[str] | None = None
+    if update_fields is not None:
+        if not update_fields:
+            record_native_execution(empty_short_circuit=True)
+            return True
+        resolved_update_fields = frozenset(update_fields)
+        not_updatable = resolved_update_fields.difference(origin._meta._non_pk_concrete_field_names)
+        if not_updatable:
+            raise ValueError(
+                "The following fields do not exist in this model, are m2m "
+                "fields, primary keys, or are non-concrete fields: %s"
+                % ", ".join(not_updatable)
+            )
+    elif (
+        not force_insert
+        and deferred_non_generated_fields
+        and db_alias == instance._state.db
+        and instance._is_pk_set()
+    ):
+        field_names: set[str] = set()
+        pk_fields = origin._meta.pk_fields
+        for field in origin._meta.concrete_fields:
+            if field not in pk_fields and not hasattr(field, "through"):
+                field_names.add(field.attname)
+        loaded_fields = field_names.difference(deferred_non_generated_fields)
+        if loaded_fields:
+            resolved_update_fields = frozenset(loaded_fields)
+
+    inst_dict = instance.__dict__
+    if deferred_non_generated_fields:
+        if resolved_update_fields is None:
+            return False
+        for m_schema in schemas_by_model.values():
+            for spec in m_schema.local_concrete_fields:
+                if (
+                    spec.name in resolved_update_fields or spec.attname in resolved_update_fields
+                ) and spec.attname not in inst_dict:
+                    return False
+
+    for lvl_cls, m_schema in schemas_by_model.items():
+        lvl_pk_field = lvl_cls._meta.pk
+        if (
+            lvl_pk_field.attname not in inst_dict or inst_dict[lvl_pk_field.attname] is None
+        ) and getattr(
+            lvl_pk_field.get_pk_value_on_save, "__func__", None
+        ) is not models.Field.get_pk_value_on_save:
+            return False
+        for spec in m_schema.local_concrete_fields:
+            if spec.is_generated or spec.attname not in inst_dict or spec.auto_now:
+                continue
+            raw_v = inst_dict[spec.attname]
+            if isinstance(raw_v, DatabaseDefault):
+                if (
+                    spec.has_const_db_default
+                    and spec.field.has_db_default()
+                    and getattr(raw_v, "expression", None) == spec.field._db_default_expression
+                ):
+                    raw_v = resolve_const_db_default(spec)
+                else:
+                    return False
+            elif isinstance(raw_v, (BaseExpression, Combinable, QuerySet)):
+                return False
+            if spec.auto_now_add and raw_v is None:
+                continue
+            ok_chk, _, _ = _prep_write_scalar(spec, raw_v)
+            if not ok_chk:
+                return False
+
+    validated_fi = origin._validate_force_insert(force_insert)
+    qn = conn.ops.quote_name
+
+    def _prep_lvl_field(spec: Any, *, add: bool) -> Any:
+        if spec.auto_now or (add and spec.auto_now_add):
+            val = compute_auto_now_value(spec)
+            setattr(instance, spec.attname, val)
+        else:
+            val = getattr(instance, spec.attname)
+            if isinstance(val, DatabaseDefault):
+                val = resolve_const_db_default(spec)
+        ok_p, db_p, _ = _prep_write_scalar(spec, val)
+        if not ok_p:
+            raise RuntimeError(f"Unexpected unpreparable value for {spec.attname}")
+        return db_p
+
+    def _save_table_native(
+        lvl_cls: type[models.Model],
+        force_insert_lvl: bool,
+        force_update_lvl: bool,
+    ) -> bool:
+        lvl_meta = lvl_cls._meta
+        lvl_schema = schemas_by_model[lvl_cls]
+        pk_field = lvl_meta.pk
+        pk_spec = lvl_schema.pk_spec
+        non_pk_specs = [
+            s for s in lvl_schema.local_concrete_fields if s.field is not pk_field and not s.is_generated
+        ]
+        if resolved_update_fields is not None:
+            non_pk_specs = [
+                s
+                for s in non_pk_specs
+                if s.name in resolved_update_fields or s.attname in resolved_update_fields
+            ]
+        if not instance._is_pk_set(lvl_meta):
+            pk_val = pk_field.get_pk_value_on_save(instance)
+            setattr(instance, pk_field.attname, pk_val)
+        pk_set = instance._is_pk_set(lvl_meta)
+        if not pk_set and (force_update_lvl or resolved_update_fields is not None):
+            raise ValueError("Cannot force an update in save() with no primary key.")
+
+        eff_force_insert = force_insert_lvl
+        if (
+            not eff_force_insert
+            and not force_update_lvl
+            and instance._state.adding
+            and all(f.has_default() or f.has_db_default() for f in lvl_meta.pk_fields)
+        ):
+            eff_force_insert = True
+
+        updated = False
+        if pk_set and not eff_force_insert:
+            raw_pk = getattr(instance, pk_spec.attname)
+            ok_pk, db_pk, _ = _prep_write_scalar(pk_spec, raw_pk)
+            if not ok_pk:
+                raise RuntimeError(f"Unexpected unpreparable primary key for {pk_spec.attname}")
+            if not non_pk_specs:
+                if resolved_update_fields is not None:
+                    updated = True
+                else:
+                    exists_sql = (
+                        f"SELECT 1 AS {qn('a')} FROM {qn(lvl_schema.table)} "
+                        f"WHERE {qn(lvl_schema.table)}.{qn(pk_spec.column)} = %s LIMIT 1"
+                    )
+                    with conn.cursor() as cursor:
+                        cursor.execute(exists_sql, resolve_db_params((db_pk,), conn))
+                        updated = cursor.fetchone() is not None
+            else:
+                set_clauses: list[str] = []
+                upd_params: list[Any] = []
+                for fspec in non_pk_specs:
+                    db_v = _prep_lvl_field(fspec, add=False)
+                    set_clauses.append(f"{qn(fspec.column)} = %s")
+                    upd_params.append(db_v)
+                upd_params.append(db_pk)
+                upd_sql = (
+                    f"UPDATE {qn(lvl_schema.table)} SET {', '.join(set_clauses)} "
+                    f"WHERE {qn(lvl_schema.table)}.{qn(pk_spec.column)} = %s"
+                )
+                upd_tuple = tuple(upd_params)
+                wire_ok, wire_res = try_execute_wire_write(conn, upd_sql, upd_tuple)
+                if wire_ok and wire_res is not None:
+                    updated = wire_res[0] > 0
+                else:
+                    with conn.cursor() as cursor:
+                        cursor.execute(upd_sql, resolve_db_params(upd_tuple, conn))
+                        updated = cursor.rowcount > 0
+            if not updated:
+                if force_update_lvl:
+                    raise origin.NotUpdated("Forced update did not affect any rows.")
+                if resolved_update_fields is not None:
+                    raise origin.NotUpdated("Save with update_fields did not affect any rows.")
+
+        if not updated:
+            auto_f = lvl_meta.auto_field
+            insert_specs = [
+                s
+                for s in lvl_schema.local_concrete_fields
+                if not s.is_generated and (pk_set or s.field is not auto_f)
+            ]
+            ins_params: list[Any] = []
+            for fspec in insert_specs:
+                db_v = _prep_lvl_field(fspec, add=True)
+                ins_params.append(db_v)
+            returning_pk = (not pk_set) and (auto_f is not None)
+            ins_sql = compile_insert(
+                lvl_schema.table,
+                [s.column for s in insert_specs],
+                1,
+                auto_f.column if returning_pk else None,
+            )
+            ins_tuple = tuple(ins_params)
+            wire_ok, wire_res = try_execute_wire_write(
+                conn, ins_sql, ins_tuple, returning_single=returning_pk
+            )
+            if wire_ok and wire_res is not None:
+                if returning_pk:
+                    _, ret_val = wire_res
+                    if ret_val is None:
+                        raise RuntimeError("INSERT RETURNING did not return generated primary key")
+                    setattr(instance, auto_f.attname, ret_val)
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(ins_sql, resolve_db_params(ins_tuple, conn))
+                    if returning_pk:
+                        row = cursor.fetchone()
+                        if row is None:
+                            raise RuntimeError(
+                                "INSERT RETURNING did not return generated primary key"
+                            )
+                        setattr(instance, auto_f.attname, row[0])
+        return updated
+
+    def _save_parents_native(
+        lvl_cls: type[models.Model],
+        force_insert_tuple: tuple[type[models.Model], ...],
+        updated_parents: dict[type[models.Model], bool],
+    ) -> bool:
+        inserted = False
+        for parent, ptr_field in lvl_cls._meta.parents.items():
+            if (
+                ptr_field
+                and getattr(instance, parent._meta.pk.attname) is None
+                and getattr(instance, ptr_field.attname) is not None
+            ):
+                setattr(instance, parent._meta.pk.attname, getattr(instance, ptr_field.attname))
+            parent_updated = updated_parents.get(parent)
+            if parent_updated is None:
+                parent_inserted = _save_parents_native(parent, force_insert_tuple, updated_parents)
+                p_upd = _save_table_native(
+                    parent,
+                    force_insert_lvl=(parent_inserted or issubclass(parent, force_insert_tuple)),
+                    force_update_lvl=False,
+                )
+                if not p_upd:
+                    inserted = True
+                updated_parents[parent] = p_upd
+            elif not parent_updated:
+                inserted = True
+            if ptr_field:
+                setattr(instance, ptr_field.attname, instance._get_pk_val(parent._meta))
+                if ptr_field.is_cached(instance):
+                    ptr_field.delete_cached_value(instance)
+        return inserted
+
+    with transaction.atomic(using=db_alias, savepoint=False):
+        parent_inserted = _save_parents_native(concrete_cls, validated_fi, {})
+        updated = _save_table_native(
+            concrete_cls,
+            force_insert_lvl=bool(validated_fi or parent_inserted),
+            force_update_lvl=force_update,
+        )
+
+    instance._state.db = db_alias
+    instance._state.adding = False
+    if (
+        not concrete_cls._meta.auto_created
+        and post_save.receivers
+        and _signal_has_listeners(post_save, origin, schema._model_weakref)
+    ):
+        post_save.send(
+            sender=origin,
+            instance=instance,
+            created=(not updated),
+            update_fields=resolved_update_fields,
+            raw=False,
+            using=db_alias,
+        )
+    record_native_execution()
+    return True
+
+
+def _try_native_mti_create(
+    qs: QuerySet,
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> tuple[bool, Any]:
+    cls = schema.model
+    concrete_cls = schema._concrete_model
+    if (
+        not schema.standard_save_methods
+        or cls.save is not models.Model.save
+        or not has_standard_save_internals(cls)
+        or cls._save_parents is not models.Model._save_parents
+        or getattr(cls._validate_force_insert, "__func__", None)
+        is not getattr(models.Model._validate_force_insert, "__func__", None)
+        or cls._prepare_related_fields_for_save is not models.Model._prepare_related_fields_for_save
+    ):
+        return False, None
+    if (
+        not concrete_cls._meta.auto_created
+        and pre_save.receivers
+        and _signal_has_listeners(pre_save, cls, schema._model_weakref)
+    ):
+        return False, None
+    if any(isinstance(v, (BaseExpression, Combinable, QuerySet)) for v in kwargs.values()):
+        return False, None
+    if _collect_mti_save_hierarchy(schema) is None:
+        return False, None
+    qs._for_write = True
+    db_alias = _resolve_qs_db(qs, for_write=True)
+    if not is_supported_native_vendor(connections[db_alias]):
+        return False, None
+    obj = cls(**kwargs)
+    handled = _try_native_mti_model_save(
+        obj,
+        schema,
+        force_insert=True,
+        force_update=False,
+        using=db_alias,
+        update_fields=None,
+    )
+    if handled:
+        return True, obj
+    record_fallback_execution("model_inheritance_or_proxy")
+    with suppress_nested_fallback_telemetry():
+        _ORIG_MODEL_METHODS["save"](obj, force_insert=True, using=db_alias)
+    return True, obj
+
+
+def _try_native_mti_refresh_from_db(
+    instance: models.Model,
+    schema: ModelNativeSchema,
+    *,
+    using: str | None = None,
+    fields: Any = None,
+) -> bool:
+    if _is_nested_fallback():
+        return False
+    cls = instance.__class__
+    if not is_standard_base_manager(cls):
+        return False
+    raw_pk = instance.__dict__.get(schema.pk_spec.attname)
+    if raw_pk is None:
+        return False
+    ok_pk, prepped_pk, _ = _prep_write_scalar(schema.pk_spec, raw_pk)
+    if not ok_pk:
+        return False
+
+    db_alias = using or (
+        instance._state.db or _DEFAULT_DB_ALIAS
+        if not router.routers
+        else router.db_for_read(cls, instance=instance)
+    )
+    conn = connections[db_alias]
+    if not is_supported_native_vendor(conn):
+        return False
+
+    inst_dict = instance.__dict__
+    fields_set: set[str] | None = None
+    if fields is None:
+        target_specs = tuple(s for s in schema.concrete_fields if s.attname in inst_dict)
+        if not target_specs:
+            return False
+    else:
+        fields_list = list(fields)
+        if not fields_list:
+            return True
+        fields_set = set(fields_list)
+        prefetched_cache = getattr(instance, "_prefetched_objects_cache", None)
+        if prefetched_cache:
+            for fld in list(fields_set):
+                if fld in prefetched_cache:
+                    prefetched_cache.pop(fld, None)
+                    fields_set.discard(fld)
+            if not fields_set:
+                return True
+        resolved_specs: list[Any] = []
+        seen_att: set[str] = set()
+        for fld in fields_set:
+            sp = schema.fields_by_lookup_name.get(fld)
+            if sp is None:
+                return False
+            if sp.attname not in seen_att:
+                seen_att.add(sp.attname)
+                resolved_specs.append(sp)
+        target_specs = tuple(resolved_specs)
+
+    plan, joins = make_initial_plan(schema)
+    plan = plan.with_filter(NativeFilter.atom(schema.pk_column, "exact", prepped_pk, None), False)
+    col_refs = tuple((s.parent_join_key, s.column) for s in target_specs)
+    plan = _prepare_uuid_exec_plan(plan.with_select_columns(list(col_refs)), conn)
+    is_empty, sql_str, params = plan.compile_select(conn.vendor)
+    if is_empty:
+        raise cls.DoesNotExist(
+            "%s matching query does not exist." % cls._meta.object_name
+        )
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, conn))
+        row = cursor.fetchone()
+    if row is None:
+        raise cls.DoesNotExist(
+            "%s matching query does not exist." % cls._meta.object_name
+        )
+    bool_mask_t, converters = resolve_colref_converters(schema, col_refs, joins, conn)
+    rows_conv = apply_row_converters([row], converters, conn) if converters else [row]
+    final_row = rows_conv[0]
+    for idx, sp in enumerate(target_specs):
+        val = final_row[idx]
+        if bool_mask_t[idx] and val is not None:
+            val = bool(val)
+        inst_dict[sp.attname] = val
+    for rel_field in cls._meta.related_objects + cls._meta.concrete_fields:
+        if (
+            (fields_set is None or rel_field.name in fields_set)
+            and rel_field.is_relation
+            and rel_field.is_cached(instance)
+        ):
+            rel_field.delete_cached_value(instance)
+    instance._state.db = db_alias
+    record_native_execution()
+    return True
+
+
+def _try_native_proxy_model_delete(
+    instance: models.Model,
+    *,
+    using: str | None = None,
+    keep_parents: bool = False,
+) -> tuple[bool, tuple[int, dict[str, int]] | None]:
+    model = instance.__class__
+    if not model._meta.proxy or model.delete is not models.Model.delete:
+        return False, None
+    concrete_cls = model._meta.concrete_model
+    concrete_schema = get_native_schema(concrete_cls)
+    if (
+        concrete_schema is None
+        or concrete_schema.is_mti
+        or concrete_schema.is_composite_pk
+    ):
+        return False, None
+    proxy_schema = get_native_schema(model)
+    if proxy_schema is None:
+        return False, None
+    if (
+        (pre_delete.receivers and _signal_has_listeners(pre_delete, model, proxy_schema._model_weakref))
+        or (post_delete.receivers and _signal_has_listeners(post_delete, model, proxy_schema._model_weakref))
+    ):
+        return False, None
+    ok_del, _ = can_native_delete(concrete_schema)
+    if not ok_del:
+        return False, None
+    ok_proxy_del, _ = can_native_delete(proxy_schema)
+    if not ok_proxy_del:
+        return False, None
+    raw_pk = getattr(instance, concrete_schema.pk_spec.attname)
+    ok_pk, prepped_pk, _ = _prep_write_scalar(concrete_schema.pk_spec, raw_pk)
+    if not ok_pk:
+        return False, None
+    db_alias = using or router.db_for_write(model, instance=instance)
+    conn = connections[db_alias]
+    if not is_supported_native_vendor(conn):
+        return False, None
+    qn = conn.ops.quote_name
+    sql_str = (
+        f"DELETE FROM {qn(concrete_schema.table)} "
+        f"WHERE {qn(concrete_schema.pk_column)} IN (%s)"
+    )
+    pk_params = (prepped_pk,)
+    with transaction.mark_for_rollback_on_error(using=db_alias):
+        wire_ok, wire_res = try_execute_wire_write(conn, sql_str, pk_params)
+        if wire_ok and wire_res is not None:
+            deleted = wire_res[0]
+        else:
+            with conn.cursor() as cursor:
+                cursor.execute(sql_str, resolve_db_params(pk_params, conn))
+                deleted = cursor.rowcount
+    setattr(instance, concrete_cls._meta.pk.attname, None)
+    record_native_execution()
+    deleted_int = int(deleted) if deleted and deleted > 0 else 0
+    return True, (deleted_int, {model._meta.label: deleted_int} if deleted_int else {})
+
+
+def _try_native_mti_update(
+    qs: QuerySet,
+    plan: NativeQueryPlan,
+    schema: ModelNativeSchema,
+    kwargs: dict[str, Any],
+) -> tuple[bool, int]:
+    if schema.is_composite_pk:
+        return False, 0
+    kwargs_by_model: dict[type[models.Model], dict[str, Any]] = {}
+    for key, val in kwargs.items():
+        if isinstance(val, QuerySet):
+            return False, 0
+        spec = schema.fields_by_lookup_name.get(key)
+        if spec is None:
+            return False, 0
+        owner_model = spec.field.model
+        if owner_model not in schema.parent_join_key_by_model:
+            return False, 0
+        kwargs_by_model.setdefault(owner_model, {})[key] = val
+    if not kwargs_by_model:
+        return False, 0
+
+    assign_subquery_dbs: set[str] = set()
+    prepared_targets: list[tuple[type[models.Model], ModelNativeSchema, str | None, list[tuple[str, Any]]]] = []
+    for owner_model, owner_kwargs in kwargs_by_model.items():
+        owner_schema = schema if owner_model is schema.model else get_native_schema(owner_model)
+        if owner_schema is None:
+            return False, 0
+        owner_assigns, owner_reason = prepare_update_assignments(
+            owner_schema,
+            owner_kwargs,
+            subquery_dbs=assign_subquery_dbs,
+            annotations=None,
+        )
+        if owner_reason is not None or owner_assigns is None:
+            return False, 0
+        if not owner_assigns:
+            continue
+        owner_jk = schema.parent_join_key_by_model[owner_model]
+        prepared_targets.append((owner_model, owner_schema, owner_jk, owner_assigns))
+
+    if not prepared_targets:
+        qs._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return True, 0
+
+    qs._for_write = True
+    db_alias = _resolve_qs_db(qs, for_write=True)
+    all_sub_dbs = qs._native_subquery_dbs | assign_subquery_dbs
+    if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
+        return False, 0
+    conn = connections[db_alias]
+    if not is_supported_native_vendor(conn):
+        return False, 0
+
+    if len(prepared_targets) == 1:
+        _, owner_schema, owner_jk, owner_assigns = prepared_targets[0]
+        id_subplan = _prepare_uuid_exec_plan(
+            plan.clone_plan()
+            .with_order_by([])
+            .with_select_columns([(owner_jk, owner_schema.pk_column)]),
+            conn,
+        )
+        upd_plan = NativeQueryPlan(owner_schema.native_schema).with_filter(
+            NativeFilter.in_subquery(owner_schema.pk_column, id_subplan, None), False
+        )
+        upd_plan = _prepare_uuid_exec_plan(upd_plan, conn)
+        is_empty, sql_str, params = upd_plan.compile_update(conn.vendor, owner_assigns)
+        if is_empty:
+            qs._result_cache = None
+            record_native_execution(empty_short_circuit=True)
+            return True, 0
+        try:
+            wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
+            if wire_ok and wire_res is not None:
+                rows_affected = wire_res[0]
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql_str, resolve_db_params(params, conn))
+                    rows_affected = cursor.rowcount
+        except Exception as exc:
+            if conn.in_atomic_block:
+                conn.needs_rollback = True
+                conn.rollback_exc = exc
+            raise
+        qs._result_cache = None
+        record_native_execution()
+        return True, int(rows_affected)
+
+    sel_refs = [(owner_jk, owner_schema.pk_column) for _, owner_schema, owner_jk, _ in prepared_targets]
+    sel_plan = _prepare_uuid_exec_plan(
+        plan.clone_plan().with_order_by([]).with_select_columns(sel_refs), conn
+    )
+    is_empty, sel_sql, sel_params = sel_plan.compile_select(conn.vendor)
+    if is_empty:
+        qs._result_cache = None
+        record_native_execution(empty_short_circuit=True)
+        return True, 0
+
+    with transaction.atomic(using=db_alias, savepoint=False):
+        with conn.cursor() as cursor:
+            cursor.execute(sel_sql, resolve_db_params(sel_params, conn))
+            matched_rows = cursor.fetchall()
+        if not matched_rows:
+            qs._result_cache = None
+            record_native_execution()
+            return True, 0
+        rows_result = 0
+        for idx, (owner_model, owner_schema, _, owner_assigns) in enumerate(prepared_targets):
+            pk_vals = list(dict.fromkeys(r[idx] for r in matched_rows if r[idx] is not None))
+            if not pk_vals:
+                continue
+            prepped_pks: list[Any] = []
+            for pv in pk_vals:
+                ok_p, dp, _ = _prep_write_scalar(owner_schema.pk_spec, pv)
+                if not ok_p:
+                    return False, 0
+                prepped_pks.append(dp)
+            upd_plan = NativeQueryPlan(owner_schema.native_schema).with_filter(
+                NativeFilter.atom(owner_schema.pk_column, "in", prepped_pks, None), False
+            )
+            upd_plan = _prepare_uuid_exec_plan(upd_plan, conn)
+            _, upd_sql, upd_params = upd_plan.compile_update(conn.vendor, owner_assigns)
+            wire_ok, wire_res = try_execute_wire_write(conn, upd_sql, upd_params)
+            if wire_ok and wire_res is not None:
+                rc = int(wire_res[0])
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute(upd_sql, resolve_db_params(upd_params, conn))
+                    rc = int(cursor.rowcount)
+            if owner_model is schema._concrete_model or rows_result == 0:
+                rows_result = rc
+
+    qs._result_cache = None
+    record_native_execution()
+    return True, rows_result
+
+
 def _patched_model_save(
     self: models.Model,
     *,
@@ -8547,6 +9475,34 @@ def _patched_model_save(
             update_fields=update_fields,
         )
         return
+    origin = self.__class__
+    schema = get_native_schema(origin)
+    if schema is not None and schema.is_mti:
+        if _try_native_mti_model_save(
+            self,
+            schema,
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        ):
+            return
+    elif (
+        schema is not None
+        and type(force_insert) is not bool
+        and getattr(origin._validate_force_insert, "__func__", None)
+        is getattr(models.Model._validate_force_insert, "__func__", None)
+        and has_standard_save_internals(origin)
+        and not (
+            not schema._concrete_is_auto_created
+            and pre_save.receivers
+            and _signal_has_listeners(pre_save, origin, schema._model_weakref)
+        )
+    ):
+        if force_insert and (force_update or update_fields):
+            raise ValueError("Cannot force both insert and updating in model saving.")
+        validated_fi = origin._validate_force_insert(force_insert)
+        force_insert = bool(validated_fi)
     native_model_save(
         self,
         force_insert=force_insert,
@@ -8568,6 +9524,11 @@ def _patched_model_refresh_from_db(
             self, using=using, fields=fields, from_queryset=from_queryset
         )
         return
+    if from_queryset is None:
+        schema = get_native_schema(self.__class__)
+        if schema is not None and schema.is_mti:
+            if _try_native_mti_refresh_from_db(self, schema, using=using, fields=fields):
+                return
     native_model_refresh_from_db(
         self,
         using=using,
@@ -8592,6 +9553,12 @@ def _patched_model_delete(
     handled, res, reason = try_native_model_delete(self, using=using, keep_parents=keep_parents)
     if handled and res is not None:
         return res
+    if self.__class__._meta.proxy:
+        p_handled, p_res = _try_native_proxy_model_delete(
+            self, using=using, keep_parents=keep_parents
+        )
+        if p_handled and p_res is not None:
+            return p_res
     if not _is_nested_fallback():
         record_fallback_execution(reason or "has_cascade_or_private_relations")
     with suppress_nested_fallback_telemetry():
@@ -8622,11 +9589,6 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
-    if schema.is_composite_pk and plan.has_joins():
-        if not _is_nested_fallback():
-            record_fallback_execution("has_joins_or_relations")
-        return _ORIG_METHODS["update"](self, **kwargs)
-
     update_annotations = self._native_annotations
     has_blocking_annotations = bool(
         update_annotations
@@ -8639,9 +9601,117 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             for ann in update_annotations.values()
         )
     )
+    if schema.is_composite_pk and plan.has_joins():
+        if (
+            kwargs
+            and not plan.is_distinct()
+            and not plan.has_distinct_on()
+            and not plan.has_group_by()
+            and not has_blocking_annotations
+            and not self._native_has_outer_ref
+        ):
+            assign_subquery_dbs_cpk: set[str] = set()
+            cpk_assigns, cpk_reason = prepare_update_assignments(
+                schema,
+                kwargs,
+                subquery_dbs=assign_subquery_dbs_cpk,
+                annotations=update_annotations,
+            )
+            if cpk_reason is None and cpk_assigns is not None:
+                if not cpk_assigns:
+                    self._result_cache = None
+                    record_native_execution(empty_short_circuit=True)
+                    return 0
+                self._for_write = True
+                db_alias_cpk = _resolve_qs_db(self, for_write=True)
+                all_sub_cpk = self._native_subquery_dbs | assign_subquery_dbs_cpk
+                if not (all_sub_cpk and any(sdb != db_alias_cpk for sdb in all_sub_cpk)):
+                    conn_cpk = connections[db_alias_cpk]
+                    if is_supported_native_vendor(conn_cpk):
+                        pk_refs_cpk = [(pks.parent_join_key, pks.column) for pks in schema.pk_specs]
+                        sel_plan_cpk = _prepare_uuid_exec_plan(
+                            plan.clone_plan().with_order_by([]).with_select_columns(pk_refs_cpk),
+                            conn_cpk,
+                        )
+                        is_empty_cpk, sel_sql_cpk, sel_params_cpk = sel_plan_cpk.compile_select(
+                            conn_cpk.vendor
+                        )
+                        if is_empty_cpk:
+                            self._result_cache = None
+                            record_native_execution(empty_short_circuit=True)
+                            return 0
+                        with conn_cpk.cursor() as cursor:
+                            cursor.execute(sel_sql_cpk, resolve_db_params(sel_params_cpk, conn_cpk))
+                            matched_pks_raw = cursor.fetchall()
+                        if not matched_pks_raw:
+                            self._result_cache = None
+                            record_native_execution()
+                            return 0
+                        pk_rows_prepped: list[list[Any]] = []
+                        ok_all_pks = True
+                        for r_pk in dict.fromkeys(matched_pks_raw):
+                            row_p: list[Any] = []
+                            for pks, rv in zip(schema.pk_specs, r_pk):
+                                ok_one, dp, _ = _prep_write_scalar(pks, rv)
+                                if not ok_one:
+                                    ok_all_pks = False
+                                    break
+                                row_p.append(dp)
+                            if not ok_all_pks:
+                                break
+                            pk_rows_prepped.append(row_p)
+                        if ok_all_pks:
+                            upd_plan_cpk = NativeQueryPlan(schema.native_schema).with_filter(
+                                NativeFilter.tuple_in(
+                                    [(None, pks.column) for pks in schema.pk_specs],
+                                    pk_rows_prepped,
+                                    guard_null=True,
+                                ),
+                                False,
+                            )
+                            upd_plan_cpk = _prepare_uuid_exec_plan(upd_plan_cpk, conn_cpk)
+                            _, upd_sql_cpk, upd_params_cpk = upd_plan_cpk.compile_update(
+                                conn_cpk.vendor, cpk_assigns
+                            )
+                            wire_ok, wire_res = try_execute_wire_write(
+                                conn_cpk, upd_sql_cpk, upd_params_cpk
+                            )
+                            if wire_ok and wire_res is not None:
+                                rc_cpk = int(wire_res[0])
+                            else:
+                                with conn_cpk.cursor() as cursor:
+                                    cursor.execute(
+                                        upd_sql_cpk, resolve_db_params(upd_params_cpk, conn_cpk)
+                                    )
+                                    rc_cpk = int(cursor.rowcount)
+                            self._result_cache = None
+                            record_native_execution()
+                            return rc_cpk
+        if not _is_nested_fallback():
+            record_fallback_execution("has_joins_or_relations")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
+    if schema.is_mti:
+        if (
+            not plan.is_distinct()
+            and not plan.has_distinct_on()
+            and not plan.has_group_by()
+            and not has_blocking_annotations
+            and not self._native_has_outer_ref
+        ):
+            if not kwargs:
+                self._result_cache = None
+                record_native_execution(empty_short_circuit=True)
+                return 0
+            mti_ok, mti_rows = _try_native_mti_update(self, plan, schema, kwargs)
+            if mti_ok:
+                return mti_rows
+        if not _is_nested_fallback():
+            record_fallback_execution("model_inheritance_or_proxy")
+        return _ORIG_METHODS["update"](self, **kwargs)
+
     if (
-        schema.is_mti
-        or plan.is_distinct()
+        plan.is_distinct()
         or plan.has_distinct_on()
         or plan.has_group_by()
         or has_blocking_annotations
@@ -8649,13 +9719,9 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     ):
         if not _is_nested_fallback():
             record_fallback_execution(
-                "model_inheritance_or_proxy"
-                if schema.is_mti
-                else (
-                    "distinct_on_fields"
-                    if (plan.is_distinct() or plan.has_distinct_on())
-                    else "has_annotations_or_expressions"
-                )
+                "distinct_on_fields"
+                if (plan.is_distinct() or plan.has_distinct_on())
+                else "has_annotations_or_expressions"
             )
         return _ORIG_METHODS["update"](self, **kwargs)
 
@@ -9433,6 +10499,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_select_keys",
         "_native_select_refs",
         "_native_select_items",
+        "_native_tuple_packs",
         "_native_joins",
         "_native_order_joins",
         "_native_filtered_relations",
@@ -9490,6 +10557,7 @@ _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS = frozenset(
         "_native_select_keys",
         "_native_select_refs",
         "_native_select_items",
+        "_native_tuple_packs",
         "_native_multi_valued_joins",
         "_native_filter_is_sticky",
         "_native_sticky_used_mv",
@@ -9804,6 +10872,10 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
 
 def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
     """Let Django dispatch a recovery probe to the worker that executes the sync read."""
+    if qs._native_tuple_packs is not None:
+        if qs._query is not None and not is_tracked_query(qs._query):
+            return qs
+        return _build_stock_queryset_for_read(qs, "has_joins_or_relations")
     if not _should_bypass_for_builder():
         return qs if _CIRCUIT_OPEN else None
     if qs._query is not None and not is_tracked_query(qs._query):
@@ -9812,7 +10884,7 @@ def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
 
 
 async def _patched_aget(self: QuerySet, *args, **kwargs) -> Any:
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["aget"](target, *args, **kwargs)
@@ -9836,7 +10908,7 @@ async def _patched_aexists(self: QuerySet) -> bool:
 
 
 async def _patched_afirst(self: QuerySet) -> Any:
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["afirst"](target)
@@ -9844,7 +10916,7 @@ async def _patched_afirst(self: QuerySet) -> Any:
 
 
 async def _patched_alast(self: QuerySet) -> Any:
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["alast"](target)
@@ -9860,7 +10932,7 @@ async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]
 
 
 def _patched_aiter(self: QuerySet):
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return _ASYNC_QS_FALLBACKS["__aiter__"](target)
@@ -9868,7 +10940,7 @@ def _patched_aiter(self: QuerySet):
 
 
 async def _patched_aiterator(self: QuerySet, chunk_size=2000):
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             async for item in _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size):
@@ -9893,7 +10965,7 @@ async def _patched_ain_bulk(
 
 
 async def _patched_aearliest(self: QuerySet, *fields) -> Any:
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["aearliest"](target, *fields)
@@ -9901,7 +10973,7 @@ async def _patched_aearliest(self: QuerySet, *fields) -> Any:
 
 
 async def _patched_alatest(self: QuerySet, *fields) -> Any:
-    if not _FAST_NATIVE_OK:
+    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["alatest"](target, *fields)

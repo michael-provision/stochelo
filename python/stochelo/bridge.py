@@ -1587,46 +1587,46 @@ def resolve_join_path(
             cur_key = m2m_key
             continue
 
-        if not for_select_related:
-            fo_spec = cur_schema.forward_foreign_objects_by_name.get(seg)
-            if fo_spec is not None:
-                target_schema = get_native_schema(fo_spec.target_model)
-                if target_schema is None or not all(
-                    can_join_mti_target(target_schema, tcol) for tcol in fo_spec.to_cols
-                ):
-                    return None, None, None, False, "model_inheritance_or_proxy"
-                next_key = seg if cur_key is None else f"{cur_key}__{seg}"
-                left_jks = [
-                    resolve_mti_join_key(cur_key, sp.parent_join_key) for sp in fo_spec.from_specs
-                ]
-                left_cols = [sp.column for sp in fo_spec.from_specs]
-                extra_on = _build_multi_col_extra_on(left_jks, left_cols, next_key, fo_spec.to_cols)
-                edges.append(
-                    MultiColJoinEdge(
-                        join_key=next_key,
-                        parent_join_key=left_jks[0],
-                        left_col=left_cols[0],
-                        target_schema=target_schema,
-                        right_col=fo_spec.to_cols[0],
-                        nullable=fo_spec.nullable,
-                        is_multi_valued=False,
-                        cache_name=fo_spec.name,
-                        reverse_cache_name=None,
-                        extra_on=extra_on,
+        fo_spec = cur_schema.forward_foreign_objects_by_name.get(seg)
+        if fo_spec is not None:
+            target_schema = get_native_schema(fo_spec.target_model)
+            if target_schema is None or not all(
+                can_join_mti_target(target_schema, tcol) for tcol in fo_spec.to_cols
+            ):
+                return None, None, None, False, "model_inheritance_or_proxy"
+            next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+            left_jks = [
+                resolve_mti_join_key(cur_key, sp.parent_join_key) for sp in fo_spec.from_specs
+            ]
+            left_cols = [sp.column for sp in fo_spec.from_specs]
+            extra_on = _build_multi_col_extra_on(left_jks, left_cols, next_key, fo_spec.to_cols)
+            edges.append(
+                MultiColJoinEdge(
+                    join_key=next_key,
+                    parent_join_key=left_jks[0],
+                    left_col=left_cols[0],
+                    target_schema=target_schema,
+                    right_col=fo_spec.to_cols[0],
+                    nullable=fo_spec.nullable,
+                    is_multi_valued=False,
+                    cache_name=fo_spec.name,
+                    reverse_cache_name=fo_spec.reverse_cache_name if for_select_related else None,
+                    extra_on=extra_on,
+                )
+            )
+            if target_schema.is_mti:
+                edges.extend(
+                    build_mti_target_parent_edges(
+                        target_schema,
+                        next_key,
+                        path_is_left=any(e.nullable for e in edges),
                     )
                 )
-                if target_schema.is_mti:
-                    edges.extend(
-                        build_mti_target_parent_edges(
-                            target_schema,
-                            next_key,
-                            path_is_left=any(e.nullable for e in edges),
-                        )
-                    )
-                cur_schema = target_schema
-                cur_key = next_key
-                continue
+            cur_schema = target_schema
+            cur_key = next_key
+            continue
 
+        if not for_select_related:
             rev_fo = get_reverse_foreign_objects_by_query_name(cur_schema).get(seg)
             if rev_fo is not None:
                 if not rev_fo.is_one_to_one:
@@ -3507,6 +3507,7 @@ def build_native_scalar_expr(
     filter_annotations: dict[str, AnnotationMeta] | None = None,
     allow_mixed_concat: bool = False,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
+    allow_composite_pk_rel: bool = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     if filtered_relations or (
         filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
@@ -3526,6 +3527,7 @@ def build_native_scalar_expr(
                 allow_aggregates=allow_aggregates,
                 filter_annotations=filter_annotations,
                 allow_mixed_concat=allow_mixed_concat,
+                allow_composite_pk_rel=allow_composite_pk_rel,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -3738,7 +3740,12 @@ def build_native_scalar_expr(
                 for_select_related=False,
                 filtered_relations=active_fr or {},
             )
-            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+            if (
+                reason is None
+                and edges is not None
+                and target_schema is not None
+                and join_key is not None
+            ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
                     kind = _field_value_kind(target_spec)
@@ -3785,6 +3792,7 @@ def build_native_scalar_expr(
                 and target_schema_full is not None
                 and join_key_full is not None
                 and allow_other_col
+                and (not target_schema_full.is_composite_pk or allow_composite_pk_rel)
             ):
                 pk_spec = target_schema_full.pk_spec
                 kind = _field_value_kind(pk_spec)
@@ -3930,7 +3938,13 @@ def build_native_scalar_expr(
                 for_select_related=False,
                 filtered_relations=active_fr or {},
             )
-            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+            if (
+                reason is None
+                and edges is not None
+                and target_schema is not None
+                and join_key is not None
+                and (not target_schema.is_composite_pk or allow_composite_pk_rel)
+            ):
                 pk_spec = target_schema.pk_spec
                 kind = _field_value_kind(pk_spec)
                 trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges, target_schema, join_key)
@@ -5646,6 +5660,7 @@ def build_native_agg(
                 allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
+                allow_composite_pk_rel=(not is_distinct),
             )
             if reason is not None or src_meta is None or src_meta.contains_window:
                 return None, reason or "has_annotations_or_expressions"
@@ -6348,6 +6363,414 @@ def _build_lookup_atom(
     return None, "has_unsupported_lookup"
 
 
+def _build_lex_tuple_expr_cmp(
+    lhs_exprs: list[NativeExpr],
+    lookup_name: str,
+    rhs_exprs: list[NativeExpr],
+    rhs_nullables: list[bool],
+) -> NativeFilter:
+    if lookup_name == "exact":
+        combined = NativeFilter.expr_cmp(
+            lhs_exprs[0], "exact", rhs_exprs[0], guard_lhs_null=True, guard_rhs_null=rhs_nullables[0]
+        )
+        for l_e, r_e, r_n in zip(lhs_exprs[1:], rhs_exprs[1:], rhs_nullables[1:]):
+            combined = NativeFilter.combine_and(
+                combined,
+                NativeFilter.expr_cmp(l_e, "exact", r_e, guard_lhs_null=True, guard_rhs_null=r_n),
+            )
+        return combined
+
+    strict_op = "gt" if lookup_name in ("gt", "gte") else "lt"
+    branches: list[NativeFilter] = []
+    arity = len(lhs_exprs)
+    for idx in range(arity):
+        tail_op = lookup_name if idx == arity - 1 else strict_op
+        term = NativeFilter.expr_cmp(
+            lhs_exprs[idx],
+            tail_op,
+            rhs_exprs[idx],
+            guard_lhs_null=True,
+            guard_rhs_null=rhs_nullables[idx],
+        )
+        for p_idx in range(idx - 1, -1, -1):
+            eq_part = NativeFilter.expr_cmp(
+                lhs_exprs[p_idx],
+                "exact",
+                rhs_exprs[p_idx],
+                guard_lhs_null=True,
+                guard_rhs_null=rhs_nullables[p_idx],
+            )
+            term = NativeFilter.combine_and(eq_part, term)
+        branches.append(term)
+    out = branches[0]
+    for br in branches[1:]:
+        out = NativeFilter.combine_or(out, br)
+    return out
+
+
+def _build_tuple_in_subquery_exists_filter(
+    lhs_cols: list[tuple[str | None, str]],
+    lhs_specs: tuple[FieldSpec, ...],
+    value: Any,
+    under_negation: bool,
+    subquery_dbs: set[str] | None,
+    *,
+    allowed_target_model: type[models.Model] | None = None,
+    expected_to_cols: tuple[str, ...] | None = None,
+) -> tuple[NativeFilter | None, str | None]:
+    if isinstance(value, Subquery):
+        if type(value) is not Subquery:
+            return None, "has_annotations_or_expressions"
+        if getattr(value, "extra", None) or value.template != Subquery.template or "query" in value.__dict__:
+            return None, "has_annotations_or_expressions"
+        inner_qs = value.__dict__.get("_native_subquery_qs")
+        if inner_qs is None:
+            return None, "has_annotations_or_expressions"
+    elif isinstance(value, QuerySet):
+        inner_qs = value
+    else:
+        return None, "has_annotations_or_expressions"
+
+    if (
+        getattr(inner_qs, "_deferred_filter", None) is not None
+        and getattr(inner_qs, "_native_plan", None) is not None
+        and drop_valid_tracked_query(inner_qs)
+    ):
+        _neg, _f_args, _f_kwargs = inner_qs._deferred_filter
+        inner_qs._deferred_filter = None
+        inner_qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
+
+    if has_non_shadow_query(inner_qs):
+        from stochelo.query_recovery import can_recover_queryset
+
+        if can_recover_queryset(inner_qs) is not None:
+            recovered_inner = inner_qs._clone()
+            if getattr(recovered_inner, "_native_plan", None) is not None:
+                inner_qs = recovered_inner
+            else:
+                return None, "direct_query_access"
+        else:
+            return None, "direct_query_access"
+
+    if getattr(inner_qs, "_native_has_outer_ref", False):
+        return None, "has_annotations_or_expressions"
+
+    inner_plan: NativeQueryPlan | None = getattr(inner_qs, "_native_plan", None)
+    inner_schema: ModelNativeSchema | None = getattr(inner_qs, "_native_schema", None)
+    if inner_plan is None or inner_schema is None:
+        return None, "has_annotations_or_expressions"
+
+    if (
+        inner_plan.is_sliced()
+        or inner_plan.has_group_by()
+        or bool(getattr(inner_qs, "_native_has_agg_annotations", False))
+        or inner_plan.has_qualify()
+        or inner_plan.has_distinct_on()
+        or inner_plan.window_feature_flags()[0]
+    ):
+        return None, "has_annotations_or_expressions"
+
+    local_sub_dbs: set[str] = set()
+    inner_db = getattr(inner_qs, "_db", None)
+    if inner_db is not None:
+        local_sub_dbs.add(inner_db)
+    inner_nested_dbs = getattr(inner_qs, "_native_subquery_dbs", ())
+    if inner_nested_dbs:
+        local_sub_dbs.update(inner_nested_dbs)
+    if local_sub_dbs and subquery_dbs is None:
+        return None, "has_annotations_or_expressions"
+
+    arity = len(lhs_cols)
+    rhs_entries: list[tuple[NativeExpr, str, bool]] = []
+    has_values = inner_qs._fields is not None
+    inner_joins = getattr(inner_qs, "_native_joins", {})
+
+    if not has_values:
+        if allowed_target_model is not None and not issubclass(
+            inner_qs.model, allowed_target_model._meta.concrete_model
+        ):
+            return None, "has_joins_or_relations"
+        if expected_to_cols is not None:
+            if len(expected_to_cols) != arity:
+                return None, "has_annotations_or_expressions"
+            for t_col in expected_to_cols:
+                t_sp = inner_schema.fields_by_column.get(t_col)
+                if t_sp is None:
+                    return None, "has_annotations_or_expressions"
+                rk = _field_value_kind(t_sp)
+                if rk == "other":
+                    return None, "has_annotations_or_expressions"
+                rhs_entries.append((NativeExpr.col(t_sp.column, t_sp.parent_join_key), rk, t_sp.nullable))
+        elif inner_schema.is_composite_pk and len(inner_schema.pk_specs) == arity:
+            for pks in inner_schema.pk_specs:
+                rk = _field_value_kind(pks)
+                if rk == "other":
+                    return None, "has_annotations_or_expressions"
+                rhs_entries.append((NativeExpr.col(pks.column, pks.parent_join_key), rk, pks.nullable))
+        else:
+            return None, "has_annotations_or_expressions"
+    else:
+        inner_select_items = getattr(inner_qs, "_native_select_items", ())
+        if len(inner_select_items) != arity:
+            return None, "has_annotations_or_expressions"
+        for kind, payload in inner_select_items:
+            if kind == "col":
+                col_jk, col_name = payload
+                if col_jk is None:
+                    t_sp = inner_schema.fields_by_column.get(col_name)
+                else:
+                    edge = inner_joins.get(col_jk)
+                    t_sp = edge.target_schema.fields_by_column.get(col_name) if edge is not None else None
+                if t_sp is None:
+                    return None, "has_annotations_or_expressions"
+                rk = _field_value_kind(t_sp)
+                if rk == "other":
+                    return None, "has_annotations_or_expressions"
+                rhs_entries.append((NativeExpr.col(col_name, col_jk), rk, t_sp.nullable))
+            elif kind == "expr":
+                _, expr_meta = payload
+                if expr_meta is None or expr_meta.contains_window or expr_meta.contains_agg:
+                    return None, "has_annotations_or_expressions"
+                if expr_meta.value_kind in ("other", "null"):
+                    return None, "has_annotations_or_expressions"
+                rhs_entries.append((expr_meta.native_expr, expr_meta.value_kind, expr_meta.nullable))
+            else:
+                return None, "has_annotations_or_expressions"
+
+    for l_sp, (_, r_kind, r_null) in zip(lhs_specs, rhs_entries):
+        l_kind = _field_value_kind(l_sp)
+        if l_kind == "other" or not _kinds_comparable(l_kind, r_kind):
+            return None, "has_annotations_or_expressions"
+        if under_negation and (l_sp.nullable or r_null):
+            return None, "has_annotations_or_expressions"
+
+    corr_filter: NativeFilter | None = None
+    for (l_jk, l_col), l_sp, (r_expr, _, _) in zip(lhs_cols, lhs_specs, rhs_entries):
+        eq_atom = NativeFilter.expr_cmp(
+            r_expr,
+            "exact",
+            NativeExpr.outer_col(l_col, l_jk, 1),
+            guard_lhs_null=True,
+            guard_rhs_null=l_sp.nullable,
+        )
+        corr_filter = eq_atom if corr_filter is None else NativeFilter.combine_and(corr_filter, eq_atom)
+
+    assert corr_filter is not None
+    sub_plan = inner_plan.clone_plan().with_order_by([]).with_filter(corr_filter, False)
+    if local_sub_dbs and subquery_dbs is not None:
+        subquery_dbs.update(local_sub_dbs)
+    return NativeFilter.exists(sub_plan), None
+
+
+def _build_composite_pk_filter_ext(
+    outer_schema: ModelNativeSchema,
+    target_schema: ModelNativeSchema,
+    lookup_name: str,
+    value: Any,
+    join_key: str | None,
+    under_negation: bool,
+    annotations: dict[str, AnnotationMeta],
+    required_joins: dict[str, JoinEdge],
+    outer_ctx: OuterRefContext | None,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if not target_schema.is_composite_pk or not target_schema.pk_specs:
+        return None, "has_unsupported_lookup"
+
+    pk_specs = target_schema.pk_specs
+    arity = len(pk_specs)
+    cols = [(resolve_mti_join_key(join_key, s.parent_join_key), s.column) for s in pk_specs]
+
+    if lookup_name in ("exact", "gt", "gte", "lt", "lte"):
+        if type(value) is OuterRef:
+            if outer_ctx is None:
+                return None, "has_outer_ref"
+            unwrapped = _unwrap_outer_ref(value)
+            if unwrapped is None:
+                return None, "has_unsupported_lookup"
+            depth, outer_name = unwrapped
+            cur_outer: OuterRefContext | None = outer_ctx
+            for _ in range(depth - 1):
+                if cur_outer is None:
+                    return None, "has_unsupported_lookup"
+                cur_outer = cur_outer.parent
+            if cur_outer is None:
+                return None, "has_unsupported_lookup"
+            if (
+                outer_name == "pk"
+                and cur_outer.schema.is_composite_pk
+                and len(cur_outer.schema.pk_specs) == arity
+            ):
+                lhs_exprs = [NativeExpr.col(col, jk) for jk, col in cols]
+                rhs_exprs: list[NativeExpr] = []
+                rhs_nulls: list[bool] = []
+                for l_sp, o_sp in zip(pk_specs, cur_outer.schema.pk_specs):
+                    l_k = _field_value_kind(l_sp)
+                    o_k = _field_value_kind(o_sp)
+                    if l_k == "other" or o_k == "other" or not _kinds_comparable(l_k, o_k):
+                        return None, "has_unsupported_lookup"
+                    rhs_exprs.append(NativeExpr.outer_col(o_sp.column, o_sp.parent_join_key, depth))
+                    rhs_nulls.append(o_sp.nullable)
+                return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs, rhs_nulls), None
+            return None, "has_unsupported_lookup"
+
+        if (
+            isinstance(value, (tuple, list))
+            and len(value) == arity
+            and any(isinstance(el, (BaseExpression, Combinable)) for el in value)
+        ):
+            lhs_exprs = [NativeExpr.col(col, jk) for jk, col in cols]
+            rhs_exprs = []
+            rhs_nulls = []
+            for sp, raw_el in zip(pk_specs, value):
+                l_k = _field_value_kind(sp)
+                if l_k == "other":
+                    return None, "has_annotations_or_expressions"
+                if isinstance(raw_el, (BaseExpression, Combinable)):
+                    if type(raw_el) is OuterRef and outer_ctx is None:
+                        return None, "has_outer_ref"
+                    el_meta, el_reason = build_native_scalar_expr(
+                        outer_schema,
+                        raw_el,
+                        annotations,
+                        required_joins,
+                        allow_multi_valued=False,
+                        outer_ctx=outer_ctx,
+                        subquery_dbs=subquery_dbs,
+                    )
+                    if (
+                        el_reason is not None
+                        or el_meta is None
+                        or el_meta.contains_window
+                        or el_meta.value_kind == "null"
+                        or not _kinds_comparable(l_k, el_meta.value_kind)
+                    ):
+                        return None, el_reason or "has_annotations_or_expressions"
+                    rhs_exprs.append(el_meta.native_expr)
+                    rhs_nulls.append(_rhs_needs_null_guard(el_meta))
+                else:
+                    if raw_el is None:
+                        return None, "has_unsupported_lookup"
+                    ok_v, pv = _prep_scalar_value(sp, raw_el, lookup_name)
+                    if not ok_v:
+                        return None, "has_unsupported_lookup"
+                    lit_e = NativeExpr.lit(pv)
+                    if l_k == "decimal":
+                        lit_e = NativeExpr.cast_numeric(lit_e)
+                    rhs_exprs.append(lit_e)
+                    rhs_nulls.append(False)
+            return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs, rhs_nulls), None
+
+    if lookup_name == "in":
+        if isinstance(value, (QuerySet, Subquery)):
+            return _build_tuple_in_subquery_exists_filter(
+                cols,
+                pk_specs,
+                value,
+                under_negation,
+                subquery_dbs,
+            )
+        if is_supported_in_iterable(value):
+            mat_rows = list(value)
+            has_expr_el = any(
+                isinstance(row, (tuple, list))
+                and len(row) == arity
+                and any(isinstance(el, (BaseExpression, Combinable)) for el in row)
+                for row in mat_rows
+            )
+            if has_expr_el:
+                if not mat_rows:
+                    return NativeFilter.always_false(), None
+                lhs_exprs = [NativeExpr.col(col, jk) for jk, col in cols]
+                row_filters: list[NativeFilter] = []
+                for row in mat_rows:
+                    if not isinstance(row, (tuple, list)) or len(row) != arity:
+                        return None, "has_unsupported_lookup"
+                    r_exprs: list[NativeExpr] = []
+                    r_nulls: list[bool] = []
+                    row_has_none = False
+                    for sp, raw_el in zip(pk_specs, row):
+                        l_k = _field_value_kind(sp)
+                        if l_k == "other":
+                            return None, "has_annotations_or_expressions"
+                        if raw_el is None:
+                            row_has_none = True
+                            break
+                        if isinstance(raw_el, (BaseExpression, Combinable)):
+                            if type(raw_el) is OuterRef and outer_ctx is None:
+                                return None, "has_outer_ref"
+                            el_meta, el_reason = build_native_scalar_expr(
+                                outer_schema,
+                                raw_el,
+                                annotations,
+                                required_joins,
+                                allow_multi_valued=False,
+                                outer_ctx=outer_ctx,
+                                subquery_dbs=subquery_dbs,
+                            )
+                            if (
+                                el_reason is not None
+                                or el_meta is None
+                                or el_meta.contains_window
+                                or el_meta.value_kind == "null"
+                                or not _kinds_comparable(l_k, el_meta.value_kind)
+                            ):
+                                return None, el_reason or "has_annotations_or_expressions"
+                            r_exprs.append(el_meta.native_expr)
+                            r_nulls.append(_rhs_needs_null_guard(el_meta))
+                        else:
+                            ok_v, pv = _prep_scalar_value(sp, raw_el, "in")
+                            if not ok_v:
+                                return None, "has_unsupported_lookup"
+                            lit_e = NativeExpr.lit(pv)
+                            if l_k == "decimal":
+                                lit_e = NativeExpr.cast_numeric(lit_e)
+                            r_exprs.append(lit_e)
+                            r_nulls.append(False)
+                    if not row_has_none:
+                        row_filters.append(
+                            _build_lex_tuple_expr_cmp(lhs_exprs, "exact", r_exprs, r_nulls)
+                        )
+                if not row_filters:
+                    return NativeFilter.always_false(), None
+                out_f = row_filters[0]
+                for rf in row_filters[1:]:
+                    out_f = NativeFilter.combine_or(out_f, rf)
+                return out_f, None
+            value = mat_rows
+
+    return build_composite_pk_filter(
+        sys.modules[__name__], target_schema, lookup_name, value, join_key, under_negation
+    )
+
+
+def _build_foreign_object_filter_ext(
+    fo_spec: Any,
+    lookup_name: str,
+    value: Any,
+    join_key: str | None,
+    under_negation: bool,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    if lookup_name == "in" and isinstance(value, (QuerySet, Subquery)) and len(fo_spec.from_specs) >= 2:
+        cols = [
+            (resolve_mti_join_key(join_key, s.parent_join_key), s.column)
+            for s in fo_spec.from_specs
+        ]
+        return _build_tuple_in_subquery_exists_filter(
+            cols,
+            fo_spec.from_specs,
+            value,
+            under_negation,
+            subquery_dbs,
+            allowed_target_model=fo_spec.target_model,
+            expected_to_cols=fo_spec.to_cols,
+        )
+    return build_foreign_object_filter(
+        sys.modules[__name__], fo_spec, lookup_name, value, join_key, under_negation
+    )
+
+
 def _build_reverse_rel_atom(
     target_schema: ModelNativeSchema,
     join_key: str,
@@ -6357,6 +6780,77 @@ def _build_reverse_rel_atom(
     current_negated: bool = False,
     path_nullable: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
+    if target_schema.is_composite_pk and target_schema.pk_specs:
+        pk_specs = target_schema.pk_specs
+        arity = len(pk_specs)
+        cols = [(resolve_mti_join_key(join_key, s.parent_join_key), s.column) for s in pk_specs]
+        concrete_target = target_schema.model._meta.concrete_model
+        if lookup_name == "isnull":
+            if type(value) is not bool:
+                return None, "has_unsupported_lookup"
+            atoms = [NativeFilter.atom(col, "isnull", value, jk) for jk, col in cols]
+            combined = atoms[0]
+            for atom in atoms[1:]:
+                combined = (
+                    NativeFilter.combine_or(combined, atom)
+                    if value
+                    else NativeFilter.combine_and(combined, atom)
+                )
+            return combined, None
+        if lookup_name in ("exact", "gt", "gte", "lt", "lte"):
+            if value is None and lookup_name == "exact":
+                atoms = [NativeFilter.atom(col, "isnull", True, jk) for jk, col in cols]
+                combined = atoms[0]
+                for atom in atoms[1:]:
+                    combined = NativeFilter.combine_or(combined, atom)
+                return combined, None
+            if isinstance(value, concrete_target):
+                if not value._is_pk_set():
+                    return None, "has_unsupported_lookup"
+                raw_vals = tuple(getattr(value, s.attname) for s in pk_specs)
+            elif isinstance(value, (tuple, list)) and len(value) == arity:
+                raw_vals = tuple(value)
+            else:
+                return None, "has_unsupported_lookup"
+            prepped_vals: list[Any] = []
+            for sp, raw_v in zip(pk_specs, raw_vals):
+                if raw_v is None:
+                    prepped_vals.append(None)
+                    continue
+                ok_v, pv = _prep_scalar_value(sp, raw_v, lookup_name)
+                if not ok_v:
+                    return None, "has_unsupported_lookup"
+                prepped_vals.append(pv)
+            return NativeFilter.tuple_cmp(cols, lookup_name, prepped_vals, guard_null=True), None
+        if lookup_name == "in":
+            if not is_supported_in_iterable(value):
+                return None, "has_unsupported_lookup"
+            prepped_rows: list[list[Any]] = []
+            for item in value:
+                if item is None:
+                    prepped_rows.append([None] * arity)
+                    continue
+                if isinstance(item, concrete_target):
+                    if not item._is_pk_set():
+                        return None, "has_unsupported_lookup"
+                    row_raw = tuple(getattr(item, s.attname) for s in pk_specs)
+                elif isinstance(item, (tuple, list)) and len(item) == arity:
+                    row_raw = tuple(item)
+                else:
+                    return None, "has_unsupported_lookup"
+                p_row: list[Any] = []
+                for sp, raw_v in zip(pk_specs, row_raw):
+                    if raw_v is None:
+                        p_row.append(None)
+                        continue
+                    ok_v, pv = _prep_scalar_value(sp, raw_v, "in")
+                    if not ok_v:
+                        return None, "has_unsupported_lookup"
+                    p_row.append(pv)
+                prepped_rows.append(p_row)
+            return NativeFilter.tuple_in(cols, prepped_rows, guard_null=True), None
+        return None, "has_unsupported_lookup"
+
     pk_spec = target_schema.pk_spec
     if lookup_name == "isnull":
         if type(value) is not bool:
@@ -6369,6 +6863,13 @@ def _build_reverse_rel_atom(
         if not ok:
             return None, "has_unsupported_lookup"
         return NativeFilter.atom(pk_spec.column, "exact", prepped, join_key), None
+    if lookup_name in ("gt", "gte", "lt", "lte"):
+        if value is None:
+            return None, "has_unsupported_lookup"
+        ok, prepped = _prep_target_pk_value(target_schema, value)
+        if not ok:
+            return None, "has_unsupported_lookup"
+        return NativeFilter.atom(pk_spec.column, lookup_name, prepped, join_key), None
     if lookup_name == "in":
         if not is_supported_in_iterable(value):
             return None, "has_unsupported_lookup"
@@ -6658,6 +7159,19 @@ def _build_reverse_rel_in_subquery(
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
+    if target_schema.is_composite_pk and target_schema.pk_specs:
+        cols = [
+            (resolve_mti_join_key(join_key, s.parent_join_key), s.column)
+            for s in target_schema.pk_specs
+        ]
+        return _build_tuple_in_subquery_exists_filter(
+            cols,
+            target_schema.pk_specs,
+            value,
+            under_negation,
+            subquery_dbs,
+            allowed_target_model=target_schema.model,
+        )
     if (
         isinstance(value, QuerySet)
         and value._fields is None
@@ -7519,8 +8033,17 @@ def _build_atom_filter(
 
     if len(parts) == 1:
         if schema.is_composite_pk and parts[0] == "pk":
-            wf, reason = build_composite_pk_filter(
-                sys.modules[__name__], schema, "exact", value, None, under_negation
+            wf, reason = _build_composite_pk_filter_ext(
+                schema,
+                schema,
+                "exact",
+                value,
+                None,
+                under_negation,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
             )
             return wf, None, None, reason
         spec = schema.fields_by_lookup_name.get(parts[0])
@@ -7529,8 +8052,8 @@ def _build_atom_filter(
             return wf, None, None, reason
         fo_spec = schema.forward_foreign_objects_by_name.get(parts[0])
         if fo_spec is not None:
-            wf, reason = build_foreign_object_filter(
-                sys.modules[__name__], fo_spec, "exact", value, None, under_negation
+            wf, reason = _build_foreign_object_filter_ext(
+                fo_spec, "exact", value, None, under_negation, subquery_dbs
             )
             return wf, None, None, reason
         # Check reverse O2O, reverse FK, or M2M exact match (e.g. filter(profile=p) / filter(books=b) / filter(books=Subquery(...)))
@@ -7545,6 +8068,8 @@ def _build_atom_filter(
                 and join_key is not None
             ):
                 if is_expr_rhs:
+                    if target_schema.is_composite_pk:
+                        return None, None, None, "has_annotations_or_expressions"
                     return _finalize_joined_atom(
                         edges,
                         join_key,
@@ -7576,13 +8101,17 @@ def _build_atom_filter(
     if len(parts) == 2:
         part0, part1 = parts
         if schema.is_composite_pk and part0 == "pk":
-            wf, reason = build_composite_pk_filter(
-                sys.modules[__name__],
+            wf, reason = _build_composite_pk_filter_ext(
+                schema,
                 schema,
                 part1,
                 _coerce_ext_in_value(part1, value),
                 None,
                 under_negation,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
             )
             return wf, None, None, reason
         fk_spec = schema.forward_fks_by_name.get(part0)
@@ -7608,6 +8137,30 @@ def _build_atom_filter(
                     "exact",
                     eff_fk_jk,
                     path_nullable=any(e.nullable for e in edges_fk),
+                )
+                if reason is not None:
+                    return None, None, None, reason
+                _record_edges(required_joins, edges_fk)
+                return wf, None, None, None
+            if (
+                fk_reason is None
+                and edges_fk
+                and target_schema is not None
+                and fk_jk is not None
+                and part1 == "pk"
+                and target_schema.is_composite_pk
+            ):
+                wf, reason = _build_composite_pk_filter_ext(
+                    schema,
+                    target_schema,
+                    "exact",
+                    value,
+                    fk_jk,
+                    under_negation,
+                    annotations,
+                    required_joins,
+                    outer_ctx,
+                    subquery_dbs,
                 )
                 if reason is not None:
                     return None, None, None, reason
@@ -7649,9 +8202,34 @@ def _build_atom_filter(
                     _record_edges(required_joins, edges_fo)
                     return wf, None, None, None
                 if (
+                    fo_reason is None
+                    and edges_fo
+                    and target_schema_fo is not None
+                    and fo_jk is not None
+                    and part1 == "pk"
+                    and target_schema_fo.is_composite_pk
+                ):
+                    wf, reason = _build_composite_pk_filter_ext(
+                        schema,
+                        target_schema_fo,
+                        "exact",
+                        value,
+                        fo_jk,
+                        under_negation,
+                        annotations,
+                        required_joins,
+                        outer_ctx,
+                        subquery_dbs,
+                    )
+                    if reason is not None:
+                        return None, None, None, reason
+                    _record_edges(required_joins, edges_fo)
+                    return wf, None, None, None
+                if (
                     target_schema_fo is None
                     or (
                         part1 not in target_schema_fo.fields_by_lookup_name
+                        and not (part1 == "pk" and target_schema_fo.is_composite_pk)
                         and part1 not in target_schema_fo.forward_foreign_objects_by_name
                         and part1 not in get_reverse_rels_by_query_name(target_schema_fo)
                         and part1 not in get_m2m_rels_by_query_name(target_schema_fo)
@@ -7659,13 +8237,13 @@ def _build_atom_filter(
                         and part1 not in get_m2m_foreign_objects_by_query_name(target_schema_fo)
                     )
                 ):
-                    wf, reason = build_foreign_object_filter(
-                        sys.modules[__name__],
+                    wf, reason = _build_foreign_object_filter_ext(
                         fo_spec,
                         part1,
                         _coerce_ext_in_value(part1, value),
                         None,
                         under_negation,
+                        subquery_dbs,
                     )
                     return wf, None, None, reason
             spec = schema.fields_by_lookup_name.get(part0)
@@ -7777,6 +8355,33 @@ def _build_atom_filter(
         and edges1 is not None
         and target_schema1 is not None
         and join_key1 is not None
+        and parts[-1] == "pk"
+        and target_schema1.is_composite_pk
+    ):
+        return _finalize_joined_atom(
+            edges1,
+            join_key1,
+            has_mv1,
+            "exact",
+            lambda jk, ts=target_schema1: _build_composite_pk_filter_ext(
+                schema,
+                ts,
+                "exact",
+                value,
+                jk,
+                under_negation,
+                annotations,
+                required_joins,
+                outer_ctx,
+                subquery_dbs,
+            ),
+        )
+
+    if (
+        reason1 is None
+        and edges1 is not None
+        and target_schema1 is not None
+        and join_key1 is not None
         and parts[-1] in target_schema1.forward_foreign_objects_by_name
     ):
         target_fo1 = target_schema1.forward_foreign_objects_by_name[parts[-1]]
@@ -7785,8 +8390,8 @@ def _build_atom_filter(
             join_key1,
             has_mv1,
             "exact",
-            lambda jk, fo=target_fo1: build_foreign_object_filter(
-                sys.modules[__name__], fo, "exact", value, jk, under_negation
+            lambda jk, fo=target_fo1: _build_foreign_object_filter_ext(
+                fo, "exact", value, jk, under_negation, subquery_dbs
             ),
         )
 
@@ -7796,7 +8401,7 @@ def _build_atom_filter(
         and edges1 is not None
         and target_schema1 is not None
         and join_key1 is not None
-        and parts[-1] in ("isnull", "exact", "in")
+        and parts[-1] in ("isnull", "exact", "in", "gt", "gte", "lt", "lte")
         and parts[-1] not in target_schema1.fields_by_lookup_name
     ):
         if (
@@ -7827,7 +8432,12 @@ def _build_atom_filter(
                         subquery_dbs=subquery_dbs,
                     ),
                 )
-            if parts[-1] == "exact" and is_expr_rhs and not isinstance(value, QuerySet):
+            if (
+                parts[-1] == "exact"
+                and is_expr_rhs
+                and not isinstance(value, QuerySet)
+                and not target_schema1.is_composite_pk
+            ):
                 return _finalize_joined_atom(
                     edges1,
                     join_key1,
@@ -7877,6 +8487,25 @@ def _build_atom_filter(
         ):
             target_field_name = parts[-2]
             lookup_name = parts[-1]
+            if target_field_name == "pk" and target_schema2.is_composite_pk:
+                return _finalize_joined_atom(
+                    edges2,
+                    join_key2,
+                    has_mv2,
+                    lookup_name,
+                    lambda jk, ts=target_schema2, lkp=lookup_name: _build_composite_pk_filter_ext(
+                        schema,
+                        ts,
+                        lkp,
+                        _coerce_ext_in_value(lkp, value),
+                        jk,
+                        under_negation,
+                        annotations,
+                        required_joins,
+                        outer_ctx,
+                        subquery_dbs,
+                    ),
+                )
             target_spec = target_schema2.fields_by_lookup_name.get(target_field_name)
             if target_spec is not None and not (
                 target_spec.is_foreign_key
@@ -7913,13 +8542,13 @@ def _build_atom_filter(
                     join_key2,
                     has_mv2,
                     lookup_name,
-                    lambda jk, fo=target_fo2, lkp=lookup_name: build_foreign_object_filter(
-                        sys.modules[__name__],
+                    lambda jk, fo=target_fo2, lkp=lookup_name: _build_foreign_object_filter_ext(
                         fo,
                         lkp,
                         _coerce_ext_in_value(lkp, value),
                         jk,
                         under_negation,
+                        subquery_dbs,
                     ),
                 )
 
@@ -9048,7 +9677,12 @@ def build_native_order_by(
                 for_select_related=False,
                 filtered_relations=active_fr or {},
             )
-            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+            if (
+                reason is None
+                and edges is not None
+                and target_schema is not None
+                and join_key is not None
+            ):
                 target_field_name = parts[-1]
                 target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
                 if target_spec is not None and not (
@@ -9308,7 +9942,12 @@ def build_native_select_fields(
                 for_select_related=False,
                 filtered_relations=active_fr or {},
             )
-            if reason is None and edges is not None and target_schema is not None and join_key is not None:
+            if (
+                reason is None
+                and edges is not None
+                and target_schema is not None
+                and join_key is not None
+            ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
                     _record_edges(required_joins, edges)
@@ -9335,6 +9974,8 @@ def build_native_select_fields(
                 and edges_rel is not None
                 and target_schema_rel is not None
                 and join_key_rel is not None
+                and not target_schema_rel.is_composite_pk
+                and not isinstance(edges_rel[-1], MultiColJoinEdge)
             ):
                 trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
                     edges_rel, target_schema_rel, join_key_rel
@@ -9389,30 +10030,156 @@ def build_native_select_fields(
             continue
 
         # Reverse relation or FilteredRelation PK selection (e.g. Author.objects.values("id", "books"))
-        edges_rev, target_schema_rev, join_key_rev, _, reason_rev = resolve_join_path(
-            schema,
-            [item],
-            allow_multi_valued=True,
-            for_select_related=False,
-            filtered_relations=active_fr or {},
-        )
-        if (
-            reason_rev is None
-            and edges_rev is not None
-            and target_schema_rev is not None
-            and join_key_rev is not None
-        ):
-            trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
-                edges_rev, target_schema_rev, join_key_rev
+        if item not in schema.forward_foreign_objects_by_name:
+            edges_rev, target_schema_rev, join_key_rev, _, reason_rev = resolve_join_path(
+                schema,
+                [item],
+                allow_multi_valued=True,
+                for_select_related=False,
+                filtered_relations=active_fr or {},
             )
-            _record_edges(required_joins, trimmed_edges)
-            out_keys.append(item)
-            out_items.append(("col", (eff_jk, eff_col)))
-            continue
+            if (
+                reason_rev is None
+                and edges_rev is not None
+                and target_schema_rev is not None
+                and join_key_rev is not None
+                and not target_schema_rev.is_composite_pk
+                and not isinstance(edges_rev[-1], MultiColJoinEdge)
+            ):
+                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                    edges_rev, target_schema_rev, join_key_rev
+                )
+                _record_edges(required_joins, trimmed_edges)
+                out_keys.append(item)
+                out_items.append(("col", (eff_jk, eff_col)))
+                continue
 
         return None, None, {}, "has_joins_or_relations"
 
     return tuple(out_keys), tuple(out_items), required_joins, None
+
+
+def build_native_select_fields_with_packs(
+    schema: ModelNativeSchema,
+    fields: tuple[Any, ...],
+    annotations: dict[str, AnnotationMeta] | None = None,
+    filtered_relations: dict[str, FilteredRelationMeta] | None = None,
+) -> tuple[
+    tuple[str, ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    dict[str, JoinEdge],
+    tuple[tuple[str, int | tuple[int, ...]], ...] | None,
+    str | None,
+]:
+    if not fields:
+        keys, items, req_joins, reason = build_native_select_fields(
+            schema, fields, annotations, filtered_relations
+        )
+        return keys, items, req_joins, None, reason
+
+    needs_pack = False
+    for item in fields:
+        if not isinstance(item, str):
+            return None, None, {}, None, "has_annotations_or_expressions"
+        if (schema.is_composite_pk and item == "pk") or (
+            item in schema.forward_foreign_objects_by_name
+        ):
+            needs_pack = True
+            break
+        if "__" in item and item.endswith("__pk"):
+            needs_pack = True
+            break
+
+    if not needs_pack:
+        keys, items, req_joins, reason = build_native_select_fields(
+            schema, fields, annotations, filtered_relations
+        )
+        return keys, items, req_joins, None, reason
+
+    active_fr = _get_active_filtered_relations(filtered_relations)
+    ann_map = annotations or {}
+    out_keys: list[str] = []
+    sql_items: list[tuple[str, Any]] = []
+    col_ref_to_idx: dict[tuple[str | None, str], int] = {}
+    pack_entries: list[tuple[str, int | tuple[int, ...]]] = []
+    required_joins: dict[str, JoinEdge] = {}
+    has_tuple_pack = False
+
+    def _add_col_ref(ref: tuple[str | None, str]) -> int:
+        idx = col_ref_to_idx.get(ref)
+        if idx is None:
+            idx = len(sql_items)
+            col_ref_to_idx[ref] = idx
+            sql_items.append(("col", ref))
+        return idx
+
+    for item in fields:
+        if schema.is_composite_pk and item == "pk":
+            idxs = tuple(
+                _add_col_ref((pks.parent_join_key, pks.column)) for pks in schema.pk_specs
+            )
+            out_keys.append("pk")
+            pack_entries.append(("pk", idxs))
+            has_tuple_pack = True
+            continue
+
+        fo_spec = schema.forward_foreign_objects_by_name.get(item)
+        if fo_spec is not None:
+            idxs = tuple(
+                _add_col_ref((sp.parent_join_key, sp.column)) for sp in fo_spec.from_specs
+            )
+            out_keys.append(item)
+            if len(idxs) == 1:
+                pack_entries.append((item, idxs[0]))
+            else:
+                pack_entries.append((item, idxs))
+                has_tuple_pack = True
+            continue
+
+        if "__" in item and item.endswith("__pk"):
+            parts = item.split("__")
+            edges_p, t_schema_p, jk_p, _, r_p = resolve_join_path(
+                schema,
+                parts[:-1],
+                allow_multi_valued=True,
+                for_select_related=False,
+                filtered_relations=active_fr or {},
+            )
+            if (
+                r_p is None
+                and edges_p is not None
+                and t_schema_p is not None
+                and jk_p is not None
+                and t_schema_p.is_composite_pk
+            ):
+                _record_edges(required_joins, edges_p)
+                idxs = tuple(
+                    _add_col_ref((resolve_mti_join_key(jk_p, pks.parent_join_key), pks.column))
+                    for pks in t_schema_p.pk_specs
+                )
+                out_keys.append(item)
+                pack_entries.append((item, idxs))
+                has_tuple_pack = True
+                continue
+
+        single_keys, single_items, single_joins, single_reason = build_native_select_fields(
+            schema, (item,), ann_map, active_fr or {}
+        )
+        if single_reason is not None or single_keys is None or single_items is None:
+            return None, None, {}, None, single_reason or "has_joins_or_relations"
+        _record_edges(required_joins, list(single_joins.values()))
+        s_kind, s_payload = single_items[0]
+        if s_kind == "col":
+            idx = _add_col_ref(s_payload)
+        else:
+            idx = len(sql_items)
+            sql_items.append((s_kind, s_payload))
+        out_keys.append(single_keys[0])
+        pack_entries.append((single_keys[0], idx))
+
+    if not has_tuple_pack:
+        return tuple(out_keys), tuple(sql_items), required_joins, None, None
+    return tuple(out_keys), tuple(sql_items), required_joins, tuple(pack_entries), None
 
 
 def apply_row_converters(
@@ -10028,6 +10795,7 @@ def prepare_create_payload(
     provided_py_by_attname: dict[str, Any] = {}
     provided_db_by_attname: dict[str, Any] = {}
     explicit_now_default_attnames: set[str] = set()
+    fo_set_attnames: set[str] = set()
     fields_cache: dict[str, Any] = {}
 
     for key, val in kwargs.items():
@@ -10073,7 +10841,7 @@ def prepare_create_payload(
             if (
                 fo_spec.is_one_to_one
                 or not isinstance(val, fo_spec.target_model)
-                or getattr(val, "pk", None) is None
+                or not val._is_pk_set()
             ):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             for from_sp, to_att in zip(fo_spec.from_specs, fo_spec.to_attnames):
@@ -10091,6 +10859,7 @@ def prepare_create_payload(
                 else:
                     provided_py_by_attname[from_sp.attname] = py_v_fo
                     provided_db_by_attname[from_sp.attname] = db_p_fo
+                    fo_set_attnames.add(from_sp.attname)
             fields_cache[fo_spec.name] = val
             continue
         if isinstance(val, (BaseExpression, Combinable, QuerySet)) and not (
@@ -10099,13 +10868,21 @@ def prepare_create_payload(
             return False, None, None, None, False, (), "has_annotations_or_expressions"
         if spec is None or spec.is_generated:
             return False, None, None, None, False, (), "unsupported_filter_or_value"
-        if spec.attname in provided_py_by_attname or spec.attname in explicit_now_default_attnames:
+        already_from_fo = spec.attname in fo_set_attnames
+        if (
+            (spec.attname in provided_py_by_attname and not already_from_fo)
+            or spec.attname in explicit_now_default_attnames
+        ):
             return False, None, None, None, False, (), "unsupported_filter_or_value"
 
         if spec.is_foreign_key and key == spec.name:
             if val is None:
                 if not spec.nullable:
                     return False, None, None, None, False, (), "unsupported_filter_or_value"
+                if already_from_fo:
+                    if provided_py_by_attname[spec.attname] is not None:
+                        return False, None, None, None, False, (), "unsupported_filter_or_value"
+                    fo_set_attnames.discard(spec.attname)
                 provided_py_by_attname[spec.attname] = None
                 provided_db_by_attname[spec.attname] = None
                 fields_cache[spec.name] = None
@@ -10113,7 +10890,7 @@ def prepare_create_payload(
             fk = spec.field
             if not isinstance(val, fk.related_model._meta.concrete_model):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
-            if val.pk is None:
+            if not val._is_pk_set():
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             pk_val = getattr(val, fk.target_field.attname)
             if pk_val is None:
@@ -10121,6 +10898,10 @@ def prepare_create_payload(
             ok, db_p, py_v = _prep_write_scalar(spec, pk_val)
             if not ok:
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
+            if already_from_fo:
+                if provided_py_by_attname[spec.attname] != py_v:
+                    return False, None, None, None, False, (), "unsupported_filter_or_value"
+                fo_set_attnames.discard(spec.attname)
             provided_py_by_attname[spec.attname] = py_v
             provided_db_by_attname[spec.attname] = db_p
             fields_cache[spec.name] = val
@@ -10129,6 +10910,10 @@ def prepare_create_payload(
         ok, db_p, py_v = _prep_write_scalar(spec, val)
         if not ok:
             return False, None, None, None, False, (), "unsupported_filter_or_value"
+        if already_from_fo:
+            if provided_py_by_attname[spec.attname] != py_v:
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
+            fo_set_attnames.discard(spec.attname)
         provided_py_by_attname[spec.attname] = py_v
         provided_db_by_attname[spec.attname] = db_p
 
@@ -10214,6 +10999,48 @@ def prepare_create_payload(
     return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_now_entries), None
 
 
+def _expr_references_mti_parent(schema: ModelNativeSchema, node: Any) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, F):
+        head = node.name.split("__", 1)[0]
+        if head in ("pk",):
+            spec = schema.pk_spec
+        else:
+            spec = schema.fields_by_lookup_name.get(head)
+        if spec is None or spec.parent_join_key is not None:
+            return True
+        return False
+    if isinstance(node, Subquery):
+        return True
+    if isinstance(node, Q):
+        for child in node.children:
+            if isinstance(child, tuple) and len(child) == 2:
+                lhs, rhs = child
+                if isinstance(lhs, str):
+                    head = lhs.split("__", 1)[0]
+                    spec = schema.pk_spec if head == "pk" else schema.fields_by_lookup_name.get(head)
+                    if spec is None or spec.parent_join_key is not None:
+                        return True
+                if _expr_references_mti_parent(schema, rhs):
+                    return True
+            elif _expr_references_mti_parent(schema, child):
+                return True
+        return False
+    if isinstance(node, When):
+        if _expr_references_mti_parent(schema, node.condition):
+            return True
+        if _expr_references_mti_parent(schema, node.result):
+            return True
+        return False
+    get_sources = getattr(node, "get_source_expressions", None)
+    if callable(get_sources):
+        for src in get_sources():
+            if _expr_references_mti_parent(schema, src):
+                return True
+    return False
+
+
 def prepare_update_assignments(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
@@ -10251,6 +11078,8 @@ def prepare_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if schema.is_mti and _expr_references_mti_parent(schema, val):
+                return None, "has_joins_or_relations"
             if spec.is_json and is_json_null(val):
                 ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
                 if not ok:

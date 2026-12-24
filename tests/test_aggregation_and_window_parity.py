@@ -1,0 +1,927 @@
+"""Parity tests for extended native aggregates (StdDev, Variance, AnyValue,
+standard aggregate Func), Random, Extract over DurationField, and window
+expressions across SQLite and live PostgreSQL 18.
+"""
+
+import datetime
+from decimal import Decimal
+import math
+import os
+import uuid
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-agg-window-parity",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        USE_TZ=False,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.core.exceptions import FieldError
+from django.db import DatabaseError, connections, models
+from django.db.models import (
+    Aggregate,
+    Avg,
+    Case,
+    Count,
+    DecimalField,
+    Exists,
+    F,
+    FloatField,
+    Func,
+    IntegerField,
+    Max,
+    Min,
+    OuterRef,
+    Q,
+    RowRange,
+    StdDev,
+    Subquery,
+    Sum,
+    Value,
+    ValueRange,
+    Variance,
+    When,
+    Window,
+    WindowFrameExclusion,
+)
+from django.db.models.functions import (
+    Cast,
+    Coalesce,
+    DenseRank,
+    Extract,
+    ExtractDay,
+    ExtractHour,
+    ExtractMinute,
+    ExtractSecond,
+    FirstValue,
+    Greatest,
+    Lag,
+    LastValue,
+    Lead,
+    Lower,
+    Now,
+    Random,
+    Rank,
+    RowNumber,
+    TruncDate,
+)
+import pytest
+
+try:
+    from django.db.models.aggregates import AnyValue
+except ImportError:
+    AnyValue = None
+
+import stochelo
+
+
+class AwpPublisher(models.Model):
+    name = models.CharField(max_length=64)
+    base_offset = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_awp_publisher"
+        ordering = ["id"]
+
+
+class AwpBook(models.Model):
+    publisher = models.ForeignKey(
+        AwpPublisher, on_delete=models.CASCADE, related_name="books"
+    )
+    title = models.CharField(max_length=64)
+    pages = models.IntegerField()
+    rating = models.FloatField()
+    price = models.DecimalField(max_digits=8, decimal_places=2)
+    bonus = models.IntegerField(null=True)
+    active = models.BooleanField(default=True)
+    pubdate = models.DateField()
+    published_at = models.DateTimeField()
+    release_time = models.TimeField()
+    token = models.UUIDField()
+    elapsed = models.DurationField()
+    meta = models.JSONField(null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_awp_book"
+        ordering = ["id"]
+
+
+class AwpReview(models.Model):
+    book = models.ForeignKey(AwpBook, on_delete=models.CASCADE, related_name="reviews")
+    score = models.FloatField()
+    verified = models.BooleanField(default=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_awp_review"
+        ordering = ["id"]
+
+
+class CustomPyAggregate(Aggregate):
+    function = "SUM"
+    name = "CustomPyAggregate"
+
+    def as_sql(self, compiler, connection, **extra_context):
+        sql, params = super().as_sql(compiler, connection, **extra_context)
+        return f"({sql} + 1)", params
+
+
+class CustomStdDev(StdDev):
+    def as_sql(self, compiler, connection, **extra_context):
+        sql, params = super().as_sql(compiler, connection, **extra_context)
+        return f"COALESCE({sql}, 0.0)", params
+
+
+class CustomAggFunc(Func):
+    function = "COUNT"
+    contains_aggregate = True
+
+    def as_sql(self, compiler, connection, **extra_context):
+        sql, params = super().as_sql(compiler, connection, **extra_context)
+        return f"({sql} + 2)", params
+
+
+ALL_MODELS = (AwpPublisher, AwpBook, AwpReview)
+ALL_TABLES = tuple(m._meta.db_table for m in ALL_MODELS)
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    try:
+        connections[alias].close()
+    except Exception:
+        pass
+    try:
+        del connections._connections.__dict__[alias]
+    except Exception:
+        pass
+
+
+def _drop_tables(alias: str, is_pg: bool) -> None:
+    conn = connections[alias]
+    with conn.cursor() as cur:
+        for tbl in reversed(ALL_TABLES):
+            suffix = " CASCADE" if is_pg else ""
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}"{suffix}')
+
+
+def _seed_data(alias: str) -> dict:
+    p1 = AwpPublisher.objects.using(alias).create(name="North Press", base_offset=10)
+    p2 = AwpPublisher.objects.using(alias).create(name="South House", base_offset=20)
+    p3 = AwpPublisher.objects.using(alias).create(name="Empty Ink", base_offset=30)
+
+    b1 = AwpBook.objects.using(alias).create(
+        publisher=p1,
+        title="Compilers",
+        pages=200,
+        rating=4.5,
+        price=Decimal("25.00"),
+        bonus=10,
+        active=True,
+        pubdate=datetime.date(2020, 5, 10),
+        published_at=datetime.datetime(2020, 5, 10, 9, 30, 15),
+        release_time=datetime.time(9, 30, 15),
+        token=uuid.UUID("11111111-1111-1111-1111-111111111111"),
+        elapsed=datetime.timedelta(days=365, hours=23, minutes=39, seconds=59, microseconds=999802),
+        meta={"tier": "gold", "ed": 1},
+    )
+    b2 = AwpBook.objects.using(alias).create(
+        publisher=p1,
+        title="Databases",
+        pages=400,
+        rating=3.5,
+        price=Decimal("45.50"),
+        bonus=None,
+        active=True,
+        pubdate=datetime.date(2022, 8, 20),
+        published_at=datetime.datetime(2022, 8, 20, 14, 15, 45),
+        release_time=datetime.time(14, 15, 45),
+        token=uuid.UUID("22222222-2222-2222-2222-222222222222"),
+        elapsed=datetime.timedelta(days=12, hours=4, minutes=5, seconds=6, microseconds=123456),
+        meta={"tier": "silver", "ed": 2},
+    )
+    b3 = AwpBook.objects.using(alias).create(
+        publisher=p1,
+        title="Networks",
+        pages=600,
+        rating=5.0,
+        price=Decimal("60.25"),
+        bonus=30,
+        active=False,
+        pubdate=datetime.date(2024, 1, 15),
+        published_at=datetime.datetime(2024, 1, 15, 18, 0, 0),
+        release_time=datetime.time(18, 0, 0),
+        token=uuid.UUID("33333333-3333-3333-3333-333333333333"),
+        elapsed=datetime.timedelta(days=-366, seconds=1200, microseconds=198),
+        meta=None,
+    )
+    b4 = AwpBook.objects.using(alias).create(
+        publisher=p2,
+        title="Algorithms",
+        pages=350,
+        rating=4.0,
+        price=Decimal("32.00"),
+        bonus=15,
+        active=True,
+        pubdate=datetime.date(2021, 11, 3),
+        published_at=datetime.datetime(2021, 11, 3, 12, 45, 30),
+        release_time=datetime.time(12, 45, 30),
+        token=uuid.UUID("44444444-4444-4444-4444-444444444444"),
+        elapsed=datetime.timedelta(days=250, hours=1, minutes=2, seconds=3),
+        meta={"tier": "bronze", "ed": 1},
+    )
+    b5 = AwpBook.objects.using(alias).create(
+        publisher=p2,
+        title="Data Structures",
+        pages=450,
+        rating=4.2,
+        price=Decimal("38.00"),
+        bonus=25,
+        active=True,
+        pubdate=datetime.date(2021, 11, 3),
+        published_at=datetime.datetime(2021, 11, 3, 12, 45, 30),
+        release_time=datetime.time(12, 45, 30),
+        token=uuid.UUID("44444444-4444-4444-4444-444444444444"),
+        elapsed=datetime.timedelta(days=250, hours=1, minutes=2, seconds=3),
+        meta={"tier": "bronze", "ed": 1},
+    )
+
+    AwpReview.objects.using(alias).create(book=b1, score=5.0, verified=True)
+    AwpReview.objects.using(alias).create(book=b1, score=4.0, verified=False)
+    AwpReview.objects.using(alias).create(book=b2, score=3.0, verified=True)
+    AwpReview.objects.using(alias).create(book=b4, score=4.5, verified=True)
+    AwpReview.objects.using(alias).create(book=b5, score=4.8, verified=True)
+
+    return {"publishers": (p1, p2, p3), "books": (b1, b2, b3, b4, b5)}
+
+
+@pytest.fixture(scope="module")
+def sqlite_env(tmp_path_factory):
+    db_file = str(tmp_path_factory.mktemp("awp_sqlite") / "awp.sqlite3")
+    stock_alias = "awp_sqlite_stock"
+    uni_alias = "awp_sqlite_uni"
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.sqlite3", "NAME": db_file})
+    _register_alias(uni_alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": db_file})
+    _drop_tables(stock_alias, is_pg=False)
+    with connections[stock_alias].schema_editor() as se:
+        for m in ALL_MODELS:
+            se.create_model(m)
+    seed = _seed_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+@pytest.fixture(scope="module")
+def pg_env():
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "")
+    password = os.environ.get("PGPASSWORD", "")
+    stock_alias = "awp_pg_stock"
+    uni_alias = "awp_pg_uni"
+    base_cfg = {
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": host,
+        "PORT": port,
+        "USER": user,
+        "PASSWORD": password,
+    }
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.postgresql", **base_cfg})
+    _register_alias(uni_alias, {"ENGINE": "stochelo.backends.postgresql", **base_cfg})
+    try:
+        connections[stock_alias].ensure_connection()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
+    _drop_tables(stock_alias, is_pg=True)
+    with connections[stock_alias].schema_editor() as se:
+        for m in ALL_MODELS:
+            se.create_model(m)
+    seed = _seed_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        _drop_tables(stock_alias, is_pg=True)
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+def _values_close(a, b, rel_tol=1e-9, abs_tol=1e-6) -> bool:
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, Decimal) and isinstance(b, Decimal):
+        return abs(a - b) <= Decimal("0.000001")
+    if isinstance(a, float) and isinstance(b, float):
+        return math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_values_close(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_values_close(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _assert_parity(fn, stock_alias: str, native_alias: str, *, expect_native: bool = True):
+    assert not stochelo.is_installed()
+    stock_res = fn(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_res = fn(native_alias)
+        snap = stochelo.get_telemetry()
+    assert _values_close(native_res, stock_res), f"native={native_res!r} != stock={stock_res!r}"
+    if expect_native:
+        assert snap.fallback_executions == 0, (
+            f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
+        )
+        assert snap.native_executions >= 1
+    else:
+        assert snap.fallback_executions >= 1
+    return native_res
+
+
+def _run_stddev_variance_suite(
+    stock_alias: str, native_alias: str, *, is_pg: bool
+) -> None:
+    for agg_cls in (StdDev, Variance):
+        for field in ("pages", "rating", "price"):
+            for sample in (False, True):
+                _assert_parity(
+                    lambda a, c=agg_cls, f=field, s=sample: AwpBook.objects.using(a).aggregate(
+                        c(f, sample=s)
+                    ),
+                    stock_alias,
+                    native_alias,
+                )
+
+    for agg_cls in (StdDev, Variance):
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(
+                val=c("pages", filter=Q(active=True))
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(
+                val=c("pages", filter=~Q(title="Networks"))
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(val=c("pages", filter=Q())),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(
+                val=c("pages", filter=Q(pk__in=[]))
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(
+                val=c(
+                    "pages",
+                    filter=Exists(
+                        AwpReview.objects.using(a).filter(book=OuterRef("pk"), verified=True)
+                    ),
+                )
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a)
+            .filter(pages__gt=10000)
+            .aggregate(
+                unset=c("pages"),
+                zero=c("pages", default=0),
+                num=c("pages", default=21),
+                dec_default=c("pages", default=Decimal("4.5")),
+                expr_def=c("pages", default=Value(5) * Value(7)),
+                price_def=c("price", default=Decimal("1.25")),
+                price_int_def=c("price", default=0),
+                price_float_def=c("price", default=2.5),
+                price_expr_def=c("price", default=Value(3) + Value(4)),
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a, c=agg_cls: AwpBook.objects.using(a).aggregate(
+                compound=c(F("pages") * 2),
+                cased=c(Case(When(active=True, then=F("pages")), default=Value(0))),
+                coalesced=c(Coalesce("bonus", Value(5))),
+                scaled=c("pages") * Value(2.0),
+                wrapped=Coalesce(c("pages", sample=True, filter=Q(pages__gt=10000)), Value(99.0)),
+                as_dec=c("pages", output_field=DecimalField()),
+                as_flt=c("price", output_field=FloatField()),
+                as_int=c("pages", output_field=IntegerField()),
+                agg_def=c("pages", filter=Q(pages__gt=10000), default=Avg("pages")),
+            ),
+            stock_alias,
+            native_alias,
+        )
+
+    def _pub_qs(alias: str):
+        qs = AwpPublisher.objects.using(alias)
+        if not is_pg:
+            qs = qs.filter(books__isnull=False)
+        return qs
+
+    _assert_parity(
+        lambda a: list(
+            _pub_qs(a)
+            .annotate(
+                sd_pop=StdDev("books__pages"),
+                sd_samp=StdDev("books__pages", sample=True, default=Value(-1.0)),
+                var_pop=Variance("books__price", default=Decimal("0.00")),
+                sd_offset=StdDev("books__pages", sample=True, default=F("base_offset")),
+                sd_filtered=StdDev(
+                    "books__pages",
+                    filter=Q(books__reviews__verified=True),
+                    default=0,
+                ),
+            )
+            .order_by("id")
+            .values("name", "sd_pop", "sd_samp", "var_pop", "sd_offset", "sd_filtered")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            _pub_qs(a)
+            .annotate(sd=StdDev("books__pages"))
+            .filter(sd__gt=10.0)
+            .order_by("-sd")
+            .values_list("name", "sd")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            _pub_qs(a)
+            .annotate(sd=StdDev("books__pages"))
+            .filter(sd__gt=10.0)
+            .order_by("name")
+            .values_list("name", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            AwpPublisher.objects.using(a)
+            .annotate(
+                sub_sd=Subquery(
+                    AwpBook.objects.using(a)
+                    .filter(publisher=OuterRef("pk"))
+                    .values("publisher")
+                    .annotate(sd=StdDev("pages"))
+                    .values("sd")[:1]
+                )
+            )
+            .order_by("id")
+            .values("name", "sub_sd")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+def _run_any_value_suite(stock_alias: str, native_alias: str) -> None:
+    if AnyValue is None:
+        pytest.skip("AnyValue requires Django 6.0+")
+
+    _assert_parity(
+        lambda a: list(
+            AwpBook.objects.using(a)
+            .filter(title="Algorithms")
+            .values("publisher_id")
+            .annotate(
+                av_int=AnyValue("pages"),
+                av_flt=AnyValue("rating"),
+                av_dec=AnyValue("price"),
+                av_str=AnyValue("title"),
+                av_bool=AnyValue("active"),
+                av_date=AnyValue("pubdate"),
+                av_dt=AnyValue("published_at"),
+                av_time=AnyValue("release_time"),
+                av_uuid=AnyValue("token"),
+                av_dur=AnyValue("elapsed"),
+                av_json=AnyValue("meta"),
+            )
+            .values(
+                "av_int",
+                "av_flt",
+                "av_dec",
+                "av_str",
+                "av_bool",
+                "av_date",
+                "av_dt",
+                "av_time",
+                "av_uuid",
+                "av_dur",
+                "av_json",
+            )
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            AwpBook.objects.using(a)
+            .values(bucket=Greatest("pages", 400))
+            .annotate(pub_year=AnyValue("pubdate__year"))
+            .filter(bucket=600)
+            .values_list("pub_year", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            AwpBook.objects.using(a)
+            .values(bucket=Greatest("pages", 500))
+            .annotate(
+                rev_cnt=Count("reviews"),
+                pages_per_review=AnyValue("bucket")
+                / Cast(Coalesce("rev_cnt", Value(1)) + Value(1), FloatField()),
+            )
+            .values_list("pages_per_review", flat=True)
+            .order_by("pages_per_review")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            AwpPublisher.objects.using(a)
+            .annotate(
+                av_title=AnyValue(
+                    "books__title",
+                    filter=Q(books__rating__gte=4.8),
+                    default="none",
+                ),
+                av_date=AnyValue(
+                    "books__pubdate",
+                    filter=Q(books__rating__gte=9.0),
+                    default=datetime.date(2000, 1, 1),
+                ),
+                av_expr_date=AnyValue(
+                    "books__pubdate",
+                    filter=Q(books__rating__gte=9.0),
+                    default=TruncDate(Now()),
+                ),
+                av_json=AnyValue(
+                    "books__meta",
+                    filter=Q(books__rating__gte=9.0),
+                    default={"empty": True},
+                ),
+            )
+            .order_by("id")
+            .values("name", "av_title", "av_date", "av_expr_date", "av_json")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    _assert_parity(
+        lambda a: list(
+            AwpBook.objects.using(a)
+            .values("publisher_id")
+            .annotate(
+                av_exists=AnyValue(
+                    "pages",
+                    filter=Exists(
+                        AwpReview.objects.using(a).filter(
+                            book=OuterRef("pk"), verified=True
+                        )
+                    ),
+                    default=0,
+                ),
+            )
+            .filter(publisher__name="South House", title="Algorithms")
+            .values("publisher_id", "av_exists")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+def _run_agg_func_and_random_suite(stock_alias: str, native_alias: str) -> None:
+    def _make_raw_count():
+        expr = Func("books", function="COUNT")
+        expr.contains_aggregate = True
+        return expr
+
+    def _make_raw_max():
+        expr = Func("pages", function="MAX")
+        expr.contains_aggregate = True
+        return expr
+
+    _assert_parity(
+        lambda a: AwpPublisher.objects.using(a).aggregate(
+            total_books=_make_raw_count(),
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: AwpPublisher.objects.using(a).none().aggregate(
+            sum_off=Sum("base_offset"),
+            total_books=_make_raw_count(),
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).aggregate(max_p=_make_raw_max()),
+        stock_alias,
+        native_alias,
+    )
+    _assert_parity(
+        lambda a: list(
+            AwpPublisher.objects.using(a)
+            .annotate(cnt=_make_raw_count())
+            .order_by("id")
+            .values_list("name", "cnt")
+        ),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+
+    assert not stochelo.is_installed()
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        rows = list(
+            AwpBook.objects.using(native_alias)
+            .annotate(rnd=Random())
+            .values_list("title", "rnd")
+        )
+        snap = stochelo.get_telemetry()
+    assert len(rows) == 5
+    assert snap.fallback_executions == 0, snap.fallback_reasons
+    assert snap.native_executions >= 1
+    for _title, val in rows:
+        assert isinstance(val, float)
+        assert 0.0 <= val < 1.0
+
+
+def _run_window_suite(stock_alias: str, native_alias: str) -> None:
+    _assert_parity(
+        lambda a: list(
+            AwpBook.objects.using(a)
+            .annotate(
+                rn=Window(
+                    RowNumber(),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                ),
+                rk=Window(
+                    Rank(),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("rating").desc()],
+                ),
+                drk=Window(
+                    DenseRank(),
+                    partition_by=[Lower("publisher__name")],
+                    order_by=[F("pages").asc()],
+                ),
+                prev_pages=Window(
+                    Lag("pages", 1, default=0),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                ),
+                next_pages=Window(
+                    Lead("pages", 1, default=-1),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                ),
+                first_title=Window(
+                    FirstValue("title"),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                ),
+                last_title=Window(
+                    LastValue("title"),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                    frame=RowRange(start=None, end=None),
+                ),
+                rolling_sum=Window(
+                    Sum("pages"),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                    frame=RowRange(start=-1, end=0),
+                ),
+                range_avg=Window(
+                    Avg("pages"),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                    frame=ValueRange(start=None, end=0),
+                ),
+                excl_sum=Window(
+                    Sum("pages"),
+                    partition_by=[F("publisher_id")],
+                    order_by=[F("pages").asc()],
+                    frame=RowRange(
+                        start=None,
+                        end=None,
+                        exclusion=WindowFrameExclusion.CURRENT_ROW,
+                    ),
+                ),
+            )
+            .order_by("id")
+            .values(
+                "title",
+                "rn",
+                "rk",
+                "drk",
+                "prev_pages",
+                "next_pages",
+                "first_title",
+                "last_title",
+                "rolling_sum",
+                "range_avg",
+                "excl_sum",
+            )
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+def _run_fallback_and_error_suite(stock_alias: str, native_alias: str) -> None:
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).aggregate(custom=CustomPyAggregate("pages")),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).aggregate(custom=CustomStdDev("pages")),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).aggregate(custom=CustomAggFunc("pages")),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+
+    def _make_inst_override_func():
+        f = Func("pages", function="COUNT")
+        f.contains_aggregate = True
+        f.as_sql = lambda compiler, connection, **kw: ("(COUNT(pages) + 3)", ())
+        return f
+
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).aggregate(custom=_make_inst_override_func()),
+        stock_alias,
+        native_alias,
+        expect_native=False,
+    )
+
+    def _assert_same_error(fn, expected_exc):
+        assert not stochelo.is_installed()
+        with pytest.raises(expected_exc):
+            fn(stock_alias)
+        with stochelo.patch_django():
+            with pytest.raises(expected_exc):
+                fn(native_alias)
+
+    _assert_same_error(
+        lambda a: list(AwpBook.objects.using(a).annotate(bad=StdDev(Sum("pages")))),
+        FieldError,
+    )
+    _assert_same_error(
+        lambda a: AwpBook.objects.using(a).aggregate(bad=StdDev(Sum("pages"))),
+        DatabaseError,
+    )
+    _assert_same_error(
+        lambda a: list(AwpBook.objects.using(a).filter(pages=StdDev("pages"))),
+        DatabaseError,
+    )
+    _assert_same_error(
+        lambda a: list(
+            AwpBook.objects.using(a).annotate(bad=Extract("elapsed", "year"))
+        ),
+        ValueError,
+    )
+
+
+def test_aggregation_and_window_parity_sqlite(sqlite_env):
+    stock_alias, uni_alias, _ = sqlite_env
+    for native_alias in (stock_alias, uni_alias):
+        _run_stddev_variance_suite(stock_alias, native_alias, is_pg=False)
+        _run_any_value_suite(stock_alias, native_alias)
+        _run_agg_func_and_random_suite(stock_alias, native_alias)
+        _run_window_suite(stock_alias, native_alias)
+        _run_fallback_and_error_suite(stock_alias, native_alias)
+
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
+            with pytest.raises(
+                ValueError, match="Extract requires native DurationField database support."
+            ):
+                list(
+                    AwpBook.objects.using(native_alias).annotate(
+                        sec=Extract("elapsed", "second")
+                    )
+                )
+            snap = stochelo.get_telemetry()
+            assert snap.fallback_executions == 0
+
+
+def test_aggregation_and_window_parity_postgres(pg_env):
+    stock_alias, uni_alias, _ = pg_env
+    for native_alias in (stock_alias, uni_alias):
+        _run_stddev_variance_suite(stock_alias, native_alias, is_pg=True)
+        _run_any_value_suite(stock_alias, native_alias)
+        _run_agg_func_and_random_suite(stock_alias, native_alias)
+        _run_window_suite(stock_alias, native_alias)
+        _run_fallback_and_error_suite(stock_alias, native_alias)
+
+        _assert_parity(
+            lambda a: list(
+                AwpBook.objects.using(a)
+                .annotate(
+                    d_day=Extract("elapsed", "day"),
+                    d_hour=Extract("elapsed", "hour"),
+                    d_min=Extract("elapsed", "minute"),
+                    d_sec=Extract("elapsed", "second"),
+                    f_day=ExtractDay("elapsed"),
+                    f_hour=ExtractHour("elapsed"),
+                    f_min=ExtractMinute("elapsed"),
+                    f_sec=ExtractSecond("elapsed"),
+                )
+                .order_by("id")
+                .values(
+                    "title",
+                    "d_day",
+                    "d_hour",
+                    "d_min",
+                    "d_sec",
+                    "f_day",
+                    "f_hour",
+                    "f_min",
+                    "f_sec",
+                )
+            ),
+            stock_alias,
+            native_alias,
+        )
+        _assert_parity(
+            lambda a: AwpBook.objects.using(a)
+            .annotate(d_day=Extract("elapsed", "day"))
+            .filter(d_day__gt=200)
+            .count(),
+            stock_alias,
+            native_alias,
+        )

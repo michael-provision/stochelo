@@ -1234,15 +1234,26 @@ def execute_combinator_get(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str
     )
 
 
+_DJANGO_61_FIRST_LAST = django.VERSION >= (6, 1)
+
+
+def _combinator_first_last_preserves_ordering(qs: QuerySet) -> bool:
+    if qs.ordered:
+        return True
+    if not _DJANGO_61_FIRST_LAST:
+        return False
+    return bool(getattr(qs, "_native_order_explicit", False))
+
+
 def execute_combinator_first(qs: QuerySet) -> Any:
-    queryset = qs if qs.ordered else qs.order_by("pk")
+    queryset = qs if _combinator_first_last_preserves_ordering(qs) else qs.order_by("pk")
     for obj in queryset[:1]:
         return obj
     return None
 
 
 def execute_combinator_last(qs: QuerySet) -> Any:
-    queryset = qs.reverse() if qs.ordered else qs.order_by("-pk")
+    queryset = qs.reverse() if _combinator_first_last_preserves_ordering(qs) else qs.order_by("-pk")
     for obj in queryset[:1]:
         return obj
     return None

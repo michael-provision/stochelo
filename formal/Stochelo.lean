@@ -144,3 +144,5 @@ import Stochelo.ProdReadiness
 import Stochelo.ProdReadinessProofs
 import Stochelo.AsyncTransactions
 import Stochelo.AsyncTransactionsProofs
+import Stochelo.AsyncObservability
+import Stochelo.AsyncObservabilityProofs

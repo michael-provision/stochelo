@@ -665,26 +665,28 @@ def test_async_wire_guards_fallback_cleanly(sqlite_file_unified, pg_unified):
         assert asnap_sq.async_wire_executions == 0
         assert asnap_sq.fallback_reasons.get("non_postgres_vendor") == 1
 
-        # Task-local force_debug_cursor on PostgreSQL defers async wire pool cleanly
+        # Task-local force_debug_cursor on PostgreSQL stays on async wire while logging queries
         async def run_under_debug_cursor():
             task_conn = connections[pg_alias]
+            task_conn.queries_log.clear()
             task_conn.force_debug_cursor = True
             try:
                 got = await S13Item.objects.using(pg_alias).aget(pk=first_pk)
                 cnt = await S13Item.objects.using(pg_alias).acount()
-                return got, cnt
+                return got, cnt, len(task_conn.queries_log)
             finally:
                 task_conn.force_debug_cursor = False
 
         stochelo.reset_async_wire_telemetry()
-        got, cnt = asyncio.run(run_under_debug_cursor())
+        got, cnt, logged_count = asyncio.run(run_under_debug_cursor())
         assert got.pk == first_pk
         assert cnt == len(seeded_pg["items"])
+        assert logged_count == 2
         asnap_dbg = stochelo.get_async_wire_telemetry()
-        assert asnap_dbg.async_wire_executions == 0
-        assert asnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 2
+        assert asnap_dbg.async_wire_executions == 2
+        assert asnap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
 
-        # Global settings.DEBUG=True also defers async wire pool across tasks
+        # Global settings.DEBUG=True also stays on async wire while logging queries
         prev_debug = settings.DEBUG
         settings.DEBUG = True
         try:
@@ -692,8 +694,8 @@ def test_async_wire_guards_fallback_cleanly(sqlite_file_unified, pg_unified):
             ex = asyncio.run(S13Item.objects.using(pg_alias).filter(pk=first_pk).aexists())
             assert ex is True
             asnap_global_dbg = stochelo.get_async_wire_telemetry()
-            assert asnap_global_dbg.async_wire_executions == 0
-            assert asnap_global_dbg.fallback_reasons.get("debug_cursor_or_queries_logged") == 1
+            assert asnap_global_dbg.async_wire_executions == 1
+            assert asnap_global_dbg.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
         finally:
             settings.DEBUG = prev_debug
 

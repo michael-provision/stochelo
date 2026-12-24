@@ -1,0 +1,1552 @@
+import asyncio
+from contextlib import contextmanager
+import contextvars
+import datetime
+from decimal import Decimal
+import functools
+import logging
+import os
+import re
+import time
+from typing import Any, Iterator
+
+from asgiref.sync import async_to_sync, sync_to_async
+import django
+from django.conf import settings
+from postgres_test_database import POSTGRES_TEST_DATABASE
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-async-debug-wrappers-sqlite-aatomic",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.db import (
+    DatabaseError,
+    IntegrityError,
+    connections,
+    models,
+    transaction,
+)
+from django.db.backends.utils import CursorDebugWrapper, CursorWrapper
+from django.db.models import Avg, Count, F, Sum
+from django.db.transaction import TransactionManagementError
+from django.test import TransactionTestCase
+from django.test.utils import CaptureQueriesContext, override_settings
+import pytest
+
+import stochelo
+from stochelo.async_wire import (
+    close_async_wire_pools,
+    configure_async_pool,
+    get_async_wire_telemetry,
+    get_pool_stats,
+    reset_async_wire_telemetry,
+    reset_pool_stats,
+)
+from stochelo.wire import DirectWireCursorWrapper
+
+
+class AsyncObsGroup(models.Model):
+    code = models.CharField(max_length=48, unique=True)
+    name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_group"
+        ordering = ["id"]
+
+
+class AsyncObsTag(models.Model):
+    slug = models.CharField(max_length=48, unique=True)
+    label = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_tag"
+        ordering = ["id"]
+
+
+class AsyncObsItem(models.Model):
+    group = models.ForeignKey(
+        AsyncObsGroup,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="items",
+    )
+    tags = models.ManyToManyField(AsyncObsTag, related_name="items")
+    code = models.CharField(max_length=64, unique=True)
+    title = models.CharField(max_length=96)
+    score = models.IntegerField(default=0)
+    price = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("10.00"))
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_item"
+        ordering = ["id"]
+        get_latest_by = "created_at"
+
+
+OBS_MODELS = [AsyncObsGroup, AsyncObsTag, AsyncObsItem]
+OBS_DROP_TABLES = [
+    "stochelo_aobs_item_tags",
+    "stochelo_aobs_item",
+    "stochelo_aobs_tag",
+    "stochelo_aobs_group",
+]
+_TIME_RE = re.compile(r"^\d+\.\d{3}$")
+
+
+class AsyncWrapperBlockedError(RuntimeError):
+    pass
+
+
+def _base_dt(offset_secs: int = 0) -> datetime.datetime:
+    return datetime.datetime(
+        2026, 7, 1, 12, 0, 0, tzinfo=datetime.timezone.utc
+    ) + datetime.timedelta(seconds=offset_secs)
+
+
+def _is_tx_control_sql(sql: Any) -> bool:
+    if not isinstance(sql, str):
+        return False
+    return sql.strip().upper().startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE", "ROLLBACK"))
+
+
+def _pg_cfg(engine: str) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "ENGINE": engine,
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": os.environ.get("PGHOST", "localhost"),
+        "PORT": os.environ.get("PGPORT", "5432"),
+        "OPTIONS": {},
+    }
+    if os.environ.get("PGUSER"):
+        cfg["USER"] = os.environ["PGUSER"]
+    if os.environ.get("PGPASSWORD"):
+        cfg["PASSWORD"] = os.environ["PGPASSWORD"]
+    return cfg
+
+
+def _register_alias(alias: str, cfg: dict[str, Any]) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+
+
+def _unregister_alias(alias: str) -> None:
+    try:
+        if alias in connections.databases:
+            connections[alias].close()
+    except Exception:
+        pass
+    if hasattr(connections._connections, alias):
+        delattr(connections._connections, alias)
+    connections.databases.pop(alias, None)
+    settings.DATABASES.pop(alias, None)
+
+
+def _seed_obs_data(alias: str) -> dict[str, Any]:
+    g1 = AsyncObsGroup.objects.using(alias).create(code="grp-1", name="Core O'Group")
+    g2 = AsyncObsGroup.objects.using(alias).create(code="grp-2", name="Edge")
+    t1 = AsyncObsTag.objects.using(alias).create(slug="alpha", label="Alpha")
+    t2 = AsyncObsTag.objects.using(alias).create(slug="beta", label="Beta")
+
+    it1 = AsyncObsItem.objects.using(alias).create(
+        group=g1,
+        code="item-1",
+        title="Wire O'Fast",
+        score=80,
+        price=Decimal("12.50"),
+        active=True,
+        created_at=_base_dt(1),
+    )
+    it2 = AsyncObsItem.objects.using(alias).create(
+        group=g1,
+        code="item-2",
+        title="Second",
+        score=20,
+        price=Decimal("7.50"),
+        active=True,
+        created_at=_base_dt(2),
+    )
+    it3 = AsyncObsItem.objects.using(alias).create(
+        group=g2,
+        code="item-3",
+        title="Archived",
+        score=100,
+        price=Decimal("25.00"),
+        active=False,
+        created_at=_base_dt(3),
+    )
+    it1.tags.set([t1, t2])
+    it2.tags.set([t1])
+    return {"groups": [g1, g2], "tags": [t1, t2], "items": [it1, it2, it3]}
+
+
+@pytest.fixture(scope="module")
+def pg_obs_aliases():
+    uni = "aobs_pg_uni"
+    std = "aobs_pg_std"
+    _register_alias(uni, _pg_cfg("stochelo.backends.postgresql"))
+    conn = connections[uni]
+    try:
+        with conn.cursor() as cur:
+            for tbl in OBS_DROP_TABLES:
+                cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+    except Exception as exc:
+        _unregister_alias(uni)
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
+
+    configure_async_pool(max_size=24, acquire_timeout_secs=10.0)
+    with conn.schema_editor() as ed:
+        for mdl in OBS_MODELS:
+            ed.create_model(mdl)
+
+    _register_alias(std, _pg_cfg("django.db.backends.postgresql"))
+    try:
+        yield {"uni": uni, "std": std}
+    finally:
+        close_async_wire_pools()
+        try:
+            with connections[uni].cursor() as cur:
+                for tbl in OBS_DROP_TABLES:
+                    cur.execute(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')
+        finally:
+            _unregister_alias(std)
+            _unregister_alias(uni)
+
+
+@pytest.fixture
+def pg_seeded(pg_obs_aliases):
+    uni = pg_obs_aliases["uni"]
+    std = pg_obs_aliases["std"]
+    with connections[uni].cursor() as cur:
+        cur.execute(
+            "TRUNCATE TABLE stochelo_aobs_item_tags, stochelo_aobs_item, "
+            "stochelo_aobs_tag, stochelo_aobs_group RESTART IDENTITY CASCADE"
+        )
+    seeded = _seed_obs_data(uni)
+    reset_async_wire_telemetry()
+    reset_pool_stats()
+    return {"uni": uni, "std": std, "seeded": seeded}
+
+
+_SQLITE_ALIAS_SEQ = 0
+
+
+@pytest.fixture(params=["stochelo.backends.sqlite3", "django.db.backends.sqlite3"])
+def sqlite_file_alias(request, tmp_path):
+    global _SQLITE_ALIAS_SEQ
+    _SQLITE_ALIAS_SEQ += 1
+    engine = request.param
+    tag = "uni" if engine.startswith("stochelo") else "std"
+    alias = f"aobs_sqlite_{tag}_{os.getpid()}_{_SQLITE_ALIAS_SEQ}"
+    db_file = tmp_path / f"aobs_{tag}.sqlite3"
+    _register_alias(alias, {"ENGINE": engine, "NAME": str(db_file)})
+    conn = connections[alias]
+    with conn.schema_editor() as ed:
+        for mdl in OBS_MODELS:
+            ed.create_model(mdl)
+    seeded = _seed_obs_data(alias)
+    reset_async_wire_telemetry()
+    try:
+        yield alias, engine, seeded
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@contextmanager
+def _install_sentry_like_cursor_patch(
+    spans: list[dict[str, Any]],
+    *,
+    events: list[str] | None = None,
+) -> Iterator[None]:
+    orig_execute = CursorWrapper.execute
+    orig_executemany = CursorWrapper.executemany
+
+    @functools.wraps(orig_execute)
+    def _wrapped_execute(self: Any, sql: Any, params: Any = None) -> Any:
+        if events is not None:
+            events.append(f"sentry_enter:{len(self.db.queries_log)}")
+        err: BaseException | None = None
+        try:
+            return orig_execute(self, sql, params)
+        except BaseException as exc:
+            err = exc
+            raise
+        finally:
+            spans.append(
+                {
+                    "sql": sql,
+                    "params": params,
+                    "db_vendor": self.db.vendor,
+                    "db_alias": self.db.alias,
+                    "is_cursor_wrapper": isinstance(self, CursorWrapper),
+                    "is_cursor_debug_wrapper": isinstance(self, CursorDebugWrapper),
+                    "is_direct_wire_wrapper": isinstance(self, DirectWireCursorWrapper),
+                    "rowcount": getattr(self, "rowcount", None),
+                    "error": err,
+                }
+            )
+            if events is not None:
+                events.append(f"sentry_exit:{len(self.db.queries_log)}")
+
+    @functools.wraps(orig_executemany)
+    def _wrapped_executemany(self: Any, sql: Any, param_list: Any) -> Any:
+        return orig_executemany(self, sql, param_list)
+
+    CursorWrapper.execute = _wrapped_execute
+    CursorWrapper.executemany = _wrapped_executemany
+    try:
+        yield
+    finally:
+        CursorWrapper.execute = orig_execute
+        CursorWrapper.executemany = orig_executemany
+
+
+async def _run_async_orm_surface(alias: str, seeded: dict[str, Any], prefix: str) -> dict[str, Any]:
+    g1 = await AsyncObsGroup.objects.using(alias).aget(pk=seeded["groups"][0].pk)
+    it1 = seeded["items"][0]
+    it2 = seeded["items"][1]
+
+    listed = await stochelo.alist(
+        AsyncObsItem.objects.using(alias).filter(active=True).order_by("id")
+    )
+    sr = await stochelo.alist(
+        AsyncObsItem.objects.using(alias).select_related("group").order_by("id")
+    )
+    pf_groups = await stochelo.alist(
+        AsyncObsGroup.objects.using(alias).prefetch_related("items").order_by("id")
+    )
+    pf_items = await stochelo.alist(
+        AsyncObsItem.objects.using(alias).prefetch_related("group", "tags").order_by("id")
+    )
+    got = await AsyncObsItem.objects.using(alias).aget(pk=it1.pk)
+    cnt = await AsyncObsItem.objects.using(alias).filter(active=True).acount()
+    ex = await AsyncObsItem.objects.using(alias).filter(code="item-3").aexists()
+    first_item = await AsyncObsItem.objects.using(alias).filter(active=True).order_by("score").afirst()
+    last_item = await AsyncObsItem.objects.using(alias).order_by("score").alast()
+    agg = await AsyncObsItem.objects.using(alias).aaggregate(
+        total=Sum("score"), avg=Avg("score"), n=Count("id")
+    )
+    vals = await stochelo.alist(
+        AsyncObsItem.objects.using(alias).filter(active=True).values("code", "score").order_by("id")
+    )
+    flat_codes = await stochelo.alist(
+        AsyncObsItem.objects.using(alias).order_by("id").values_list("code", flat=True)
+    )
+    in_bulk_map = await AsyncObsItem.objects.using(alias).ain_bulk([it1.pk, it2.pk])
+
+    created = await AsyncObsItem.objects.using(alias).acreate(
+        group=g1,
+        code=f"{prefix}-c1",
+        title="Created O'Row",
+        score=11,
+        price=Decimal("5.25"),
+        active=True,
+        created_at=_base_dt(10),
+    )
+    created.score = 19
+    await created.asave(using=alias, update_fields=["score"])
+    await created.arefresh_from_db(using=alias)
+    upd_n = await AsyncObsItem.objects.using(alias).filter(pk=created.pk).aupdate(score=29)
+
+    bulk_created = await AsyncObsItem.objects.using(alias).abulk_create(
+        [
+            AsyncObsItem(
+                group=g1, code=f"{prefix}-b1", title="B1", score=1, created_at=_base_dt(11)
+            ),
+            AsyncObsItem(
+                group=g1, code=f"{prefix}-b2", title="B2", score=2, created_at=_base_dt(12)
+            ),
+            AsyncObsItem(
+                group=g1, code=f"{prefix}-b3", title="B3", score=3, created_at=_base_dt(13)
+            ),
+        ],
+        batch_size=2,
+    )
+    bulk_created[0].score = 101
+    bulk_created[1].score = 102
+    bu_n = await AsyncObsItem.objects.using(alias).abulk_update(bulk_created[:2], ["score"])
+
+    goc, goc_new = await AsyncObsItem.objects.using(alias).aget_or_create(
+        code=f"{prefix}-goc",
+        defaults={"group": g1, "title": "GOC", "score": 33, "created_at": _base_dt(14)},
+    )
+    uoc, uoc_new = await AsyncObsItem.objects.using(alias).aupdate_or_create(
+        code=f"{prefix}-goc",
+        defaults={"score": 44},
+    )
+
+    del_single_n, _ = await created.adelete(using=alias)
+    del_bulk_n, _ = await AsyncObsItem.objects.using(alias).filter(
+        code__startswith=f"{prefix}-"
+    ).adelete()
+
+    return {
+        "listed": [x.code for x in listed],
+        "sr": [(x.code, x.group.code if x.group else None) for x in sr],
+        "pf_groups": [(g.code, [i.code for i in g.items.all()]) for g in pf_groups],
+        "pf_items": [(i.code, [t.slug for t in i.tags.all()]) for i in pf_items],
+        "got": got.code,
+        "cnt": cnt,
+        "ex": ex,
+        "first": first_item.code if first_item else None,
+        "last": last_item.code if last_item else None,
+        "agg": agg,
+        "vals": vals,
+        "flat_codes": flat_codes,
+        "in_bulk_keys": sorted(in_bulk_map.keys()),
+        "refreshed_score": created.score,
+        "upd_n": upd_n,
+        "bulk_pks_set": all(o.pk is not None for o in bulk_created),
+        "bu_n": bu_n,
+        "goc_new": goc_new,
+        "uoc": (uoc.score, uoc_new),
+        "del_single_n": del_single_n,
+        "del_bulk_n": del_bulk_n,
+    }
+
+
+@pytest.mark.parametrize("backend_key", ["uni", "std"])
+def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, backend_key):
+    alias = pg_seeded[backend_key]
+    seeded = pg_seeded["seeded"]
+    conn = connections[alias]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. CaptureQueriesContext over full async ORM surface via async_to_sync
+        reset_async_wire_telemetry()
+        with CaptureQueriesContext(conn) as ctx:
+            out = async_to_sync(_run_async_orm_surface)(alias, seeded, f"cqc-{backend_key}")
+        snap = get_async_wire_telemetry()
+
+        assert out["listed"] == ["item-1", "item-2"]
+        assert out["got"] == "item-1"
+        assert out["cnt"] == 2
+        assert out["ex"] is True
+        assert out["first"] == "item-2"
+        assert out["last"] == "item-3"
+        assert out["agg"] == {"total": 200, "avg": 200 / 3, "n": 3}
+        assert out["refreshed_score"] == 19
+        assert out["upd_n"] == 1
+        assert out["bulk_pks_set"] is True
+        assert out["bu_n"] == 2
+        assert out["goc_new"] is True
+        assert out["uoc"] == (44, False)
+        assert out["del_single_n"] == 1
+        assert out["del_bulk_n"] == 4
+
+        assert snap.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+        assert snap.async_wire_executions >= 24, snap
+
+        orm_queries = [q for q in ctx.captured_queries if not _is_tx_control_sql(q["sql"])]
+        assert len(orm_queries) >= 26, orm_queries
+        for entry in ctx.captured_queries:
+            assert set(entry.keys()) == {"sql", "time"}
+            assert isinstance(entry["sql"], str) and entry["sql"].strip()
+            assert _TIME_RE.match(entry["time"]), entry
+        assert any("O''Row" in q["sql"] for q in orm_queries)
+        assert any("SELECT" in q["sql"].upper() for q in orm_queries)
+        assert any("INSERT" in q["sql"].upper() for q in orm_queries)
+        assert any("UPDATE" in q["sql"].upper() for q in orm_queries)
+        assert any("DELETE" in q["sql"].upper() for q in orm_queries)
+
+        # 2. TransactionTestCase.assertNumQueries on live PG 18
+        tc = TransactionTestCase()
+        reset_async_wire_telemetry()
+
+        async def _six_queries():
+            await stochelo.alist(AsyncObsItem.objects.using(alias).filter(active=True).order_by("id"))
+            await AsyncObsItem.objects.using(alias).aget(code="item-1")
+            await AsyncObsItem.objects.using(alias).acount()
+            await AsyncObsItem.objects.using(alias).filter(code="item-2").aexists()
+            await AsyncObsItem.objects.using(alias).order_by("id").afirst()
+            await AsyncObsItem.objects.using(alias).aaggregate(total=Sum("score"))
+
+        with tc.assertNumQueries(6, using=alias):
+            async_to_sync(_six_queries)()
+        snap_anq = get_async_wire_telemetry()
+        assert snap_anq.async_wire_executions == 6, snap_anq
+        assert snap_anq.async_wire_fallbacks == 0, snap_anq
+
+        # 3. settings.DEBUG=True + concurrent asyncio.gather under asyncio.run
+        reset_async_wire_telemetry()
+        conn.queries_log.clear()
+
+        async def _debug_true_gather():
+            async def _task(idx: int):
+                await AsyncObsItem.objects.using(alias).aget(code="item-1")
+                await AsyncObsItem.objects.using(alias).acount()
+                obj = await AsyncObsItem.objects.using(alias).acreate(
+                    code=f"dbg-conc-{backend_key}-{idx}",
+                    title=f"T{idx}",
+                    score=idx,
+                    created_at=_base_dt(20 + idx),
+                )
+                await AsyncObsItem.objects.using(alias).filter(pk=obj.pk).adelete()
+                return list(connections[alias].queries)
+
+            return await asyncio.gather(*(_task(i) for i in range(6)))
+
+        with override_settings(DEBUG=True):
+            per_task_logs = asyncio.run(_debug_true_gather())
+
+        snap_dbg = get_async_wire_telemetry()
+        assert snap_dbg.async_wire_executions == 24, snap_dbg
+        assert snap_dbg.async_wire_fallbacks == 0, snap_dbg
+        assert snap_dbg.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
+        # 6 tasks x (aget=1 + acount=1 + acreate=1 + M2M adelete=3) = 36 SQL statements
+        orm_dbg_logs = [q for q in conn.queries_log if not _is_tx_control_sql(q["sql"])]
+        assert len(orm_dbg_logs) == 36, len(orm_dbg_logs)
+        assert all(
+            len([q for q in tlog if not _is_tx_control_sql(q["sql"])]) == 6
+            for tlog in per_task_logs
+        )
+
+        # 4. Task-local force_debug_cursor=True with DEBUG=False + django.db.backends logger
+        log_records: list[logging.LogRecord] = []
+
+        class _LogCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                log_records.append(record)
+
+        db_logger = logging.getLogger("django.db.backends")
+        prev_level = db_logger.level
+        handler = _LogCapture(level=logging.DEBUG)
+        db_logger.addHandler(handler)
+        db_logger.setLevel(logging.DEBUG)
+        try:
+            reset_async_wire_telemetry()
+
+            async def _fdc_task():
+                tconn = connections[alias]
+                tconn.queries_log.clear()
+                tconn.force_debug_cursor = True
+                try:
+                    assert settings.DEBUG is False
+                    await AsyncObsItem.objects.using(alias).acount()
+                    await AsyncObsItem.objects.using(alias).aaggregate(s=Sum("score"))
+                    return list(tconn.queries)
+                finally:
+                    tconn.force_debug_cursor = False
+
+            fdc_queries = asyncio.run(_fdc_task())
+        finally:
+            db_logger.removeHandler(handler)
+            db_logger.setLevel(prev_level)
+
+        snap_fdc = get_async_wire_telemetry()
+        assert len(fdc_queries) == 2
+        assert len(log_records) == 2
+        assert all(getattr(r, "alias", None) == alias for r in log_records)
+        assert snap_fdc.async_wire_executions == 2
+        assert snap_fdc.async_wire_fallbacks == 0
+
+
+def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
+    uni = pg_seeded["uni"]
+    seeded = pg_seeded["seeded"]
+    g1 = seeded["groups"][0]
+    conn = connections[uni]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. stochelo.aatomic() commit + nested savepoint commit & rollback under CaptureQueriesContext
+        reset_async_wire_telemetry()
+
+        async def _aatomic_flow():
+            async with stochelo.aatomic(using=uni):
+                await AsyncObsItem.objects.using(uni).acreate(
+                    group=g1, code="aa-outer", title="Outer", score=10, created_at=_base_dt(30)
+                )
+                async with stochelo.aatomic(using=uni, savepoint=True):
+                    await AsyncObsItem.objects.using(uni).acreate(
+                        group=g1, code="aa-sp-ok", title="SpOk", score=20, created_at=_base_dt(31)
+                    )
+                with pytest.raises(IntegrityError):
+                    async with stochelo.aatomic(using=uni, savepoint=True):
+                        await AsyncObsItem.objects.using(uni).acreate(
+                            group=g1,
+                            code="item-1",
+                            title="DupFail",
+                            score=99,
+                            created_at=_base_dt(32),
+                        )
+                cnt = await AsyncObsItem.objects.using(uni).acount()
+                return cnt
+
+        with CaptureQueriesContext(conn) as ctx:
+            cnt = async_to_sync(_aatomic_flow)()
+
+        snap = get_async_wire_telemetry()
+        assert cnt == 5
+        assert snap.async_wire_fallbacks == 0, snap
+        assert snap.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
+        sqls = [q["sql"] for q in ctx.captured_queries]
+        assert sqls[0].startswith("BEGIN")
+        assert sqls[-1] == "COMMIT"
+        assert any(s.startswith("SAVEPOINT") for s in sqls)
+        assert any(s.startswith("RELEASE SAVEPOINT") for s in sqls)
+        assert any(s.startswith("ROLLBACK TO SAVEPOINT") for s in sqls)
+        # Failed duplicate INSERT inside savepoint is logged once
+        dup_inserts = [s for s in sqls if "DupFail" in s and "INSERT" in s.upper()]
+        assert len(dup_inserts) == 1, sqls
+
+        # 2. stochelo.aatomic() unhandled rollback logs BEGIN + queries + ROLLBACK
+        reset_async_wire_telemetry()
+
+        async def _aatomic_rb():
+            async with stochelo.aatomic(using=uni):
+                await AsyncObsItem.objects.using(uni).acreate(
+                    group=g1, code="aa-rb", title="WillRollback", score=1, created_at=_base_dt(33)
+                )
+                raise RuntimeError("abort-tx")
+
+        with CaptureQueriesContext(conn) as rb_ctx:
+            with pytest.raises(RuntimeError, match="abort-tx"):
+                async_to_sync(_aatomic_rb)()
+
+        rb_sqls = [q["sql"] for q in rb_ctx.captured_queries]
+        assert rb_sqls[0].startswith("BEGIN")
+        assert any("WillRollback" in s for s in rb_sqls)
+        assert rb_sqls[-1] == "ROLLBACK"
+        assert not AsyncObsItem.objects.using(uni).filter(code="aa-rb").exists()
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+        # 3. Top-level IntegrityError on pool write logs failed INSERT once
+        reset_async_wire_telemetry()
+        with CaptureQueriesContext(conn) as err_ctx:
+            with pytest.raises(IntegrityError):
+                async_to_sync(AsyncObsItem.objects.using(uni).acreate)(
+                    group=g1, code="item-1", title="PoolDup", score=5, created_at=_base_dt(34)
+                )
+        assert len(err_ctx.captured_queries) == 1
+        assert "PoolDup" in err_ctx.captured_queries[0]["sql"]
+        assert get_async_wire_telemetry().fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
+
+        # 4. Sync transaction.atomic() on stochelo.backends.postgresql (rust_session) under CaptureQueriesContext
+        reset_async_wire_telemetry()
+        with CaptureQueriesContext(conn) as tx_ctx:
+            with transaction.atomic(using=uni):
+                async def _inside_sync_tx():
+                    obj = await AsyncObsItem.objects.using(uni).acreate(
+                        group=g1, code="rs-tx-1", title="RustTx", score=77, created_at=_base_dt(35)
+                    )
+                    got = await AsyncObsItem.objects.using(uni).aget(pk=obj.pk)
+                    await AsyncObsItem.objects.using(uni).filter(pk=obj.pk).aupdate(score=88)
+                    return got.score
+
+                got_score = async_to_sync(_inside_sync_tx)()
+                transaction.set_rollback(True, using=uni)
+
+        assert got_score == 77
+        assert not AsyncObsItem.objects.using(uni).filter(code="rs-tx-1").exists()
+        tx_orm = [q for q in tx_ctx.captured_queries if not _is_tx_control_sql(q["sql"])]
+        assert len(tx_orm) == 3, tx_orm
+        snap_tx = get_async_wire_telemetry()
+        assert snap_tx.async_wire_executions == 3, snap_tx
+        assert snap_tx.async_wire_fallbacks == 0, snap_tx
+
+        # 5. Custom make_debug_cursor override defers safely
+        override_hits: list[int] = []
+        orig_mdc = conn.make_debug_cursor
+
+        def _custom_mdc(cursor):
+            override_hits.append(1)
+            return orig_mdc(cursor)
+
+        conn.make_debug_cursor = _custom_mdc
+        try:
+            reset_async_wire_telemetry()
+            with CaptureQueriesContext(conn) as ov_ctx:
+                cnt_ov = async_to_sync(AsyncObsItem.objects.using(uni).acount)()
+            assert cnt_ov == 5
+            assert len(ov_ctx.captured_queries) == 1
+            assert len(override_hits) == 1
+            snap_ov = get_async_wire_telemetry()
+            assert snap_ov.async_wire_executions == 0
+            assert snap_ov.fallback_reasons.get("debug_cursor_overridden") == 1
+        finally:
+            del conn.__dict__["make_debug_cursor"]
+
+        assert get_pool_stats().in_use_connections == 0
+
+
+def test_pg_async_execute_wrappers_single_stacked_combined_and_edge_cases(pg_seeded):
+    uni = pg_seeded["uni"]
+    seeded = pg_seeded["seeded"]
+    g1 = seeded["groups"][0]
+    conn = connections[uni]
+    trace_var: contextvars.ContextVar[str] = contextvars.ContextVar("aobs_trace", default="none")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. Single execute_wrapper across full async ORM surface (pool)
+        records: list[dict[str, Any]] = []
+
+        def _observer(execute, sql, params, many, context):
+            t0 = time.monotonic()
+            err = None
+            try:
+                return execute(sql, params, many, context)
+            except BaseException as exc:
+                err = exc
+                raise
+            finally:
+                records.append(
+                    {
+                        "sql": sql,
+                        "params": params,
+                        "many": many,
+                        "alias": context["connection"].alias,
+                        "rowcount": context["cursor"].rowcount,
+                        "last_query": context["cursor"].last_query,
+                        "duration": time.monotonic() - t0,
+                        "trace": trace_var.get(),
+                        "error": err,
+                    }
+                )
+
+        reset_async_wire_telemetry()
+
+        async def _run_with_trace():
+            token = trace_var.set("trace-abc-123")
+            try:
+                return await _run_async_orm_surface(uni, seeded, "ew")
+            finally:
+                trace_var.reset(token)
+
+        with conn.execute_wrapper(_observer):
+            out = async_to_sync(_run_with_trace)()
+
+        snap = get_async_wire_telemetry()
+        assert out["cnt"] == 2
+        assert out["bu_n"] == 2
+        assert snap.fallback_reasons.get("execute_wrappers_active", 0) == 0, snap
+        assert snap.async_wire_fallbacks == 0, snap
+        assert snap.async_wire_executions >= 24, snap
+        assert len(records) >= 26, records
+        assert all(r["alias"] == uni for r in records)
+        assert all(r["many"] is False for r in records)
+        assert all(r["duration"] >= 0.0 for r in records)
+        assert all(r["trace"] == "trace-abc-123" for r in records)
+        assert all(r["error"] is None for r in records)
+
+        # 2. Task-local execute_wrapper inside asyncio.run AND inside stochelo.aatomic()
+        task_events: list[str] = []
+
+        def _outer_wrp(execute, sql, params, many, context):
+            task_events.append("enter:outer")
+            try:
+                return execute(f"{sql} /* outer_tag=1 */", params, many, context)
+            finally:
+                task_events.append("exit:outer")
+
+        def _inner_wrp(execute, sql, params, many, context):
+            task_events.append("enter:inner")
+            assert sql.endswith("/* outer_tag=1 */")
+            try:
+                return execute(sql, params, many, context)
+            finally:
+                task_events.append("exit:inner")
+
+        reset_async_wire_telemetry()
+
+        async def _stacked_in_task():
+            tconn = connections[uni]
+            with tconn.execute_wrapper(_outer_wrp), tconn.execute_wrapper(_inner_wrp):
+                c1 = await AsyncObsItem.objects.using(uni).acount()
+                async with stochelo.aatomic(using=uni):
+                    obj = await AsyncObsItem.objects.using(uni).acreate(
+                        group=g1,
+                        code="ew-tx-1",
+                        title="InAatomic",
+                        score=55,
+                        created_at=_base_dt(40),
+                    )
+                    got = await AsyncObsItem.objects.using(uni).aget(pk=obj.pk)
+                    await AsyncObsItem.objects.using(uni).filter(pk=obj.pk).adelete()
+                return c1, got.score
+
+        c1, got_score = asyncio.run(_stacked_in_task())
+        assert c1 == 3 and got_score == 55
+        # acount (1) + acreate (1) + aget (1) + M2M adelete (SELECT pk + DELETE through + DELETE item = 3) = 6 SQL queries
+        assert task_events == [
+            "enter:outer",
+            "enter:inner",
+            "exit:inner",
+            "exit:outer",
+        ] * 6
+        snap_st = get_async_wire_telemetry()
+        assert snap_st.async_wire_executions == 4, snap_st
+        assert snap_st.async_wire_fallbacks == 0, snap_st
+
+        # 3. Proof that SQL mutation reaches PostgreSQL server on Rust async wire
+        marker = "/* async_wire_trace=00-deadbeef-01 */"
+        pg_seen_hits: list[str] = []
+
+        def _current_query_mutator(execute, sql, params, many, context):
+            pg_seen_hits.append(sql)
+            return execute(
+                f'SELECT current_query() FROM "stochelo_aobs_item" LIMIT 1 {marker}',
+                (),
+                many,
+                context,
+            )
+
+        reset_async_wire_telemetry()
+        with conn.execute_wrapper(_current_query_mutator):
+            seen_pg = async_to_sync(stochelo.alist)(
+                AsyncObsItem.objects.using(uni).values_list("title", flat=True)[:1]
+            )
+        assert len(seen_pg) == 1 and marker in seen_pg[0]
+        assert len(pg_seen_hits) == 1
+        snap_mut = get_async_wire_telemetry()
+        assert snap_mut.async_wire_executions == 1
+        assert snap_mut.async_wire_fallbacks == 0
+
+        # 4. Combined CaptureQueriesContext + DEBUG=True + stacked execute_wrapper + Sentry CursorWrapper patch
+        #    verifying zero double-logging and zero double-firing
+        comb_events: list[str] = []
+        comb_spans: list[dict[str, Any]] = []
+        comb_wrp_sqls: list[str] = []
+        suffix = " /* traceparent=00-abcdef01-01 */"
+
+        def _sqlcommenter(execute, sql, params, many, context):
+            comb_events.append(f"ew_enter:{len(conn.queries_log)}")
+            mutated = f"{sql}{suffix}"
+            comb_wrp_sqls.append(mutated)
+            try:
+                return execute(mutated, params, many, context)
+            finally:
+                comb_events.append(f"ew_exit:{len(conn.queries_log)}")
+
+        reset_async_wire_telemetry()
+        conn.queries_log.clear()
+
+        async def _comb_queries():
+            rows = await stochelo.alist(
+                AsyncObsItem.objects.using(uni).filter(active=True).order_by("id")
+            )
+            assert len(rows) == 2
+            assert await AsyncObsItem.objects.using(uni).acount() == 3
+            assert await AsyncObsItem.objects.using(uni).filter(code="item-1").aexists() is True
+            assert await AsyncObsItem.objects.using(uni).aaggregate(s=Sum("score")) == {"s": 200}
+            obj = await AsyncObsItem.objects.using(uni).acreate(
+                group=g1, code="comb-1", title="Comb", score=9, created_at=_base_dt(41)
+            )
+            await AsyncObsItem.objects.using(uni).filter(pk=obj.pk).aupdate(score=19)
+            await AsyncObsItem.objects.using(uni).filter(pk=obj.pk).adelete()
+
+        with override_settings(DEBUG=True):
+            with _install_sentry_like_cursor_patch(comb_spans, events=comb_events):
+                with conn.execute_wrapper(_sqlcommenter):
+                    with CaptureQueriesContext(conn) as comb_ctx:
+                        async_to_sync(_comb_queries)()
+
+        snap_comb = get_async_wire_telemetry()
+        # alist(1) + acount(1) + aexists(1) + aaggregate(1) + acreate(1) + aupdate(1) + M2M adelete(3) = 9 SQL statements
+        comb_orm_captured = [q for q in comb_ctx.captured_queries if not _is_tx_control_sql(q["sql"])]
+        assert len(comb_orm_captured) == 9, comb_orm_captured
+        assert len(comb_spans) == 9, comb_spans
+        assert len(comb_wrp_sqls) == 9, comb_wrp_sqls
+        assert all(s["is_direct_wire_wrapper"] for s in comb_spans)
+        assert all(s["is_cursor_debug_wrapper"] for s in comb_spans)
+        assert all(suffix.strip() in q["sql"] for q in comb_orm_captured)
+        assert snap_comb.async_wire_executions == 7, snap_comb
+        assert snap_comb.async_wire_fallbacks == 0, snap_comb
+
+        # 5. Exception propagation through wrapper + CaptureQueriesContext (no double log / double call)
+        err_seen: list[BaseException] = []
+
+        def _err_observer(execute, sql, params, many, context):
+            try:
+                return execute(sql, params, many, context)
+            except BaseException as exc:
+                err_seen.append(exc)
+                raise
+
+        with conn.execute_wrapper(_err_observer):
+            with CaptureQueriesContext(conn) as dup_ctx:
+                with pytest.raises(IntegrityError):
+                    async_to_sync(AsyncObsItem.objects.using(uni).acreate)(
+                        group=g1, code="item-1", title="WrpDup", score=1, created_at=_base_dt(42)
+                    )
+        assert len(err_seen) == 1 and isinstance(err_seen[0], IntegrityError)
+        assert len(dup_ctx.captured_queries) == 1
+
+        bad_calls: list[str] = []
+
+        def _break_sql(execute, sql, params, many, context):
+            bad_calls.append(sql)
+            return execute("SELECT * FROM nonexistent_stochelo_aobs_xyz", (), many, context)
+
+        with conn.execute_wrapper(_break_sql):
+            with CaptureQueriesContext(conn) as bad_ctx:
+                with pytest.raises(DatabaseError):
+                    async_to_sync(AsyncObsItem.objects.using(uni).acount)()
+        assert len(bad_calls) == 1
+        assert len(bad_ctx.captured_queries) == 1
+        assert "nonexistent_stochelo_aobs_xyz" in bad_ctx.captured_queries[0]["sql"]
+
+        # 6. Dict-param mutation on pool, rust_session, and aatomic (zero double-invocation)
+        dict_calls: list[str] = []
+
+        def _dict_mutator(execute, sql, params, many, context):
+            dict_calls.append(sql)
+            return execute(
+                'SELECT "stochelo_aobs_item"."code" FROM "stochelo_aobs_item" '
+                'WHERE "stochelo_aobs_item"."code" = %(code)s',
+                {"code": "item-2"},
+                many,
+                context,
+            )
+
+        with conn.execute_wrapper(_dict_mutator):
+            with CaptureQueriesContext(conn) as dict_ctx:
+                res_pool = async_to_sync(stochelo.alist)(
+                    AsyncObsItem.objects.using(uni).values_list("code", flat=True)
+                )
+        assert res_pool == ["item-2"]
+        assert len(dict_calls) == 1
+        assert len(dict_ctx.captured_queries) == 1
+
+        dict_calls.clear()
+
+        async def _dict_in_aatomic():
+            async with stochelo.aatomic(using=uni):
+                return await stochelo.alist(
+                    AsyncObsItem.objects.using(uni).values_list("code", flat=True)
+                )
+
+        with conn.execute_wrapper(_dict_mutator):
+            res_tx = async_to_sync(_dict_in_aatomic)()
+        assert res_tx == ["item-2"]
+        assert len(dict_calls) == 1
+
+        # 7. Wrapper blocker and silent short-circuit execute zero DB queries
+        blocked: list[str] = []
+
+        def _blocker(execute, sql, params, many, context):
+            blocked.append(sql)
+            raise AsyncWrapperBlockedError("denied")
+
+        reset_async_wire_telemetry()
+        with conn.execute_wrapper(_blocker):
+            with pytest.raises(AsyncWrapperBlockedError):
+                async_to_sync(stochelo.alist)(AsyncObsItem.objects.using(uni).all())
+            with pytest.raises(AsyncWrapperBlockedError):
+                async_to_sync(AsyncObsItem.objects.using(uni).acount)()
+            with pytest.raises(AsyncWrapperBlockedError):
+                async_to_sync(AsyncObsItem.objects.using(uni).filter(code="item-1").aupdate)(
+                    score=999
+                )
+        assert len(blocked) == 3
+        snap_blk = get_async_wire_telemetry()
+        assert snap_blk.async_wire_executions == 0
+        assert snap_blk.async_wire_fallbacks == 0
+
+        silent_seen: list[str] = []
+
+        def _silent(execute, sql, params, many, context):
+            silent_seen.append(sql)
+            return None
+
+        reset_async_wire_telemetry()
+        with conn.execute_wrapper(_silent):
+            assert async_to_sync(stochelo.alist)(AsyncObsItem.objects.using(uni).all()) == []
+            assert async_to_sync(AsyncObsItem.objects.using(uni).acount)() == 0
+            assert async_to_sync(AsyncObsItem.objects.using(uni).aexists)() is False
+            assert async_to_sync(AsyncObsItem.objects.using(uni).aaggregate)(
+                total=Sum("score")
+            ) == {"total": None}
+            assert (
+                async_to_sync(AsyncObsItem.objects.using(uni).filter(code="item-1").aupdate)(
+                    score=555
+                )
+                == 0
+            )
+            assert async_to_sync(AsyncObsItem.objects.using(uni).filter(code="item-1").adelete)() == (
+                0,
+                {},
+            )
+        assert len(silent_seen) == 6
+        snap_sil = get_async_wire_telemetry()
+        assert snap_sil.async_wire_executions == 0
+        # Confirm database state was untouched by silent short-circuit
+        assert AsyncObsItem.objects.using(uni).get(code="item-1").score == 80
+
+        # 8. execute_wrapper inside sync transaction.atomic() (rust_session path):
+        #    reads, writes, dict-param mutation, and clean rollback
+        rs_seen: list[str] = []
+
+        def _rs_obs(execute, sql, params, many, context):
+            rs_seen.append(sql)
+            return execute(sql, params, many, context)
+
+        reset_async_wire_telemetry()
+        with conn.execute_wrapper(_rs_obs):
+            with transaction.atomic(using=uni):
+                async def _rs_work():
+                    obj = await AsyncObsItem.objects.using(uni).acreate(
+                        group=g1,
+                        code="rs-wrp-1",
+                        title="RsWrp",
+                        score=31,
+                        created_at=_base_dt(45),
+                    )
+                    got = await AsyncObsItem.objects.using(uni).aget(pk=obj.pk)
+                    await AsyncObsItem.objects.using(uni).filter(pk=obj.pk).aupdate(score=32)
+                    return got.score
+
+                rs_score = async_to_sync(_rs_work)()
+                transaction.set_rollback(True, using=uni)
+
+        assert rs_score == 31
+        assert not AsyncObsItem.objects.using(uni).filter(code="rs-wrp-1").exists()
+        rs_orm_seen = [s for s in rs_seen if not _is_tx_control_sql(s)]
+        assert len(rs_orm_seen) == 3, rs_orm_seen
+        snap_rs = get_async_wire_telemetry()
+        assert snap_rs.async_wire_executions == 3, snap_rs
+        assert snap_rs.async_wire_fallbacks == 0, snap_rs
+
+        # Dict-param mutation inside rust_session path executes on same session with zero double-call
+        rs_dict_calls: list[str] = []
+
+        def _rs_dict_mut(execute, sql, params, many, context):
+            rs_dict_calls.append(sql)
+            return execute(
+                'SELECT "stochelo_aobs_item"."code" FROM "stochelo_aobs_item" '
+                'WHERE "stochelo_aobs_item"."code" = %(code)s',
+                {"code": "item-1"},
+                many,
+                context,
+            )
+
+        with transaction.atomic(using=uni):
+            with conn.execute_wrapper(_rs_dict_mut):
+                rs_dict_res = async_to_sync(stochelo.alist)(
+                    AsyncObsItem.objects.using(uni).values_list("code", flat=True)
+                )
+        assert rs_dict_res == ["item-1"]
+        assert len(rs_dict_calls) == 1
+
+        # 9. Mid-I/O cancellation inside stochelo.aatomic() while execute_wrapper is active:
+        #    wrapper finally runs, uncommitted write rolls back, zero pool slots leaked
+        async def _mid_io_cancel_with_wrapper():
+            target_pk = seeded["items"][0].pk
+            lock_ready = asyncio.Event()
+            release_lock = asyncio.Event()
+            waiter_entered = asyncio.Event()
+            wrp_exits: list[str] = []
+
+            def _cancel_wrp(execute, sql, params, many, context):
+                try:
+                    return execute(sql, params, many, context)
+                finally:
+                    wrp_exits.append(sql)
+
+            async def _holder():
+                async with stochelo.aatomic(using=uni):
+                    await (
+                        AsyncObsItem.objects.using(uni)
+                        .select_for_update()
+                        .aget(pk=target_pk)
+                    )
+                    lock_ready.set()
+                    await release_lock.wait()
+
+            async def _waiter():
+                await lock_ready.wait()
+                with connections[uni].execute_wrapper(_cancel_wrp):
+                    async with stochelo.aatomic(using=uni):
+                        await AsyncObsItem.objects.using(uni).acreate(
+                            group=g1,
+                            code="cancel-wrp-row",
+                            title="CancelWrp",
+                            score=1,
+                            created_at=_base_dt(46),
+                        )
+                        waiter_entered.set()
+                        await (
+                            AsyncObsItem.objects.using(uni)
+                            .select_for_update()
+                            .aget(pk=target_pk)
+                        )
+
+            t_holder = asyncio.create_task(_holder())
+            t_waiter = asyncio.create_task(_waiter())
+            await waiter_entered.wait()
+            await asyncio.sleep(0.05)
+            t_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_waiter
+            release_lock.set()
+            await t_holder
+            return wrp_exits
+
+        cancel_exits = asyncio.run(_mid_io_cancel_with_wrapper())
+        assert len(cancel_exits) >= 2
+        assert not AsyncObsItem.objects.using(uni).filter(code="cancel-wrp-row").exists()
+
+        # 10. Monkeypatched CursorDebugWrapper.execute detected and invoked cleanly in async
+        orig_dbg_exec = CursorDebugWrapper.execute
+        dbg_patch_hits: list[str] = []
+
+        def _patched_dbg_exec(self, sql, params=None):
+            dbg_patch_hits.append(str(sql))
+            return orig_dbg_exec(self, sql, params)
+
+        CursorDebugWrapper.execute = _patched_dbg_exec
+        try:
+            reset_async_wire_telemetry()
+            with CaptureQueriesContext(conn) as dbg_p_ctx:
+                cnt_dp = async_to_sync(AsyncObsItem.objects.using(uni).acount)()
+            assert cnt_dp == 3
+            assert len(dbg_patch_hits) == 1
+            assert len(dbg_p_ctx.captured_queries) == 1
+            snap_dp = get_async_wire_telemetry()
+            assert snap_dp.async_wire_executions == 1
+            assert snap_dp.async_wire_fallbacks == 0
+        finally:
+            CursorDebugWrapper.execute = orig_dbg_exec
+
+        assert get_pool_stats().in_use_connections == 0
+
+
+def test_sqlite_aatomic_commit_rollback_savepoints_durable_decorator(sqlite_file_alias):
+    alias, _engine, seeded = sqlite_file_alias
+    g1 = seeded["groups"][0]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. Commit persists all writes and reads uncommitted data inside block
+        async def _commit_flow():
+            async with stochelo.aatomic(using=alias):
+                created = await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1,
+                    code="sq-c1",
+                    title="SqCommit",
+                    score=10,
+                    created_at=_base_dt(50),
+                )
+                assert await AsyncObsItem.objects.using(alias).filter(code="sq-c1").aexists()
+                await AsyncObsItem.objects.using(alias).filter(pk=created.pk).aupdate(score=25)
+                await AsyncObsItem.objects.using(alias).abulk_create(
+                    [
+                        AsyncObsItem(
+                            group=g1,
+                            code="sq-c2",
+                            title="SqBulk",
+                            score=30,
+                            created_at=_base_dt(51),
+                        )
+                    ]
+                )
+                await created.arefresh_from_db(using=alias)
+                assert created.score == 25
+
+        asyncio.run(_commit_flow())
+        assert AsyncObsItem.objects.using(alias).get(code="sq-c1").score == 25
+        assert AsyncObsItem.objects.using(alias).filter(code="sq-c2").exists()
+
+        # 2. Unhandled exception rolls back all writes
+        async def _rollback_flow():
+            with pytest.raises(RuntimeError, match="sq-boom"):
+                async with stochelo.aatomic(using=alias):
+                    await AsyncObsItem.objects.using(alias).acreate(
+                        group=g1,
+                        code="sq-rb-1",
+                        title="ShouldRollback",
+                        score=999,
+                        created_at=_base_dt(52),
+                    )
+                    await AsyncObsItem.objects.using(alias).filter(code="sq-c1").aupdate(score=888)
+                    raise RuntimeError("sq-boom")
+
+        asyncio.run(_rollback_flow())
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-rb-1").exists()
+        assert AsyncObsItem.objects.using(alias).get(code="sq-c1").score == 25
+
+        # 3. Nested savepoints: savepoint=True recovers Python & DB errors; savepoint=False dooms outer
+        async def _nested_flow():
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-sp-outer", title="Outer", score=1, created_at=_base_dt(53)
+                )
+                with pytest.raises(ValueError, match="inner-err"):
+                    async with stochelo.aatomic(using=alias, savepoint=True):
+                        await AsyncObsItem.objects.using(alias).acreate(
+                            group=g1,
+                            code="sq-sp-rb1",
+                            title="InnerRb1",
+                            score=2,
+                            created_at=_base_dt(54),
+                        )
+                        raise ValueError("inner-err")
+
+                with pytest.raises(IntegrityError):
+                    async with stochelo.aatomic(using=alias, savepoint=True):
+                        await AsyncObsItem.objects.using(alias).acreate(
+                            group=g1,
+                            code="sq-sp-rb2",
+                            title="InnerRb2",
+                            score=3,
+                            created_at=_base_dt(55),
+                        )
+                        await AsyncObsItem.objects.using(alias).acreate(
+                            group=g1,
+                            code="sq-sp-outer",
+                            title="DupKey",
+                            score=4,
+                            created_at=_base_dt(56),
+                        )
+
+                async with stochelo.aatomic(using=alias, savepoint=True):
+                    await AsyncObsItem.objects.using(alias).acreate(
+                        group=g1, code="sq-sp-ok", title="InnerOk", score=5, created_at=_base_dt(57)
+                    )
+
+            # savepoint=False marks outer for rollback and raises TransactionManagementError on query
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-nosp-outer", title="Doomed", score=6, created_at=_base_dt(58)
+                )
+                with pytest.raises(RuntimeError, match="nosp-err"):
+                    async with stochelo.aatomic(using=alias, savepoint=False):
+                        await AsyncObsItem.objects.using(alias).acreate(
+                            group=g1,
+                            code="sq-nosp-inner",
+                            title="DoomedInner",
+                            score=7,
+                            created_at=_base_dt(59),
+                        )
+                        raise RuntimeError("nosp-err")
+                with pytest.raises(TransactionManagementError):
+                    await AsyncObsItem.objects.using(alias).acount()
+
+        asyncio.run(_nested_flow())
+        assert AsyncObsItem.objects.using(alias).filter(code="sq-sp-outer").exists()
+        assert AsyncObsItem.objects.using(alias).filter(code="sq-sp-ok").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-sp-rb1").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-sp-rb2").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-nosp-outer").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-nosp-inner").exists()
+
+        # 4. durable=True checks (outer allowed, nested raises RuntimeError, sync atomic raises RuntimeError)
+        async def _durable_flow():
+            async with stochelo.aatomic(using=alias, durable=True):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-dur-ok", title="Durable", score=12, created_at=_base_dt(60)
+                )
+                async with stochelo.aatomic(using=alias, savepoint=True):
+                    await AsyncObsItem.objects.using(alias).filter(code="sq-dur-ok").aupdate(
+                        score=13
+                    )
+
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(RuntimeError, match="durable"):
+                    async with stochelo.aatomic(using=alias, durable=True):
+                        pass
+
+        asyncio.run(_durable_flow())
+        assert AsyncObsItem.objects.using(alias).get(code="sq-dur-ok").score == 13
+
+        with transaction.atomic(using=alias):
+            async def _nested_durable_in_sync():
+                async with stochelo.aatomic(using=alias, durable=True):
+                    pass
+
+            with pytest.raises(RuntimeError, match="durable"):
+                async_to_sync(_nested_durable_in_sync)()
+
+        # 5. Decorator form (@stochelo.aatomic(using=...)) with concurrent tasks
+        @stochelo.aatomic(using=alias)
+        async def _decorated_worker(tag: str, fail: bool = False) -> str:
+            await AsyncObsItem.objects.using(alias).acreate(
+                group=g1, code=f"sq-dec-{tag}-1", title="D1", score=1, created_at=_base_dt(61)
+            )
+            await asyncio.sleep(0.01)
+            await AsyncObsItem.objects.using(alias).acreate(
+                group=g1, code=f"sq-dec-{tag}-2", title="D2", score=2, created_at=_base_dt(62)
+            )
+            if fail:
+                raise ValueError(f"fail-{tag}")
+            return tag
+
+        async def _run_decorators():
+            return await asyncio.gather(
+                _decorated_worker("a"),
+                _decorated_worker("b", fail=True),
+                _decorated_worker("c"),
+                return_exceptions=True,
+            )
+
+        dec_res = asyncio.run(_run_decorators())
+        assert dec_res[0] == "a"
+        assert isinstance(dec_res[1], ValueError)
+        assert dec_res[2] == "c"
+        dec_codes = list(
+            AsyncObsItem.objects.using(alias)
+            .filter(code__startswith="sq-dec-")
+            .order_by("code")
+            .values_list("code", flat=True)
+        )
+        assert dec_codes == ["sq-dec-a-1", "sq-dec-a-2", "sq-dec-c-1", "sq-dec-c-2"]
+
+
+def test_sqlite_aatomic_bare_decorator_cancellation_and_query_logging(sqlite_file_alias):
+    alias, _engine, seeded = sqlite_file_alias
+    g1 = seeded["groups"][0]
+    conn = connections[alias]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        # 1. CancelledError between queries, inside nested savepoint, and while waiter waits on lock
+        async def _cancel_flow():
+            entered = asyncio.Event()
+
+            async def _victim():
+                async with stochelo.aatomic(using=alias):
+                    await AsyncObsItem.objects.using(alias).acreate(
+                        group=g1,
+                        code="sq-cancel-1",
+                        title="Cancel1",
+                        score=1,
+                        created_at=_base_dt(70),
+                    )
+                    entered.set()
+                    await asyncio.sleep(30)
+
+            async def _waiter():
+                await entered.wait()
+                async with stochelo.aatomic(using=alias):
+                    await AsyncObsItem.objects.using(alias).acreate(
+                        group=g1,
+                        code="sq-after-cancel",
+                        title="AfterCancel",
+                        score=2,
+                        created_at=_base_dt(71),
+                    )
+
+            t_victim = asyncio.create_task(_victim())
+            t_waiter = asyncio.create_task(_waiter())
+            await entered.wait()
+            await asyncio.sleep(0.02)
+            t_victim.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_victim
+            await t_waiter
+
+            # Cancel inside nested savepoint also cleans up outer tx cleanly
+            nested_entered = asyncio.Event()
+
+            async def _nested_victim():
+                async with stochelo.aatomic(using=alias):
+                    await AsyncObsItem.objects.using(alias).acreate(
+                        group=g1,
+                        code="sq-cancel-outer",
+                        title="CancelOuter",
+                        score=3,
+                        created_at=_base_dt(72),
+                    )
+                    async with stochelo.aatomic(using=alias, savepoint=True):
+                        await AsyncObsItem.objects.using(alias).acreate(
+                            group=g1,
+                            code="sq-cancel-inner",
+                            title="CancelInner",
+                            score=4,
+                            created_at=_base_dt(73),
+                        )
+                        nested_entered.set()
+                        await asyncio.sleep(30)
+
+            t_nested = asyncio.create_task(_nested_victim())
+            await nested_entered.wait()
+            t_nested.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_nested
+
+            # Verify worker connection is completely clean (autocommit=True, not in atomic block)
+            def _check_worker_clean():
+                wconn = connections[alias]
+                return (
+                    wconn.get_autocommit(),
+                    wconn.in_atomic_block,
+                    wconn.needs_rollback,
+                    wconn.force_debug_cursor,
+                )
+
+            return await sync_to_async(_check_worker_clean, thread_sensitive=True)()
+
+        worker_state = asyncio.run(_cancel_flow())
+        assert worker_state == (True, False, False, False)
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-cancel-1").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-cancel-outer").exists()
+        assert not AsyncObsItem.objects.using(alias).filter(code="sq-cancel-inner").exists()
+        assert AsyncObsItem.objects.using(alias).filter(code="sq-after-cancel").exists()
+
+        # 2. CaptureQueriesContext via async_to_sync
+        async def _logged_tx():
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-log-1", title="Log1", score=10, created_at=_base_dt(74)
+                )
+                async with stochelo.aatomic(using=alias, savepoint=True):
+                    await AsyncObsItem.objects.using(alias).filter(code="sq-log-1").aupdate(
+                        score=20
+                    )
+                return await AsyncObsItem.objects.using(alias).acount()
+
+        with CaptureQueriesContext(conn) as cqc_a2s:
+            cnt_a2s = async_to_sync(_logged_tx)()
+
+        assert cnt_a2s >= 5
+        sqls_a2s = [q["sql"] for q in cqc_a2s.captured_queries]
+        assert sqls_a2s[0].startswith("BEGIN")
+        assert any("INSERT" in s.upper() and "sq-log-1" in s for s in sqls_a2s)
+        assert any(s.startswith("SAVEPOINT") for s in sqls_a2s)
+        assert any("UPDATE" in s.upper() for s in sqls_a2s)
+        assert any(s.startswith("RELEASE SAVEPOINT") for s in sqls_a2s)
+        assert sqls_a2s[-1] == "COMMIT"
+
+        # 3. CaptureQueriesContext via asyncio.run (mirrors worker queries back cleanly, zero leak)
+        async def _logged_tx_run():
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-log-2", title="Log2", score=30, created_at=_base_dt(75)
+                )
+                await AsyncObsItem.objects.using(alias).filter(code="sq-log-2").adelete()
+
+        with CaptureQueriesContext(conn) as cqc_run:
+            asyncio.run(_logged_tx_run())
+
+        sqls_run = [q["sql"] for q in cqc_run.captured_queries]
+        assert sqls_run[0].startswith("BEGIN")
+        assert any("INSERT" in s.upper() and "sq-log-2" in s for s in sqls_run)
+        assert any("DELETE" in s.upper() for s in sqls_run)
+        assert sqls_run[-1] == "COMMIT"
+
+        # Confirm worker connection has restored queries_log and force_debug_cursor=False
+        async def _verify_worker_restored():
+            def _inspect():
+                wconn = connections[alias]
+                return (
+                    type(wconn.queries_log).__name__,
+                    wconn.force_debug_cursor,
+                    wconn.in_atomic_block,
+                )
+
+            return await sync_to_async(_inspect, thread_sensitive=True)()
+
+        qlog_type, w_fdc, w_atomic = asyncio.run(_verify_worker_restored())
+        assert qlog_type == "deque"
+        assert w_fdc is False
+        assert w_atomic is False
+
+        # 4. DEBUG=True inside asyncio.run logs queries on task connection too
+        async def _debug_true_sqlite():
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).filter(code="item-1").aupdate(
+                    score=F("score") + 1
+                )
+            return list(connections[alias].queries)
+
+        with override_settings(DEBUG=True):
+            dbg_sqls = [q["sql"] for q in asyncio.run(_debug_true_sqlite())]
+        assert dbg_sqls[0].startswith("BEGIN")
+        assert any("UPDATE" in s.upper() for s in dbg_sqls)
+        assert dbg_sqls[-1] == "COMMIT"
+
+        # 5. SQLite aatomic with execute_wrapper + CaptureQueriesContext combined
+        sq_wrp_sqls: list[str] = []
+
+        def _sq_obs(execute, sql, params, many, context):
+            sq_wrp_sqls.append(sql)
+            return execute(sql, params, many, context)
+
+        async def _sq_wrapped_tx():
+            async with stochelo.aatomic(using=alias):
+                obj = await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1, code="sq-wrp-1", title="SqWrp", score=42, created_at=_base_dt(76)
+                )
+                await AsyncObsItem.objects.using(alias).filter(pk=obj.pk).adelete()
+
+        with conn.execute_wrapper(_sq_obs):
+            with CaptureQueriesContext(conn) as sq_wc_ctx:
+                asyncio.run(_sq_wrapped_tx())
+        assert any("INSERT" in s.upper() for s in sq_wrp_sqls)
+        assert any("INSERT" in q["sql"].upper() and "sq-wrp-1" in q["sql"] for q in sq_wc_ctx.captured_queries)
+
+    # 6. SQLite aatomic works cleanly even when stochelo.install() and direct_driver are off
+    assert not stochelo.is_installed()
+
+    async def _standalone_sqlite_aatomic():
+        async with stochelo.aatomic(using=alias):
+            await AsyncObsItem.objects.using(alias).acreate(
+                group=g1, code="sq-standalone-ok", title="Standalone", score=7, created_at=_base_dt(77)
+            )
+        with pytest.raises(RuntimeError, match="standalone-rb"):
+            async with stochelo.aatomic(using=alias):
+                await AsyncObsItem.objects.using(alias).acreate(
+                    group=g1,
+                    code="sq-standalone-rb",
+                    title="StandaloneRb",
+                    score=8,
+                    created_at=_base_dt(78),
+                )
+                raise RuntimeError("standalone-rb")
+
+    asyncio.run(_standalone_sqlite_aatomic())
+    assert AsyncObsItem.objects.using(alias).filter(code="sq-standalone-ok").exists()
+    assert not AsyncObsItem.objects.using(alias).filter(code="sq-standalone-rb").exists()
+
+
+def test_sqlite_aatomic_bare_decorator_on_default_memory_db():
+    conn = connections["default"]
+    with conn.schema_editor() as ed:
+        for mdl in OBS_MODELS:
+            try:
+                ed.create_model(mdl)
+            except Exception:
+                pass
+
+    @stochelo.aatomic
+    async def _bare_create(code: str, should_fail: bool = False) -> None:
+        await AsyncObsItem.objects.acreate(
+            code=code, title=code, score=7, created_at=_base_dt(80)
+        )
+        if should_fail:
+            raise RuntimeError("bare-rb")
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            async_to_sync(_bare_create)("mem-ok")
+            with pytest.raises(RuntimeError, match="bare-rb"):
+                async_to_sync(_bare_create)("mem-rb", should_fail=True)
+
+        assert AsyncObsItem.objects.filter(code="mem-ok").exists()
+        assert not AsyncObsItem.objects.filter(code="mem-rb").exists()
+    finally:
+        AsyncObsItem.objects.filter(code__in=["mem-ok", "mem-rb"]).delete()

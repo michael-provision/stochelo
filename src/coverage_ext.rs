@@ -79,6 +79,7 @@ pub enum DateSourceKind {
     Date,
     DateTime,
     Time,
+    Duration,
 }
 
 impl DateSourceKind {
@@ -87,6 +88,7 @@ impl DateSourceKind {
             "date" => Some(Self::Date),
             "datetime" => Some(Self::DateTime),
             "time" => Some(Self::Time),
+            "duration" => Some(Self::Duration),
             _ => None,
         }
     }
@@ -217,13 +219,13 @@ impl PgLiteralType {
 }
 
 pub const RAW_SQL_FUNC_PREFIX: &str = "\x1f__stochelo_raw_sql__:";
+pub const EXT_AGG_FUNC_PREFIX: &str = "\x1f__stochelo_ext_agg__:";
+pub const EXT_AGG_FILTERED_FUNC_PREFIX: &str = "\x1f__stochelo_ext_agg_filtered__:";
 pub const JSON_ARRAY_FUNC_NAME: &str = "__stochelo_json_array__";
 pub const JSON_EXPR_EXTRACT_FUNC_NAME: &str = "__stochelo_json_extract__";
+pub const RANDOM_FUNC_NAME: &str = "__stochelo_random__";
 
-pub fn is_valid_sql_func_name(name: &str) -> bool {
-    if let Some(body) = name.strip_prefix(RAW_SQL_FUNC_PREFIX) {
-        return !body.trim().is_empty();
-    }
+fn is_plain_sql_func_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -235,6 +237,23 @@ pub fn is_valid_sql_func_name(name: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub fn is_ext_agg_func_name(name: &str) -> bool {
+    name.starts_with(EXT_AGG_FUNC_PREFIX) || name.starts_with(EXT_AGG_FILTERED_FUNC_PREFIX)
+}
+
+pub fn is_valid_sql_func_name(name: &str) -> bool {
+    if let Some(body) = name.strip_prefix(RAW_SQL_FUNC_PREFIX) {
+        return !body.trim().is_empty();
+    }
+    if let Some(body) = name.strip_prefix(EXT_AGG_FUNC_PREFIX) {
+        return is_plain_sql_func_ident(body);
+    }
+    if let Some(body) = name.strip_prefix(EXT_AGG_FILTERED_FUNC_PREFIX) {
+        return is_plain_sql_func_ident(body);
+    }
+    is_plain_sql_func_ident(name)
 }
 
 pub fn is_valid_collation_name(name: &str) -> bool {
@@ -725,6 +744,7 @@ pub enum SqliteCompileError {
     JsonContainsUnsupported,
     JsonContainedByUnsupported,
     NegativeRoundPrecision,
+    ExtractDurationUnsupported,
     LimitInCompoundSubquery,
     OrderByInCompoundSubquery,
 }
@@ -739,6 +759,9 @@ impl SqliteCompileError {
                 "contained_by lookup is not supported on this database backend."
             }
             Self::NegativeRoundPrecision => "SQLite does not support negative precision.",
+            Self::ExtractDurationUnsupported => {
+                "Extract requires native DurationField database support."
+            }
             Self::LimitInCompoundSubquery => {
                 "LIMIT/OFFSET not allowed in subqueries of compound statements."
             }
@@ -1218,9 +1241,12 @@ impl CoverageExtExpr {
                 left.contains_agg() || right.contains_agg()
             }
             Self::BoolFilter(node) => node.contains_agg(),
-            Self::MathFunc { args, .. }
-            | Self::TextFunc { args, .. }
-            | Self::GenericFunc { args, .. } => args.iter().any(|a| a.contains_agg()),
+            Self::MathFunc { args, .. } | Self::TextFunc { args, .. } => {
+                args.iter().any(|a| a.contains_agg())
+            }
+            Self::GenericFunc { function, args } => {
+                is_ext_agg_func_name(function) || args.iter().any(|a| a.contains_agg())
+            }
             Self::PgSearchVector {
                 items,
                 config,
@@ -1286,11 +1312,16 @@ impl CoverageExtExpr {
                 right.collect_ungrouped_col_refs(out);
             }
             Self::BoolFilter(node) => node.collect_ungrouped_col_refs(out),
-            Self::MathFunc { args, .. }
-            | Self::TextFunc { args, .. }
-            | Self::GenericFunc { args, .. } => {
+            Self::MathFunc { args, .. } | Self::TextFunc { args, .. } => {
                 for a in args {
                     a.collect_ungrouped_col_refs(out);
+                }
+            }
+            Self::GenericFunc { function, args } => {
+                if !is_ext_agg_func_name(function) {
+                    for a in args {
+                        a.collect_ungrouped_col_refs(out);
+                    }
                 }
             }
             Self::PgSearchVector {
@@ -1568,7 +1599,9 @@ pub fn coverage_ext_expr_can_be_null(
                 || scalar_expr_can_be_null(schema, joins, right)
         }
         CoverageExtExpr::Mod { .. } | CoverageExtExpr::Power { .. } => true,
-        CoverageExtExpr::GenericFunc { function, .. } => function != JSON_ARRAY_FUNC_NAME,
+        CoverageExtExpr::GenericFunc { function, .. } => {
+            function != JSON_ARRAY_FUNC_NAME && function != RANDOM_FUNC_NAME
+        }
         CoverageExtExpr::MathFunc { kind, args, .. } => match kind {
             MathFuncKind::Pi => false,
             MathFuncKind::Ceil
@@ -2381,6 +2414,9 @@ pub(crate) fn render_coverage_ext_expr(
                     );
                     out.push(')');
                 }
+                DateSourceKind::Duration => {
+                    out.push_str("NULL");
+                }
             },
             Dialect::Postgres => {
                 let eff_tz = if *source_kind == DateSourceKind::DateTime {
@@ -2388,8 +2424,10 @@ pub(crate) fn render_coverage_ext_expr(
                 } else {
                     &TzSpec::None
                 };
-                if matches!(source_kind, DateSourceKind::DateTime | DateSourceKind::Time)
-                    && *part == DatePart::Second
+                if matches!(
+                    source_kind,
+                    DateSourceKind::DateTime | DateSourceKind::Time | DateSourceKind::Duration
+                ) && *part == DatePart::Second
                 {
                     out.push_str("EXTRACT(SECOND FROM DATE_TRUNC(%s, ");
                     params.push(SqlParam::Str("second".to_string()));
@@ -2518,7 +2556,7 @@ pub(crate) fn render_coverage_ext_expr(
                 out.push_str(match output_kind {
                     DateSourceKind::Date => "django_date_trunc(%s, ",
                     DateSourceKind::DateTime => "django_datetime_trunc(%s, ",
-                    DateSourceKind::Time => "django_time_trunc(%s, ",
+                    DateSourceKind::Time | DateSourceKind::Duration => "django_time_trunc(%s, ",
                 });
                 params.push(SqlParam::Str(kind.as_sql_name().to_string()));
                 render_scalar_expr_ctx(
@@ -2599,7 +2637,7 @@ pub(crate) fn render_coverage_ext_expr(
                         );
                         out.push_str("))::date");
                     }
-                    DateSourceKind::Time => {
+                    DateSourceKind::Time | DateSourceKind::Duration => {
                         out.push_str("(DATE_TRUNC(%s, ");
                         params.push(SqlParam::Str(kind.as_sql_name().to_string()));
                         render_pg_tz_expr(
@@ -2693,7 +2731,7 @@ pub(crate) fn render_coverage_ext_expr(
         CoverageExtExpr::TemporalSub { kind, left, right } => match dialect {
             Dialect::Sqlite => {
                 out.push_str(match kind {
-                    DateSourceKind::Time => "django_time_diff(",
+                    DateSourceKind::Time | DateSourceKind::Duration => "django_time_diff(",
                     DateSourceKind::Date | DateSourceKind::DateTime => "django_timestamp_diff(",
                 });
                 render_scalar_expr_ctx(
@@ -2749,7 +2787,7 @@ pub(crate) fn render_coverage_ext_expr(
                     );
                     out.push_str("))");
                 }
-                DateSourceKind::DateTime | DateSourceKind::Time => {
+                DateSourceKind::DateTime | DateSourceKind::Time | DateSourceKind::Duration => {
                     out.push('(');
                     render_scalar_expr_ctx(
                         out,
@@ -3210,6 +3248,74 @@ pub(crate) fn render_coverage_ext_expr(
                 for arg in args {
                     if let ScalarExpr::Lit(param) = arg {
                         params.push(param.clone());
+                    }
+                }
+            } else if function == RANDOM_FUNC_NAME {
+                match dialect {
+                    Dialect::Sqlite => out.push_str("RAND()"),
+                    Dialect::Postgres => out.push_str("RANDOM()"),
+                }
+            } else if let Some(agg_fn) = function.strip_prefix(EXT_AGG_FUNC_PREFIX) {
+                out.push_str(agg_fn);
+                out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    render_scalar_expr_ctx(
+                        out,
+                        params,
+                        dialect,
+                        schema,
+                        base_qualifier,
+                        joins,
+                        outer_ctx,
+                        subq_counter,
+                        arg,
+                    );
+                }
+                out.push(')');
+            } else if let Some(agg_fn) = function.strip_prefix(EXT_AGG_FILTERED_FUNC_PREFIX) {
+                if let Some((last, agg_args)) = args.split_last() {
+                    out.push_str(agg_fn);
+                    out.push('(');
+                    for (idx, arg) in agg_args.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        render_scalar_expr_ctx(
+                            out,
+                            params,
+                            dialect,
+                            schema,
+                            base_qualifier,
+                            joins,
+                            outer_ctx,
+                            subq_counter,
+                            arg,
+                        );
+                    }
+                    out.push(')');
+                    if let ScalarExpr::CoverageExt(ext) = last
+                        && let CoverageExtExpr::BoolFilter(flt) = ext.as_ref()
+                    {
+                        let simplified = flt.as_ref().clone().simplify();
+                        if !matches!(simplified, FilterNode::AlwaysTrue) {
+                            let compiled = compile_filter(schema, joins, false, &simplified);
+                            out.push_str(" FILTER (WHERE ");
+                            render_expr_ctx(
+                                out,
+                                params,
+                                dialect,
+                                schema,
+                                base_qualifier,
+                                joins,
+                                outer_ctx,
+                                subq_counter,
+                                &compiled,
+                            );
+                            out.push(')');
+                        }
                     }
                 }
             } else if function == JSON_ARRAY_FUNC_NAME {
@@ -5257,6 +5363,10 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
                 let _ = args;
                 Some(SqliteCompileError::NegativeRoundPrecision)
             }
+            CoverageExtExpr::DateExtract {
+                source_kind: DateSourceKind::Duration,
+                ..
+            } => Some(SqliteCompileError::ExtractDurationUnsupported),
             CoverageExtExpr::DateExtract { expr, .. }
             | CoverageExtExpr::TruncDate { expr, .. }
             | CoverageExtExpr::TruncTime { expr, .. }
@@ -7623,5 +7733,167 @@ mod tests {
         assert_eq!(pg.params[4], SqlParam::Int(20));
         assert_eq!(pg.params[5], SqlParam::Str("tag".to_string()));
         assert_eq!(pg.params[6], SqlParam::Int(0));
+    }
+
+    #[test]
+    fn ext_agg_random_and_extract_duration_sqlite_and_pg() {
+        let schema = sample_schema();
+        let flt_node = FilterNode::Atom {
+            col_ref: ColRef::base("amt"),
+            lookup: Lookup::Gt(SqlParam::Int(10)),
+        };
+        let stddev_filtered = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: format!("{EXT_AGG_FILTERED_FUNC_PREFIX}STDDEV_POP"),
+            args: vec![
+                ScalarExpr::Col(ColRef::base("amt")),
+                ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::BoolFilter(Box::new(
+                    flt_node.clone(),
+                )))),
+            ],
+        }));
+        let any_val = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: format!("{EXT_AGG_FUNC_PREFIX}ANY_VALUE"),
+            args: vec![ScalarExpr::Col(ColRef::base("name"))],
+        }));
+        let stddev_with_default = ScalarExpr::Coalesce(vec![
+            stddev_filtered.clone(),
+            ScalarExpr::BinOp {
+                op: ArithOp::Mul,
+                left: Box::new(ScalarExpr::Lit(SqlParam::Int(5))),
+                right: Box::new(ScalarExpr::Lit(SqlParam::Int(7))),
+            },
+        ]);
+        let rand_expr = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: RANDOM_FUNC_NAME.to_string(),
+            args: vec![],
+        }));
+        let dur_sec = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateExtract {
+            part: DatePart::Second,
+            source_kind: DateSourceKind::Duration,
+            expr: Box::new(ScalarExpr::Col(ColRef::base("dur"))),
+            tz: TzSpec::None,
+        }));
+        let dur_day = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateExtract {
+            part: DatePart::Day,
+            source_kind: DateSourceKind::Duration,
+            expr: Box::new(ScalarExpr::Col(ColRef::base("dur"))),
+            tz: TzSpec::None,
+        }));
+
+        assert!(is_valid_sql_func_name(&format!(
+            "{EXT_AGG_FUNC_PREFIX}STDDEV_POP"
+        )));
+        assert!(is_valid_sql_func_name(&format!(
+            "{EXT_AGG_FILTERED_FUNC_PREFIX}ANY_VALUE"
+        )));
+        assert!(!is_valid_sql_func_name(EXT_AGG_FUNC_PREFIX));
+        assert!(!is_valid_sql_func_name(&format!(
+            "{EXT_AGG_FUNC_PREFIX}bad;sql"
+        )));
+        assert!(stddev_filtered.contains_agg());
+        assert!(any_val.contains_agg());
+        assert!(stddev_with_default.contains_agg());
+        assert!(!rand_expr.contains_agg());
+        assert!(!scalar_expr_can_be_null(&schema, &[], &rand_expr));
+
+        let mut ungrouped = Vec::new();
+        stddev_filtered.collect_ungrouped_col_refs(&mut ungrouped);
+        any_val.collect_ungrouped_col_refs(&mut ungrouped);
+        assert!(ungrouped.is_empty());
+
+        assert_eq!(
+            find_sqlite_compile_error_in_scalar(&dur_sec),
+            Some(SqliteCompileError::ExtractDurationUnsupported)
+        );
+        assert_eq!(
+            SqliteCompileError::ExtractDurationUnsupported.message(),
+            "Extract requires native DurationField database support."
+        );
+
+        let items = vec![
+            SelectItem::Expr {
+                alias: "sd".to_string(),
+                expr: stddev_with_default,
+            },
+            SelectItem::Expr {
+                alias: "av".to_string(),
+                expr: any_val,
+            },
+            SelectItem::Expr {
+                alias: "rnd".to_string(),
+                expr: rand_expr,
+            },
+        ];
+        let sq = compile_select(
+            &schema,
+            &[],
+            Dialect::Sqlite,
+            &items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(sq.sql.contains(
+            "COALESCE(STDDEV_POP(\"events\".\"amt\") FILTER (WHERE \"events\".\"amt\" > %s), (%s * %s)) AS \"sd\""
+        ));
+        assert!(sq.sql.contains("ANY_VALUE(\"events\".\"name\") AS \"av\""));
+        assert!(sq.sql.contains("RAND() AS \"rnd\""));
+        assert_eq!(
+            sq.params,
+            vec![SqlParam::Int(10), SqlParam::Int(5), SqlParam::Int(7)]
+        );
+
+        let pg_items = vec![
+            SelectItem::Expr {
+                alias: "sd".to_string(),
+                expr: stddev_filtered,
+            },
+            SelectItem::Expr {
+                alias: "rnd".to_string(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+                    function: RANDOM_FUNC_NAME.to_string(),
+                    args: vec![],
+                })),
+            },
+            SelectItem::Expr {
+                alias: "dsec".to_string(),
+                expr: dur_sec,
+            },
+            SelectItem::Expr {
+                alias: "dday".to_string(),
+                expr: dur_day,
+            },
+        ];
+        let pg = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &pg_items,
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(pg
+            .sql
+            .contains("STDDEV_POP(\"events\".\"amt\") FILTER (WHERE \"events\".\"amt\" > %s) AS \"sd\""));
+        assert!(pg.sql.contains("RANDOM() AS \"rnd\""));
+        assert!(pg
+            .sql
+            .contains("EXTRACT(SECOND FROM DATE_TRUNC(%s, \"events\".\"dur\")) AS \"dsec\""));
+        assert!(pg.sql.contains("EXTRACT(DAY FROM \"events\".\"dur\") AS \"dday\""));
+        assert_eq!(
+            pg.params,
+            vec![SqlParam::Int(10), SqlParam::Str("second".to_string())]
+        );
     }
 }

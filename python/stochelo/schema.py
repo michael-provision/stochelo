@@ -351,6 +351,7 @@ class ForwardForeignObjectSpec:
     to_attnames: tuple[str, ...]
     nullable: bool
     is_one_to_one: bool
+    reverse_cache_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -443,13 +444,14 @@ def build_mti_target_parent_edges(
     if not target_schema.is_mti:
         return []
     out: list[JoinEdge] = []
-    prev_key = target_join_key
-    for depth, p_edge in enumerate(target_schema.parent_joins):
-        ptr_key = f"{target_join_key}__ptr_{depth}"
+    for p_edge in target_schema.parent_joins:
+        ptr_key = resolve_mti_join_key(target_join_key, p_edge.join_key)
+        parent_key = resolve_mti_join_key(target_join_key, p_edge.parent_join_key)
+        assert ptr_key is not None
         out.append(
             JoinEdge(
                 join_key=ptr_key,
-                parent_join_key=prev_key,
+                parent_join_key=parent_key,
                 left_col=p_edge.left_col,
                 target_schema=p_edge.target_schema,
                 right_col=p_edge.right_col,
@@ -460,7 +462,6 @@ def build_mti_target_parent_edges(
                 is_mti_parent=True,
             )
         )
-        prev_key = ptr_key
     return out
 
 
@@ -1785,6 +1786,74 @@ def _field_supports_native_insert(field: models.Field) -> bool:
     return False
 
 
+def _build_mti_parent_tree(
+    model: type[models.Model],
+) -> tuple[tuple[JoinEdge, ...], dict[type[models.Model], str | None]] | None:
+    meta = model._meta
+    if not meta.parents or meta.proxy or meta.abstract:
+        return None
+    if getattr(meta, "is_composite_pk", False):
+        return None
+    pk = meta.pk
+    if pk is None or getattr(pk, "model", None) is not model:
+        return None
+
+    parent_joins: list[JoinEdge] = []
+    join_key_by_model: dict[type[models.Model], str | None] = {model: None}
+    visiting: set[type[models.Model]] = {model}
+
+    def _visit(cur_model: type[models.Model], cur_jk: str | None) -> bool:
+        for parent_model, ptr_field in cur_model._meta.parents.items():
+            if parent_model in visiting:
+                return False
+            if parent_model._meta.abstract or parent_model._meta.proxy:
+                return False
+            if (
+                ptr_field is None
+                or not isinstance(ptr_field, models.OneToOneField)
+                or bool(ptr_field.null)
+                or getattr(ptr_field, "column", None) is None
+            ):
+                return False
+            target_field = getattr(ptr_field, "target_field", None)
+            if target_field is None or getattr(target_field, "column", None) is None:
+                return False
+            if parent_model in join_key_by_model:
+                continue
+            parent_schema = get_native_schema(parent_model)
+            if (
+                parent_schema is None
+                or target_field.column not in parent_schema.local_fields_by_column
+            ):
+                return False
+            join_key = f"__mti_{len(parent_joins)}"
+            parent_joins.append(
+                JoinEdge(
+                    join_key=join_key,
+                    parent_join_key=cur_jk,
+                    left_col=ptr_field.column,
+                    target_schema=parent_schema,
+                    right_col=target_field.column,
+                    nullable=False,
+                    is_multi_valued=False,
+                    cache_name=ptr_field.name,
+                    reverse_cache_name=None,
+                    is_mti_parent=True,
+                )
+            )
+            join_key_by_model[parent_model] = join_key
+            visiting.add(parent_model)
+            ok = _visit(parent_model, join_key)
+            visiting.remove(parent_model)
+            if not ok:
+                return False
+        return True
+
+    if not _visit(model, None) or not parent_joins:
+        return None
+    return tuple(parent_joins), join_key_by_model
+
+
 def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
     meta = model._meta
     if meta.abstract:
@@ -1797,9 +1866,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         if concrete is None or concrete._meta.abstract:
             return None
         if concrete._meta.parents:
-            from stochelo.coverage_ext import build_mti_parent_chain
-
-            mti_info = build_mti_parent_chain(concrete, get_native_schema, JoinEdge)
+            mti_info = _build_mti_parent_tree(concrete)
             if mti_info is None:
                 return None
             parent_joins, concrete_jk_map = mti_info
@@ -1808,9 +1875,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         else:
             parent_join_key_by_model[concrete] = None
     elif meta.parents:
-        from stochelo.coverage_ext import build_mti_parent_chain
-
-        mti_info = build_mti_parent_chain(model, get_native_schema, JoinEdge)
+        mti_info = _build_mti_parent_tree(model)
         if mti_info is None:
             return None
         parent_joins, parent_join_key_by_model = mti_info
@@ -1840,6 +1905,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             return None
         if is_mti:
             if field.model not in parent_join_key_by_model:
+                return None
+            if field.column in by_column:
                 return None
             p_jk = parent_join_key_by_model[field.model]
         else:
@@ -1905,6 +1972,12 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             t_atts.append(t_att)
         if not valid_fo:
             continue
+        is_o2o_fo = bool(getattr(field, "one_to_one", False))
+        rev_cache_fo = (
+            field.remote_field.cache_name
+            if is_o2o_fo and getattr(field, "remote_field", None) is not None
+            else None
+        )
         forward_foreign_objects_by_name[field.name] = ForwardForeignObjectSpec(
             name=field.name,
             field=field,
@@ -1913,7 +1986,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             to_cols=tuple(t_cols),
             to_attnames=tuple(t_atts),
             nullable=bool(field.null),
-            is_one_to_one=bool(getattr(field, "one_to_one", False)),
+            is_one_to_one=is_o2o_fo,
+            reverse_cache_name=rev_cache_fo,
         )
 
     if is_composite_pk:
@@ -2444,12 +2518,7 @@ def _is_safe_standard_foreign_object(field: Any) -> bool:
     ):
         return False
     rel_model = getattr(field, "related_model", None)
-    return (
-        isinstance(rel_model, type)
-        and issubclass(rel_model, models.Model)
-        and not getattr(field.model._meta, "is_composite_pk", False)
-        and not getattr(rel_model._meta, "is_composite_pk", False)
-    )
+    return isinstance(rel_model, type) and issubclass(rel_model, models.Model)
 
 
 def _extract_through_joining_fields(field: Any) -> tuple[bool, list[tuple[Any, Any]] | None]:
@@ -3124,20 +3193,26 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
 
     mti_parent_payload: list[tuple[Any, ...]] = []
     if schema.is_mti and schema.parent_joins:
-        for depth, p_edge in enumerate(schema.parent_joins):
-            p_model = p_edge.target_schema.model
-            mti_parent_payload.append(
-                (
-                    depth,
-                    p_edge.left_col,
-                    p_edge.right_col,
-                    p_edge.target_schema.table,
-                    p_edge.cache_name,
-                    p_model,
-                    p_model.__dict__,
-                    p_model._meta,
+        is_linear_mti = all(
+            p_edge.parent_join_key
+            == (None if depth == 0 else schema.parent_joins[depth - 1].join_key)
+            for depth, p_edge in enumerate(schema.parent_joins)
+        )
+        if is_linear_mti:
+            for depth, p_edge in enumerate(schema.parent_joins):
+                p_model = p_edge.target_schema.model
+                mti_parent_payload.append(
+                    (
+                        depth,
+                        p_edge.left_col,
+                        p_edge.right_col,
+                        p_edge.target_schema.table,
+                        p_edge.cache_name,
+                        p_model,
+                        p_model.__dict__,
+                        p_model._meta,
+                    )
                 )
-            )
 
     return RustSchemaMeta(
         schema.table,

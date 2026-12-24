@@ -1,0 +1,1418 @@
+"""Parity tests for composite primary keys, proxy models, and multi-table
+inheritance across SQLite and live PostgreSQL 18.
+
+Verifies exact result parity against stock Django and asserts native execution
+telemetry (zero fallbacks on supported paths, safe fallback on custom methods,
+unsupported lookups, and MTI/cascade deletes).
+"""
+
+import os
+
+from postgres_test_database import POSTGRES_TEST_DATABASE
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="stochelo-composite-pk-inheritance-parity",
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        USE_TZ=True,
+        TIME_ZONE="UTC",
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    )
+    django.setup()
+
+from django.core.exceptions import FieldError, ObjectDoesNotExist
+from django.db import connections, models
+from django.db.models import Count, F, OuterRef, Subquery, Value
+import pytest
+
+import stochelo
+
+
+# =============================================================================
+# Section 1: Composite Primary Key + ForeignObject models
+# =============================================================================
+
+
+class CpiTenant(models.Model):
+    id = models.SmallAutoField(primary_key=True)
+    name = models.CharField(max_length=64, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_tenant"
+        ordering = ["id"]
+
+
+class CpiUser(models.Model):
+    pk = models.CompositePrimaryKey("tenant_id", "id")
+    tenant = models.ForeignKey(CpiTenant, on_delete=models.CASCADE, related_name="users")
+    id = models.SmallIntegerField()
+    email = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_user"
+        ordering = ["tenant_id", "id"]
+
+
+class CpiComment(models.Model):
+    pk = models.CompositePrimaryKey("tenant_id", "id")
+    tenant = models.ForeignKey(CpiTenant, on_delete=models.CASCADE, related_name="comments")
+    id = models.SmallIntegerField()
+    user_id = models.SmallIntegerField(null=True)
+    user = models.ForeignObject(
+        CpiUser,
+        on_delete=models.CASCADE,
+        from_fields=("tenant_id", "user_id"),
+        to_fields=("tenant_id", "id"),
+        related_name="comments",
+        null=True,
+    )
+    text = models.CharField(max_length=128, default="")
+    score = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_comment"
+        ordering = ["tenant_id", "id"]
+
+
+# =============================================================================
+# Section 2: Proxy models (standard + custom overrides)
+# =============================================================================
+
+
+class CpiArticle(models.Model):
+    title = models.CharField(max_length=64)
+    priority = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_article"
+        ordering = ["id"]
+
+
+class CpiArticleProxy(CpiArticle):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+        ordering = ["-priority", "title"]
+
+
+class CpiReview(models.Model):
+    summary = models.CharField(max_length=64)
+    proxy_article = models.ForeignKey(
+        CpiArticleProxy,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="reviews",
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_review"
+        ordering = ["id"]
+
+
+class CpiCustomSaveProxy(CpiArticle):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+    def save(self, *args, **kwargs):
+        if not self.title.startswith("[saved] "):
+            self.title = f"[saved] {self.title}"
+        return super().save(*args, **kwargs)
+
+
+class CpiCustomDeleteProxy(CpiArticle):
+    deleted_titles: list[str] = []
+
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+    def delete(self, *args, **kwargs):
+        CpiCustomDeleteProxy.deleted_titles.append(self.title)
+        return super().delete(*args, **kwargs)
+
+
+class CpiCustomInitProxy(CpiArticle):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.init_marker = "custom-init"
+
+
+class CpiCustomFromDbProxy(CpiArticle):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        obj = super().from_db(db, field_names, values, **kwargs)
+        obj.from_db_marker = f"loaded:{obj.title}"
+        return obj
+
+
+class CpiNote(models.Model):
+    body = models.CharField(max_length=64)
+    rank = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_note"
+        ordering = ["id"]
+
+
+class CpiNoteProxy(CpiNote):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+        ordering = ["-rank", "body"]
+
+
+# =============================================================================
+# Section 3: Multi-Table Inheritance (linear, multi-parent, diamond, proxy)
+# =============================================================================
+
+
+class CpiPlace(models.Model):
+    name = models.CharField(max_length=64)
+    address = models.CharField(max_length=64, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_place"
+        ordering = ["id"]
+
+
+class CpiPlaceProxy(CpiPlace):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+
+class CpiRestaurant(CpiPlace):
+    serves_pizza = models.BooleanField(default=False)
+    cuisine = models.CharField(max_length=32, default="general")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_restaurant"
+        ordering = ["cpiplace_ptr_id"]
+
+
+class CpiItalianRestaurant(CpiRestaurant):
+    serves_gnocchi = models.BooleanField(default=False)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_italian_restaurant"
+        ordering = ["cpirestaurant_ptr_id"]
+
+
+class CpiChef(models.Model):
+    place = models.OneToOneField(CpiPlace, on_delete=models.CASCADE, related_name="chef")
+    full_name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_chef"
+        ordering = ["id"]
+
+
+class CpiCustomMtiChild(CpiPlace):
+    badge = models.CharField(max_length=32, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_custom_mti_child"
+        ordering = ["cpiplace_ptr_id"]
+
+    def save(self, *args, **kwargs):
+        if not self.badge.startswith("custom:"):
+            self.badge = f"custom:{self.badge}"
+        return super().save(*args, **kwargs)
+
+
+class CpiBaseA(models.Model):
+    a_id = models.AutoField(primary_key=True)
+    label_a = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_base_a"
+        ordering = ["a_id"]
+
+
+class CpiBaseB(models.Model):
+    b_id = models.AutoField(primary_key=True)
+    label_b = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_base_b"
+        ordering = ["b_id"]
+
+
+class CpiMultiChild(CpiBaseA, CpiBaseB):
+    child_note = models.CharField(max_length=64, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_multi_child"
+        ordering = ["cpibasea_ptr_id"]
+
+
+class CpiGrandBase(models.Model):
+    root_name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_grand_base"
+        ordering = ["id"]
+
+
+class CpiLeftBranch(CpiGrandBase):
+    left_ptr = models.OneToOneField(
+        CpiGrandBase,
+        on_delete=models.CASCADE,
+        parent_link=True,
+        primary_key=True,
+    )
+    left_val = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_left_branch"
+        ordering = ["left_ptr_id"]
+
+
+class CpiRightBranch(CpiGrandBase):
+    right_ptr = models.OneToOneField(
+        CpiGrandBase,
+        on_delete=models.CASCADE,
+        parent_link=True,
+        primary_key=True,
+    )
+    right_val = models.IntegerField(default=0)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_right_branch"
+        ordering = ["right_ptr_id"]
+
+
+class CpiDiamondLeaf(CpiLeftBranch, CpiRightBranch):
+    leaf_tag = models.CharField(max_length=32, default="")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_diamond_leaf"
+        ordering = ["cpileftbranch_ptr_id"]
+
+
+class CpiTag(models.Model):
+    code = models.CharField(max_length=32)
+    multi_child = models.ForeignKey(
+        CpiMultiChild,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="tags",
+    )
+    diamond_leaf = models.ForeignKey(
+        CpiDiamondLeaf,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="tags",
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_tag"
+        ordering = ["code", "id"]
+
+
+CONCRETE_MODELS = (
+    CpiTenant,
+    CpiUser,
+    CpiComment,
+    CpiArticle,
+    CpiReview,
+    CpiNote,
+    CpiPlace,
+    CpiRestaurant,
+    CpiItalianRestaurant,
+    CpiChef,
+    CpiCustomMtiChild,
+    CpiBaseA,
+    CpiBaseB,
+    CpiMultiChild,
+    CpiGrandBase,
+    CpiLeftBranch,
+    CpiRightBranch,
+    CpiDiamondLeaf,
+    CpiTag,
+)
+ALL_TABLES = tuple(m._meta.db_table for m in CONCRETE_MODELS)
+
+
+# =============================================================================
+# Test Harness Helpers
+# =============================================================================
+
+
+def _register_alias(alias: str, cfg: dict) -> None:
+    full_cfg = {
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        **cfg,
+    }
+    settings.DATABASES[alias] = full_cfg
+    connections.databases[alias] = full_cfg
+    try:
+        connections[alias].close()
+    except Exception:
+        pass
+    try:
+        del connections._connections.__dict__[alias]
+    except Exception:
+        pass
+
+
+def _drop_tables(alias: str, is_pg: bool) -> None:
+    conn = connections[alias]
+    with conn.cursor() as cur:
+        for tbl in reversed(ALL_TABLES):
+            suffix = " CASCADE" if is_pg else ""
+            cur.execute(f'DROP TABLE IF EXISTS "{tbl}"{suffix}')
+
+
+def _recreate_tables(alias: str, is_pg: bool) -> None:
+    _drop_tables(alias, is_pg=is_pg)
+    with connections[alias].schema_editor() as se:
+        for model_cls in CONCRETE_MODELS:
+            se.create_model(model_cls)
+
+
+def _seed_read_data(alias: str) -> dict:
+    t1 = CpiTenant.objects.using(alias).create(name="tenant-alpha")
+    t2 = CpiTenant.objects.using(alias).create(name="tenant-beta")
+
+    u1 = CpiUser.objects.using(alias).create(tenant=t1, id=1, email="alice@t1.example")
+    u2 = CpiUser.objects.using(alias).create(tenant=t1, id=2, email="bob@t1.example")
+    u3 = CpiUser.objects.using(alias).create(tenant=t2, id=1, email="carol@t2.example")
+    u4 = CpiUser.objects.using(alias).create(tenant=t2, id=2, email="dave@t2.example")
+
+    c1 = CpiComment.objects.using(alias).create(
+        tenant=t1, id=1, user=u1, text="first", score=10
+    )
+    c2 = CpiComment.objects.using(alias).create(
+        tenant=t1, id=2, user=u1, text="second", score=20
+    )
+    c3 = CpiComment.objects.using(alias).create(
+        tenant=t1, id=3, user=u2, text="third", score=30
+    )
+    c4 = CpiComment.objects.using(alias).create(
+        tenant=t2, id=4, user=u3, text="fourth", score=40
+    )
+    c5 = CpiComment.objects.using(alias).create(
+        tenant=t1, id=5, user_id=None, text="orphan", score=50
+    )
+
+    a1 = CpiArticle.objects.using(alias).create(title="Beta Story", priority=10)
+    a2 = CpiArticle.objects.using(alias).create(title="Alpha Story", priority=20)
+    a3 = CpiArticle.objects.using(alias).create(title="Gamma Story", priority=20)
+    r1 = CpiReview.objects.using(alias).create(
+        summary="top review",
+        proxy_article=CpiArticleProxy.objects.using(alias).get(pk=a2.pk),
+    )
+    r2 = CpiReview.objects.using(alias).create(summary="unlinked", proxy_article=None)
+
+    p_plain = CpiPlace.objects.using(alias).create(name="Town Square", address="1 Main St")
+    p_rest = CpiRestaurant.objects.using(alias).create(
+        name="Corner Bistro",
+        address="2 Oak Ave",
+        serves_pizza=True,
+        cuisine="bistro",
+    )
+    p_ital = CpiItalianRestaurant.objects.using(alias).create(
+        name="Trattoria Roma",
+        address="3 Vine Blvd",
+        serves_pizza=True,
+        cuisine="italian",
+        serves_gnocchi=True,
+    )
+    chef = CpiChef.objects.using(alias).create(place=p_ital, full_name="Chef Marco")
+
+    mc1 = CpiMultiChild.objects.using(alias).create(
+        label_a="A1", label_b="B1", child_note="multi-one"
+    )
+    mc2 = CpiMultiChild.objects.using(alias).create(
+        label_a="A2", label_b="B2", child_note="multi-two"
+    )
+
+    dl1 = CpiDiamondLeaf.objects.using(alias).create(
+        root_name="Diamond One", left_val=11, right_val=22, leaf_tag="d1"
+    )
+    dl2 = CpiDiamondLeaf.objects.using(alias).create(
+        root_name="Diamond Two", left_val=33, right_val=44, leaf_tag="d2"
+    )
+
+    tag1 = CpiTag.objects.using(alias).create(
+        code="tag-1", multi_child=mc1, diamond_leaf=dl1
+    )
+    tag2 = CpiTag.objects.using(alias).create(
+        code="tag-2", multi_child=mc2, diamond_leaf=None
+    )
+
+    return {
+        "tenants": (t1, t2),
+        "users": (u1, u2, u3, u4),
+        "comments": (c1, c2, c3, c4, c5),
+        "articles": (a1, a2, a3),
+        "reviews": (r1, r2),
+        "places": (p_plain, p_rest, p_ital),
+        "chef": chef,
+        "multi_children": (mc1, mc2),
+        "diamond_leaves": (dl1, dl2),
+        "tags": (tag1, tag2),
+    }
+
+
+@pytest.fixture(scope="module")
+def sqlite_read_env(tmp_path_factory):
+    db_file = str(tmp_path_factory.mktemp("cpi_read_sqlite") / "cpi_read.sqlite3")
+    stock_alias = "cpi_read_sqlite_stock"
+    uni_alias = "cpi_read_sqlite_uni"
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.sqlite3", "NAME": db_file})
+    _register_alias(uni_alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": db_file})
+    _recreate_tables(stock_alias, is_pg=False)
+    seed = _seed_read_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+@pytest.fixture(scope="module")
+def pg_read_env():
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "")
+    password = os.environ.get("PGPASSWORD", "")
+    stock_alias = "cpi_read_pg_stock"
+    uni_alias = "cpi_read_pg_uni"
+    base_cfg = {
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": host,
+        "PORT": port,
+        "USER": user,
+        "PASSWORD": password,
+    }
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.postgresql", **base_cfg})
+    _register_alias(uni_alias, {"ENGINE": "stochelo.backends.postgresql", **base_cfg})
+    try:
+        connections[stock_alias].ensure_connection()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
+    _recreate_tables(stock_alias, is_pg=True)
+    seed = _seed_read_data(stock_alias)
+    try:
+        yield stock_alias, uni_alias, seed
+    finally:
+        _drop_tables(stock_alias, is_pg=True)
+        for a in (stock_alias, uni_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+@pytest.fixture()
+def sqlite_write_pair(tmp_path_factory):
+    root = tmp_path_factory.mktemp("cpi_write_sqlite")
+    stock_alias = "cpi_write_sqlite_stock"
+    native_alias = "cpi_write_sqlite_native"
+    _register_alias(
+        stock_alias,
+        {"ENGINE": "django.db.backends.sqlite3", "NAME": str(root / "stock.sqlite3")},
+    )
+    _register_alias(
+        native_alias,
+        {"ENGINE": "stochelo.backends.sqlite3", "NAME": str(root / "native.sqlite3")},
+    )
+    _recreate_tables(stock_alias, is_pg=False)
+    _recreate_tables(native_alias, is_pg=False)
+    try:
+        yield stock_alias, native_alias, False
+    finally:
+        for a in (stock_alias, native_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+@pytest.fixture()
+def pg_write_env():
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "")
+    password = os.environ.get("PGPASSWORD", "")
+    stock_alias = "cpi_write_pg_stock"
+    native_alias = "cpi_write_pg_native"
+    base_cfg = {
+        "NAME": POSTGRES_TEST_DATABASE,
+        "HOST": host,
+        "PORT": port,
+        "USER": user,
+        "PASSWORD": password,
+    }
+    _register_alias(stock_alias, {"ENGINE": "django.db.backends.postgresql", **base_cfg})
+    _register_alias(native_alias, {"ENGINE": "stochelo.backends.postgresql", **base_cfg})
+    try:
+        connections[stock_alias].ensure_connection()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {exc}")
+    try:
+        yield stock_alias, native_alias, True
+    finally:
+        _drop_tables(stock_alias, is_pg=True)
+        for a in (stock_alias, native_alias):
+            try:
+                connections[a].close()
+            except Exception:
+                pass
+
+
+def _assert_read_parity(
+    fn,
+    stock_alias: str,
+    native_alias: str,
+    *,
+    expect_native: bool = True,
+):
+    assert not stochelo.is_installed()
+    stock_res = fn(stock_alias)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        native_res = fn(native_alias)
+        snap = stochelo.get_telemetry()
+    assert native_res == stock_res
+    if expect_native:
+        assert snap.fallback_executions == 0, (
+            f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
+        )
+        assert snap.native_executions >= 1
+    else:
+        assert snap.fallback_executions >= 1
+    return native_res
+
+
+def _assert_write_parity(
+    fn,
+    stock_alias: str,
+    native_alias: str,
+    *,
+    is_pg: bool,
+    expect_native: bool = True,
+    min_native: int = 1,
+):
+    assert not stochelo.is_installed()
+    if is_pg:
+        _recreate_tables(stock_alias, is_pg=True)
+        stock_res = fn(stock_alias)
+        _recreate_tables(stock_alias, is_pg=True)
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
+            native_res = fn(native_alias)
+            snap = stochelo.get_telemetry()
+    else:
+        _recreate_tables(stock_alias, is_pg=False)
+        stock_res = fn(stock_alias)
+        _recreate_tables(native_alias, is_pg=False)
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
+            native_res = fn(native_alias)
+            snap = stochelo.get_telemetry()
+    assert native_res == stock_res
+    if expect_native:
+        assert snap.fallback_executions == 0, (
+            f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
+        )
+        assert snap.native_executions >= min_native
+    else:
+        assert snap.fallback_executions >= 1
+    return native_res
+
+
+# =============================================================================
+# Section 4: Composite PK read & relation parity suite
+# =============================================================================
+
+
+def _run_composite_pk_read_suite(stock_alias: str, native_alias: str, seed: dict) -> None:
+    u1, u2, u3, u4 = seed["users"]
+    c1, c2, c3, c4, c5 = seed["comments"]
+
+    # Direct pk exact / in / range / isnull lookups
+    _assert_read_parity(
+        lambda a: list(CpiComment.objects.using(a).filter(pk=c2.pk).values_list("text", flat=True)),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a)
+            .filter(pk__in=[c1.pk, c4.pk])
+            .order_by("pk")
+            .values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    for lookup in ("gt", "gte", "lt", "lte"):
+        _assert_read_parity(
+            lambda a, lkp=lookup: list(
+                CpiComment.objects.using(a)
+                .filter(**{f"pk__{lkp}": c3.pk})
+                .order_by("pk")
+                .values_list("pk", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+    _assert_read_parity(
+        lambda a: (
+            list(CpiComment.objects.using(a).filter(pk__isnull=True).values_list("text", flat=True)),
+            list(CpiComment.objects.using(a).filter(pk__isnull=False).values_list("text", flat=True)),
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    # Tuple containing expression in pk exact and pk__in
+    expr_pk = (c2.tenant_id, (Value(c2.id) + 1) - 1)
+    _assert_read_parity(
+        lambda a: CpiComment.objects.using(a).filter(pk=expr_pk).get().text,
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a).filter(pk__in=[expr_pk]).values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    # Forward ForeignObject joins, pk lookups, isnull, and select_related
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a).filter(user=u1).order_by("pk").values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a)
+            .filter(user__email__startswith="bob")
+            .values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a)
+            .filter(user__pk__in=[u2.pk, u3.pk])
+            .order_by("pk")
+            .values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a)
+            .filter(user__isnull=True)
+            .values_list("text", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    def _select_related_user(alias: str):
+        rows = list(CpiComment.objects.using(alias).select_related("user").order_by("pk"))
+        # Access cached user relation without issuing extra queries
+        return [(c.pk, c.text, c.user.email if c.user is not None else None) for c in rows]
+
+    _assert_read_parity(_select_related_user, stock_alias, native_alias)
+
+    # Reverse ForeignObject exact, in, range, isnull, and Count aggregation
+    _assert_read_parity(
+        lambda a: list(
+            CpiUser.objects.using(a).filter(comments=c3).order_by("pk").values_list("email", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiUser.objects.using(a)
+            .filter(comments__in=[c1, c4])
+            .order_by("pk")
+            .values_list("email", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+    for lookup in ("lt", "lte", "gt", "gte"):
+        _assert_read_parity(
+            lambda a, lkp=lookup: list(
+                CpiUser.objects.using(a)
+                .filter(**{f"comments__{lkp}": c3})
+                .order_by("pk")
+                .values_list("email", flat=True)
+            ),
+            stock_alias,
+            native_alias,
+        )
+    _assert_read_parity(
+        lambda a: (
+            list(
+                CpiUser.objects.using(a)
+                .filter(comments__isnull=True)
+                .order_by("pk")
+                .values_list("email", flat=True)
+            ),
+            list(
+                CpiUser.objects.using(a)
+                .filter(comments__isnull=False)
+                .order_by("pk")
+                .values_list("email", flat=True)
+            ),
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiUser.objects.using(a)
+            .annotate(num_comments=Count("comments"))
+            .order_by("pk")
+            .values_list("email", "num_comments")
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    # Multi-column subquery IN and OuterRef("pk") correlated subquery
+    _assert_read_parity(
+        lambda a: (
+            CpiUser.objects.using(a)
+            .filter(pk__in=Subquery(CpiUser.objects.using(a).values("pk")))
+            .count(),
+            CpiComment.objects.using(a)
+            .filter(user__in=Subquery(CpiUser.objects.using(a).values("pk")))
+            .count(),
+            list(
+                CpiUser.objects.using(a)
+                .filter(comments__in=CpiComment.objects.using(a).filter(id=3).only("pk"))
+                .values_list("email", flat=True)
+            ),
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: [
+            CpiComment.objects.using(a)
+            .filter(
+                **{
+                    f"id{lkp}": Subquery(
+                        CpiComment.objects.using(a).filter(pk=OuterRef("pk")).values("id")[:1]
+                    )
+                }
+            )
+            .count()
+            for lkp in ("", "__gt", "__gte", "__lt", "__lte")
+        ],
+        stock_alias,
+        native_alias,
+    )
+
+    # values / values_list tuple packing (pk, ForeignObject, joined pk, unordered annotate first/last)
+    _assert_read_parity(
+        lambda a: list(CpiComment.objects.using(a).order_by("pk").values("pk", "user", "text")),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(CpiComment.objects.using(a).order_by("pk").values_list("pk", flat=True)),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: [
+            (r.pk, r.user)
+            for r in CpiComment.objects.using(a).order_by("pk").values_list("pk", "user", named=True)
+        ],
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiComment.objects.using(a).order_by("pk").values("user__pk", "text")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: (
+            CpiUser.objects.using(a)
+            .order_by()
+            .values("pk")
+            .annotate(c=Count("comments"))
+            .first(),
+            CpiUser.objects.using(a)
+            .order_by()
+            .values("pk")
+            .annotate(c=Count("comments"))
+            .last(),
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+    # in_bulk on composite PK
+    _assert_read_parity(
+        lambda a: {
+            k: v.email for k, v in CpiUser.objects.using(a).in_bulk([u1.pk, u3.pk]).items()
+        },
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: {k: v.email for k, v in CpiUser.objects.using(a).in_bulk().items()},
+        stock_alias,
+        native_alias,
+    )
+
+    # Unsafe / error parity: Count(distinct=True) on composite PK must raise ValueError
+    with pytest.raises(ValueError, match="composite primary keys"):
+        with stochelo.patch_django():
+            list(CpiUser.objects.using(native_alias).annotate(c=Count("comments", distinct=True)))
+
+
+# =============================================================================
+# Section 5: Proxy & MTI read / select_related / defer / annotation parity suite
+# =============================================================================
+
+
+def _run_proxy_and_mti_read_suite(stock_alias: str, native_alias: str, seed: dict) -> None:
+    # Proxy ordering & class hydration + select_related through FK to proxy
+    _assert_read_parity(
+        lambda a: [
+            (type(x).__name__, x.title, x.priority)
+            for x in CpiArticleProxy.objects.using(a).all()
+        ],
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: [
+            (
+                r.summary,
+                type(r.proxy_article).__name__ if r.proxy_article is not None else None,
+                r.proxy_article.title if r.proxy_article is not None else None,
+            )
+            for r in CpiReview.objects.using(a).select_related("proxy_article")
+        ],
+        stock_alias,
+        native_alias,
+    )
+
+    # Proxy with custom __init__ and custom from_db preserve exact hydration semantics
+    _assert_read_parity(
+        lambda a: [(x.title, x.init_marker) for x in CpiCustomInitProxy.objects.using(a).all()],
+        stock_alias,
+        native_alias,
+        expect_native=True,
+    )
+    _assert_read_parity(
+        lambda a: [(x.title, x.from_db_marker) for x in CpiCustomFromDbProxy.objects.using(a).all()],
+        stock_alias,
+        native_alias,
+        expect_native=True,
+    )
+
+    # select_related across reverse OneToOne and reverse MTI parent links
+    def _select_related_onetoone(alias: str):
+        out = []
+        for p in CpiPlace.objects.using(alias).select_related(
+            "cpirestaurant",
+            "cpirestaurant__cpiitalianrestaurant",
+            "chef",
+        ):
+            try:
+                rest = p.cpirestaurant
+                rest_info = (type(rest).__name__, rest.serves_pizza, rest.cuisine)
+            except ObjectDoesNotExist:
+                rest_info = None
+            try:
+                ital = p.cpirestaurant.cpiitalianrestaurant
+                ital_info = (type(ital).__name__, ital.serves_gnocchi)
+            except ObjectDoesNotExist:
+                ital_info = None
+            try:
+                chef_name = p.chef.full_name
+            except ObjectDoesNotExist:
+                chef_name = None
+            out.append((p.name, rest_info, ital_info, chef_name))
+        return out
+
+    _assert_read_parity(_select_related_onetoone, stock_alias, native_alias)
+
+    # Single-hop forward parent_link select_related no-op parity
+    _assert_read_parity(
+        lambda a: [
+            (r.name, r.cuisine, r.serves_pizza)
+            for r in CpiRestaurant.objects.using(a).select_related("cpiplace_ptr")
+        ],
+        stock_alias,
+        native_alias,
+    )
+
+    # Reverse parent_link select_related combined with defer() and only()
+    def _reverse_mti_defer_and_only(alias: str):
+        deferred_rows = []
+        for p in (
+            CpiPlace.objects.using(alias)
+            .select_related("cpirestaurant")
+            .defer("address", "cpirestaurant__cuisine")
+        ):
+            deferred_self = sorted(p.get_deferred_fields())
+            try:
+                rest = p.cpirestaurant
+                rest_tuple = (rest.serves_pizza, sorted(rest.get_deferred_fields()))
+            except ObjectDoesNotExist:
+                rest_tuple = None
+            deferred_rows.append((p.name, deferred_self, rest_tuple))
+
+        only_rows = []
+        for p in (
+            CpiPlace.objects.using(alias)
+            .select_related("cpirestaurant")
+            .only("name", "cpirestaurant__serves_pizza")
+        ):
+            only_self = sorted(p.get_deferred_fields())
+            try:
+                rest = p.cpirestaurant
+                rest_tuple = (rest.serves_pizza, sorted(rest.get_deferred_fields()))
+            except ObjectDoesNotExist:
+                rest_tuple = None
+            only_rows.append((p.name, only_self, rest_tuple))
+
+        parent_only_defer = []
+        for p in CpiPlace.objects.using(alias).select_related("cpirestaurant").defer("address"):
+            try:
+                rest = p.cpirestaurant
+                rest_def = sorted(rest.get_deferred_fields())
+            except ObjectDoesNotExist:
+                rest_def = None
+            parent_only_defer.append((p.name, sorted(p.get_deferred_fields()), rest_def))
+
+        child_only = []
+        for p in (
+            CpiPlace.objects.using(alias)
+            .select_related("cpirestaurant")
+            .only("cpirestaurant__serves_pizza")
+        ):
+            try:
+                rest = p.cpirestaurant
+                rest_def = sorted(rest.get_deferred_fields())
+            except ObjectDoesNotExist:
+                rest_def = None
+            child_only.append((p.pk, sorted(p.get_deferred_fields()), rest_def))
+
+        return deferred_rows, only_rows, parent_only_defer, child_only
+
+    _assert_read_parity(_reverse_mti_defer_and_only, stock_alias, native_alias)
+
+    # Linear, multi-parent, and diamond MTI filters, ordering, annotations, and FK joins
+    _assert_read_parity(
+        lambda a: list(
+            CpiItalianRestaurant.objects.using(a)
+            .filter(name__startswith="Trattoria", serves_pizza=True, serves_gnocchi=True)
+            .annotate(label=F("name"))
+            .values_list("label", "cuisine", "serves_gnocchi")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiMultiChild.objects.using(a)
+            .filter(label_a="A1", label_b="B1")
+            .order_by("-label_b")
+            .values_list("label_a", "label_b", "child_note")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiDiamondLeaf.objects.using(a)
+            .filter(root_name__startswith="Diamond", left_val__gte=11, right_val__lte=44)
+            .annotate(total_val=F("left_val") + F("right_val"))
+            .order_by("left_val")
+            .values_list("root_name", "leaf_tag", "total_val")
+        ),
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: [
+            (
+                t.code,
+                (t.multi_child.label_a, t.multi_child.label_b, t.multi_child.child_note)
+                if t.multi_child is not None
+                else None,
+                (t.diamond_leaf.root_name, t.diamond_leaf.left_val, t.diamond_leaf.right_val)
+                if t.diamond_leaf is not None
+                else None,
+            )
+            for t in CpiTag.objects.using(a).select_related("multi_child", "diamond_leaf")
+        ],
+        stock_alias,
+        native_alias,
+    )
+    _assert_read_parity(
+        lambda a: list(
+            CpiTag.objects.using(a)
+            .filter(multi_child__label_b="B1", diamond_leaf__root_name="Diamond One")
+            .values_list("code", flat=True)
+        ),
+        stock_alias,
+        native_alias,
+    )
+
+
+# =============================================================================
+# Section 6: Write / lifecycle parity suites (Composite PK, Proxy, MTI)
+# =============================================================================
+
+
+def _run_composite_pk_write_suite(
+    stock_alias: str, native_alias: str, *, is_pg: bool
+) -> None:
+    def _lifecycle(alias: str):
+        t1 = CpiTenant.objects.using(alias).create(name="wt1")
+        u1 = CpiUser.objects.using(alias).create(tenant=t1, id=1, email="w1@example.com")
+        u2 = CpiUser.objects.using(alias).create(tenant=t1, id=2, email="w2@example.com")
+
+        # Create using ForeignObject kwarg and consistent explicit fields
+        c1 = CpiComment.objects.using(alias).create(
+            tenant=t1, id=1, user=u1, text="hello", score=1
+        )
+        c2 = CpiComment.objects.using(alias).create(
+            tenant_id=t1.id, id=2, user_id=u2.id, user=u2, text="world", score=2
+        )
+
+        # Save update & refresh_from_db
+        c1.text = "hello-updated"
+        c1.save(using=alias)
+        c1_reloaded = CpiComment.objects.using(alias).get(pk=c1.pk)
+        c1_reloaded.text = "stale"
+        c1_reloaded.refresh_from_db(using=alias)
+
+        # Joined queryset update on composite-PK model
+        updated_cnt = (
+            CpiComment.objects.using(alias)
+            .filter(user__email="w2@example.com")
+            .update(text="joined-updated", score=99)
+        )
+        c2.refresh_from_db(using=alias)
+
+        # Leaf delete on composite-PK model
+        del_res = c2.delete(using=alias)
+        remaining = list(
+            CpiComment.objects.using(alias).order_by("pk").values_list("pk", "text", "score")
+        )
+        return (
+            c1.pk,
+            c1_reloaded.text,
+            updated_cnt,
+            (c2.text, c2.score),
+            del_res,
+            remaining,
+        )
+
+    _assert_write_parity(_lifecycle, stock_alias, native_alias, is_pg=is_pg)
+
+    # ForeignObject update must still raise FieldError (matches Django)
+    def _update_fo_error(alias: str):
+        t1 = CpiTenant.objects.using(alias).create(name="wt-err")
+        u1 = CpiUser.objects.using(alias).create(tenant=t1, id=1, email="err@example.com")
+        CpiComment.objects.using(alias).create(tenant=t1, id=1, user=u1, text="x")
+        try:
+            CpiComment.objects.using(alias).update(user=u1)
+            return "no-error"
+        except FieldError:
+            return "FieldError"
+
+    _assert_write_parity(
+        _update_fo_error, stock_alias, native_alias, is_pg=is_pg, expect_native=False
+    )
+
+    # Deleting CpiUser cascades CpiComment through reverse ForeignObject via fallback
+    def _cascade_delete_user(alias: str):
+        t1 = CpiTenant.objects.using(alias).create(name="wt-cas")
+        u1 = CpiUser.objects.using(alias).create(tenant=t1, id=1, email="cas@example.com")
+        CpiComment.objects.using(alias).create(tenant=t1, id=1, user=u1, text="gone")
+        res = CpiUser.objects.using(alias).filter(pk=u1.pk).delete()
+        return res, CpiComment.objects.using(alias).count()
+
+    _assert_write_parity(
+        _cascade_delete_user, stock_alias, native_alias, is_pg=is_pg, expect_native=False
+    )
+
+
+def _run_proxy_write_suite(stock_alias: str, native_alias: str, *, is_pg: bool) -> None:
+    def _safe_proxy_writes(alias: str):
+        p1 = CpiNoteProxy.objects.using(alias).create(body="First", rank=5)
+        p2 = CpiNoteProxy(body="Second", rank=15)
+        p2.save(using=alias)
+        p1.rank = 25
+        p1.save(using=alias, force_update=True)
+        p1.body = "stale"
+        p1.refresh_from_db(using=alias)
+        upd_cnt = CpiNoteProxy.objects.using(alias).filter(pk=p2.pk).update(body="Second-Upd")
+        ordered = list(CpiNoteProxy.objects.using(alias).values_list("body", "rank"))
+        del1 = p1.delete(using=alias)
+        del2 = CpiNoteProxy.objects.using(alias).filter(pk=p2.pk).delete()
+        rem = CpiNote.objects.using(alias).count()
+        return (
+            type(p1).__name__,
+            p1.body,
+            upd_cnt,
+            ordered,
+            del1,
+            del2,
+            rem,
+        )
+
+    _assert_write_parity(_safe_proxy_writes, stock_alias, native_alias, is_pg=is_pg)
+
+    # Proxy delete when concrete/proxy model has incoming SET_NULL FK safely falls back and cascades
+    def _proxy_cascade_delete(alias: str):
+        art = CpiArticleProxy.objects.using(alias).create(title="Referenced", priority=1)
+        rev = CpiReview.objects.using(alias).create(summary="ref", proxy_article=art)
+        del_res = art.delete(using=alias)
+        rev.refresh_from_db(using=alias)
+        return del_res, rev.proxy_article_id
+
+    _assert_write_parity(
+        _proxy_cascade_delete, stock_alias, native_alias, is_pg=is_pg, expect_native=False
+    )
+
+    # Custom save & delete proxies must fall back and run their overrides
+    def _custom_proxy_writes(alias: str):
+        CpiCustomDeleteProxy.deleted_titles = []
+        cs = CpiCustomSaveProxy(title="Draft")
+        cs.save(using=alias)
+        saved_title = CpiArticle.objects.using(alias).get(pk=cs.pk).title
+        cd = CpiCustomDeleteProxy.objects.using(alias).get(pk=cs.pk)
+        cd.delete(using=alias)
+        return saved_title, list(CpiCustomDeleteProxy.deleted_titles), CpiArticle.objects.using(alias).count()
+
+    _assert_write_parity(
+        _custom_proxy_writes, stock_alias, native_alias, is_pg=is_pg, expect_native=False
+    )
+
+
+def _run_mti_write_suite(stock_alias: str, native_alias: str, *, is_pg: bool) -> None:
+    def _mti_create_save_refresh_update(alias: str):
+        # 1. Linear MTI create, save update, update_fields, force_update, refresh_from_db
+        ital = CpiItalianRestaurant.objects.using(alias).create(
+            name="Bella Napoli",
+            address="10 Pasta Ln",
+            serves_pizza=True,
+            cuisine="italian",
+            serves_gnocchi=False,
+        )
+        ital.name = "Bella Napoli II"
+        ital.serves_gnocchi = True
+        ital.save(using=alias, force_update=True)
+
+        ital.address = "11 Pasta Ln"
+        ital.save(using=alias, update_fields=["address"])
+
+        ital.name = "stale"
+        ital.serves_gnocchi = False
+        ital.refresh_from_db(using=alias)
+
+        # 2. force_insert tuple & empty tuple on existing parent
+        base_place = CpiPlace.objects.using(alias).create(name="Existing Hall", address="99 Rd")
+        promoted = CpiRestaurant(
+            cpiplace_ptr_id=base_place.pk,
+            name="Existing Hall Upgraded",
+            address="99 Rd",
+            serves_pizza=True,
+            cuisine="fusion",
+        )
+        promoted.save(using=alias, force_insert=())
+        promoted_reloaded = CpiRestaurant.objects.using(alias).get(pk=base_place.pk)
+
+        # 3. Multi-parent MTI create, update, refresh
+        mc = CpiMultiChild.objects.using(alias).create(
+            label_a="InitA", label_b="InitB", child_note="InitNote"
+        )
+        mc.label_a = "NextA"
+        mc.label_b = "NextB"
+        mc.child_note = "NextNote"
+        mc.save(using=alias)
+        mc.label_a = "stale"
+        mc.refresh_from_db(using=alias)
+
+        # 4. Diamond MTI create, save(force_insert=True), save update, refresh
+        dl = CpiDiamondLeaf(root_name="D-Root", left_val=1, right_val=2, leaf_tag="tag0")
+        dl.save(using=alias, force_insert=True)
+        dl.root_name = "D-Root-Updated"
+        dl.left_val = 10
+        dl.right_val = 20
+        dl.leaf_tag = "tag1"
+        dl.save(using=alias)
+        dl.root_name = "stale"
+        dl.refresh_from_db(using=alias)
+
+        # 5. QuerySet.update() spanning parent-only, child-only, and multi-table fields
+        u_parent = (
+            CpiItalianRestaurant.objects.using(alias)
+            .filter(pk=ital.pk)
+            .update(name="Bella Napoli III")
+        )
+        u_both = (
+            CpiItalianRestaurant.objects.using(alias)
+            .filter(pk=ital.pk)
+            .update(address="12 Pasta Ln", cuisine="neapolitan", serves_gnocchi=False)
+        )
+        ital.refresh_from_db(using=alias)
+
+        return (
+            (ital.name, ital.address, ital.cuisine, ital.serves_gnocchi),
+            (promoted_reloaded.name, promoted_reloaded.serves_pizza, promoted_reloaded.cuisine),
+            (mc.label_a, mc.label_b, mc.child_note),
+            (dl.root_name, dl.left_val, dl.right_val, dl.leaf_tag),
+            (u_parent, u_both),
+            CpiGrandBase.objects.using(alias).count(),
+        )
+
+    _assert_write_parity(_mti_create_save_refresh_update, stock_alias, native_alias, is_pg=is_pg)
+
+    # Unsafe MTI boundaries stay on fallback: keep_parents=True delete, proxy delete with concrete subclass, custom save
+    def _unsafe_mti_fallbacks(alias: str):
+        r1 = CpiRestaurant.objects.using(alias).create(
+            name="Keep Parent Cafe", address="1 Ave", serves_pizza=False, cuisine="cafe"
+        )
+        r1.delete(using=alias, keep_parents=True)
+        place_still_exists = CpiPlace.objects.using(alias).filter(pk=r1.pk).exists()
+        rest_still_exists = CpiRestaurant.objects.using(alias).filter(pk=r1.pk).exists()
+
+        r2 = CpiRestaurant.objects.using(alias).create(
+            name="Proxy Cascade Cafe", address="2 Ave", serves_pizza=True, cuisine="cafe"
+        )
+        proxy_row = CpiPlaceProxy.objects.using(alias).get(pk=r2.pk)
+        proxy_row.delete(using=alias)
+        r2_gone = not CpiRestaurant.objects.using(alias).filter(pk=r2.pk).exists()
+
+        cm = CpiCustomMtiChild(name="Custom Child", address="3 Ave", badge="gold")
+        cm.save(using=alias)
+        cm_badge = CpiCustomMtiChild.objects.using(alias).get(pk=cm.pk).badge
+        return place_still_exists, rest_still_exists, r2_gone, cm_badge
+
+    _assert_write_parity(
+        _unsafe_mti_fallbacks, stock_alias, native_alias, is_pg=is_pg, expect_native=False
+    )
+
+
+# =============================================================================
+# Pytest Entrypoints: SQLite & Live PostgreSQL 18
+# =============================================================================
+
+
+def test_composite_pk_read_parity_sqlite(sqlite_read_env):
+    stock_alias, uni_alias, seed = sqlite_read_env
+    _run_composite_pk_read_suite(stock_alias, stock_alias, seed)
+    _run_composite_pk_read_suite(stock_alias, uni_alias, seed)
+
+
+def test_proxy_and_mti_read_parity_sqlite(sqlite_read_env):
+    stock_alias, uni_alias, seed = sqlite_read_env
+    _run_proxy_and_mti_read_suite(stock_alias, stock_alias, seed)
+    _run_proxy_and_mti_read_suite(stock_alias, uni_alias, seed)
+
+
+def test_composite_pk_write_parity_sqlite(sqlite_write_pair):
+    stock_alias, native_alias, is_pg = sqlite_write_pair
+    _run_composite_pk_write_suite(stock_alias, native_alias, is_pg=is_pg)
+
+
+def test_proxy_write_parity_sqlite(sqlite_write_pair):
+    stock_alias, native_alias, is_pg = sqlite_write_pair
+    _run_proxy_write_suite(stock_alias, native_alias, is_pg=is_pg)
+
+
+def test_mti_write_parity_sqlite(sqlite_write_pair):
+    stock_alias, native_alias, is_pg = sqlite_write_pair
+    _run_mti_write_suite(stock_alias, native_alias, is_pg=is_pg)
+
+
+def test_composite_pk_read_parity_postgres(pg_read_env):
+    stock_alias, uni_alias, seed = pg_read_env
+    _run_composite_pk_read_suite(stock_alias, stock_alias, seed)
+    _run_composite_pk_read_suite(stock_alias, uni_alias, seed)
+
+
+def test_proxy_and_mti_read_parity_postgres(pg_read_env):
+    stock_alias, uni_alias, seed = pg_read_env
+    _run_proxy_and_mti_read_suite(stock_alias, stock_alias, seed)
+    _run_proxy_and_mti_read_suite(stock_alias, uni_alias, seed)
+
+
+def test_composite_pk_write_parity_postgres(pg_write_env):
+    stock_alias, native_alias, is_pg = pg_write_env
+    _run_composite_pk_write_suite(stock_alias, native_alias, is_pg=is_pg)
+
+
+def test_proxy_write_parity_postgres(pg_write_env):
+    stock_alias, native_alias, is_pg = pg_write_env
+    _run_proxy_write_suite(stock_alias, native_alias, is_pg=is_pg)
+
+
+def test_mti_write_parity_postgres(pg_write_env):
+    stock_alias, native_alias, is_pg = pg_write_env
+    _run_mti_write_suite(stock_alias, native_alias, is_pg=is_pg)

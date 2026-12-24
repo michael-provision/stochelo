@@ -992,7 +992,7 @@ def test_async_soundness_guards_atomic_signals_custom_hooks_and_cascade(pg_unifi
         asnap_cas = stochelo.get_async_wire_telemetry()
         assert asnap_cas.fallback_reasons.get("has_cascade_or_private_relations", 0) >= 1, asnap_cas
 
-        # 5. execute_wrappers MUST disable async pool
+        # 5. execute_wrappers run cleanly around async wire without fallback
         wrapper_calls: list[str] = []
 
         def recorder_wrapper(execute, sql, params, many, context):
@@ -1011,8 +1011,8 @@ def test_async_soundness_guards_atomic_signals_custom_hooks_and_cascade(pg_unifi
             async_to_sync(run_with_wrapper)()
         assert len(wrapper_calls) >= 2
         asnap_wrp = stochelo.get_async_wire_telemetry()
-        assert asnap_wrp.async_wire_executions == 0, asnap_wrp
-        assert asnap_wrp.fallback_reasons.get("execute_wrappers_active", 0) >= 2, asnap_wrp
+        assert asnap_wrp.async_wire_executions == 2, asnap_wrp
+        assert asnap_wrp.fallback_reasons.get("execute_wrappers_active", 0) == 0, asnap_wrp
 
 
 def test_microbenchmark_async_and_pipelined_prefetch(pg_unified_alias):
