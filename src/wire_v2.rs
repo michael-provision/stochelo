@@ -3458,35 +3458,6 @@ impl PgSessionCore {
             };
             let outcome = match step_res {
                 Ok(out) => out,
-                Err(e)
-                    if !*in_tx
-                        && !wire_params.is_empty()
-                        && is_pg_prepare_type_mismatch(&e) =>
-                {
-                    let Ok(fb) = encode_wire_params_untyped_text(wire_params) else {
-                        return Err(e);
-                    };
-                    let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fb
-                        .iter()
-                        .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
-                        .collect();
-                    let retry_res = if want_rows {
-                        runtime
-                            .block_on(client.query_typed(&pg_sql, &fb_refs))
-                            .map(AsyncWriteOutcome::Returning)
-                    } else {
-                        runtime
-                            .block_on(client.execute_typed(&pg_sql, &fb_refs))
-                            .map(AsyncWriteOutcome::Affected)
-                    };
-                    match retry_res {
-                        Ok(out) => out,
-                        Err(err) => {
-                            apply_pg_error_state(&err, in_tx, tx_aborted, io_errored);
-                            return Err(e);
-                        }
-                    }
-                }
                 Err(e) => {
                     apply_pg_error_state(&e, in_tx, tx_aborted, io_errored);
                     return Err(e);
@@ -3531,7 +3502,7 @@ impl PgSessionCore {
                 in_tx,
                 tx_aborted,
                 io_errored,
-                true,
+                false,
             ) {
                 Ok(e) => e,
                 Err(Ok(_)) => return Ok(AsyncWriteOutcome::Fallback),
@@ -3553,7 +3524,7 @@ impl PgSessionCore {
                         in_tx,
                         tx_aborted,
                         io_errored,
-                        true,
+                        false,
                     ) {
                         Ok(e) => e,
                         Err(Ok(_)) => return Ok(AsyncWriteOutcome::Fallback),
@@ -4630,13 +4601,13 @@ mod py_wire_v2 {
         contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_nd,
         decode_pg_binary_hstore, decode_pg_binary_ltree, decode_pg_binary_range,
         decode_pg_binary_tsvector, decode_pg_binary_vector, decode_pg_text_bytea, encode_pg_inet,
-        encode_pg_numeric_vec, encode_wire_params_unnamed, encode_wire_params_untyped_text,
+        encode_pg_numeric_vec, encode_wire_params_unnamed,
         first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
         format_pg_range_text_wire, format_pg_sql_str_literal, has_multiple_sql_statements,
         infer_wire_param_oids_inline, invalidates_sqlite_stmt_cache,
         is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_pg_alter_sequence_restart_only,
         is_pg_fatal_or_transport_err, is_pg_no_binary_output_err,
-        is_pg_no_row_ddl_or_control_keyword, is_pg_prepare_type_mismatch,
+        is_pg_no_row_ddl_or_control_keyword,
         is_pg_stale_plan_err, is_pg_stale_plan_or_prepare_err, is_rollback_to_savepoint, is_valid_ymd,
         join_sql_flush_batch, map_sqlite_wire_err, multi_stmt_invalidates_prepared,
         multi_stmt_may_change_ddl, parse_iso_date, parse_iso_datetime, parse_iso_time,
@@ -14449,29 +14420,6 @@ mod py_wire_v2 {
                             };
                             let rows = match q_res {
                                 Ok(r) => r,
-                                Err(e)
-                                    if !*in_tx
-                                        && !wire_params.is_empty()
-                                        && is_pg_prepare_type_mismatch(&e) =>
-                                {
-                                    let Ok(fb) = encode_wire_params_untyped_text(&wire_params)
-                                    else {
-                                        return Err(PgExecErr::Pg(e));
-                                    };
-                                    let fb_refs: Vec<(&(dyn ToSql + Sync), PgType)> = fb
-                                        .iter()
-                                        .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
-                                        .collect();
-                                    match runtime.block_on(client.query_typed(&pg_sql, &fb_refs)) {
-                                        Ok(r) => r,
-                                        Err(err) => {
-                                            apply_pg_error_state(
-                                                &err, in_tx, tx_aborted, io_errored,
-                                            );
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    }
-                                }
                                 Err(e) => {
                                     return Err(record_pg_query_err(
                                         e, in_tx, tx_aborted, io_errored,
@@ -14504,30 +14452,6 @@ mod py_wire_v2 {
                             };
                             let affected = match e_res {
                                 Ok(a) => a,
-                                Err(e)
-                                    if !*in_tx
-                                        && !wire_params.is_empty()
-                                        && is_pg_prepare_type_mismatch(&e) =>
-                                {
-                                    let Ok(fb) = encode_wire_params_untyped_text(&wire_params)
-                                    else {
-                                        return Err(PgExecErr::Pg(e));
-                                    };
-                                    let fb_refs: Vec<(&(dyn ToSql + Sync), PgType)> = fb
-                                        .iter()
-                                        .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
-                                        .collect();
-                                    match runtime.block_on(client.execute_typed(&pg_sql, &fb_refs))
-                                    {
-                                        Ok(a) => a,
-                                        Err(err) => {
-                                            apply_pg_error_state(
-                                                &err, in_tx, tx_aborted, io_errored,
-                                            );
-                                            return Err(PgExecErr::Pg(e));
-                                        }
-                                    }
-                                }
                                 Err(e) => {
                                     return Err(record_pg_query_err(
                                         e, in_tx, tx_aborted, io_errored,
@@ -14577,7 +14501,7 @@ mod py_wire_v2 {
                             in_tx,
                             tx_aborted,
                             io_errored,
-                            true,
+                            false,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteOutcome::Fallback),
@@ -14602,7 +14526,7 @@ mod py_wire_v2 {
                                     in_tx,
                                     tx_aborted,
                                     io_errored,
-                                    true,
+                                    false,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok(_)) => return Ok(WriteOutcome::Fallback),
@@ -14864,26 +14788,6 @@ mod py_wire_v2 {
                         };
                         let rows = match q_res {
                             Ok(r) => r,
-                            Err(e)
-                                if !*in_tx
-                                    && !wire_params.is_empty()
-                                    && is_pg_prepare_type_mismatch(&e) =>
-                            {
-                                let Ok(fb) = encode_wire_params_untyped_text(&wire_params) else {
-                                    return Err(PgExecErr::Pg(e));
-                                };
-                                let fb_refs: Vec<(&(dyn ToSql + Sync), PgType)> = fb
-                                    .iter()
-                                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
-                                    .collect();
-                                match runtime.block_on(client.query_typed(&pg_sql, &fb_refs)) {
-                                    Ok(r) => r,
-                                    Err(err) => {
-                                        apply_pg_error_state(&err, in_tx, tx_aborted, io_errored);
-                                        return Err(PgExecErr::Pg(e));
-                                    }
-                                }
-                            }
                             Err(e) => {
                                 return Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored));
                             }
@@ -14930,7 +14834,7 @@ mod py_wire_v2 {
                             in_tx,
                             tx_aborted,
                             io_errored,
-                            true,
+                            false,
                         ) {
                             Ok(e) => e,
                             Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
@@ -14955,7 +14859,7 @@ mod py_wire_v2 {
                                     in_tx,
                                     tx_aborted,
                                     io_errored,
-                                    true,
+                                    false,
                                 ) {
                                     Ok(e) => e,
                                     Err(Ok(_)) => return Ok(WriteRetOutcome::Fallback),
@@ -20005,7 +19909,6 @@ impl AsyncPgClientEntry {
         django_sql: &str,
         params: &[WireParam],
         want_rows: bool,
-        in_tx: bool,
     ) -> Result<AsyncWriteOutcome, AsyncPgWriteErr> {
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != params.len() {
@@ -20042,37 +19945,13 @@ impl AsyncPgClientEntry {
                 .await
                 .map(AsyncWriteOutcome::Affected)
         };
-        match res {
-            Ok(out) => Ok(out),
-            Err(e) if !in_tx && is_pg_prepare_type_mismatch(&e) => {
-                let fallback =
-                    encode_wire_params_untyped_text(params).map_err(|_| AsyncPgWriteErr::Fallback)?;
-                let fb_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = fallback
-                    .iter()
-                    .map(|(p, ty)| (p as &(dyn ToSql + Sync), ty.clone()))
-                    .collect();
-                let retry_res = if want_rows {
-                    self.client
-                        .query_typed(&pg_sql, &fb_refs)
-                        .await
-                        .map(AsyncWriteOutcome::Returning)
-                } else {
-                    self.client
-                        .execute_typed(&pg_sql, &fb_refs)
-                        .await
-                        .map(AsyncWriteOutcome::Affected)
-                };
-                retry_res.map_err(AsyncPgWriteErr::Pg)
-            }
-            Err(e) => Err(AsyncPgWriteErr::Pg(e)),
-        }
+        res.map_err(AsyncPgWriteErr::Pg)
     }
 
     async fn get_or_prepare_pg(
         &mut self,
         django_sql: &str,
         param_oids: &[u32],
-        in_tx: bool,
     ) -> Result<(AsyncPgStatement, usize), AsyncPgWriteErr> {
         if let Some((stmt, cnt)) = self.stmts.get_mut(django_sql, PgSqlMode::Django, param_oids) {
             return Ok((stmt.clone(), *cnt));
@@ -20085,13 +19964,7 @@ impl AsyncPgClientEntry {
         let stmt = if prep_types.is_empty() {
             self.client.prepare(&pg_sql).await
         } else {
-            match self.client.prepare_typed(&pg_sql, &prep_types).await {
-                Ok(s) => Ok(s),
-                Err(e) if !in_tx && is_pg_prepare_type_mismatch(&e) => {
-                    self.client.prepare(&pg_sql).await.or(Err(e))
-                }
-                Err(e) => Err(e),
-            }
+            self.client.prepare_typed(&pg_sql, &prep_types).await
         }
         .map_err(AsyncPgWriteErr::Pg)?;
         let (_, evicted) = self.stmts.insert_value(
@@ -20126,12 +19999,12 @@ impl AsyncPgClientEntry {
         let oids_slice = param_oids.as_slice();
         if !self.should_prepare(django_sql, oids_slice) {
             let out = self
-                .exec_unnamed_write_step(django_sql, params, want_rows, true)
+                .exec_unnamed_write_step(django_sql, params, want_rows)
                 .await?;
             self.record_hit(django_sql, oids_slice);
             return Ok(out);
         }
-        let (stmt, expected_params) = self.get_or_prepare_pg(django_sql, oids_slice, true).await?;
+        let (stmt, expected_params) = self.get_or_prepare_pg(django_sql, oids_slice).await?;
         if expected_params != params.len() {
             return Ok(AsyncWriteOutcome::Fallback);
         }
@@ -20263,7 +20136,7 @@ impl AsyncPgDsnPool {
                 .map_err(|_| AsyncPgWriteErr::Fallback)?;
             if !entry.should_prepare(django_sql, oids_slice) {
                 match entry
-                    .exec_unnamed_write_step(django_sql, params, returning_single, false)
+                    .exec_unnamed_write_step(django_sql, params, returning_single)
                     .await
                 {
                     Ok(res) => {
@@ -20289,7 +20162,7 @@ impl AsyncPgDsnPool {
                     }
                 }
             }
-            let (stmt, expected_params) = match entry.get_or_prepare_pg(django_sql, oids_slice, false).await
+            let (stmt, expected_params) = match entry.get_or_prepare_pg(django_sql, oids_slice).await
             {
                 Ok(pair) => pair,
                 Err(AsyncPgWriteErr::Fallback) => {
@@ -20438,7 +20311,6 @@ impl AsyncPgDsnPool {
                         &stmt_spec.sql,
                         &stmt_spec.params,
                         stmt_spec.want_rows,
-                        atomic,
                     )
                     .await
                 {
@@ -20503,7 +20375,7 @@ impl AsyncPgDsnPool {
         for stmt_spec in statements {
             let oids = infer_wire_param_oids_inline(&stmt_spec.params);
             match entry
-                .get_or_prepare_pg(&stmt_spec.sql, oids.as_slice(), false)
+                .get_or_prepare_pg(&stmt_spec.sql, oids.as_slice())
                 .await
             {
                 Ok((stmt, expected)) if expected == stmt_spec.params.len() => {
@@ -20627,7 +20499,7 @@ impl AsyncPgDsnPool {
                 return Err(AsyncPgWriteErr::Pg(e));
             }
             let rows = match entry
-                .exec_unnamed_write_step(select_sql, select_params, true, true)
+                .exec_unnamed_write_step(select_sql, select_params, true)
                 .await
             {
                 Ok(AsyncWriteOutcome::Returning(r)) => r,
@@ -20677,7 +20549,7 @@ impl AsyncPgDsnPool {
             full_upd_params.extend_from_slice(upd_prefix);
             full_upd_params.push(pk_param);
             let affected = match entry
-                .exec_unnamed_write_step(upd_sql, &full_upd_params, false, true)
+                .exec_unnamed_write_step(upd_sql, &full_upd_params, false)
                 .await
             {
                 Ok(AsyncWriteOutcome::Affected(n)) => n,
@@ -20722,7 +20594,7 @@ impl AsyncPgDsnPool {
             return Ok(AsyncSelectForUpdateOutcome::Done { rows, affected });
         }
         let (sel_stmt, sel_expected) = match entry
-            .get_or_prepare_pg(select_sql, sel_oids.as_slice(), false)
+            .get_or_prepare_pg(select_sql, sel_oids.as_slice())
             .await
         {
             Ok(pair) => pair,
@@ -20799,7 +20671,7 @@ impl AsyncPgDsnPool {
         full_upd_params.push(pk_param);
         let upd_oids = infer_wire_param_oids_inline(&full_upd_params);
         let (upd_stmt, upd_expected) = match entry
-            .get_or_prepare_pg(upd_sql, upd_oids.as_slice(), true)
+            .get_or_prepare_pg(upd_sql, upd_oids.as_slice())
             .await
         {
             Ok(pair) => pair,

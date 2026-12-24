@@ -728,6 +728,50 @@ def test_pg_recover_invalidated_prepared_statements(pg_pair):
 
 
 @pytest.mark.parametrize("threshold", [0, None])
+def test_direct_postgres_writes_keep_parameter_types_on_operator_errors(pg_pair, threshold):
+    from stochelo import _native
+    from stochelo.wire import resolve_pg_dsn
+
+    stock, unified, _ = pg_pair
+    dsn, error = resolve_pg_dsn(connections[unified].settings_dict)
+    assert error is None and dsn
+    records = PtiRecord.objects.using(stock).order_by("id").values_list("unit", flat=True)
+    before = list(records)
+    sql = "UPDATE stochelo_pti_record SET unit = lower(%s)"
+    returning = sql + " RETURNING id"
+    params = (7,)
+    batch = [(sql, params, None)]
+
+    def rejected(fn, *args):
+        with pytest.raises(psycopg.errors.UndefinedFunction):
+            fn(*args)
+        assert list(records.all()) == before
+
+    with closing(_native.RustPgSession(dsn, prepare_threshold=threshold)) as session:
+        session.autocommit = True
+        rejected(session.exec_write, sql, params)
+        rejected(session.exec_write, returning, params, True)
+        rejected(session.exec_write_returning, returning, params, b"\x02")
+        rejected(session.exec_write_batch, batch)
+        rejected(session.exec_write, "UPDATE stochelo_pti_record SET unit = %s || %s", (True, False))
+    try:
+        rejected(_native.async_wire_exec_write, dsn, sql, params, False, threshold)
+        rejected(_native.async_wire_exec_write, dsn, returning, params, True, threshold)
+        rejected(_native.async_wire_exec_write_returning, dsn, returning, params, b"\x02", threshold)
+        rejected(_native.async_wire_exec_write_batch, dsn, batch, False, threshold)
+        assert _native.async_wire_exec_write(
+            dsn,
+            "UPDATE stochelo_pti_record SET unit = unit WHERE lower(%s::text) = '7'",
+            params,
+            False,
+            threshold,
+        ) == (len(before), None)
+        assert list(records.all()) == before
+    finally:
+        _native.async_wire_close_pools()
+
+
+@pytest.mark.parametrize("threshold", [0, None])
 def test_pg_client_binding_unknown_arguments(pg_pair, threshold):
     stock, unified, _ = pg_pair
 
