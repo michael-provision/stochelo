@@ -3250,7 +3250,7 @@ pub mod py_wire {
 
     static CACHED_UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    static CACHED_PG_INT4_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static PG_INTEGER_CLASSES: PyOnceLock<[(Py<PyAny>, PgType); 4]> = PyOnceLock::new();
     static CACHED_SQLITE_DEC_HELPERS: PyOnceLock<SqliteDecHelpers> = PyOnceLock::new();
     static CACHED_JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_JSON_DECODE_ERROR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -4683,16 +4683,26 @@ pub mod py_wire {
         Err(WireError::UnsupportedParam)
     }
 
-    pub(crate) fn is_pg_int4(item: &Bound<'_, PyAny>) -> bool {
+    pub(crate) fn pg_integer_type(item: &Bound<'_, PyAny>) -> Option<PgType> {
+        if item.is_exact_instance_of::<PyInt>() {
+            return None;
+        }
         let py = item.py();
-        !item.is_exact_instance_of::<PyInt>()
-            && CACHED_PG_INT4_CLS
-                .get_or_try_init(py, || {
-                    py.import("psycopg.types.numeric")?
-                        .getattr("Int4")
-                        .map(Bound::unbind)
-                })
-                .is_ok_and(|cls| item.get_type().is(cls.bind(py)))
+        let classes = PG_INTEGER_CLASSES
+            .get_or_try_init(py, || -> PyResult<_> {
+                let numeric = py.import("psycopg.types.numeric")?;
+                Ok([
+                    (numeric.getattr("Int4")?.unbind(), PgType::INT4),
+                    (numeric.getattr("Int8")?.unbind(), PgType::INT8),
+                    (numeric.getattr("Int2")?.unbind(), PgType::INT2),
+                    (numeric.getattr("IntNumeric")?.unbind(), PgType::NUMERIC),
+                ])
+            })
+            .ok()?;
+        let ty = item.get_type();
+        classes.iter().find_map(|(cls, pg_type)| {
+            ty.is(cls.bind(py)).then(|| pg_type.clone())
+        })
     }
 
     pub(crate) fn extract_wire_param_item(
@@ -4716,7 +4726,7 @@ pub mod py_wire {
                 .map_err(|_| WireError::UnsupportedParam)?;
             Ok(WireParam::Bool(b))
         } else if item.is_instance_of::<PyInt>() {
-            if array_depth_remaining > 0 && is_pg_int4(item) {
+            if array_depth_remaining > 0 && pg_integer_type(item) == Some(PgType::INT4) {
                 return item
                     .extract::<i32>()
                     .map(WireParam::PgInt4)

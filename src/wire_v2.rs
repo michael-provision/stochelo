@@ -1808,34 +1808,6 @@ pub(crate) fn widen_pg_int_oid(a: u32, b: u32) -> Option<u32> {
     })
 }
 
-#[cfg(any(feature = "python", test))]
-pub(crate) fn widen_pg_param_oid(a: u32, b: u32) -> u32 {
-    if a == b {
-        return a;
-    }
-    if a == 0 || b == 0 {
-        return 0;
-    }
-    let arr_rank = |oid: u32| -> Option<u8> {
-        match oid {
-            1005 => Some(0),
-            1007 => Some(1),
-            1016 => Some(2),
-            1231 => Some(3),
-            _ => None,
-        }
-    };
-    if let (Some(ra), Some(rb)) = (arr_rank(a), arr_rank(b)) {
-        return match ra.max(rb) {
-            0 => 1005,
-            1 => 1007,
-            2 => 1016,
-            _ => 1231,
-        };
-    }
-    0
-}
-
 const PG_STACK_PARAM_CAP: usize = 16;
 
 enum ParamOids {
@@ -4599,7 +4571,7 @@ mod py_wire_v2 {
         quote_pg_savepoint_ident, render_pg_sql_with_literals, rewrite_django_sql,
         run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
         try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
-        widen_pg_param_oid, ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
+        ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
         PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
         PgSessionCore, PgSqlMode, PgTextArrayNode, PgTransactionCommand, PgUnnamedParam, PgWireQueryErr,
         SimpleQueryMessage, SqliteBackup, SqliteBackupStepResult, SqliteConnection,
@@ -4619,7 +4591,7 @@ mod py_wire_v2 {
     use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_param_item,
-        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, is_pg_int4,
+        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, pg_integer_type,
         get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls, get_wire_common_keys,
         hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr, WirePyCache,
         WireRelationSpec, WireRow,
@@ -4644,6 +4616,38 @@ mod py_wire_v2 {
         Ok(obj.bind(py))
     }
 
+    fn checked_pg_integer_type(obj: &Bound<'_, PyAny>) -> PyResult<Option<PgType>> {
+        let Some(ty) = pg_integer_type(obj) else {
+            return Ok(None);
+        };
+        let valid = match ty {
+            PgType::INT2 => i16::try_from(obj.extract::<i64>()?).is_ok(),
+            PgType::INT4 => i32::try_from(obj.extract::<i64>()?).is_ok(),
+            PgType::INT8 => obj.extract::<i64>().is_ok(),
+            _ => true,
+        };
+        if !valid {
+            return Err(pg_data_error(
+                obj.py(),
+                &format!("int out of range for {}: {obj}", ty.name()),
+            ));
+        }
+        Ok(Some(ty))
+    }
+
+    fn pg_integer_oid(obj: &Bound<'_, PyAny>, client_binding: bool) -> u32 {
+        let Ok(n) = obj.extract::<i64>() else {
+            return PgType::NUMERIC.oid();
+        };
+        if !client_binding && i16::try_from(n).is_ok() {
+            PgType::INT2.oid()
+        } else if i32::try_from(n).is_ok() {
+            PgType::INT4.oid()
+        } else {
+            PgType::INT8.oid()
+        }
+    }
+
     fn infer_pg_scalar_oid_py(
         obj: &Bound<'_, PyAny>,
         client_binding: bool,
@@ -4655,21 +4659,10 @@ mod py_wire_v2 {
             return Ok((PgType::BOOL.oid(), false));
         }
         if obj.is_instance_of::<PyInt>() {
-            if !client_binding && is_pg_int4(obj) {
-                return Ok((PgType::INT4.oid(), true));
+            if !client_binding && let Some(ty) = checked_pg_integer_type(obj)? {
+                return Ok((ty.oid(), true));
             }
-            let oid = if let Ok(n) = obj.extract::<i64>() {
-                if !client_binding && i16::try_from(n).is_ok() {
-                    PgType::INT2.oid()
-                } else if i32::try_from(n).is_ok() {
-                    PgType::INT4.oid()
-                } else {
-                    PgType::INT8.oid()
-                }
-            } else {
-                PgType::NUMERIC.oid()
-            };
-            return Ok((oid, true));
+            return Ok((pg_integer_oid(obj, client_binding), true));
         }
         if obj.is_instance_of::<PyFloat>() {
             return Ok((PgType::FLOAT8.oid(), false));
@@ -4730,15 +4723,24 @@ mod py_wire_v2 {
             }
             let mut acc_oid: Option<u32> = None;
             let mut acc_is_int = false;
+            let mut explicit_int = false;
             for i in 0..len {
                 let el = seq.get_item(i)?;
                 if el.is_none() {
                     continue;
                 }
-                if el.is_instance_of::<PyList>() || el.is_instance_of::<PyTuple>() {
+                let (el_oid, el_is_int) = if el.is_exact_instance_of::<PyInt>() {
+                    (pg_integer_oid(&el, false), true)
+                } else if el.is_instance_of::<PyList>() || el.is_instance_of::<PyTuple>() {
                     return Ok(0);
-                }
-                let (el_oid, el_is_int) = infer_pg_scalar_oid_py(&el, false)?;
+                } else if el.is_instance_of::<PyInt>()
+                    && let Some(ty) = pg_integer_type(&el)
+                {
+                    explicit_int = true;
+                    (ty.oid(), true)
+                } else {
+                    infer_pg_scalar_oid_py(&el, false)?
+                };
                 if el_oid == 0 {
                     return Ok(0);
                 }
@@ -4752,6 +4754,12 @@ mod py_wire_v2 {
                             continue;
                         }
                         if acc_is_int && el_is_int {
+                            if explicit_int {
+                                return Err(pg_data_error(
+                                    obj.py(),
+                                    "cannot dump lists of mixed integer types",
+                                ));
+                            }
                             if let Some(w) = widen_pg_int_oid(cur, el_oid) {
                                 acc_oid = Some(w);
                                 continue;
@@ -7917,7 +7925,32 @@ mod py_wire_v2 {
         }
     }
 
-    fn pg_data_error(py: Python<'_>, message: &'static str) -> PyErr {
+    fn pg_integer_array_text(
+        obj: &Bound<'_, PyAny>,
+        elem_ty: &PgType,
+    ) -> PyResult<Option<String>> {
+        if !matches!(*elem_ty, PgType::INT2 | PgType::INT4 | PgType::INT8 | PgType::NUMERIC) {
+            return Ok(None);
+        }
+        let explicit = |item: Bound<'_, PyAny>| {
+            !item.is_exact_instance_of::<PyInt>()
+                && item.is_instance_of::<PyInt>()
+                && pg_integer_type(&item).is_some()
+        };
+        let has_wrapper = if let Ok(list) = obj.cast::<PyList>() {
+            list.iter().any(explicit)
+        } else {
+            obj.cast::<PyTuple>()?.iter().any(explicit)
+        };
+        if !has_wrapper {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        format_pg_array_text_literal_py(obj.py(), obj, &mut text)?;
+        Ok(Some(text))
+    }
+
+    fn pg_data_error(py: Python<'_>, message: &str) -> PyErr {
         match py.import("psycopg").and_then(|pg| pg.call_method1("DataError", (message,))) {
             Ok(error) => PyErr::from_value(error),
             Err(error) => error,
@@ -8251,6 +8284,9 @@ mod py_wire_v2 {
 
         if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
             if let PgKind::Array(elem_ty) = ty.kind() {
+                if let Some(text) = pg_integer_array_text(obj, elem_ty)? {
+                    return Ok(PgDbapiBoundParam::TextFmt(text));
+                }
                 if pg_requires_text_input(elem_ty)
                     && infer_pg_param_oid_py(obj, false)? != ty.oid()
                     && let Ok(array) = extract_wire_param_item(py, obj, true)
@@ -9768,10 +9804,18 @@ mod py_wire_v2 {
             return Ok((PgUnnamedParam::Bool(b), PgType::BOOL));
         }
         if obj.is_instance_of::<PyInt>() {
-            if !client_binding && is_pg_int4(obj) {
+            let explicit = if client_binding {
+                None
+            } else {
+                checked_pg_integer_type(obj)?
+            };
+            if explicit == Some(PgType::INT4) {
                 return Ok((PgUnnamedParam::Int4(obj.extract()?), PgType::INT4));
             }
-            if let Ok(n) = obj.extract::<i64>() {
+            if explicit == Some(PgType::INT8) {
+                return Ok((PgUnnamedParam::Int8(obj.extract()?), PgType::INT8));
+            }
+            if explicit != Some(PgType::NUMERIC) && let Ok(n) = obj.extract::<i64>() {
                 if !client_binding && let Ok(v) = i16::try_from(n) {
                     return Ok((PgUnnamedParam::Int2(v), PgType::INT2));
                 }
@@ -9889,6 +9933,9 @@ mod py_wire_v2 {
                 && let Some(arr_ty) = PgType::from_oid(arr_oid)
                 && let PgKind::Array(elem_ty) = arr_ty.kind()
             {
+                if let Some(text) = pg_integer_array_text(obj, elem_ty)? {
+                    return Ok((PgUnnamedParam::UntypedText(text), arr_ty));
+                }
                 let seq = obj.cast::<PySequence>()?;
                 let len = seq.len()?;
                 let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
@@ -13048,14 +13095,7 @@ mod py_wire_v2 {
                         continue;
                     }
                     let oid = infer_pg_param_oid_py(&v, client_binding)?;
-                    *slot = Some(match *slot {
-                        None => oid,
-                        Some(cur) => {
-                            let shared = widen_pg_param_oid(cur, oid);
-                            needs_per_row_types |= cur != oid && shared == 0;
-                            shared
-                        }
-                    });
+                    needs_per_row_types |= *slot.get_or_insert(oid) != oid;
                 }
                 rows_py.push(seq);
             }
@@ -21326,12 +21366,6 @@ mod tests {
         assert_eq!(widen_pg_int_oid(23, 20), Some(20));
         assert_eq!(widen_pg_int_oid(21, 1700), Some(1700));
         assert_eq!(widen_pg_int_oid(21, 2950), None);
-        assert_eq!(widen_pg_param_oid(23, 20), 0);
-        assert_eq!(widen_pg_param_oid(23, 1700), 0);
-        assert_eq!(widen_pg_param_oid(1005, 1007), 1007);
-        assert_eq!(widen_pg_param_oid(1007, 1016), 1016);
-        assert_eq!(widen_pg_param_oid(2950, 2950), 2950);
-        assert_eq!(widen_pg_param_oid(2950, 21), 0);
         assert_eq!(scalar_oid_to_array_oid(2950), 2951);
         assert_eq!(scalar_oid_to_array_oid(21), 1005);
         assert_eq!(scalar_oid_to_array_oid(23), 1007);

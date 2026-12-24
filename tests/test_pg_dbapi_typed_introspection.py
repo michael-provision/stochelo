@@ -351,6 +351,58 @@ def test_pg_integer_arithmetic_uses_configured_binding(pg_pair, threshold, serve
     assert run(unified) == expected
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_explicit_integer_widths(pg_pair, threshold, server_binding):
+    from psycopg.types.numeric import Int2, Int4, Int8, IntNumeric
+
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE integer_widths (id serial, kind text)")
+                values = [Int2(300), Int4(300), Int8(300), IntNumeric(300)]
+                cur.executemany(
+                    "INSERT INTO integer_widths (kind) SELECT pg_typeof(%s)::text",
+                    [(n,) for n in values],
+                )
+                cur.execute("SELECT kind FROM integer_widths ORDER BY id")
+                kinds = [row[0] for row in cur.fetchall()]
+                cur.execute("TRUNCATE integer_widths")
+                cur.executemany(
+                    "INSERT INTO integer_widths (kind) SELECT pg_typeof(%s)::text",
+                    [([n],) for n in (*values, 1, 40000, 2**31)],
+                )
+                cur.execute("SELECT kind FROM integer_widths ORDER BY id")
+                results = [cur.fetchall()]
+                for n in [*values, Int2(-32769), Int4(2**31), Int8(2**63), IntNumeric(2**80)]:
+                    try:
+                        cur.execute("SELECT pg_typeof(%s)::text, %s * %s", [n, n, n])
+                        results.append(cur.fetchone())
+                    except DataError:
+                        results.append(DataError)
+                for array in (
+                    *([None, n] for n in values),
+                    [Int4(2**63)], [1, Int2(32768)], [Int2(1), Int8(2)],
+                ):
+                    try:
+                        cur.execute("SELECT pg_typeof(%s)::text, %s", [array, array])
+                        results.append(cur.fetchone())
+                    except DataError:
+                        results.append(DataError)
+                return kinds, results
+
+    expected = run(stock)
+    assert expected[0] == (
+        ["smallint", "integer", "bigint", "numeric"] if server_binding else ["integer"] * 4
+    )
+    assert run(unified) == expected
+
+
 def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
     d = datetime.date(2026, 6, 15)
