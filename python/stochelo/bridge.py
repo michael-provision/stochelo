@@ -1138,6 +1138,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
             return _SQLITE_DECIMAL_CTX.create_decimal_from_float(val)
         return Decimal(str(val))
     if coerce_kind == "date":
+        if is_sqlite and conn is not None:
+            return conn.ops.convert_datefield_value(val, None, conn)
         if isinstance(val, datetime.date):
             return val
         if isinstance(val, str):
@@ -1150,6 +1152,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
             return datetime.date.fromisoformat(val)
         return val
     if coerce_kind == "datetime":
+        if is_sqlite and conn is not None:
+            return conn.ops.convert_datetimefield_value(val, None, conn)
         if isinstance(val, (str, datetime.datetime)):
             if conn is not None:
                 conv = getattr(conn.ops, "convert_datetimefield_value", None)
@@ -1169,6 +1173,8 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
                 return datetime.datetime.fromisoformat(val)
         return val
     if coerce_kind == "time":
+        if is_sqlite and conn is not None:
+            return conn.ops.convert_timefield_value(val, None, conn)
         if type(val) is datetime.time:
             return val
         if isinstance(val, datetime.datetime):

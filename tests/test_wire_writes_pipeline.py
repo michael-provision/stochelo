@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import datetime
 from decimal import Decimal
 import os
@@ -248,6 +249,17 @@ class W11Defaults(models.Model):
         db_table = "stochelo_w11_defaults"
 
 
+class W11Temporal(models.Model):
+    code = models.CharField(max_length=32, unique=True)
+    day = models.DateField(db_default=Now(), null=True)
+    clock = models.TimeField(null=True)
+    stamp = models.DateTimeField(null=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_temporal"
+
+
 class W11SimpleAccount(models.Model):
     code = models.CharField(max_length=64, unique=True)
     balance = models.IntegerField(default=0)
@@ -273,6 +285,7 @@ _ALL_MODELS = [
     W11UuidRecord,
     W11NowRecord,
     W11Defaults,
+    W11Temporal,
     W11SimpleAccount,
 ]
 
@@ -780,6 +793,52 @@ def test_direct_wire_writes_cascade_and_bulk_zero_dbapi_cursor(unified_alias, mo
             W11SimpleAccount.objects.using(alias).filter(pk=w_acct.pk).update(balance=12)
             W11SimpleAccount.objects.using(alias).filter(pk=w_acct.pk).delete()
         assert len(wrapped_sql) >= 3
+
+
+def test_sqlite_date_field_does_not_truncate_timestamps(sqlite_unified_alias):
+    rows = W11Temporal.objects.db_manager(sqlite_unified_alias)
+    expected = rows.create(code="stock")
+    assert expected.day is None
+    with stochelo.patch_django(), stochelo.direct_driver():
+        created = rows.create(code="direct")
+        batch = rows.bulk_create([W11Temporal(code="bulk")])
+        assert created.day is expected.day
+        assert batch[0].day is expected.day
+        assert rows.get(pk=expected.pk).day is None
+        saved = rows.filter(pk__in=[expected.pk, created.pk, batch[0].pk])
+        assert list(saved.values_list("day", flat=True)) == [None, None, None]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_sqlite_temporal_aggregates_use_django_converters(sqlite_unified_alias, direct):
+    alias = sqlite_unified_alias
+    rows = W11Temporal.objects.db_manager(alias)
+    obj = rows.create(code=f"legacy-{direct}")
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            "UPDATE stochelo_w11_temporal SET day = %s, clock = %s WHERE id = %s",
+            ["2024-02-29 03:04:05", "12:34:56+03:00", obj.pk],
+        )
+
+    def read_values():
+        return rows.filter(pk=obj.pk).aggregate(first=models.Min("day"), last=models.Max("clock"))
+
+    expected = read_values()
+    assert expected == {"first": None, "last": datetime.time(12, 34, 56)}
+    with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+        assert read_values() == expected
+
+
+def test_sqlite_invalid_datetime_aggregate_preserves_converter_error(sqlite_unified_alias):
+    alias = sqlite_unified_alias
+    rows = W11Temporal.objects.db_manager(alias)
+    obj = rows.create(code="legacy-number")
+    with connections[alias].cursor() as cursor:
+        cursor.execute("UPDATE stochelo_w11_temporal SET stamp = 123 WHERE id = %s", [obj.pk])
+    with pytest.raises(TypeError):
+        rows.filter(pk=obj.pk).aggregate(models.Min("stamp"))
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(TypeError):
+        rows.filter(pk=obj.pk).aggregate(models.Min("stamp"))
 
 
 def test_sqlite_direct_savepoints_and_convert_query_cache(sqlite_unified_alias, monkeypatch):
