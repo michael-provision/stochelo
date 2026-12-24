@@ -1386,6 +1386,76 @@ def test_sqlite_invalid_detect_types_does_not_create_database(tmp_path, flag, er
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("factory", [bytes, bytearray, lambda data: data.decode("latin-1")])
+def test_sqlite_text_factory_distinguishes_text_blobs_and_converters(monkeypatch, factory):
+    monkeypatch.setitem(sqlite3.converters, "RAW_TEXT", lambda data: ("tagged", data))
+
+    def read(conn):
+        assert conn.text_factory is str
+        cur = conn.execute(
+            """SELECT 'déjà', X'FF', NULL, CAST(X'61FF' AS TEXT) AS "data [raw_text]"
+               UNION ALL SELECT CAST(X'81' AS TEXT), 'two', 5, X'00'
+               UNION ALL SELECT '', X'', 'three', NULL"""
+        )
+        conn.text_factory = factory
+        return cur.fetchone(), cur.fetchmany(1), cur.fetchall()
+
+    with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as reference:
+        expected = read(reference)
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        assert read(conn) == expected
+
+
+@pytest.mark.parametrize("data", [b"abc\xff", b"a\0\xff", b"\x80" * 300])
+def test_sqlite_invalid_text_raises_on_fetch_and_can_be_retried(data):
+    def read(conn):
+        cur = conn.execute(
+            """SELECT 'first' AS "naïve [unknown]" UNION ALL SELECT CAST(? AS TEXT)""", [data]
+        )
+        assert cur.fetchone() == ("first",)
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            cur.fetchall()
+        conn.text_factory = bytes
+        assert cur.fetchone() == (data,)
+        conn.text_factory = str
+        assert cur.execute("SELECT 'valid', X'FF'").fetchall() == [("valid", b"\xff")]
+        return str(exc.value)
+
+    with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as reference:
+        expected = read(reference)
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        assert read(conn) == expected
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_direct_reads_follow_the_current_text_factory(tmp_path, engine):
+    alias = "w20_text_factory"
+    _register_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "text.sqlite3")})
+    conn = connections[alias]
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W20Item)
+        item = W20Item.objects.using(alias).create(label="sample")
+        with stochelo.patch_django(), stochelo.direct_driver():
+            for factory, expected in ((str, "sample"), (bytes, b"sample"), (str, "sample")):
+                conn.connection.text_factory = factory
+                assert W20Item.objects.using(alias).get(pk=item.pk).label == expected
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+def test_sqlite_text_factory_changes_apply_in_column_order(monkeypatch):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        def switch(data):
+            conn.text_factory = bytes
+            return data.upper()
+
+        monkeypatch.setitem(sqlite3.converters, "SWITCH", switch)
+        cur = conn.execute("""SELECT 'one', 'two' AS "v [switch]", 'three', X'80'""")
+        assert cur.fetchone() == ("one", b"TWO", b"three", b"\x80")
+
+
 def test_sqlite_registered_adapters_preserve_storage_types(monkeypatch):
     class Amount:
         def __str__(self):
