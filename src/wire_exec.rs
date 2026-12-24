@@ -180,7 +180,11 @@ pub(crate) fn pg_type_from_hint_oid(oid: u32) -> Type {
 }
 
 pub(crate) fn is_pg_prepare_type_mismatch(err: &postgres::Error) -> bool {
-    err.code() == Some(&postgres::error::SqlState::UNDEFINED_FUNCTION)
+    err.as_db_error().is_some_and(|db| {
+        db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION
+            && db.where_().is_none()
+            && matches!(db.routine(), Some("ParseFuncOrColumn" | "op_error"))
+    })
 }
 
 pub(crate) fn build_pg_prepare_types(param_oids: &[u32]) -> Vec<Type> {
