@@ -5887,6 +5887,12 @@ mod py_wire_v2 {
             let mut stmt = conn
                 .prepare_cached(sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
+            if stmt.readonly() {
+                return Err(sqlite_programming_err_to_py(
+                    py,
+                    "executemany() can only execute DML statements.".to_owned(),
+                ));
+            }
             let mut total: i64 = 0;
             for item in rows {
                 let row_params = item?;
@@ -6602,10 +6608,12 @@ mod py_wire_v2 {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let rowcount = |total| if is_dml_keyword(first_sql_keyword(sql)) { total } else { -1 };
             if param_list.is_exact_instance_of::<PyList>()
                 || param_list.is_exact_instance_of::<PyTuple>()
             {
-                return Self::execute_batch_rows(&mut guard, py, sql, param_list.try_iter()?);
+                return Self::execute_batch_rows(&mut guard, py, sql, param_list.try_iter()?)
+                    .map(rowcount);
             }
 
             let mut total = Self::execute_batch_rows(&mut guard, py, sql, std::iter::empty())?;
@@ -6619,7 +6627,7 @@ mod py_wire_v2 {
                     .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
                 total += Self::execute_batch_rows(&mut guard, py, sql, std::iter::once(Ok(row)))?;
             }
-            Ok(total)
+            Ok(rowcount(total))
         }
 
         #[allow(clippy::too_many_arguments)]

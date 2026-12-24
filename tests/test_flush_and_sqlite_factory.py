@@ -159,6 +159,37 @@ def _drop_tables_pg(alias: str) -> None:
         cur.execute(f"DROP TABLE IF EXISTS {tbls} CASCADE")
 
 
+@pytest.mark.parametrize("sql", ["COMMIT", "END", "ROLLBACK", "SAVEPOINT unexpected"])
+def test_sqlite_executemany_cannot_change_caller_transaction(tmp_path, sql):
+    path = str(tmp_path / "batch.sqlite3")
+    with closing(RustSqliteSession(path)) as session, closing(sqlite3.connect(path)) as reader:
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        session.dbapi_execute("INSERT INTO t VALUES (1)", None)
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_executemany(sql, [()])
+        assert session.in_transaction
+        assert session.dbapi_execute("SELECT x FROM t", None)[0] == [(1,)]
+        session.rollback()
+        assert reader.execute("SELECT x FROM t").fetchall() == []
+
+
+@pytest.mark.parametrize("rows", [[], [()], iter([()])])
+def test_sqlite_executemany_rejects_reads_before_calling_functions(rows):
+    calls = []
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.create_function("record_call", 0, lambda: calls.append(1))
+        with pytest.raises(sqlite3.ProgrammingError):
+            session.dbapi_executemany("WITH q AS (SELECT 1) SELECT record_call() FROM q", rows)
+        assert calls == []
+        assert not session.in_transaction
+        session.dbapi_execute("CREATE TABLE t (x INTEGER)", None)
+        count = session.dbapi_executemany(
+            "WITH q(x) AS (SELECT ?) INSERT INTO t SELECT x FROM q", [(1,), (2,)]
+        )
+        assert count == -1
+        assert session.dbapi_execute("SELECT x FROM t ORDER BY x", None)[0] == [(1,), (2,)]
+
+
 def test_sqlite_executemany_generator_can_read_earlier_rows_on_same_connection():
     script = """
 from stochelo._native import RustSqliteSession
