@@ -353,7 +353,10 @@ def sqlite_aliases():
         "OPTIONS": {},
         "TIME_ZONE": None,
     }
-    _create_tables(stock_alias, ALL_MODELS)
+    sqlite_models = ALL_MODELS
+    if IS_DJANGO_61 and not connections[stock_alias].features.supports_uuid7_function:
+        sqlite_models = [m for m in ALL_MODELS if m is not W23UuidDbDefaultRow]
+    _create_tables(stock_alias, sqlite_models)
     try:
         yield stock_alias, uni_alias
     finally:
@@ -1133,11 +1136,21 @@ def test_json_null_parity_postgres(pg_aliases, mode):
 
 def _run_uuid_scenario(alias: str) -> None:
     W23UuidRow.objects.using(alias).all().delete()
-    W23UuidDbDefaultRow.objects.using(alias).all().delete()
 
     W23UuidRow.objects.using(alias).bulk_create(
         [W23UuidRow(label="u1"), W23UuidRow(label="u2"), W23UuidRow(label="u3")]
     )
+
+    conn = connections[alias]
+    if conn.vendor == "sqlite" and not conn.features.supports_uuid7_function:
+        rows = W23UuidRow.objects.using(alias).annotate(gen4=UUID4())
+        assert len({row.gen4 for row in rows}) == 3
+        assert all(isinstance(row.gen4, uuid.UUID) and row.gen4.version == 4 for row in rows)
+        with pytest.raises(NotSupportedError, match="UUID7 on SQLite requires Python"):
+            list(W23UuidRow.objects.using(alias).annotate(gen7=UUID7()))
+        return
+
+    W23UuidDbDefaultRow.objects.using(alias).all().delete()
 
     # annotate UUID4() and UUID7()
     ann_rows = list(
