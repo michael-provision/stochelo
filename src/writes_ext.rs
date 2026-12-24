@@ -6,6 +6,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 
 use crate::compiler::quote_identifier;
+#[cfg(feature = "python")]
+use crate::hydrate::maybe_convert_bool_ptr;
 
 fn push_qual_col(out: &mut String, table: &str, col: &str) {
     quote_identifier(out, table);
@@ -331,26 +333,6 @@ unsafe fn value_matches_type_tag(
 }
 
 #[cfg(feature = "python")]
-#[inline]
-unsafe fn maybe_convert_bool_ptr(
-    raw: *mut ffi::PyObject,
-    is_bool: bool,
-    py_true: *mut ffi::PyObject,
-    py_false: *mut ffi::PyObject,
-    py_none: *mut ffi::PyObject,
-) -> *mut ffi::PyObject {
-    if !is_bool || raw == py_none || raw == py_true || raw == py_false {
-        return raw;
-    }
-    let truth = unsafe { ffi::PyObject_IsTrue(raw) };
-    if truth > 0 {
-        py_true
-    } else {
-        py_false
-    }
-}
-
-#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (table, pk_col, field_cols, row_count, pg_cast_types=None))]
 pub fn compile_bulk_update(
@@ -598,29 +580,20 @@ pub fn apply_refresh_row<'py>(
     let field_count = attnames.len();
     let key_state = PyString::intern(py, "_state");
     let key_db = PyString::intern(py, "db");
-    let py_true = true.into_pyobject(py)?.to_owned();
-    let py_false = false.into_pyobject(py)?.to_owned();
-    let py_none = py.None();
 
     unsafe {
-        let inst_dict = ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut());
-        if inst_dict.is_null() {
-            return Err(PyErr::fetch(py));
-        }
+        let inst_dict = Bound::from_owned_ptr_or_err(
+            py,
+            ffi::PyObject_GenericGetDict(instance.as_ptr(), std::ptr::null_mut()),
+        )?;
         for idx in 0..field_count {
             let key_ptr = ffi::PyTuple_GET_ITEM(attnames.as_ptr(), idx as isize);
             let raw_ptr = ffi::PyTuple_GET_ITEM(row.as_ptr(), idx as isize);
             let is_bool = bool_mask.get(idx).copied().unwrap_or(false);
-            let val_ptr = maybe_convert_bool_ptr(
-                raw_ptr,
-                is_bool,
-                py_true.as_ptr(),
-                py_false.as_ptr(),
-                py_none.as_ptr(),
-            );
-            ffi::PyDict_SetItem(inst_dict, key_ptr, val_ptr);
+            let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
+            ffi::PyDict_SetItem(inst_dict.as_ptr(), key_ptr, val_ptr);
         }
-        let state_ptr = ffi::PyDict_GetItem(inst_dict, key_state.as_ptr());
+        let state_ptr = ffi::PyDict_GetItem(inst_dict.as_ptr(), key_state.as_ptr());
         if !state_ptr.is_null() {
             let state_dict = ffi::PyObject_GenericGetDict(state_ptr, std::ptr::null_mut());
             if !state_dict.is_null() {
@@ -628,7 +601,6 @@ pub fn apply_refresh_row<'py>(
                 ffi::Py_DECREF(state_dict);
             }
         }
-        ffi::Py_DECREF(inst_dict);
     }
 
     Ok(())
