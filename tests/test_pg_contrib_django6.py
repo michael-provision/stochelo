@@ -1401,6 +1401,68 @@ def test_pg_generated_field_and_composite_pk(pg_env, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.parametrize("operation", ["asave", "aupdate_or_create"])
+@pytest.mark.parametrize("mode", ["pool", "atomic", "wrapped"])
+def test_pg_async_refreshes_generated_fields_after_update(pg_env, operation, mode):
+    alias = pg_env["uni"]
+    original = W16GenStored.objects.using(alias).create(a=2, b=3)
+    statements = []
+
+    def observe(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    class Rollback(Exception):
+        pass
+
+    async def update():
+        rows = W16GenStored.objects.using(alias)
+        with connections[alias].execute_wrapper(observe) if mode == "wrapped" else nullcontext():
+            async with stochelo.aatomic(using=alias) if mode == "atomic" else nullcontext():
+                if operation == "asave":
+                    obj = original
+                    obj.a = 9
+                    await obj.asave(using=alias, update_fields=["a"])
+                else:
+                    obj, created = await rows.aupdate_or_create(pk=original.pk, defaults={"a": 9})
+                    assert not created
+                assert (obj.a, obj.total, obj.doubled) == (9, 12, 18)
+                if mode == "atomic":
+                    raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(Rollback) if mode == "atomic" else nullcontext():
+            asyncio.run(update())
+    stored = W16GenStored.objects.using(alias).get(pk=original.pk)
+    expected = (2, 5, 4) if mode == "atomic" else (9, 12, 18)
+    assert (stored.a, stored.total, stored.doubled) == expected
+    if mode == "wrapped":
+        updates = [sql for sql in statements if sql.startswith("UPDATE")]
+        assert len(updates) == 1 and "RETURNING" in updates[0]
+
+
+@pytest.mark.parametrize("operation", ["asave", "aupdate_or_create"])
+def test_pg_async_generated_update_keeps_unrelated_fields_deferred(pg_env, operation):
+    alias = pg_env["stock"]
+    original = W16GenStored.objects.using(alias).create(a=3, b=7)
+
+    async def update():
+        rows = W16GenStored.objects.using(alias).only("b")
+        async with stochelo.aatomic(using=alias):
+            if operation == "asave":
+                obj = await rows.aget(pk=original.pk)
+                obj.b = 10
+                await obj.asave(update_fields=["b"])
+            else:
+                obj, created = await rows.aupdate_or_create(pk=original.pk, defaults={"b": 10})
+                assert not created
+            assert obj.__dict__.get("total") == 13
+            assert {"a", "doubled"} <= obj.get_deferred_fields()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(update())
+
+
 def _seed_memberships(alias):
     teams = W16Team.objects.using(alias)
     teams.all().delete()

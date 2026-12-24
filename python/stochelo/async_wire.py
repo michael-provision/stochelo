@@ -2811,6 +2811,8 @@ async def _target_exec_write_returning(
     sql_str: str,
     params: tuple[Any, ...],
     coercions_b: bytes,
+    *,
+    client_binding: bool = False,
 ) -> list[Any] | None:
     target.last_short_circuited = False
     obs = target.obs
@@ -2830,6 +2832,9 @@ async def _target_exec_write_returning(
                 target.dsn, s, p, coercions_b, target.prepare_threshold
             )
             c_state, c_lock = None, None
+        if client_binding:
+            execute = rust_fn
+            rust_fn = lambda s, p: execute(*_bind_async_pg_update(s, p))
         status, res = await _run_async_wrapped_exec(
             target,
             sql_str,
@@ -2852,7 +2857,9 @@ async def _target_exec_write_returning(
             return res
         return None
 
-    async def _raw() -> list[Any] | None:
+    async def _raw(sql_str: str, params: tuple[Any, ...]) -> list[Any] | None:
+        if client_binding:
+            sql_str, params = _bind_async_pg_update(sql_str, params)
         if target.kind == "aatomic":
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
@@ -2886,9 +2893,9 @@ async def _target_exec_write_returning(
             )
 
     res = (
-        await _run_async_debug_only(target, sql_str, params, _raw())
+        await _run_async_debug_only(target, sql_str, params, _raw(sql_str, params))
         if obs.queries_logged
-        else await _raw()
+        else await _raw(sql_str, params)
     )
     if res is not None:
         target.wire_execs += 1
@@ -3091,12 +3098,13 @@ async def _target_exec_select_for_update_and_write(
     attnames: tuple[str, ...],
     coercions_b: bytes,
     use_inline: bool,
-) -> tuple[list[Any], int] | None:
+    returning_coercions: bytes | None,
+) -> tuple[list[Any], int, list[Any] | None] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if not obs.is_plain_fast_path:
+    if returning_coercions is not None or not obs.is_plain_fast_path:
 
-        async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int] | None:
+        async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int, list[Any] | None] | None:
             rows = await _target_exec_models(
                 exec_target,
                 select_sql,
@@ -3110,18 +3118,26 @@ async def _target_exec_select_for_update_and_write(
             if rows is None:
                 return None
             affected = 0
+            returned = None
             if len(rows) == 1 and update_sql is not None and update_params_prefix is not None:
                 pk_val = rows[0].__dict__.get(attnames[pk_col_idx])
                 resolved_pk = _resolve_wire_params((pk_val,), exec_target.conn)
                 if resolved_pk is None:
                     return None
-                upd_res = await _target_exec_write(
-                    exec_target, update_sql, update_params_prefix + resolved_pk, False
-                )
-                if upd_res is None:
-                    return None
-                affected = int(upd_res[0]) if upd_res[0] and upd_res[0] > 0 else 0
-            return rows, affected
+                params = update_params_prefix + resolved_pk
+                if returning_coercions is not None:
+                    returned = await _target_exec_write_returning(
+                        exec_target, update_sql, params, returning_coercions
+                    )
+                    if returned is None:
+                        return None
+                    affected = len(returned)
+                else:
+                    upd_res = await _target_exec_write(exec_target, update_sql, params, False)
+                    if upd_res is None:
+                        return None
+                    affected = max(int(upd_res[0] or 0), 0)
+            return rows, affected, returned
 
         if target.kind == "pool":
             iso_sql = _resolve_pg_isolation_level_sql(target.conn.settings_dict)
@@ -3263,7 +3279,8 @@ async def _target_exec_select_for_update_and_write(
                 )
     if res is not None:
         target.wire_execs += 1
-    return res
+        return res[0], res[1], None
+    return None
 
 
 async def _target_savepoint(target: _AsyncExecTarget, sid: str) -> None:
@@ -8233,6 +8250,31 @@ async def patched_aget_or_create_impl(
         raise
 
 
+def _updated_generated_specs(
+    schema: ModelNativeSchema,
+    updated_names: set[str],
+) -> tuple[FieldSpec, ...]:
+    return tuple(
+        spec for spec in schema.generated_fields
+        if any(field.attname in updated_names for field in spec.field.referenced_fields)
+    )
+
+
+def _with_generated_returning(sql: str, specs: tuple[FieldSpec, ...], conn: Any) -> str:
+    return sql + " RETURNING " + ", ".join(conn.ops.quote_name(s.column) for s in specs)
+
+
+def _generated_updates(
+    specs: tuple[FieldSpec, ...],
+    rows: list[Any],
+    converters: tuple[Any, ...],
+    conn: Any,
+) -> list[tuple[str, Any]]:
+    if converters:
+        rows = apply_row_converters(rows, list(converters), conn)
+    return [(spec.attname, value) for spec, value in zip(specs, rows[0])]
+
+
 def _prepare_async_uoc_update(
     schema: ModelNativeSchema,
     write_meta: Any,
@@ -8476,6 +8518,15 @@ async def patched_aupdate_or_create_impl(
         )
         if not ok_u:
             return "fallback", None
+        generated = ()
+        ret_meta = None
+        if schema.generated_fields and sql_upd is not None:
+            generated = _updated_generated_specs(schema, {name for name, _ in attr_updates})
+            if generated:
+                ret_meta = _get_returning_wire_coercions(schema, generated, conn)
+                if ret_meta is None:
+                    return "fallback", None
+                sql_upd = _with_generated_returning(sql_upd, generated, conn)
         res = await _target_exec_select_for_update_and_write(
             target,
             sql_sel_fu,
@@ -8488,10 +8539,11 @@ async def patched_aupdate_or_create_impl(
             attnames,
             coercions_b,
             use_inline,
+            ret_meta[0] if ret_meta else None,
         )
         if res is None:
             return "fallback", None
-        rows, affected = res
+        rows, affected, returned = res
         if len(rows) > 1:
             _raise_multiple_objects(cls, len(rows))
         if len(rows) == 0:
@@ -8504,6 +8556,8 @@ async def patched_aupdate_or_create_impl(
         if sql_upd is not None and affected <= 0 and not target.last_short_circuited:
             raise obj.NotUpdated("Save with update_fields did not affect any rows.")
         _apply_known_related_objects(self, [obj])
+        if returned and ret_meta:
+            attr_updates.extend(_generated_updates(generated, returned, ret_meta[1], conn))
         _apply_uoc_obj_updates(obj, attr_updates, fk_cache_updates, db_alias)
         return "updated", obj
 
@@ -8777,15 +8831,34 @@ async def patched_model_asave_impl(
             save_fields=update_fields_set or origin._meta._non_pk_concrete_field_names,
             async_tx=target.tx_state,
         )
-        wire_res = await _target_exec_write(
-            target, sql_upd, resolved_upd, client_binding=client_binding
-        )
-        if wire_res is None:
-            return await _fb("async_wire_exec_fallback")
-
+        generated = ()
+        if schema.generated_fields:
+            generated = _updated_generated_specs(schema, set(upd_attnames[:-1]))
+        if generated:
+            ret_meta = _get_returning_wire_coercions(schema, generated, conn)
+            if ret_meta is None:
+                return await _fb("non_primitive_or_converter")
+            rows = await _target_exec_write_returning(
+                target,
+                _with_generated_returning(sql_upd, generated, conn),
+                resolved_upd,
+                ret_meta[0],
+                client_binding=client_binding,
+            )
+            if rows is None:
+                return await _fb("async_wire_exec_fallback")
+            updated = bool(rows)
+            if updated:
+                pending_upd_defaults.extend(_generated_updates(generated, rows, ret_meta[1], conn))
+        else:
+            wire_res = await _target_exec_write(
+                target, sql_upd, resolved_upd, client_binding=client_binding
+            )
+            if wire_res is None:
+                return await _fb("async_wire_exec_fallback")
+            updated = bool(wire_res[0] and wire_res[0] > 0)
         if target.last_short_circuited:
             return
-        updated = bool(wire_res[0] and wire_res[0] > 0)
         if updated:
             for att, val in pending_upd_defaults:
                 self.__dict__[att] = val
