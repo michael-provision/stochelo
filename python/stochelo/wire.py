@@ -61,6 +61,11 @@ from stochelo._native import (
     wire_rewrite_sql,
 )
 from stochelo.bridge import (
+    DeferredDbPrep,
+    I32_MAX,
+    I32_MIN,
+    I64_MAX,
+    I64_MIN,
     apply_row_coercions,
     apply_row_converters,
     coerce_output_value,
@@ -1883,6 +1888,31 @@ def _wire_datetime_coercion(
     return COERCE_DATETIME_UTC
 
 
+def pg_client_decimal_params(
+    params: tuple[Any, ...] | list[Any], sources: tuple[Any, ...] | None = None
+) -> tuple[Any, ...] | list[Any]:
+    adjusted = None
+    for index, value in enumerate(params):
+        if type(value) is not Decimal:
+            continue
+        if sources is not None:
+            source = sources[index]
+            if type(source) is not DeferredDbPrep or source.lookup_name != "lit":
+                continue
+        if value.as_tuple().exponent != 0 or not I64_MIN <= value <= I64_MAX:
+            continue
+        if adjusted is None:
+            adjusted = list(params)
+        n = int(value)
+        if I32_MIN <= n <= I32_MAX:
+            from psycopg.types.numeric import Int4
+
+            adjusted[index] = Int4(n)
+        else:
+            adjusted[index] = n
+    return params if adjusted is None else tuple(adjusted)
+
+
 def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tuple[Any, ...] | None:
     if not params:
         return ()
@@ -1911,6 +1941,11 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
             if type(p) in (list, tuple):
                 return None
     elif vendor == "postgresql" and resolved:
+        if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:
+            try:
+                resolved = pg_client_decimal_params(resolved, params_t)
+            except ImportError:
+                return None
         wrapped = _OBJ_GETATTR(settings, "_wrapped")
         use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
         check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz

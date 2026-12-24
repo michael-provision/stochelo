@@ -76,6 +76,7 @@ pub enum WireParam {
     Null,
     Bool(bool),
     Int(i64),
+    PgInt4(i32),
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
@@ -136,6 +137,7 @@ pub(crate) fn infer_wire_param_oid(p: &WireParam) -> u32 {
             }
         }
         WireParam::Bool(_) => Type::BOOL.oid(),
+        WireParam::PgInt4(_) => Type::INT4.oid(),
         WireParam::Int(n) => {
             if i16::try_from(*n).is_ok() {
                 Type::INT2.oid()
@@ -1510,6 +1512,7 @@ pub(crate) fn decode_pg_binary_tsvector(raw: &[u8]) -> Option<String> {
 fn push_pg_range_bound_text(out: &mut String, bound: &WireParam) -> Result<(), WireError> {
     let raw = match bound {
         WireParam::Int(v) => v.to_string(),
+        WireParam::PgInt4(v) => v.to_string(),
         WireParam::Float(v) => {
             if !v.is_finite() {
                 return Err(WireError::UnsupportedParam);
@@ -1641,6 +1644,9 @@ fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, Wire
             WireParam::Null => out.push_str("NULL"),
             WireParam::Bool(b) => out.push_str(if *b { "t" } else { "f" }),
             WireParam::Int(v) => {
+                let _ = write!(out, "{v}");
+            }
+            WireParam::PgInt4(v) => {
                 let _ = write!(out, "{v}");
             }
             WireParam::Float(v) => {
@@ -1832,6 +1838,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
             Type::BOOL => PgBoundParam::Bool(*b),
             _ => return Err(WireError::UnsupportedParam),
         },
+        WireParam::PgInt4(n) => return bind_pg_param_one(&WireParam::Int(i64::from(*n)), ty),
         WireParam::Int(n) => match *ty {
             Type::INT2 => {
                 PgBoundParam::Int2(i16::try_from(*n).map_err(|_| WireError::UnsupportedParam)?)
@@ -2290,6 +2297,7 @@ pub(crate) fn encode_wire_params_unnamed(
         let pair = match p {
             WireParam::Null => (PgUnnamedParam::Null, pg_type_from_hint_oid(0)),
             WireParam::Bool(b) => (PgUnnamedParam::Bool(*b), Type::BOOL),
+            WireParam::PgInt4(n) => (PgUnnamedParam::Int4(*n), Type::INT4),
             WireParam::Int(n) => {
                 if let Ok(v) = i16::try_from(*n) {
                     (PgUnnamedParam::Int2(v), Type::INT2)
@@ -2387,6 +2395,10 @@ pub(crate) fn encode_wire_params_untyped_text(
             WireParam::Null => (PgUnnamedParam::Null, pg_type_from_hint_oid(0)),
             WireParam::Bool(b) => (
                 PgUnnamedParam::UntypedText(if *b { "true" } else { "false" }.to_owned()),
+                pg_type_from_hint_oid(0),
+            ),
+            WireParam::PgInt4(n) => (
+                PgUnnamedParam::UntypedText(n.to_string()),
                 pg_type_from_hint_oid(0),
             ),
             WireParam::Int(n) => (
@@ -2534,6 +2546,9 @@ impl SqliteToSql for WireParam {
                 if *b { 1 } else { 0 },
             ))),
             Self::Int(n) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(*n))),
+            Self::PgInt4(n) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Integer(
+                i64::from(*n),
+            ))),
             Self::Float(f) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Real(*f))),
             Self::Str(s) => Ok(SqliteToSqlOutput::Borrowed(SqliteValueRef::Text(
                 s.as_bytes(),
@@ -3235,6 +3250,7 @@ pub mod py_wire {
 
     static CACHED_UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CACHED_PG_INT4_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_SQLITE_DEC_HELPERS: PyOnceLock<SqliteDecHelpers> = PyOnceLock::new();
     static CACHED_JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     static CACHED_JSON_DECODE_ERROR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -3667,6 +3683,7 @@ pub mod py_wire {
     unsafe fn coerce_int_to_py<'py>(
         py: Python<'py>,
         n: i64,
+        dialect: WireDialect,
         coercion: u8,
         cache: &mut WirePyCache<'py>,
     ) -> Result<OwnedPyPtr, WireError> {
@@ -3684,6 +3701,12 @@ pub mod py_wire {
                 COERCE_FLOAT => OwnedPyPtr::from_new(py, ffi::PyFloat_FromDouble(n as f64))
                     .map_err(|_| WireError::CoercionFailed),
                 COERCE_STR => py_str_from_rust(py, &n.to_string()),
+                COERCE_DECIMAL if dialect == WireDialect::Postgres => {
+                    let decimal = get_cached_decimal_cls(py)?
+                        .call1((n,))
+                        .map_err(|_| WireError::CoercionFailed)?;
+                    Ok(OwnedPyPtr::from_bound(decimal))
+                }
                 COERCE_DECIMAL => cache.decimal_from_int(py, n, None),
                 COERCE_DURATION => cache.timedelta_from_parts(py, 0, n, 0),
                 tag if decimal_quantize_places(tag).is_some() => {
@@ -3698,6 +3721,7 @@ pub mod py_wire {
     unsafe fn coerce_float_to_py<'py>(
         py: Python<'py>,
         f: f64,
+        dialect: WireDialect,
         coercion: u8,
         cache: &mut WirePyCache<'py>,
     ) -> Result<OwnedPyPtr, WireError> {
@@ -3720,6 +3744,12 @@ pub mod py_wire {
                         .map_err(|_| WireError::CoercionFailed)
                 }
                 COERCE_STR => py_float_to_str(py, f),
+                COERCE_DECIMAL if dialect == WireDialect::Postgres => {
+                    let decimal = get_cached_decimal_cls(py)?
+                        .call1((f,))
+                        .map_err(|_| WireError::CoercionFailed)?;
+                    Ok(OwnedPyPtr::from_bound(decimal))
+                }
                 COERCE_DECIMAL => cache.decimal_from_float(py, f, None),
                 COERCE_DURATION => cache.timedelta_from_float(py, f),
                 tag if decimal_quantize_places(tag).is_some() => {
@@ -3913,8 +3943,8 @@ pub mod py_wire {
             unsafe {
                 match vref {
                     SqliteValueRef::Null => coerce_null_to_py(py, coercion, cache),
-                    SqliteValueRef::Integer(n) => coerce_int_to_py(py, n, coercion, cache),
-                    SqliteValueRef::Real(f) => coerce_float_to_py(py, f, coercion, cache),
+                    SqliteValueRef::Integer(n) => coerce_int_to_py(py, n, WireDialect::Sqlite, coercion, cache),
+                    SqliteValueRef::Real(f) => coerce_float_to_py(py, f, WireDialect::Sqlite, coercion, cache),
                     SqliteValueRef::Text(bytes) => {
                         let s = std::str::from_utf8(bytes)
                             .map_err(|_| WireError::UnsupportedColumnType)?;
@@ -3967,28 +3997,28 @@ pub mod py_wire {
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(n) => coerce_int_to_py(py, n as i64, coercion, cache),
+                        Some(n) => coerce_int_to_py(py, n as i64, WireDialect::Postgres, coercion, cache),
                     },
                     PgType::INT4 => match self
                         .try_get::<_, Option<i32>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(n) => coerce_int_to_py(py, n as i64, coercion, cache),
+                        Some(n) => coerce_int_to_py(py, n as i64, WireDialect::Postgres, coercion, cache),
                     },
                     PgType::INT8 => match self
                         .try_get::<_, Option<i64>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(n) => coerce_int_to_py(py, n, coercion, cache),
+                        Some(n) => coerce_int_to_py(py, n, WireDialect::Postgres, coercion, cache),
                     },
                     PgType::OID => match self
                         .try_get::<_, Option<u32>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(n) => coerce_int_to_py(py, i64::from(n), coercion, cache),
+                        Some(n) => coerce_int_to_py(py, i64::from(n), WireDialect::Postgres, coercion, cache),
                     },
                     PgType::FLOAT4 => match self
                         .try_get::<_, Option<f32>>(idx)
@@ -3996,7 +4026,7 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(f) => {
-                            coerce_float_to_py(py, widen_pg_float4(f), coercion, cache)
+                            coerce_float_to_py(py, widen_pg_float4(f), WireDialect::Postgres, coercion, cache)
                         }
                     },
                     PgType::FLOAT8 => match self
@@ -4004,7 +4034,7 @@ pub mod py_wire {
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
                     {
                         None => coerce_null_to_py(py, coercion, cache),
-                        Some(f) => coerce_float_to_py(py, f, coercion, cache),
+                        Some(f) => coerce_float_to_py(py, f, WireDialect::Postgres, coercion, cache),
                     },
                     PgType::TEXT
                     | PgType::VARCHAR
@@ -4653,6 +4683,18 @@ pub mod py_wire {
         Err(WireError::UnsupportedParam)
     }
 
+    pub(crate) fn is_pg_int4(item: &Bound<'_, PyAny>) -> bool {
+        let py = item.py();
+        !item.is_exact_instance_of::<PyInt>()
+            && CACHED_PG_INT4_CLS
+                .get_or_try_init(py, || {
+                    py.import("psycopg.types.numeric")?
+                        .getattr("Int4")
+                        .map(Bound::unbind)
+                })
+                .is_ok_and(|cls| item.get_type().is(cls.bind(py)))
+    }
+
     pub(crate) fn extract_wire_param_item(
         py: Python<'_>,
         item: &Bound<'_, PyAny>,
@@ -4674,6 +4716,12 @@ pub mod py_wire {
                 .map_err(|_| WireError::UnsupportedParam)?;
             Ok(WireParam::Bool(b))
         } else if item.is_instance_of::<PyInt>() {
+            if array_depth_remaining > 0 && is_pg_int4(item) {
+                return item
+                    .extract::<i32>()
+                    .map(WireParam::PgInt4)
+                    .map_err(|_| WireError::UnsupportedParam);
+            }
             if let Ok(n) = item.extract::<i64>() {
                 Ok(WireParam::Int(n))
             } else {

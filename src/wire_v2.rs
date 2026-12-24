@@ -1810,9 +1810,6 @@ pub(crate) fn widen_pg_param_oid(a: u32, b: u32) -> u32 {
     if a == 0 || b == 0 {
         return 0;
     }
-    if let Some(w) = widen_pg_int_oid(a, b) {
-        return w;
-    }
     let arr_rank = |oid: u32| -> Option<u8> {
         match oid {
             1005 => Some(0),
@@ -4616,7 +4613,7 @@ mod py_wire_v2 {
     use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_param_item,
-        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps,
+        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, is_pg_int4,
         get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls, get_wire_common_keys,
         hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr, WirePyCache,
         WireRelationSpec, WireRow,
@@ -4649,6 +4646,9 @@ mod py_wire_v2 {
             return Ok((PgType::BOOL.oid(), false));
         }
         if obj.is_instance_of::<PyInt>() {
+            if is_pg_int4(obj) {
+                return Ok((PgType::INT4.oid(), true));
+            }
             let oid = if let Ok(n) = obj.extract::<i64>() {
                 if i16::try_from(n).is_ok() {
                     PgType::INT2.oid()
@@ -9736,6 +9736,9 @@ mod py_wire_v2 {
             return Ok((PgUnnamedParam::Bool(b), PgType::BOOL));
         }
         if obj.is_instance_of::<PyInt>() {
+            if is_pg_int4(obj) {
+                return Ok((PgUnnamedParam::Int4(obj.extract()?), PgType::INT4));
+            }
             if let Ok(n) = obj.extract::<i64>() {
                 if let Ok(v) = i16::try_from(n) {
                     return Ok((PgUnnamedParam::Int2(v), PgType::INT2));
@@ -21285,6 +21288,8 @@ mod tests {
         assert_eq!(widen_pg_int_oid(23, 20), Some(20));
         assert_eq!(widen_pg_int_oid(21, 1700), Some(1700));
         assert_eq!(widen_pg_int_oid(21, 2950), None);
+        assert_eq!(widen_pg_param_oid(23, 20), 0);
+        assert_eq!(widen_pg_param_oid(23, 1700), 0);
         assert_eq!(widen_pg_param_oid(1005, 1007), 1007);
         assert_eq!(widen_pg_param_oid(1007, 1016), 1016);
         assert_eq!(widen_pg_param_oid(2950, 2950), 2950);

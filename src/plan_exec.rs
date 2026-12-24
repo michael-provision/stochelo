@@ -427,7 +427,14 @@ pub(crate) mod py_plan_exec {
             if !is_finite {
                 return None;
             }
-            return extract_wire_param_item(py, &val, false).ok();
+            let param = extract_wire_param_item(py, &val, false).ok()?;
+            if let WireParam::Decimal(text) = &param
+                && text.parse::<i64>().is_ok()
+                && py_obj.getattr(intern!(py, "lookup_name")).ok()?.eq("lit").ok()?
+            {
+                return None;
+            }
+            return Some(param);
         }
         None
     }
