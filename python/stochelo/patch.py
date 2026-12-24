@@ -605,6 +605,13 @@ def _should_bypass_for_builder() -> bool:
         return False
 
 
+def _should_bypass_unprobed_read() -> bool:
+    """Only a read that reports success and releases its probe may start recovery."""
+    if not _RUNTIME_ENABLED or _is_in_fail_open_stock():
+        return True
+    return _CIRCUIT_OPEN and _CIRCUIT_PROBE_THREAD != threading.get_ident()
+
+
 def _enter_circuit_read_probe() -> tuple[bool, bool]:
     global _CIRCUIT_STATE, _CIRCUIT_PROBE_IN_FLIGHT, _CIRCUIT_PROBE_THREAD
     with _CIRCUIT_LOCK:
@@ -4881,11 +4888,9 @@ def _patched_prefetch_related_objects(self: QuerySet) -> None:
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
-    if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            _ORIG_METHODS["_prefetch_related_objects"](self)
-            return
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        _ORIG_METHODS["_prefetch_related_objects"](self)
+        return
     if self._fields is not None or self._iterable_class is not ModelIterable:
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
@@ -4909,11 +4914,9 @@ def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> N
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
         return
-    if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
-            return
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
+        return
     native_prefetch_related_objects(model_instances, *related_lookups)
 
 
@@ -5732,15 +5735,13 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
 
-    if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
-            return _ORIG_METHODS["iterator"](target, chunk_size=chunk_size)
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        target = (
+            self
+            if (self._query is not None and not is_tracked_query(self._query))
+            else _build_stock_queryset_for_read(self, _bypass_reason())
+        )
+        return _ORIG_METHODS["iterator"](target, chunk_size=chunk_size)
 
     recovered = _try_recover_clean_clone(self)
     target_qs = recovered if recovered is not None else self
@@ -8287,13 +8288,11 @@ def _patched_model_refresh_from_db(
     fields=None,
     from_queryset=None,
 ) -> None:
-    if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            _ORIG_MODEL_METHODS["refresh_from_db"](
-                self, using=using, fields=fields, from_queryset=from_queryset
-            )
-            return
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        _ORIG_MODEL_METHODS["refresh_from_db"](
+            self, using=using, fields=fields, from_queryset=from_queryset
+        )
+        return
     native_model_refresh_from_db(
         self,
         using=using,
@@ -9495,106 +9494,75 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
     return replacement
 
 
+def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
+    """Let Django dispatch a recovery probe to the worker that executes the sync read."""
+    if not _should_bypass_for_builder():
+        return qs if _CIRCUIT_OPEN else None
+    if qs._query is not None and not is_tracked_query(qs._query):
+        return qs
+    return _build_stock_queryset_for_read(qs, _bypass_reason())
+
+
 async def _patched_aget(self: QuerySet, *args, **kwargs) -> Any:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["aget"](target, *args, **kwargs)
     return await patched_aget_impl(self, _ORIG_METHODS["aget"], *args, **kwargs)
 
 
 async def _patched_acount(self: QuerySet) -> int:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["acount"](target)
     return await patched_acount_impl(self, _ORIG_METHODS["acount"])
 
 
 async def _patched_aexists(self: QuerySet) -> bool:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["aexists"](target)
     return await patched_aexists_impl(self, _ORIG_METHODS["aexists"])
 
 
 async def _patched_afirst(self: QuerySet) -> Any:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["afirst"](target)
     return await patched_afirst_impl(self, _ORIG_METHODS["afirst"])
 
 
 async def _patched_alast(self: QuerySet) -> Any:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["alast"](target)
     return await patched_alast_impl(self, _ORIG_METHODS["alast"])
 
 
 async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["aaggregate"](target, *args, **kwargs)
     return await patched_aaggregate_impl(self, _ORIG_METHODS["aaggregate"], *args, **kwargs)
 
 
 def _patched_aiter(self: QuerySet):
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return _ORIG_METHODS["__aiter__"](target)
     return patched_aiter_impl(self, _ORIG_METHODS["__aiter__"])
 
 
 async def _patched_aiterator(self: QuerySet, chunk_size=2000):
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             async for item in _ORIG_METHODS["aiterator"](target, chunk_size=chunk_size):
                 yield item
             return
@@ -9608,13 +9576,8 @@ async def _patched_ain_bulk(
     self: QuerySet, id_list=None, *, field_name="pk"
 ) -> dict[Any, Any]:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["ain_bulk"](target, id_list=id_list, field_name=field_name)
     return await patched_ain_bulk_impl(
         self, _ORIG_METHODS["ain_bulk"], id_list=id_list, field_name=field_name
@@ -9623,39 +9586,24 @@ async def _patched_ain_bulk(
 
 async def _patched_aearliest(self: QuerySet, *fields) -> Any:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["aearliest"](target, *fields)
     return await patched_aearliest_impl(self, _ORIG_METHODS["aearliest"], *fields)
 
 
 async def _patched_alatest(self: QuerySet, *fields) -> Any:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["alatest"](target, *fields)
     return await patched_alatest_impl(self, _ORIG_METHODS["alatest"], *fields)
 
 
 async def _patched_acontains(self: QuerySet, obj: Any) -> bool:
     if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            target = (
-                self
-                if (self._query is not None and not is_tracked_query(self._query))
-                else _build_stock_queryset_for_read(self, _bypass_reason())
-            )
+        target = _get_async_read_fallback(self)
+        if target is not None:
             return await _ORIG_METHODS["acontains"](target, obj)
     return await patched_acontains_impl(self, _ORIG_METHODS["acontains"], obj)
 
@@ -9812,12 +9760,10 @@ async def _patched_model_arefresh_from_db(
     fields=None,
     from_queryset=None,
 ) -> None:
-    if not _FAST_NATIVE_OK:
-        bypass, _ = _enter_read_gate()
-        if bypass:
-            return await _ORIG_MODEL_METHODS["arefresh_from_db"](
-                self, using=using, fields=fields, from_queryset=from_queryset
-            )
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        return await _ORIG_MODEL_METHODS["arefresh_from_db"](
+            self, using=using, fields=fields, from_queryset=from_queryset
+        )
     return await patched_model_arefresh_from_db_impl(
         self,
         _ORIG_MODEL_METHODS["arefresh_from_db"],

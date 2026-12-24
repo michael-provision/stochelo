@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import threading
 import time
 from unittest import mock
 
+from asgiref.sync import async_to_sync
 import django
 from django.conf import settings
 
@@ -645,6 +647,61 @@ def test_circuit_breaker_trips_bypasses_half_opens_reopens_and_closes():
             snap_closed = stochelo.get_telemetry()
             assert snap_closed.circuit_breaker_open is False
             assert snap_closed.native_executions == native_pre_probe + 1
+
+
+@pytest.fixture
+def cooled_down_breaker():
+    with stochelo.patch_django(), mock.patch.object(stochelo_patch, "time") as clock:
+        clock.monotonic.return_value = 100.0
+        stochelo.configure_fail_open(enabled=True, threshold=1, cooldown=10.0)
+        with mock.patch.object(
+            stochelo_patch, "_execute_native_count", side_effect=RuntimeError("transient")
+        ):
+            assert W22Book.objects.count() == 5
+        assert stochelo.is_circuit_breaker_open()
+        clock.monotonic.return_value = 111.0
+        yield clock
+
+
+@pytest.mark.parametrize(
+    "operation", ["iterator", "invalid_chunk", "aiter", "prefetch", "refresh"]
+)
+def test_lazy_or_empty_read_cannot_strand_recovery_on_another_thread(
+    cooled_down_breaker, operation
+):
+    def read_without_query():
+        books = W22Book.objects.all()
+        if operation == "iterator":
+            return books.iterator()
+        if operation == "invalid_chunk":
+            with pytest.raises(ValueError):
+                books.iterator(chunk_size=0)
+        elif operation == "aiter":
+            return aiter(books)
+        elif operation == "refresh":
+            W22Book(pk=1).refresh_from_db(fields=[])
+        else:
+            models.prefetch_related_objects([], "author")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(read_without_query).result()
+        assert stochelo.is_circuit_breaker_open()
+        assert W22Book.objects.filter(published=True).count() == 4
+        assert not stochelo.is_circuit_breaker_open()
+
+
+def test_async_probe_runs_on_the_thread_executing_the_read(cooled_down_breaker):
+    books = W22Book.objects.filter(published=True)
+    with mock.patch.object(
+        stochelo_patch, "_execute_native_count", side_effect=RuntimeError("still failing")
+    ):
+        assert async_to_sync(books.acount)() == 4
+    assert stochelo.get_telemetry().circuit_breaker_trips == 2
+    assert stochelo.is_circuit_breaker_open()
+
+    cooled_down_breaker.monotonic.return_value = 122.0
+    assert async_to_sync(books.acount)() == 4
+    assert not stochelo.is_circuit_breaker_open()
 
 
 def test_circuit_breaker_zero_cooldown_and_manual_reset():
