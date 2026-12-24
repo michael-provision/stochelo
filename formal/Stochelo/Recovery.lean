@@ -14,7 +14,7 @@ Executable specifications for:
    forward FKs bounded by `maxDepth`, preserving parent-before-child topological
    order, join-key uniqueness, and equivalence to Django's `get_related_selections`.
 3. PostgreSQL direct-wire parameter OID resolution, 1D integer array widening,
-   and transaction-safe untyped `prepare` retry on `42883` / `42804`.
+   and transaction-safe untyped `prepare` retry on `42883`.
 -/
 
 /-! ### 1. Clean `sql.Query` Recovery & Clone Immutability -/
@@ -293,7 +293,7 @@ def inferWireParamOid : WireParamSpec → Nat
     if arrayNeedsInt8Oid elems false false then oidInt8Array else oidUnspecified
 
 def isPrepareTypeMismatchCode (sqlstate : String) : Bool :=
-  sqlstate == "42883" || sqlstate == "42804"
+  sqlstate == "42883"
 
 /-- Exact mirror of the transaction-safe untyped `prepare` retry guard in
 `PgSessionCore::prepare_and_cache`. -/

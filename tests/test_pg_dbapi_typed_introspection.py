@@ -508,6 +508,35 @@ def test_pg_float_strings_cannot_store_silent_overflow_or_underflow(pg_pair, thr
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_assignment_type_errors_do_not_retry_with_untyped_values(pg_pair, threshold):
+    alias = "pg_assignment_types"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    try:
+        for db in (pg_pair[0], alias):
+            with connections[db].cursor() as cursor:
+                cursor.execute("CREATE TEMP TABLE assignment_types (n integer, b boolean, data bytea)")
+                cursor.execute("INSERT INTO assignment_types VALUES (1, false, NULL)")
+                for query, value in (
+                    ("INSERT INTO assignment_types(n) VALUES (%s)", True),
+                    ("INSERT INTO assignment_types(data) VALUES (%s)", 7),
+                    ("UPDATE assignment_types SET b = %s", 1),
+                ):
+                    with pytest.raises(ProgrammingError) as exc:
+                        cursor.execute(query, (value,))
+                    assert exc.value.__cause__.sqlstate == "42804"
+                cursor.execute("SELECT * FROM assignment_types")
+                assert cursor.fetchall() == [(1, False, None)]
+                cursor.execute("UPDATE assignment_types SET b = %s::integer::boolean", (1,))
+                cursor.execute("SELECT b FROM assignment_types")
+                assert cursor.fetchall() == [(True,)]
+                cursor.execute("DROP TABLE assignment_types")
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_invalid_integer_string_reports_server_error(pg_pair):
     for alias in pg_pair[:2]:
         with connections[alias].cursor() as cursor:
