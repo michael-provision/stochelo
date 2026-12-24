@@ -7872,7 +7872,7 @@ async def patched_abulk_update_impl(
         return await _fb("unsupported_filter_or_value")
 
     field_columns = [spec.column for spec in field_specs]
-    pg_cast = _pg_cast_types(field_specs, conn)
+    pg_cast = [spec.field.cast_db_type(conn) for spec in field_specs]
     if any(not t for t in pg_cast):
         return await _fb("unsupported_filter_or_value")
 

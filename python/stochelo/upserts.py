@@ -1682,9 +1682,11 @@ def native_bulk_update(
         return _fallback("unsupported_filter_or_value")
 
     field_columns = [spec.column for spec in field_specs]
-    pg_cast = _pg_cast_types(field_specs, conn) if conn.vendor == "postgresql" else None
-    if pg_cast is not None and any(not t for t in pg_cast):
-        return _fallback("unsupported_filter_or_value")
+    pg_cast = None
+    if conn.vendor == "postgresql":
+        pg_cast = [spec.field.cast_db_type(conn) for spec in field_specs]
+        if any(not t for t in pg_cast):
+            return _fallback("unsupported_filter_or_value")
     sql_by_chunk_len: dict[int, str] = {}
 
     rows_updated = 0

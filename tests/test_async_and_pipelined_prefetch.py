@@ -546,6 +546,29 @@ def test_pipelined_multi_lookup_prefetch_postgres_standard_and_unified(
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_pg_bulk_update_uses_the_fields_cast_type(pg_unified_alias, use_async):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.db_manager(alias)
+    stock, native = rows.bulk_create(
+        [W15StandaloneItem(code=f"casts_{use_async}_{i}", name="old") for i in range(2)]
+    )
+    stock.name = native.name = "é" * 64 + "extra"
+    stock.amount = native.amount = Decimal("1.275")
+    fields = ["name", "amount"]
+    assert rows.bulk_update([stock], fields) == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            assert asyncio.run(rows.abulk_update([native], fields)) == 1
+        else:
+            assert rows.bulk_update([native], fields) == 1
+
+    stock.refresh_from_db()
+    native.refresh_from_db()
+    assert (native.name, native.amount) == (stock.name, stock.amount) == ("é" * 64, Decimal("1.28"))
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 def test_pg_bulk_update_reserves_bind_parameters_for_filters(pg_unified_alias, use_async):
     alias, _ = pg_unified_alias
     rows = W15StandaloneItem.objects.using(alias)
