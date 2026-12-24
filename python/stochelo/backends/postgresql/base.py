@@ -1082,15 +1082,17 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._check_open()
         self._reset_result()
         sql_str = self._to_query_text(query)
-        rows = list(param_list)
-        if rows and isinstance(rows[0], Mapping):
+        streamed = type(param_list) not in (list, tuple)
+        rows = param_list
+        if not streamed and rows and isinstance(rows[0], Mapping):
             named_sql = sql_str
             sql_str, _ = _convert_named_pg_params(named_sql, rows[0])
             rows = [_convert_named_pg_params(named_sql, row)[1] for row in rows]
-        owns_transaction = len(rows) > 1 and self._session.suspend_autocommit_for_batch(sql_str)
+        owns_transaction = (streamed or len(rows) > 1) and self._session.suspend_autocommit_for_batch(sql_str)
         try:
-            if not _uses_server_side_binding(self._wrapper) and any(
-                _has_client_only_params(row) for row in rows
+            if streamed or (
+                not _uses_server_side_binding(self._wrapper)
+                and any(_has_client_only_params(row) for row in rows)
             ):
                 rowcount = 0
                 for row in rows:
