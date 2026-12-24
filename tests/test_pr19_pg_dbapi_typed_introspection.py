@@ -287,6 +287,29 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_decimal_exponent_limits(pg_pair, threshold):
+    from django.db import DataError
+
+    stock, _, _ = pg_pair
+    alias = "pr19_decimal_exponents"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"] = {"prepare_threshold": threshold}
+    _register_alias(alias, cfg)
+    try:
+        with connections[stock].cursor() as sc, connections[alias].cursor() as uc:
+            for value in ("1e-16383", "1e131071", "-1.2345678e-8", "1.00e-2", "-0.000"):
+                sc.execute("SELECT numeric_send(%s::text::numeric)", (value,))
+                uc.execute("SELECT numeric_send(%s::numeric)", (Decimal(value),))
+                assert bytes(uc.fetchone()[0]) == bytes(sc.fetchone()[0])
+            for value in ("1e-16384", "1e131072"):
+                with pytest.raises(DataError) as exc:
+                    uc.execute("SELECT %s::numeric", (Decimal(value),))
+                assert exc.value.__cause__.sqlstate == "22003"
+    finally:
+        _unregister_alias(alias)
+
+
 def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
     d = datetime.date(2026, 6, 15)

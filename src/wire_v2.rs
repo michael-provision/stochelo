@@ -7236,7 +7236,13 @@ mod py_wire_v2 {
         {
             return Ok(PgDbapiBoundParam::TextFmt(text));
         }
-        bind_pg_dbapi_param(py, obj, ty)
+        match bind_pg_dbapi_param(py, obj, ty)? {
+            PgDbapiBoundParam::Numeric(s) => Ok(match encode_pg_numeric_vec(&s) {
+                Ok(bytes) => PgDbapiBoundParam::Bytes(bytes),
+                Err(_) => PgDbapiBoundParam::TextFmt(s),
+            }),
+            param => Ok(param),
+        }
     }
 
     fn bind_pg_dbapi_param(
@@ -9240,9 +9246,11 @@ mod py_wire_v2 {
         }
         if type_name_str == "Decimal" {
             let s: String = obj.str()?.extract()?;
-            let raw = encode_pg_numeric_vec(&s)
-                .map_err(|_| PyValueError::new_err(format!("invalid decimal: {s}")))?;
-            return Ok((PgUnnamedParam::Numeric(raw), PgType::NUMERIC));
+            let value = match encode_pg_numeric_vec(&s) {
+                Ok(bytes) => PgUnnamedParam::Numeric(bytes),
+                Err(_) => PgUnnamedParam::UntypedText(s),
+            };
+            return Ok((value, PgType::NUMERIC));
         }
         if type_name_str == "UUID" {
             let raw: Vec<u8> = obj.getattr("bytes")?.extract()?;
