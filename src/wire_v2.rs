@@ -6248,27 +6248,36 @@ mod py_wire_v2 {
         }
 
         #[getter]
-        fn isolation_level(&self) -> PyResult<Option<String>> {
+        fn isolation_level(&self, py: Python<'_>) -> PyResult<Option<String>> {
             if self.discard_if_forked() {
                 return Ok(None);
             }
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
+            let guard = self.dbapi_guard(py)?;
+            Self::dbapi_connection(py, &guard)?;
             Ok(guard.isolation_level.clone())
         }
 
         #[setter]
-        fn set_isolation_level(&self, py: Python<'_>, level: Option<String>) -> PyResult<()> {
-            self.ensure_owner_pid(py)?;
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
-            guard.isolation_level = level;
-            if guard.isolation_level.is_none() {
+        fn set_isolation_level(&self, py: Python<'_>, level: &Bound<'_, PyAny>) -> PyResult<()> {
+            if level.is_none() {
+                let mut guard = self.dbapi_guard(py)?;
+                Self::dbapi_connection(py, &guard)?;
+                guard.isolation_level = None;
                 guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))?;
+            } else {
+                let value = level.cast::<PyString>().map_err(|_| {
+                    pyo3::exceptions::PyTypeError::new_err("isolation_level must be str or None")
+                })?.to_str()?;
+                if value.contains('\0') {
+                    return Err(PyValueError::new_err("embedded null character"));
+                }
+                let mode = ["", "DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
+                    .into_iter()
+                    .find(|mode| mode.eq_ignore_ascii_case(value))
+                    .ok_or_else(|| PyValueError::new_err(
+                        "isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'",
+                    ))?;
+                self.dbapi_guard(py)?.isolation_level = Some(mode.to_owned());
             }
             Ok(())
         }

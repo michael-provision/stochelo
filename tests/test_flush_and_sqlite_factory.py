@@ -1317,6 +1317,33 @@ def test_sqlite_enabling_autocommit_commits_pending_django_writes(tmp_path):
         _unregister_alias(alias)
 
 
+def test_sqlite_isolation_level_validation_keeps_pending_writes_rollbackable():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (n INTEGER)")
+        for level in ("", "DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
+            conn.isolation_level = level.lower()
+            assert conn.isolation_level == level
+        conn.execute("INSERT INTO t VALUES (1)")
+        for invalid in ("BAD", " IMMEDIATE", "DEFERRED;", "EXCLUSIVE\0", 1, b"", False):
+            with pytest.raises(ValueError if isinstance(invalid, str) else TypeError):
+                conn.isolation_level = invalid
+            assert conn.isolation_level == "EXCLUSIVE"
+            assert conn.in_transaction
+        conn.rollback()
+        conn.execute("INSERT INTO t VALUES (2)")
+        conn.rollback()
+        assert conn.execute("SELECT n FROM t").fetchall() == []
+
+
+def test_sqlite_isolation_level_after_close():
+    conn = _RustSqliteDbapiConnection(RustSqliteSession(":memory:"))
+    conn.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        _ = conn.isolation_level
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.isolation_level = None
+
+
 def test_sqlite_autocommit_transition_reports_deferred_constraint_failure():
     with closing(RustSqliteSession(":memory:")) as session:
         session.dbapi_execute("PRAGMA foreign_keys = ON", None)
