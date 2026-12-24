@@ -317,6 +317,44 @@ def test_sync_pool_psycopg_pool_facade_properties_open_getconn_putconn_and_conte
         other_pool.close()
 
 
+def test_pool_connection_commits_only_on_success():
+    pool = SyncPgPool(
+        alias="pool_transaction",
+        dsn=_pg_dsn(),
+        isolation_level=None,
+        prepare_threshold=0,
+        config=SyncPoolConfig(min_size=0, max_size=1),
+    )
+    try:
+        with pool.connection() as conn, conn.cursor() as cursor:
+            pid = conn.info.backend_pid
+            cursor.execute("CREATE TEMP TABLE pool_tx (id int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+        with pool.connection() as conn, conn.cursor() as cursor:
+            conn.autocommit = False
+            cursor.execute("INSERT INTO pool_tx VALUES (1)")
+        with pytest.raises(RuntimeError, match="abort"):
+            with pool.connection() as conn, conn.cursor() as cursor:
+                conn.autocommit = False
+                cursor.execute("INSERT INTO pool_tx VALUES (2)")
+                raise RuntimeError("abort")
+        with pool.connection() as conn, conn.cursor() as cursor:
+            conn.autocommit = False
+            cursor.execute("INSERT INTO pool_tx VALUES (3)")
+            conn.rollback()
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with pool.connection() as conn, conn.cursor() as cursor:
+                conn.autocommit = False
+                cursor.execute("INSERT INTO pool_tx VALUES (4), (4)")
+        with pool.connection() as conn, conn.cursor() as cursor:
+            assert conn.info.backend_pid == pid
+            assert conn.autocommit
+            cursor.execute("SELECT id FROM pool_tx")
+            assert cursor.fetchall() == [(1,)]
+        assert pool.get_stats()["active"] == 0
+    finally:
+        pool.close()
+
+
 def test_sync_pool_timeout_pooltimeout_connections_errors_and_pop_stats(monkeypatch):
     # 1. Timeout raises OperationalError normally, and PoolTimeout when psycopg_pool is present.
     pool = SyncPgPool(
