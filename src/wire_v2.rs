@@ -158,14 +158,20 @@ pub struct AsyncPgPoolStatsSnapshot {
 
 #[cfg(any(feature = "python", test))]
 pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
+    if !sql.contains(';') {
+        return false;
+    }
+    let mut sql = trim_sql_comments(sql);
+    while let Some(rest) = sql.strip_prefix(';') {
+        sql = trim_sql_comments(rest);
+    }
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut saw_semi = false;
     while i < len {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' {
-            let q = b;
+        if matches!(b, b'\'' | b'"' | b'`' | b'[') {
+            let q = if b == b'[' { b']' } else { b };
             i += 1;
             while i < len {
                 if bytes[i] == q {
@@ -191,10 +197,15 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
             }
             i = (i + 2).min(len);
         } else if b == b';' {
-            saw_semi = true;
             i += 1;
-        } else if saw_semi && !b.is_ascii_whitespace() {
-            return true;
+            if trim_sql_comments(&sql[i..]).is_empty() {
+                return false;
+            }
+            if let Ok(prefix) = std::ffi::CString::new(&bytes[..i])
+                && unsafe { rusqlite::ffi::sqlite3_complete(prefix.as_ptr()) } != 0
+            {
+                return true;
+            }
         } else {
             i += 1;
         }
@@ -203,7 +214,7 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn first_sql_keyword(sql: &str) -> &str {
+fn trim_sql_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -229,7 +240,12 @@ pub(crate) fn first_sql_keyword(sql: &str) -> &str {
             break;
         }
     }
-    let trimmed = &sql[i..];
+    &sql[i..]
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn first_sql_keyword(sql: &str) -> &str {
+    let trimmed = trim_sql_comments(sql);
     let end = trimmed
         .find(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
         .unwrap_or(trimmed.len());
@@ -4793,6 +4809,16 @@ mod py_wire_v2 {
         PyRuntimeError::new_err(msg)
     }
 
+    fn ensure_single_sqlite_statement(py: Python<'_>, sql: &str) -> PyResult<()> {
+        if has_multiple_sql_statements(sql) {
+            return Err(PyErr::from_value(py.import("sqlite3")?.call_method1(
+                "ProgrammingError",
+                ("You can only execute one statement at a time.",),
+            )?));
+        }
+        Ok(())
+    }
+
     fn sqlite_operational_err_to_py(py: Python<'_>, msg: String) -> PyErr {
         if let Ok(sqlite3_mod) = py.import("sqlite3") {
             if let Ok(exc_cls) = sqlite3_mod.getattr("OperationalError") {
@@ -6408,6 +6434,7 @@ mod py_wire_v2 {
             Option<i64>,
         )> {
             self.ensure_owner_pid(py)?;
+            ensure_single_sqlite_statement(py, sql)?;
             let mut guard = self
                 .inner
                 .lock()
@@ -6418,14 +6445,6 @@ mod py_wire_v2 {
             let conn = guard
                 .conn_mut()
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
-
-            let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
-            if no_params && has_multiple_sql_statements(sql) {
-                conn.execute_batch(sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-                conn.flush_prepared_statement_cache();
-                return Ok((PyList::empty(py), None, -1, None));
-            }
 
             let kw = first_sql_keyword(sql);
             let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<(
@@ -6519,6 +6538,7 @@ mod py_wire_v2 {
             param_list: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
             self.ensure_owner_pid(py)?;
+            ensure_single_sqlite_statement(py, sql)?;
             let mut guard = self
                 .inner
                 .lock()
