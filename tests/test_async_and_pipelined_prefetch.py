@@ -573,6 +573,15 @@ def test_pg_bulk_update_reserves_bind_parameters_for_filters(pg_unified_alias, u
     ]
 
 
+def test_empty_async_bulk_update_validates_pending_values(pg_unified_alias):
+    alias, _ = pg_unified_alias
+    item = W15StandaloneItem(pk=1, score="invalid")
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = W15StandaloneItem.objects.using(alias).none()
+        with pytest.raises(ValueError, match="expected a number"):
+            asyncio.run(rows.abulk_update([item], ["score"]))
+
+
 def test_full_async_orm_postgres_parity_and_concurrency(pg_unified_alias):
     alias, _ = pg_unified_alias
 
