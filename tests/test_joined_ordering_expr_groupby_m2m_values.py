@@ -1262,6 +1262,53 @@ def test_grouped_counts_async_pg_wire(pg_db):
     assert asyncio.run(count()) == expected
 
 
+@pytest.mark.parametrize("projection", ["values", "values_list"])
+def test_chained_projection_annotation_mask(sqlite_db, projection):
+    def scenario():
+        base = JogInvoice.objects.using(sqlite_db).order_by("id").annotate(
+            kept=F("amount"), hidden=F("status")
+        )
+        projected = getattr(base, projection)("kept")
+        errors = []
+        for select in (projected.values, projected.values_list):
+            with pytest.raises(FieldError) as exc:
+                select("hidden")
+            errors.append(str(exc.value))
+        with pytest.raises(FieldError) as exc:
+            projected.aggregate(n=Count("hidden"))
+        errors.append(str(exc.value))
+        return (
+            errors,
+            list(projected.values()),
+            list(projected.values_list()),
+            list(projected.filter(hidden__isnull=False)),
+            list(projected.annotate(hidden=F("hidden")).values("hidden")),
+            list(base.values("hidden")),
+        )
+
+    expected = scenario()
+    with stochelo.patch_django():
+        assert scenario() == expected
+
+
+@pytest.mark.parametrize("projection", ["values", "values_list"])
+def test_projection_replaces_existing_annotation(sqlite_db, projection):
+    def scenario():
+        invoices = JogInvoice.objects.using(sqlite_db).order_by("id")
+        projected = getattr(invoices, projection)("id").annotate(label=Value(1))
+        hidden = projected.alias(label=Value(2))
+        return (
+            list(projected.annotate(label=Value(3))),
+            list(hidden),
+            list(hidden.annotate(label=F("label"))),
+            list(projected),
+        )
+
+    expected = scenario()
+    with stochelo.patch_django():
+        assert scenario() == expected
+
+
 def test_jog_feature2_sqlite(sqlite_db):
     _run_expr_groupby_suite(sqlite_db, use_direct_wire=False)
 

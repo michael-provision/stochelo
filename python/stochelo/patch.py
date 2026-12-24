@@ -118,6 +118,7 @@ from stochelo.bridge import (
     expr_empty_result_set_value,
     get_subquery_window_seq,
     kwargs_has_uncommitted_file,
+    mask_unselected_annotations,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
     prepare_bulk_create_rich_params,
@@ -2806,6 +2807,8 @@ def _apply_native_annotate(
     for alias in incoming:
         if alias in conflict_names or not _is_safe_native_alias(alias):
             return _fallback("has_annotations_or_expressions")
+        if not select and self._fields is not None and alias in self._native_select_keys:
+            return _fallback("has_annotations_or_expressions")
 
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
     merged_filtered_relations = dict(self._native_filtered_relations)
@@ -2976,7 +2979,12 @@ def _apply_native_annotate(
                     else ("expr", (alias, ann.scalar))
                 )
                 if alias in keys_list:
-                    if self._iterable_class is ValuesIterable:
+                    previous = self._native_annotations.get(alias)
+                    if self._iterable_class is ValuesIterable or (
+                        previous is not None and previous.selected
+                    ):
+                        if keys_list.count(alias) > 1:
+                            return _fallback("has_annotations_or_expressions")
                         idx = keys_list.index(alias)
                         if packs_list is not None:
                             new_sql_idx = len(items_list)
@@ -4693,6 +4701,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         ):
             next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
             clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
+            mask_unselected_annotations(clone._native_annotations, eff_fields)
             clone._fields = eff_fields
             clone._iterable_class = ValuesIterable
             clone._native_select_keys = eff_fields
@@ -4734,6 +4743,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
+    mask_unselected_annotations(clone._native_annotations, eff_fields)
     clone._fields = eff_fields
     clone._iterable_class = ValuesIterable
     clone._native_select_keys = keys
@@ -4882,6 +4892,7 @@ def _patched_values_list(
         ):
             next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
             clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
+            mask_unselected_annotations(clone._native_annotations, eff_fields)
             clone._fields = eff_fields
             clone._iterable_class = iter_cls
             clone._native_select_keys = eff_fields
@@ -4923,6 +4934,7 @@ def _patched_values_list(
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
+    mask_unselected_annotations(clone._native_annotations, eff_fields)
     clone._fields = keys if (flat and not eff_fields) else eff_fields
     clone._iterable_class = iter_cls
     clone._native_select_keys = keys
