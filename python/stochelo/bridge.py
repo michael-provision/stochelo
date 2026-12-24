@@ -4,10 +4,12 @@ import datetime
 from decimal import Context as DecimalContext, Decimal, InvalidOperation
 import json
 import math
+import os
 import sys
 import threading
 from typing import Any
 import uuid
+import warnings
 import weakref
 
 from stochelo.oplog import _OPS_EMPTY, _iter_ops
@@ -543,6 +545,16 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     for p in params:
         tp = type(p)
         if tp is DeferredDbPrep:
+            if p.lookup_name == "json_exact_none":
+                from django.utils.deprecation import RemovedInDjango2028Warning, django_file_prefixes
+
+                warnings.warn(
+                    "Using None as the right-hand side of an exact lookup on JSONField to "
+                    "mean JSON scalar 'null' is deprecated. Use JSONNull() instead (or use "
+                    "the __isnull lookup if you meant SQL NULL).",
+                    RemovedInDjango2028Warning,
+                    skip_file_prefixes=(*django_file_prefixes(), os.path.dirname(__file__) + os.sep),
+                )
             if p.for_save:
                 out.append(p.field.get_db_prep_save(p.value, connection=conn))
             else:
@@ -6266,6 +6278,7 @@ def _build_lookup_atom(
         if lookup_name == "exact":
             if spec.field.get_lookup("exact") is not JSONExact:
                 return None, "has_unsupported_lookup"
+            prep_lookup = "json_exact_none" if _DJANGO_61 and value is None else "exact"
             if is_json_null(value):
                 value = None
             elif isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
@@ -6277,7 +6290,7 @@ def _build_lookup_atom(
                 return None, "has_unsupported_lookup"
             return (
                 NativeFilter.atom(
-                    spec.column, "exact", DeferredDbPrep(target, value, "exact"), join_key
+                    spec.column, "exact", DeferredDbPrep(target, value, prep_lookup), join_key
                 ),
                 None,
             )

@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Iterator
 import uuid
+import warnings
 from weakref import WeakSet, ref as _weakref_ref
 
 import django
@@ -4126,6 +4127,15 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             clone = self._chain()
             _materialize_django_query(clone, sr_reason or "has_joins_or_relations")
             return _ORIG_METHODS["select_related"](clone, *fields)
+        if django.VERSION >= (6, 1):
+            from django.utils.deprecation import RemovedInDjango2028Warning, warn_about_external_use
+
+            warn_about_external_use(
+                "Calling select_related() with no arguments is deprecated. "
+                "Specify the fields to fetch instead.",
+                category=RemovedInDjango2028Warning,
+                skip_name_prefixes=("django.db.models", "stochelo."),
+            )
         existing_mv: frozenset[str] = self._native_multi_valued_joins
         plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
             plan, self._native_joins, new_joins, existing_mv
@@ -4754,6 +4764,16 @@ def _patched_values_list(
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) > 1:
         raise TypeError("'flat' is not valid when values_list is called with more than one field.")
+    if flat and not fields and django.VERSION >= (6, 1):
+        from django.utils.deprecation import RemovedInDjango2028Warning
+
+        warnings.warn(
+            "Calling values_list() with no field name and flat=True "
+            "is deprecated. Pass an explicit field name instead, like 'pk'.",
+            RemovedInDjango2028Warning,
+            stacklevel=2,
+        )
+        fields = (self.model._meta.concrete_fields[0].attname,)
 
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_values_list(
