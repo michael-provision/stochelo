@@ -175,6 +175,85 @@ def test_sqlite_executemany_cannot_change_caller_transaction(tmp_path, sql):
         assert reader.execute("SELECT x FROM t").fetchall() == []
 
 
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_sqlite_callback_results_match_sqlite3(aggregate):
+    from array import array
+    from decimal import Decimal
+
+    def run(conn):
+        conn.execute("CREATE TABLE results (value)")
+        records = []
+
+        def scalar(arg):
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        class Aggregate:
+            def step(self, arg):
+                self.arg = arg
+
+            def finalize(self):
+                return scalar(self.arg)
+
+        if aggregate:
+            conn.create_aggregate("probe", 1, Aggregate)
+        else:
+            conn.create_function("probe", 1, scalar)
+        for value in (
+            None, True, 2**63 - 1, 2**63, 1.25, "café", b"abc", bytearray(b"ab"),
+            array("B", [1, 2]), memoryview(b"abcd")[::2], Decimal("1.25"), {"key": 1},
+            ValueError("private callback detail"), OverflowError(), MemoryError(),
+        ):
+            conn.execute("DELETE FROM results")
+            error = None
+            try:
+                conn.execute("INSERT INTO results SELECT probe(1)")
+            except (sqlite3.Error, MemoryError) as exc:
+                error = type(exc), str(exc)
+            rows = conn.execute("SELECT typeof(value), value FROM results").fetchall()
+            records.append((error, rows))
+        return records
+
+    with (
+        closing(sqlite3.connect(":memory:")) as stock,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+    ):
+        assert run(native) == run(stock)
+
+
+@pytest.mark.parametrize("method", ["__init__", "step"])
+def test_sqlite_aggregate_callback_failure_identifies_method(method):
+    class FailingAggregate:
+        def __init__(self):
+            if method == "__init__":
+                raise ValueError("private constructor detail")
+
+        def step(self, value):
+            raise ValueError("private step detail")
+
+        def finalize(self):
+            return None
+
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.create_aggregate("probe", 1, FailingAggregate)
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            conn.execute("SELECT probe(1)").fetchall()
+        assert str(exc.value) == f"user-defined aggregate's '{method}' method raised error"
+        assert conn.execute("SELECT 42").fetchone() == (42,)
+
+
+def test_sqlite_callback_text_is_not_silently_passed_as_bytes():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        seen = []
+        conn.create_function("record_value", 1, seen.append)
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT record_value(CAST(x'ff' AS TEXT))").fetchall()
+        assert seen == []
+        conn.execute("SELECT record_value(x'ff')").fetchall()
+        assert seen == [b"\xff"]
+
+
 @pytest.mark.parametrize("rows", [[], [()], iter([()])])
 def test_sqlite_executemany_rejects_reads_before_calling_functions(rows):
     calls = []
