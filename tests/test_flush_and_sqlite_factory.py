@@ -813,3 +813,46 @@ def test_sqlite_without_factory_keeps_rust_session_and_shared_memory_bridge():
                 assert cur.fetchall() == [(1, "bridged")]
         finally:
             _unregister_alias(alias)
+
+
+def test_sqlite_enabling_autocommit_commits_pending_django_writes(tmp_path):
+    alias = "w20_enable_autocommit"
+    path = str(tmp_path / "autocommit.sqlite3")
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": path})
+    try:
+        conn = connections[alias]
+        with conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE t (x INTEGER)")
+            conn.set_autocommit(False)
+            cursor.execute("INSERT INTO t VALUES (1)")
+            with closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT x FROM t").fetchall() == []
+                conn.set_autocommit(True)
+                assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+                with transaction.atomic(using=alias):
+                    cursor.execute("INSERT INTO t VALUES (2)")
+                assert reader.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,)]
+    finally:
+        _unregister_alias(alias)
+
+
+def test_sqlite_autocommit_transition_reports_deferred_constraint_failure():
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("PRAGMA foreign_keys = ON", None)
+        session.dbapi_execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", None)
+        session.dbapi_execute(
+            "CREATE TABLE child (id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            None,
+        )
+        session.dbapi_execute("INSERT INTO child VALUES (1)", None)
+        with pytest.raises(sqlite3.IntegrityError):
+            session.isolation_level = None
+        assert session.in_transaction
+        assert session.isolation_level is None
+        session.rollback()
+        assert session.dbapi_execute("SELECT id FROM child", None)[0] == []
+        session.dbapi_execute("BEGIN", None)
+        session.dbapi_execute("INSERT INTO parent VALUES (1)", None)
+        session.isolation_level = None
+        assert not session.in_transaction
+        assert session.dbapi_execute("SELECT id FROM parent", None)[0] == [(1,)]

@@ -5941,6 +5941,9 @@ mod py_wire_v2 {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("sqlite session lock poisoned"))?;
             guard.isolation_level = level;
+            if guard.isolation_level.is_none() {
+                guard.commit_tx().map_err(|e| sqlite_err_to_py(py, e))?;
+            }
             Ok(())
         }
 
