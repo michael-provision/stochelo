@@ -5170,7 +5170,7 @@ def build_standard_lookup_filter(
         return None, "has_annotations_or_expressions"
     lhs = getattr(lookup_obj, "lhs", None)
     rhs = getattr(lookup_obj, "rhs", None)
-    if lhs is None or isinstance(lhs, QuerySet):
+    if lhs is None or isinstance(lhs, (QuerySet, Value)):
         return None, "has_annotations_or_expressions"
     local_joins: dict[str, Any] = {}
     lhs_meta, lhs_reason = bridge.build_native_scalar_expr(

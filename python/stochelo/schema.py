@@ -2444,7 +2444,12 @@ def _is_safe_standard_foreign_object(field: Any) -> bool:
     ):
         return False
     rel_model = getattr(field, "related_model", None)
-    return isinstance(rel_model, type) and issubclass(rel_model, models.Model)
+    return (
+        isinstance(rel_model, type)
+        and issubclass(rel_model, models.Model)
+        and not getattr(field.model._meta, "is_composite_pk", False)
+        and not getattr(rel_model._meta, "is_composite_pk", False)
+    )
 
 
 def _extract_through_joining_fields(field: Any) -> tuple[bool, list[tuple[Any, Any]] | None]:

@@ -24,6 +24,10 @@ import pytest
 import stochelo
 
 
+class FallbackRawSQL(RawSQL):
+    """Keep the generator replay cases on Django's fallback path now that RawSQL is native."""
+
+
 class IshProject(models.Model):
     name = models.CharField(max_length=64)
     code = models.IntegerField(null=True)
@@ -878,7 +882,7 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
             .filter(
                 id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]),
                 meta__contains={"k": 1},
-                page__gte=RawSQL("0", []),
+                page__gte=FallbackRawSQL("0", []),
             )
             .order_by("id")
             .values_list("title", flat=True)
@@ -889,14 +893,14 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
             .filter(
                 Q(id__in=(x for x in [k_ids[0], k_ids[2], k_ids[6]]))
                 & Q(meta__contains={"k": 1})
-                & Q(page__gte=RawSQL("0", []))
+                & Q(page__gte=FallbackRawSQL("0", []))
             )
             .order_by("id")
             .values_list("title", flat=True)
         )
         # 3. One-shot generator inside get() paired with unsupported sibling expression
         fb_get = IshTask.objects.using(alias).get(
-            id__in=(x for x in [k_ids[0]]), meta__contains={"k": 1}, page__gte=RawSQL("0", [])
+            id__in=(x for x in [k_ids[0]]), meta__contains={"k": 1}, page__gte=FallbackRawSQL("0", [])
         ).title
         # 4. One-shot generator preserved when _native_ops replays via .query access
         qs_replay = IshProject.objects.using(alias).filter(
@@ -910,7 +914,7 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
             .values("id")
             .annotate(
                 sel_cnt=Count("tags", filter=Q(tags__id__in=(x for x in [t_ids[0], t_ids[1]])), distinct=True),
-                raw_one=RawSQL("1", []),
+                raw_one=FallbackRawSQL("1", []),
             )
             .filter(sel_cnt__gt=0)
             .order_by("id")
@@ -932,32 +936,32 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
             fb_kw = list(
                 IshTask.objects.using(alias)
                 .filter(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]))
-                .annotate(raw_one=RawSQL("1", []))
+                .annotate(raw_one=FallbackRawSQL("1", []))
                 .order_by("id")
                 .values_list("title", flat=True)
             )
             fb_q = list(
                 IshTask.objects.using(alias)
                 .filter(Q(id__in=(x for x in [k_ids[0], k_ids[2], k_ids[6]])) & Q(weight__isnull=False))
-                .annotate(raw_one=RawSQL("1", []))
+                .annotate(raw_one=FallbackRawSQL("1", []))
                 .order_by("id")
                 .values_list("title", flat=True)
             )
             # Trigger immediate fallback INSIDE filter() via unsupported expression sibling RawSQL
             fb_same_filter = list(
                 IshTask.objects.using(alias)
-                .filter(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]), page=RawSQL("1", []))
+                .filter(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]]), page=FallbackRawSQL("1", []))
                 .order_by("id")
                 .values_list("title", flat=True)
             )
             fb_same_q = list(
                 IshTask.objects.using(alias)
-                .filter(Q(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]])) & Q(page=RawSQL("1", [])))
+                .filter(Q(id__in=(x for x in [k_ids[0], k_ids[1], k_ids[3]])) & Q(page=FallbackRawSQL("1", [])))
                 .order_by("id")
                 .values_list("title", flat=True)
             )
             fb_get = IshTask.objects.using(alias).get(
-                id__in=(x for x in [k_ids[0], k_ids[1]]), page=RawSQL("1", [])
+                id__in=(x for x in [k_ids[0], k_ids[1]]), page=FallbackRawSQL("1", [])
             ).title
             qs_replay = IshProject.objects.using(alias).filter(
                 id__in=(x for x in [p_ids[0], p_ids[4]])
@@ -969,7 +973,7 @@ def _assert_one_shot_fallback_and_error_parity(alias: str, ids: dict[str, list[i
                 .values("id")
                 .annotate(
                     sel_cnt=Count("tags", filter=Q(tags__id__in=(x for x in [t_ids[0], t_ids[1]])), distinct=True),
-                    raw_one=RawSQL("1", []),
+                    raw_one=FallbackRawSQL("1", []),
                 )
                 .filter(sel_cnt__gt=0)
                 .order_by("id")
