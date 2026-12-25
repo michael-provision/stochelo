@@ -2284,7 +2284,7 @@ mod tests {
 
     #[test]
     fn adversarial_shape_collisions_never_share_sql() {
-        reset_plan_cache_stats_raw(true);
+        clear_plan_cache_raw();
         let schema_null = test_schema(true);
         let schema_nonnull = test_schema(false);
         let sel = base_select();
@@ -2483,7 +2483,7 @@ mod tests {
 
     #[test]
     fn count_exists_and_aggregate_cache_match_direct_compiler() {
-        reset_plan_cache_stats_raw(true);
+        clear_plan_cache_raw();
         let schema = test_schema(true);
         let sel = base_select();
         let f1 = FilterNode::Atom {
@@ -2608,7 +2608,7 @@ mod tests {
 
     #[test]
     fn cache_eviction_handles_more_than_512_distinct_shapes() {
-        reset_plan_cache_stats_raw(true);
+        clear_plan_cache_raw();
         let schema = test_schema(true);
         let sel = base_select();
         for i in 0..700usize {
