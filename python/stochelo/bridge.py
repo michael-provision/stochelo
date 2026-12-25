@@ -299,6 +299,44 @@ def materialize_q_in_iterables(q_obj: Any) -> tuple[Any, bool]:
     return Q.create(new_children, connector=q_obj.connector, negated=q_obj.negated), True
 
 
+def _snapshot_filter_value(value: Any, lookup: str = "") -> Any:
+    if type(value) is Q:
+        children = []
+        for child in value.children:
+            if isinstance(child, tuple):
+                key, rhs = child
+                child = (key, _snapshot_filter_value(rhs, key))
+            else:
+                child = _snapshot_filter_value(child)
+            children.append(child)
+        return Q.create(children, connector=value.connector, negated=value.negated)
+    if isinstance(value, QuerySet):
+        return QuerySet._clone(value)
+    if isinstance(value, models.Model):
+        snapshot = object.__new__(type(value))
+        snapshot.__dict__ = value.__dict__.copy()
+        return snapshot
+    if isinstance(value, (F, Subquery)):
+        return value.copy()
+    if isinstance(value, BaseExpression):
+        snapshot = value.copy()
+        sources = value.get_source_expressions()
+        if sources:
+            snapshot.set_source_expressions([_snapshot_filter_value(item) for item in sources])
+        return snapshot
+    if lookup.endswith(("__in", "__range")) and is_supported_in_iterable(value):
+        return tuple(_snapshot_filter_value(item) for item in value)
+    return value
+
+
+def snapshot_filter_payload(
+    negate: bool, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[bool, tuple[Any, ...], dict[str, Any]]:
+    return negate, tuple(_snapshot_filter_value(arg) for arg in args), {
+        key: _snapshot_filter_value(value, key) for key, value in kwargs.items()
+    }
+
+
 def materialize_filter_args_kwargs(
     args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -3272,7 +3310,7 @@ def build_native_subquery_plan(
         from stochelo.query_recovery import can_recover_queryset
 
         if can_recover_queryset(inner_qs) is not None:
-            recovered_inner = inner_qs._clone()
+            recovered_inner = QuerySet._clone(inner_qs)
             if getattr(recovered_inner, "_native_plan", None) is not None:
                 inner_qs = recovered_inner
             else:
@@ -6795,7 +6833,7 @@ def _build_tuple_in_subquery_filter(
         from stochelo.query_recovery import can_recover_queryset
 
         if can_recover_queryset(inner_qs) is not None:
-            recovered_inner = inner_qs._clone()
+            recovered_inner = QuerySet._clone(inner_qs)
             if getattr(recovered_inner, "_native_plan", None) is not None:
                 inner_qs = recovered_inner
             else:
