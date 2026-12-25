@@ -1518,6 +1518,23 @@ class _AsyncExecTarget:
                 return False, None
         return True, prepared
 
+    def prepare_update_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+        if spec.is_foreign_key and isinstance(value, models.Model):
+            if (
+                not isinstance(value, spec.field.related_model._meta.concrete_model)
+                or type(value).prepare_database_save is not models.Model.prepare_database_save
+            ):
+                return False, None
+            try:
+                value = value.prepare_database_save(spec.field)
+            except Exception as exc:
+                self.mark_for_rollback(exc)
+                raise
+            ok, prepared, _ = _prep_write_scalar(spec, value, for_queryset_update=True)
+            if ok:
+                return True, prepared
+        return self.prepare_write_value(spec, value)
+
     def prepare_insert_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
         ok, prepared = self.prepare_write_value(spec, value)
         if ok and spec.is_fast_int and self.conn.settings_dict["OPTIONS"].get("server_side_binding"):
@@ -7480,7 +7497,7 @@ async def patched_aupdate_impl(
         kwargs,
         subquery_dbs=assign_subquery_dbs,
         annotations=update_annotations,
-        prepare_value=target.prepare_write_value,
+        prepare_value=target.prepare_update_value,
     )
     if assign_reason is not None or assignments is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(assign_reason or "unsupported_filter_or_value")

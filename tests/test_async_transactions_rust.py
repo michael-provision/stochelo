@@ -792,6 +792,33 @@ def test_converted_async_write_value(pg_aliases):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("key", ["category", "category_id"])
+def test_async_update_foreign_key_values(pg_aliases, backend, key):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            first = await categories.acreate(slug="a", title="A")
+            second = await categories.acreate(slug="b", title="B")
+            await accounts.acreate(code="row", created_at=_base_dt())
+            for value, expected in ((first.pk, first.pk), ("", None), (second, second.pk)):
+                assert await accounts.aupdate(**{key: value}) == 1
+                assert (await accounts.aget()).category_id == expected
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(ValueError, match="Unsaved model instance"):
+                    await accounts.aupdate(**{key: AsyncTxCategory()})
+                with pytest.raises(TransactionManagementError):
+                    await accounts.acount()
+            assert (await accounts.aget()).category_id == second.pk
+
+    asyncio.run(write())
+    assert accounts.get().category.slug == "b"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
