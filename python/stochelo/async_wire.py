@@ -94,8 +94,6 @@ from stochelo._native import (
     reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
-    I64_MAX,
-    I64_MIN,
     PrepareWriteValue,
     _group_by_items_to_rust,
     _prep_write_scalar,
@@ -1517,10 +1515,6 @@ class _AsyncExecTarget:
         prepared = spec.field.get_db_prep_save(value, connection=self.conn)
         if spec.is_fast_int and prepared is not None:
             prepared = int(prepared)
-            if not I64_MIN <= prepared <= I64_MAX and not self.conn.settings_dict["OPTIONS"].get(
-                "server_side_binding"
-            ):
-                return False, None
         return True, prepared
 
     def prepare_update_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:

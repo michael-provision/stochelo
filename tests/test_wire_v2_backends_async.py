@@ -700,7 +700,10 @@ def test_async_wire_guards_fallback_cleanly(sqlite_file_unified, pg_unified):
             settings.DEBUG = prev_debug
 
 
-@pytest.mark.parametrize("field,value", [("rank", 32768), ("rank", -32769), ("score", 2**31)])
+@pytest.mark.parametrize(
+    "field,value",
+    [("rank", 32768), ("rank", -32769), ("score", 2**31), ("big_val", 2**63), ("big_val", -(2**63) - 1)],
+)
 @pytest.mark.parametrize("batch_size", [None, 1])
 def test_async_bulk_create_integer_array_overflow(pg_unified, field, value, batch_size):
     alias, _ = pg_unified
@@ -722,6 +725,41 @@ def test_async_bulk_create_integer_array_overflow(pg_unified, field, value, batc
             setattr(objects[1], field, 32767)
             await members.abulk_create(objects, batch_size=batch_size)
             assert getattr(await members.aget(pk=objects[1].pk), field) == 32767
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("value", [2**63, str(-(2**63) - 1), Decimal(2**63)])
+def test_async_oversized_integer_writes(pg_unified, value):
+    alias, _ = pg_unified
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        members = S13Member.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            obj = await members.acreate(name="wide", big_val=12)
+            obj.big_val = value
+            assert await members.none().aupdate(big_val=value) == 0
+            with pytest.raises(DataError) as failure:
+                async with stochelo.aatomic(using=alias):
+                    await obj.asave(using=alias, update_fields=["big_val"])
+            assert failure.value.__cause__.sqlstate == "22003"
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await members.filter(pk=obj.pk).aupdate(big_val=value)
+            with pytest.raises(DataError):
+                await members.aget_or_create(name="wide-new", defaults={"big_val": value})
+            with pytest.raises(DataError):
+                await members.aupdate_or_create(pk=obj.pk, defaults={"big_val": value})
+            assert (await members.aget(pk=obj.pk)).big_val == 12
+            assert not await members.filter(name="wide-new").aexists()
             raise Rollback
 
     with stochelo.patch_django(), stochelo.direct_driver():
