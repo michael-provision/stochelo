@@ -446,7 +446,6 @@ def _build_prefetch_qs_template_dict(
         d = source_qs.__dict__.copy()
         d["_db"] = db_alias
         d["_query"] = None
-        d["_prefetch_related_lookups"] = ()
         d["_prefetch_done"] = True
         d["_defer_next_filter"] = False
         d["_deferred_filter"] = None
@@ -471,11 +470,13 @@ def _build_prefetch_qs_template_dict(
         )
         return d, copy_mutable
 
+    lookups = source_qs._prefetch_related_lookups if source_qs is not None else ()
     base_qs_dict = target_schema._base_qs_dict
     if base_qs_dict is not None:
         d = base_qs_dict.copy()
         d["_db"] = db_alias
         d["_prefetch_done"] = True
+        d["_prefetch_related_lookups"] = lookups
         if HAS_FETCH_MODES and source_qs is not None:
             d["_fetch_mode"] = getattr(source_qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         if order_explicit:
@@ -490,7 +491,7 @@ def _build_prefetch_qs_template_dict(
         "_result_cache": None,
         "_sticky_filter": False,
         "_for_write": False,
-        "_prefetch_related_lookups": (),
+        "_prefetch_related_lookups": lookups,
         "_prefetch_done": True,
         "_known_related_objects": None,
         "_iterable_class": ModelIterable,

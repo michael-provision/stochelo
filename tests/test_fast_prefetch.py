@@ -1004,6 +1004,47 @@ def test_nested_prefetch_respects_loaded_relations(request, aliases, field, mixe
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize("annotated", [False, True])
+def test_related_clones_keep_nested_prefetch(request, aliases, many, annotated):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def parents(alias):
+        authors = W16Author.objects.using(alias).prefetch_related(
+            Prefetch("books", to_attr="library")
+        )
+        if annotated:
+            authors = authors.annotate(display=models.F("name"))
+        if many:
+            qs = W16Tag.objects.using(alias).filter(slug="sql")
+        else:
+            qs = W16Publisher.objects.using(alias).filter(code="NP")
+        return qs.prefetch_related(Prefetch("authors", queryset=authors))
+
+    def read(author):
+        assert [book.title for book in author.library] == ["Systems", "Kernels"]
+        if annotated:
+            assert author.display == "Ada"
+
+    def scenario(alias):
+        parent = parents(alias).get()
+        read(next(x for x in parent.authors.all() if x.name == "Ada"))
+        filtered = parent.authors.filter(name="Ada")
+        read(filtered.get())
+        assert not hasattr(filtered.prefetch_related(None).get(), "library")
+
+    async def async_scenario(alias):
+        parent = await parents(alias).aget()
+        read(await parent.authors.filter(name="Ada").afirst())
+
+    scenario(standard)
+    asyncio.run(async_scenario(standard))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+        asyncio.run(async_scenario(native))
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("mode", ["plain", "pipeline", "async"])
 def test_prefetched_m2m_reuses_membership_for_chained_queries(request, aliases, mode):
     standard, native, _ = request.getfixturevalue(aliases)
