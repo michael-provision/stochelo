@@ -38,6 +38,7 @@ from django.db.models.aggregates import AggregateFilter
 from django.db.models.base import ModelState
 from django.db.models.expressions import (
     BaseExpression,
+    Col,
     Combinable,
     DatabaseDefault,
     Exists,
@@ -3078,6 +3079,21 @@ def _apply_native_annotate(
                 and _group_by_identity_keys(group_terms) != _group_by_identity_keys(next_group_by)
             ):
                 return _fallback("has_annotations_or_expressions")
+            if (
+                was_agg
+                and _has_op_kind(self._native_ops, ("filter", "filter_sticky", "combine"))
+                and any(k == "col" and p not in seen_cols for k, p in next_group_by)
+            ):
+                query = _build_django_query_from_native(self)
+                _, having, _ = query.where.split_having_qualify()
+                if having:
+                    for column in having.get_group_by_cols():
+                        if type(column) is not Col or column.alias != query.base_table:
+                            return _fallback("has_annotations_or_expressions")
+                        ref = (None, column.target.column)
+                        if ref not in seen_cols:
+                            seen_cols.add(ref)
+                            group_terms.append(("col", ref))
             if all(k == "col" for k, _ in group_terms):
                 next_plan = next_plan.with_group_by([p for _, p in group_terms])
             else:

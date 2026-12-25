@@ -1563,6 +1563,29 @@ def test_grouped_values_projection_in_transaction(pg_aliases):
             asyncio.run(read(alias))
 
 
+def test_regroup_preserves_having_columns(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def rows(alias):
+        grouped = W14Schedule.objects.using(alias).values("day_start").annotate(n=Count("id"))
+        filtered = grouped.filter(Q(n__gte=1) | Q(day_start__isnull=True))
+        return filtered.values("factor_int").annotate(first=models.Min("id")).order_by("first")
+
+    expected = list(rows(standard))
+    assert len(expected) == 3
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert await rows(alias).acount() == len(expected)
+            assert [item async for item in rows(alias)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
 def test_replaced_annotation_used_for_ordering(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)
