@@ -1278,6 +1278,9 @@ def _attach_joins_to_plan(
     return next_plan, merged, (frozenset(mv_set) if mv_set is not None else existing_mv)
 
 
+_CLONE_METHODS = ("_chain", "_clone")
+
+
 def _clone_native_queryset(
     qs: QuerySet,
     next_plan: NativeQueryPlan,
@@ -3287,6 +3290,10 @@ def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["annotate"](target, *args, **kwargs)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        clone = _ORIG_METHODS["annotate"](self, *args, **kwargs)
+        _materialize_django_query(clone, "has_annotations_or_expressions")
+        return clone
     return _apply_native_annotate(self, args, kwargs, select=True)
 
 
@@ -3298,6 +3305,10 @@ def _patched_alias(self: QuerySet, *args, **kwargs) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["alias"](target, *args, **kwargs)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        clone = _ORIG_METHODS["alias"](self, *args, **kwargs)
+        _materialize_django_query(clone, "has_annotations_or_expressions")
+        return clone
     return _apply_native_annotate(self, args, kwargs, select=False)
 
 
@@ -4262,6 +4273,23 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["order_by"](target, *field_names)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        if field_names or self._native_has_outer_ref or _ensure_native_plan(self) is None:
+            clone = _ORIG_METHODS["order_by"](self, *field_names)
+            if any(not isinstance(term, str) or term == "?" for term in field_names):
+                _materialize_django_query(clone, "has_annotations_or_expressions")
+            return clone
+        if self._native_plan.is_sliced():
+            raise TypeError("Cannot reorder a query once a slice has been taken.")
+        self = self._chain()
+        if _ensure_native_plan(self) is None:
+            self.query.clear_ordering(force=True, clear_default=False)
+            self.query.add_ordering()
+            return self
+    return _apply_order_by(self, field_names)
+
+
+def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_order_by(
             self, field_names, _ORIG_METHODS["order_by"], _materialize_django_query
@@ -4393,6 +4421,12 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["select_related"](target, *fields)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["select_related"](self, *fields)
+    return _apply_select_related(self, fields)
+
+
+def _apply_select_related(self: QuerySet, fields: tuple[Any, ...]) -> QuerySet:
     if self._native_combinator_op is not None or self._query is not None:
         _patched_not_support_combined_queries(self, "select_related")
     if self._fields is not None:
@@ -4540,6 +4574,8 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["reverse"](target)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["reverse"](self)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_reverse(self)
     plan = _ensure_native_plan(self)
@@ -4578,6 +4614,8 @@ def _patched_defer(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["defer"](target, *fields)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["defer"](self, *fields)
     if self._native_combinator_op is not None or self._query is not None:
         _patched_not_support_combined_queries(self, "defer")
     if self._fields is not None:
@@ -4625,6 +4663,8 @@ def _patched_only(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["only"](target, *fields)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["only"](self, *fields)
     if self._native_combinator_op is not None or self._query is not None:
         _patched_not_support_combined_queries(self, "only")
     if self._fields is not None:
@@ -4683,6 +4723,10 @@ def _patched_select_for_update(
         return _ORIG_METHODS["select_for_update"](
             target, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
         )
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["select_for_update"](
+            self, nowait=nowait, skip_locked=skip_locked, of=of, no_key=no_key
+        )
     if nowait and skip_locked:
         raise ValueError("The nowait option cannot be used with skip_locked.")
 
@@ -4725,6 +4769,8 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["distinct"](target, *field_names)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["distinct"](self, *field_names)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "distinct")
     plan = _ensure_native_plan(self)
@@ -4783,6 +4829,8 @@ def _patched_none(self: QuerySet) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["none"](target)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["none"](self)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_none(self)
     plan = _ensure_native_plan(self)
@@ -4923,6 +4971,8 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["values"](target, *fields, **expressions)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["values"](self, *fields, **expressions)
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
@@ -5048,6 +5098,8 @@ def _patched_values_list(
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["values_list"](target, *fields, flat=flat, named=named)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
     if flat and named:
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) > 1:
@@ -5251,7 +5303,7 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["__getitem__"](target, k)
-    if type(self) is not QuerySet and not _has_standard_qs_methods(self, ("_chain", "_clone")):
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["__getitem__"](self, k)
     if not isinstance(k, (int, slice)):
         raise TypeError(f"QuerySet indices must be integers or slices, not {type(k).__name__}.")
@@ -5388,6 +5440,8 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["prefetch_related"](target, *lookups)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["prefetch_related"](self, *lookups)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "prefetch_related")
     plan = _ensure_native_plan(self)
@@ -10213,7 +10267,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["delete"](self)
-    if not _has_standard_qs_methods(self, ("_chain", "_clone")):
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["delete"](self)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "delete")
@@ -10661,6 +10715,8 @@ def _patched_and(self: QuerySet, other: Any) -> QuerySet:
             else _build_stock_queryset_for_read(other, reason)
         )
         return _ORIG_METHODS["__and__"](lhs_t, rhs_t)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["__and__"](self, other)
     return _combine_native_querysets(self, other, "&", sql.AND, _ORIG_METHODS["__and__"])
 
 
@@ -10681,6 +10737,8 @@ def _patched_or(self: QuerySet, other: Any) -> QuerySet:
             else _build_stock_queryset_for_read(other, reason)
         )
         return _ORIG_METHODS["__or__"](lhs_t, rhs_t)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["__or__"](self, other)
     return _combine_native_querysets(self, other, "|", sql.OR, _ORIG_METHODS["__or__"])
 
 
@@ -10701,6 +10759,8 @@ def _patched_xor(self: QuerySet, other: Any) -> QuerySet:
             else _build_stock_queryset_for_read(other, reason)
         )
         return _ORIG_METHODS["__xor__"](lhs_t, rhs_t)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["__xor__"](self, other)
     return _combine_native_querysets(self, other, "^", sql.XOR, _ORIG_METHODS["__xor__"])
 
 
@@ -10724,6 +10784,8 @@ def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
             for q in other_qs
         )
         return _ORIG_METHODS["union"](lhs_t, *others_t, all=all)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["union"](self, *other_qs, all=all)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
@@ -10757,6 +10819,8 @@ def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
             for q in other_qs
         )
         return _ORIG_METHODS["intersection"](lhs_t, *others_t)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["intersection"](self, *other_qs)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
@@ -10795,6 +10859,8 @@ def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
             for q in other_qs
         )
         return _ORIG_METHODS["difference"](lhs_t, *others_t)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
+        return _ORIG_METHODS["difference"](self, *other_qs)
     primary = _try_recover_clean_clone(self) or self
     recovered_others = tuple(
         (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
