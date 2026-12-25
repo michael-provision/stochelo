@@ -14,7 +14,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models
+from django.db import connections, models, transaction
 from django.db.models import (
     Avg,
     Count,
@@ -706,6 +706,57 @@ def test_sqlite_aggregate_and_empty_semantics(sqlite_db):
             EwaLedgerEntry.objects.using(sqlite_db).aggregate(
                 bad=Coalesce(F("amount"), Value(Decimal(0)))
             )
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])
+def test_integer_annotation_float_lookups(request, env):
+    alias = request.getfixturevalue(env)
+
+    def scenario():
+        entries = EwaLedgerEntry.objects.using(alias)
+        amounts = entries.annotate(units=F("qty") - 3)
+        filters = [
+            {"units": 1.5},
+            {"units__gt": -0.5},
+            {"units__lte": -0.5},
+            {"units__gte": 0.5},
+            {"units__lt": 0.5},
+            {"units__in": [-1.5, 1.5]},
+            {"units__range": (0.5, 1.5)},
+            {"units__range": (0.5, Value(1))},
+            {"units": Value(1.5)},
+        ]
+        results = [list(amounts.filter(**kw).values_list("qty", flat=True)) for kw in filters]
+        counts = EwaAccount.objects.using(alias).annotate(total=Count("entries"))
+        results.append(list(counts.filter(total=2.5).values_list("code", flat=True)))
+        speeds = entries.annotate(speed=F("rate"))
+        results.append(list(speeds.filter(speed=1.5).values_list("qty", flat=True)))
+        with transaction.atomic(using=alias):
+            assert amounts.filter(units=1.5).update(status="checked") == 1
+            results.append(entries.get(status="checked").qty)
+            transaction.set_rollback(True, using=alias)
+        return results
+
+    _assert_parity(scenario, use_direct_wire=True)
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])
+def test_annotation_integer_bounds_preserve_null_rows(request, env):
+    alias = request.getfixturevalue(env)
+
+    def scenario():
+        entries = EwaLedgerEntry.objects.using(alias)
+        positive = ExpressionWrapper(F("qty"), output_field=models.PositiveSmallIntegerField())
+        selected = entries.alias(units=positive).filter(units__gte=-1)
+        with transaction.atomic(using=alias):
+            updated = selected.update(status="checked")
+            changed = list(entries.filter(status="checked").values_list("qty", flat=True))
+            transaction.set_rollback(True, using=alias)
+        assert None in changed
+        large = entries.alias(units=F("qty")).filter(units__lt=2**31)
+        return updated, changed, list(large.values_list("qty", flat=True))
+
+    _assert_parity(scenario, expect_zero_fallbacks=False, use_direct_wire=True)
 
 
 def test_sqlite_having_order_count_exists(sqlite_db):
