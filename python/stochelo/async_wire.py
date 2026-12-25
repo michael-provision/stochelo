@@ -20,7 +20,7 @@ from typing import Any, Callable
 from uuid import UUID
 import weakref
 
-from asgiref.sync import AsyncToSync, sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, sync_to_async
 import django
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldError, ValidationError
@@ -3856,13 +3856,30 @@ def _inspect_sync_connection_detail(db_alias: str) -> tuple[str | None, Any | No
 def _get_active_current_thread_executor() -> Any | None:
     cur_exec = getattr(AsyncToSync.executors, "current", None)
     if cur_exec is None:
+        context = SyncToAsync.thread_sensitive_context.get(None)
+        if context is not None:
+            if getattr(context, "_exited", False):
+                raise RuntimeError(
+                    "ThreadSensitiveContext has exited. Tasks created inside a context "
+                    "with an executor must finish before it exits."
+                )
+            worker = SyncToAsync.context_to_thread_executor.get(context)
+            if threading.current_thread() in getattr(worker, "_threads", ()):
+                return None
+            return worker
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
         cur_exec = AsyncToSync.loop_thread_executors.get(loop)
     if cur_exec is None:
-        return None
+        if SyncToAsync.deadlock_context.get(False):
+            return None
+        worker = SyncToAsync.single_thread_executor
+        threads = getattr(worker, "_threads", None)
+        if not threads or threading.current_thread() in threads:
+            return None
+        return worker
     if getattr(cur_exec, "_work_thread", None) is threading.current_thread():
         return None
     if getattr(cur_exec, "_broken", False) and getattr(cur_exec, "_old_executor", None) is None:
