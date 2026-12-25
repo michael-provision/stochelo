@@ -3264,7 +3264,7 @@ async def _target_exec_select_for_update_and_write(
     target: _AsyncExecTarget,
     select_sql: str,
     select_params: tuple[Any, ...],
-    pk_col_idx: int,
+    pk_col_idx: int | tuple[int, ...],
     update_sql: str | None,
     update_params_prefix: tuple[Any, ...] | None,
     model_cls: Any,
@@ -3297,8 +3297,13 @@ async def _target_exec_select_for_update_and_write(
             affected = 0
             returned = None
             if len(rows) == 1 and update_sql is not None and update_params_prefix is not None:
-                pk_val = rows[0].__dict__.get(attnames[pk_col_idx])
-                resolved_pk = _resolve_wire_params((pk_val,), exec_target.conn)
+                data = rows[0].__dict__
+                key_values = (
+                    (data[attnames[pk_col_idx]],)
+                    if isinstance(pk_col_idx, int)
+                    else tuple(data[attnames[idx]] for idx in pk_col_idx)
+                )
+                resolved_pk = _resolve_wire_params(key_values, exec_target.conn)
                 if resolved_pk is None:
                     return None
                 params = update_params_prefix + resolved_pk
@@ -9029,10 +9034,10 @@ def _prepare_async_uoc_update(
     resolved_prefix = _resolve_wire_params(tuple(upd_params), conn)
     if resolved_prefix is None:
         return False, None, None, [], []
-    if preserved:
+    if schema.is_composite_pk or preserved:
         sql_upd = compile_multi_pk_update(
             schema.table,
-            [schema.pk_column],
+            [s.column for s in schema.pk_specs],
             [s.column for s in update_specs],
             preserved_cols=[s.column for s in preserved],
         )
@@ -9095,7 +9100,6 @@ async def patched_aupdate_or_create_impl(
         plan is None
         or schema is None
         or schema.is_mti
-        or schema.is_composite_pk
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
@@ -9199,7 +9203,11 @@ async def patched_aupdate_or_create_impl(
     if not ok_sel:
         return await _fb(sel_reason or "unsupported_filter_or_value")
 
-    pk_col_idx = attnames.index(schema.pk_spec.attname)
+    pk_col_idx = (
+        tuple(attnames.index(s.attname) for s in schema.pk_specs)
+        if schema.is_composite_pk
+        else attnames.index(schema.pk_spec.attname)
+    )
 
     async def _run_locked_update() -> tuple[str, Any]:
         probe_rows = None
