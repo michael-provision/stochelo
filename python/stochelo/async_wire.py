@@ -47,6 +47,7 @@ from django.db.transaction import Atomic as _DjangoAtomic, TransactionManagement
 
 from stochelo import shadow as _shadow
 from stochelo._native import (
+    FUNCTION_ANY_VALUE,
     NativeExpr,
     NativeFilter,
     RustAsyncPgTx,
@@ -99,7 +100,7 @@ from stochelo.bridge import (
     prepare_related_fields_for_bulk,
     prepare_update_assignments,
     validate_bit_agg_features,
-    validate_uuid_features,
+    validate_function_features,
 )
 from stochelo.cascade import (
     _pk_is_supported_scalar,
@@ -3577,16 +3578,9 @@ async def _ensure_async_pg_version(target: _AsyncExecTarget) -> None:
         conn.__dict__["pg_version"] = ver_int
 
 
-async def _validate_async_uuid_features(
-    has_uuid4: bool,
-    has_uuid7: bool,
-    has_uuid7_shift: bool,
-    target: _AsyncExecTarget,
-) -> bool:
-    if not (has_uuid4 or has_uuid7 or has_uuid7_shift):
-        return False
+async def _validate_async_function_features(flags: int, target: _AsyncExecTarget) -> bool:
     await _ensure_async_pg_version(target)
-    return validate_uuid_features(has_uuid4, has_uuid7, has_uuid7_shift, target.conn)
+    return validate_function_features(flags, target.conn)
 
 
 def evaluate_async_pg_route(
@@ -4060,8 +4054,8 @@ async def _prepare_async_model_select_spec(
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    function_flags = exec_plan.function_flags()
+    if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
@@ -4999,8 +4993,8 @@ async def _prepare_async_prefetch_m2m_task(
                 getattr(source_qs, "_native_order_joins", None) if source_qs is not None else None,
             )
 
-        u4, u7, u7s = exec_plan.uuid_feature_flags()
-        if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+        function_flags = exec_plan.function_flags()
+        if function_flags and await _validate_async_function_features(function_flags, target):
             exec_plan = exec_plan.with_pg_legacy_uuid4()
         is_empty, sql_str, params = exec_plan.compile_select("postgresql")
         if not is_empty:
@@ -5688,6 +5682,13 @@ async def _run_async_prefetch_related(
     return True, None
 
 
+async def _supports_async_combinator(plan: Any, target: _AsyncExecTarget) -> bool:
+    if not plan.function_flags() & FUNCTION_ANY_VALUE:
+        return True
+    await _ensure_async_pg_version(target)
+    return target.conn.features.supports_any_value
+
+
 async def _try_async_wire_combinator_select(
     qs: QuerySet,
     comb_plan: Any,
@@ -5731,6 +5732,10 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
     conn = target.conn
+
+    if not await _supports_async_combinator(comb_plan, target):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
+        return False, None
 
     err_code, is_empty, sql_str, params = comb_plan.compile_select("postgresql")
     if err_code is not None:
@@ -5869,6 +5874,10 @@ async def _try_async_wire_combinator_count(
         return False, 0
     conn = target.conn
 
+    if not await _supports_async_combinator(comb_plan, target):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
+        return False, 0
+
     err_code, is_empty, sql_str, params = comb_plan.compile_count("postgresql")
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
@@ -5910,6 +5919,10 @@ async def _try_async_wire_combinator_exists(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, False
     conn = target.conn
+
+    if not await _supports_async_combinator(comb_plan, target):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
+        return False, False
 
     err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql")
     if err_code is not None:
@@ -6093,8 +6106,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    function_flags = exec_plan.function_flags()
+    if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_select("postgresql")
     if is_empty:
@@ -6246,8 +6259,12 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
     exec_plan = prepare_count_plan(qs, exec_plan)
 
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    function_flags = exec_plan.function_flags()
+    if function_flags & FUNCTION_ANY_VALUE:
+        function_flags = exec_plan.function_flags(
+            plan.is_distinct(), plan.is_sliced() or django.VERSION >= (6, 1)
+        )
+    if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_count("postgresql")
     if is_empty:
@@ -6377,8 +6394,10 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    function_flags = exec_plan.function_flags()
+    if function_flags & FUNCTION_ANY_VALUE:
+        function_flags = exec_plan.function_flags(plan.is_distinct() and plan.is_sliced(), False)
+    if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")
     if is_empty:
@@ -7029,7 +7048,7 @@ async def patched_aaggregate_impl(
         coerce_value_pairs,
         empty_defaults,
         elide_empty,
-        uuid_flags,
+        function_flags,
     ) = spec
     if kind == "empty":
         record_native_execution(empty_short_circuit=True)
@@ -7037,8 +7056,7 @@ async def patched_aaggregate_impl(
         record_external_wire_execution()
         return dict(zip(aliases, empty_defaults))
 
-    u4, u7, u7s = uuid_flags
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
         rust_items = [
             ("agg", item.with_pg_legacy_uuid4())
@@ -7228,14 +7246,20 @@ async def patched_aupdate_impl(
         return await orig_aupdate(self, **kwargs)
     conn = target.conn
 
-    u4, u7, u7s = plan.uuid_feature_flags()
+    function_flags = plan.function_flags()
     for _col, val in assignments:
         if type(val) is NativeExpr:
-            vu4, vu7, vu7s = val.uuid_feature_flags()
-            u4 = u4 or vu4
-            u7 = u7 or vu7
-            u7s = u7s or vu7s
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+            function_flags |= val.function_flags()
+    try:
+        rewrite = function_flags and await _validate_async_function_features(function_flags, target)
+    except Exception as exc:
+        if conn.in_atomic_block:
+            conn.needs_rollback = True
+            conn.rollback_exc = exc
+        if target.tx_state is not None:
+            target.tx_state.needs_rollback = True
+        raise
+    if rewrite:
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -7365,8 +7389,8 @@ async def patched_adelete_impl(
         return await orig_adelete(self)
     conn = target.conn
 
-    u4, u7, u7s = plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and await _validate_async_uuid_features(u4, u7, u7s, target):
+    function_flags = plan.function_flags()
+    if function_flags and await _validate_async_function_features(function_flags, target):
         plan = plan.with_pg_legacy_uuid4()
 
     if m2m_edges:

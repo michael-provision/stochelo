@@ -65,6 +65,7 @@ from django.db.models.signals import post_delete, post_save, pre_delete, pre_sav
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
+    FUNCTION_ANY_VALUE,
     FastAggTypes,
     FastFilterTypes,
     NativeExpr,
@@ -132,7 +133,7 @@ from stochelo.bridge import (
     resolve_db_params,
     resolve_join_path,
     validate_bit_agg_features,
-    validate_uuid_features,
+    validate_function_features,
 )
 from stochelo.cascade import (
     compile_joined_delete,
@@ -1482,10 +1483,19 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
                 setattr(obj, field.name, rel_obj)
 
 
-def _prepare_uuid_exec_plan(exec_plan: NativeQueryPlan, conn: Any) -> NativeQueryPlan:
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
-    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
-        return exec_plan.with_pg_legacy_uuid4()
+def _validate_update_functions(flags: int, conn: Any) -> bool:
+    with transaction.mark_for_rollback_on_error(using=conn.alias):
+        return validate_function_features(flags, conn)
+
+
+def _prepare_function_plan(
+    exec_plan: NativeQueryPlan, conn: Any, *, for_update: bool = False
+) -> NativeQueryPlan:
+    flags = exec_plan.function_flags()
+    if flags:
+        validate = _validate_update_functions if for_update else validate_function_features
+        if validate(flags, conn):
+            return exec_plan.with_pg_legacy_uuid4()
     return exec_plan
 
 
@@ -1494,6 +1504,7 @@ def _can_execute_plan(
     *,
     db_alias: str | None = None,
     conn: Any = None,
+    is_async: bool = False,
 ) -> tuple[bool, str | None, Any]:
     plan = (
         qs._native_plan
@@ -1527,6 +1538,14 @@ def _can_execute_plan(
         conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
         return False, "unsupported_vendor", None
+
+    if (
+        not is_async
+        and (qs._native_has_agg_annotations or sub_dbs)
+        and plan.function_flags() & FUNCTION_ANY_VALUE
+        and not conn.features.supports_any_value
+    ):
+        return False, "has_annotations_or_expressions", None
 
     if qs._native_state_mask & _MASK_HAS_WINDOW:
         has_win, has_excl, has_bounded = plan.window_feature_flags()
@@ -3184,18 +3203,13 @@ def _execute_native_aggregate(
     agg_metas: list[AggregateItemMeta],
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    function_flags = exec_plan.function_flags()
     for m in agg_metas:
         if m.kind == "agg" and m.native_agg is not None:
-            mu4, mu7, mu7s = m.native_agg.uuid_feature_flags()
+            function_flags |= m.native_agg.function_flags()
         elif m.native_expr is not None:
-            mu4, mu7, mu7s = m.native_expr.uuid_feature_flags()
-        else:
-            mu4 = mu7 = mu7s = False
-        u4 = u4 or mu4
-        u7 = u7 or mu7
-        u7s = u7s or mu7s
-    rewrite_legacy_u4 = bool((u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn))
+            function_flags |= m.native_expr.function_flags()
+    rewrite_legacy_u4 = bool(function_flags and validate_function_features(function_flags, conn))
     if rewrite_legacy_u4:
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     elide_empty = all(m.elidable for m in agg_metas)
@@ -3727,11 +3741,11 @@ def prepare_aggregate_for_async(
         tuple[tuple[str, str], ...],
         tuple[Any, ...],
         bool,
-        tuple[bool, bool, bool],
+        int,
     ]
     | None
 ):
-    ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias)
+    ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias, is_async=True)
     if not ok:
         recovered = _try_recover_clean_clone(qs)
         if recovered is not None:
@@ -3759,7 +3773,7 @@ def prepare_aggregate_for_async(
         return None
 
     if not args and not kwargs:
-        return ("empty", plan, [], (), (), (), True, (False, False, False))
+        return ("empty", plan, [], (), (), (), True, 0)
 
     filtered_relations = qs._native_filtered_relations
     if not all_annotations and not filtered_relations:
@@ -3794,7 +3808,7 @@ def prepare_aggregate_for_async(
                 coerce_value_pairs,
                 empty_defaults,
                 elide_empty,
-                exec_plan.uuid_feature_flags(),
+                exec_plan.function_flags(),
             )
 
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
@@ -3945,17 +3959,12 @@ def prepare_aggregate_for_async(
         return None
 
     exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
-    u4, u7, u7s = exec_plan.uuid_feature_flags()
+    function_flags = exec_plan.function_flags()
     for m in agg_metas:
         if m.kind == "agg" and m.native_agg is not None:
-            mu4, mu7, mu7s = m.native_agg.uuid_feature_flags()
+            function_flags |= m.native_agg.function_flags()
         elif m.native_expr is not None:
-            mu4, mu7, mu7s = m.native_expr.uuid_feature_flags()
-        else:
-            mu4 = mu7 = mu7s = False
-        u4 = u4 or mu4
-        u7 = u7 or mu7
-        u7s = u7s or mu7s
+            function_flags |= m.native_expr.function_flags()
     elide_empty = all(m.elidable for m in agg_metas)
     rust_items = [
         ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
@@ -3972,7 +3981,7 @@ def prepare_aggregate_for_async(
         coerce_value_pairs,
         empty_defaults,
         elide_empty,
-        (u4, u7, u7s),
+        function_flags,
     )
 
 
@@ -5612,7 +5621,7 @@ def _execute_native_fetch_results(
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
-    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+    exec_plan = _prepare_function_plan(exec_plan, conn)
     fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
 
     use_rust_hydrate = True
@@ -6196,7 +6205,7 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
 
 
 def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
-    plan = _prepare_uuid_exec_plan(plan, conn)
+    plan = _prepare_function_plan(plan, conn)
     wire_ok, wire_count = try_execute_wire_plan_count(conn, plan)
     if wire_ok:
         record_native_execution(
@@ -6451,7 +6460,7 @@ def _patched_count_impl(self: QuerySet) -> int:
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
-    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+    exec_plan = _prepare_function_plan(exec_plan, conn)
     wire_ok, wire_exists = try_execute_wire_plan_exists(conn, exec_plan)
     if wire_ok:
         record_native_execution(
@@ -6863,7 +6872,7 @@ def _patched_get_impl(
                         if not is_clean_base or schema.default_ordering:
                             exec_plan = exec_plan.with_order_by([])
                         exec_plan = exec_plan.with_slice(0, MAX_GET_RESULTS)
-                        exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+                        exec_plan = _prepare_function_plan(exec_plan, conn)
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
                             conn,
@@ -7642,7 +7651,7 @@ def _execute_native_explain(
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
-    exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+    exec_plan = _prepare_function_plan(exec_plan, conn)
     is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -8031,7 +8040,7 @@ def _patched_in_bulk_impl(
                 )
             if fu_args is not None:
                 exec_plan = exec_plan.with_for_update(*fu_args)
-            exec_plan = _prepare_uuid_exec_plan(exec_plan, conn)
+            exec_plan = _prepare_function_plan(exec_plan, conn)
             ib_fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
             wire_ok, wire_objs = try_execute_wire_plan_models(
                 conn, schema, db_alias, exec_plan, fetch_mode=ib_fetch_mode
@@ -9185,7 +9194,7 @@ def _try_native_mti_refresh_from_db(
     plan, joins = make_initial_plan(schema)
     plan = plan.with_filter(NativeFilter.atom(schema.pk_column, "exact", prepped_pk, None), False)
     col_refs = tuple((s.parent_join_key, s.column) for s in target_specs)
-    plan = _prepare_uuid_exec_plan(plan.with_select_columns(list(col_refs)), conn)
+    plan = _prepare_function_plan(plan.with_select_columns(list(col_refs)), conn)
     is_empty, sql_str, params = plan.compile_select(conn.vendor)
     if is_empty:
         raise cls.DoesNotExist(
@@ -9336,7 +9345,7 @@ def _try_native_mti_update(
 
     if len(prepared_targets) == 1:
         _, owner_schema, owner_jk, owner_assigns = prepared_targets[0]
-        id_subplan = _prepare_uuid_exec_plan(
+        id_subplan = _prepare_function_plan(
             plan.clone_plan()
             .with_order_by([])
             .with_select_columns([(owner_jk, owner_schema.pk_column)]),
@@ -9345,7 +9354,7 @@ def _try_native_mti_update(
         upd_plan = NativeQueryPlan(owner_schema.native_schema).with_filter(
             NativeFilter.in_subquery(owner_schema.pk_column, id_subplan, None), False
         )
-        upd_plan = _prepare_uuid_exec_plan(upd_plan, conn)
+        upd_plan = _prepare_function_plan(upd_plan, conn)
         is_empty, sql_str, params = upd_plan.compile_update(conn.vendor, owner_assigns)
         if is_empty:
             qs._result_cache = None
@@ -9369,7 +9378,7 @@ def _try_native_mti_update(
         return True, int(rows_affected)
 
     sel_refs = [(owner_jk, owner_schema.pk_column) for _, owner_schema, owner_jk, _ in prepared_targets]
-    sel_plan = _prepare_uuid_exec_plan(
+    sel_plan = _prepare_function_plan(
         plan.clone_plan().with_order_by([]).with_select_columns(sel_refs), conn
     )
     is_empty, sel_sql, sel_params = sel_plan.compile_select(conn.vendor)
@@ -9400,7 +9409,7 @@ def _try_native_mti_update(
             upd_plan = NativeQueryPlan(owner_schema.native_schema).with_filter(
                 NativeFilter.atom(owner_schema.pk_column, "in", prepped_pks, None), False
             )
-            upd_plan = _prepare_uuid_exec_plan(upd_plan, conn)
+            upd_plan = _prepare_function_plan(upd_plan, conn)
             _, upd_sql, upd_params = upd_plan.compile_update(conn.vendor, owner_assigns)
             updates.append((owner_model, upd_sql, upd_params))
 
@@ -9626,7 +9635,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     conn_cpk = connections[db_alias_cpk]
                     if is_supported_native_vendor(conn_cpk):
                         pk_refs_cpk = [(pks.parent_join_key, pks.column) for pks in schema.pk_specs]
-                        sel_plan_cpk = _prepare_uuid_exec_plan(
+                        sel_plan_cpk = _prepare_function_plan(
                             plan.clone_plan().with_order_by([]).with_select_columns(pk_refs_cpk),
                             conn_cpk,
                         )
@@ -9666,7 +9675,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                                 ),
                                 False,
                             )
-                            upd_plan_cpk = _prepare_uuid_exec_plan(upd_plan_cpk, conn_cpk)
+                            upd_plan_cpk = _prepare_function_plan(upd_plan_cpk, conn_cpk)
                             _, upd_sql_cpk, upd_params_cpk = upd_plan_cpk.compile_update(
                                 conn_cpk.vendor, cpk_assigns
                             )
@@ -9743,7 +9752,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     if wrapped_f is not _EMPTY_SETTING
                     else bool(_django_settings.USE_TZ)
                 )
-                fast_plan = _prepare_uuid_exec_plan(plan, conn_f)
+                fast_plan = _prepare_function_plan(plan, conn_f, for_update=True)
                 fast_res = fast_save_meta.prepare_fast_update(
                     fast_plan,
                     kwargs,
@@ -9792,14 +9801,11 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution("unsupported_vendor")
         return _ORIG_METHODS["update"](self, **kwargs)
 
-    u4, u7, u7s = plan.uuid_feature_flags()
+    function_flags = plan.function_flags()
     for _col, val in assignments:
         if type(val) is NativeExpr:
-            vu4, vu7, vu7s = val.uuid_feature_flags()
-            u4 = u4 or vu4
-            u7 = u7 or vu7
-            u7s = u7s or vu7s
-    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
+            function_flags |= val.function_flags()
+    if function_flags and _validate_update_functions(function_flags, conn):
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -9854,14 +9860,11 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
     if not is_supported_native_vendor(conn):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
-    u4, u7, u7s = plan.uuid_feature_flags()
+    function_flags = plan.function_flags()
     for _col, val in assignments:
         if type(val) is NativeExpr:
-            vu4, vu7, vu7s = val.uuid_feature_flags()
-            u4 = u4 or vu4
-            u7 = u7 or vu7
-            u7s = u7s or vu7s
-    if (u4 or u7 or u7s) and validate_uuid_features(u4, u7, u7s, conn):
+            function_flags |= val.function_flags()
+    if function_flags and _validate_update_functions(function_flags, conn):
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -9968,7 +9971,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             return _ORIG_METHODS["delete"](self)
 
     if plan.has_joins():
-        plan = _prepare_uuid_exec_plan(plan, conn)
+        plan = _prepare_function_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
             if not _is_nested_fallback():
                 record_fallback_execution("has_joins_or_relations")
@@ -9976,7 +9979,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 return _ORIG_METHODS["delete"](self)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
-        plan = _prepare_uuid_exec_plan(plan, conn)
+        plan = _prepare_function_plan(plan, conn)
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         self._result_cache = None
@@ -10040,12 +10043,12 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
         return _ORIG_METHODS["_raw_delete"](self, using)
 
     if plan.has_joins():
-        plan = _prepare_uuid_exec_plan(plan, conn)
+        plan = _prepare_function_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
             return _ORIG_METHODS["_raw_delete"](self, using)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
-        plan = _prepare_uuid_exec_plan(plan, conn)
+        plan = _prepare_function_plan(plan, conn)
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)

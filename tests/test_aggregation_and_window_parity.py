@@ -3,6 +3,7 @@ standard aggregate Func), Random, Extract over DurationField, and window
 expressions across SQLite and live PostgreSQL 18.
 """
 
+import asyncio
 import datetime
 from decimal import Decimal
 import math
@@ -25,7 +26,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, NotSupportedError, connections, models, transaction
 from django.db.models import (
     Aggregate,
     Avg,
@@ -531,6 +532,8 @@ def _run_stddev_variance_suite(
 def _run_any_value_suite(stock_alias: str, native_alias: str) -> None:
     if AnyValue is None:
         pytest.skip("AnyValue requires Django 6.0+")
+    if not connections[stock_alias].features.supports_any_value:
+        return
 
     _assert_parity(
         lambda a: list(
@@ -877,6 +880,66 @@ def test_aggregation_and_window_parity_sqlite(sqlite_env):
                 )
             snap = stochelo.get_telemetry()
             assert snap.fallback_executions == 0
+
+
+@pytest.mark.skipif(AnyValue is None, reason="AnyValue requires Django 6.0+")
+def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch):
+    stock, unified, _ = pg_env
+    message = "ANY_VALUE is not supported on this database backend"
+    for alias in (stock, unified):
+        monkeypatch.setattr(type(connections[alias].features), "supports_any_value", False)
+
+    def verify(alias):
+        books = AwpBook.objects.using(alias)
+        titles = books.values("id").annotate(sample=AnyValue("title"))
+        filtered = books.values("id").alias(
+            sample=AnyValue("pages", filter=Q(active=True))
+        ).filter(sample__gt=0)
+        with transaction.atomic(using=alias):
+            with pytest.raises(NotSupportedError, match=message):
+                books.aggregate(rating=AnyValue("rating"))
+            with pytest.raises(NotSupportedError, match=message):
+                list(titles.iterator())
+            with pytest.raises(NotSupportedError, match=message):
+                list(titles.union(titles))
+            with pytest.raises(NotSupportedError, match=message):
+                filtered.exists()
+            assert titles.count() == books.count() > 0
+            assert titles.distinct().exists()
+            assert not filtered.none().exists()
+        with transaction.atomic(using=alias):
+            with pytest.raises(NotSupportedError, match=message):
+                books.filter(id__in=filtered.values("id")).update(pages=0)
+            assert transaction.get_rollback(using=alias)
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(stock)
+        verify(unified)
+
+
+@pytest.mark.skipif(AnyValue is None, reason="AnyValue requires Django 6.0+")
+def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
+    _, unified, _ = pg_env
+    monkeypatch.setattr(type(connections[unified].features), "supports_any_value", False)
+
+    async def verify():
+        books = AwpBook.objects.using(unified)
+        titles = books.values("id").annotate(sample=AnyValue("title"))
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(NotSupportedError, match="ANY_VALUE is not supported"):
+                await books.aaggregate(rating=AnyValue("rating"))
+            assert await titles.acount() == await books.acount() > 0
+            assert await titles.distinct().aexists()
+        async with stochelo.aatomic(using=unified):
+            ids = books.values("id").annotate(sample=AnyValue("pages")).values("sample")
+            with pytest.raises(NotSupportedError, match="ANY_VALUE is not supported"):
+                await books.filter(id__in=ids).aupdate(pages=0)
+            with pytest.raises(transaction.TransactionManagementError):
+                await books.acount()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
 
 
 def test_aggregation_and_window_parity_postgres(pg_env):

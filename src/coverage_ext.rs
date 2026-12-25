@@ -5750,16 +5750,45 @@ pub fn merge_uuid_flags(a: (bool, bool, bool), b: (bool, bool, bool)) -> (bool, 
     (a.0 || b.0, a.1 || b.1, a.2 || b.2)
 }
 
+pub(crate) const FUNCTION_UUID4: u8 = 1;
+pub(crate) const FUNCTION_UUID7: u8 = 2;
+pub(crate) const FUNCTION_UUID7_SHIFT: u8 = 4;
+pub(crate) const FUNCTION_ANY_VALUE: u8 = 8;
+
+pub(crate) fn uuid_flags(flags: u8) -> (bool, bool, bool) {
+    (
+        flags & FUNCTION_UUID4 != 0,
+        flags & FUNCTION_UUID7 != 0,
+        flags & FUNCTION_UUID7_SHIFT != 0,
+    )
+}
+
 pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
-    let mut acc = (false, false, false);
+    uuid_flags(function_flags_in_scalar(expr))
+}
+
+pub fn uuid_flags_in_agg(agg: &AggSpec) -> (bool, bool, bool) {
+    uuid_flags(function_flags_in_agg(agg))
+}
+
+pub fn uuid_flags_in_filter(node: &FilterNode) -> (bool, bool, bool) {
+    uuid_flags(function_flags_in_filter(node))
+}
+
+pub fn uuid_flags_in_subquery(subq: &SubqueryPlan) -> (bool, bool, bool) {
+    uuid_flags(function_flags_in_subquery(subq))
+}
+
+pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
+    let mut acc = 0;
     match expr {
         ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
-            CoverageExtExpr::Uuid4 { .. } => acc.0 = true,
+            CoverageExtExpr::Uuid4 { .. } => acc |= FUNCTION_UUID4,
             CoverageExtExpr::Uuid7(shift) => {
-                acc.1 = true;
+                acc |= FUNCTION_UUID7;
                 if let Some(s) = shift {
-                    acc.2 = true;
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(s));
+                    acc |= FUNCTION_UUID7_SHIFT;
+                    acc |= function_flags_in_scalar(s);
                 }
             }
             CoverageExtExpr::Now => {}
@@ -5776,15 +5805,15 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
             | CoverageExtExpr::PgRangeFunc { expr, .. }
             | CoverageExtExpr::PgHStoreFunc { expr, .. }
             | CoverageExtExpr::PgCastExpr { expr, .. } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
+                acc |= function_flags_in_scalar(expr);
             }
             CoverageExtExpr::Repeat { expr, number } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(number));
+                acc |= function_flags_in_scalar(expr);
+                acc |= function_flags_in_scalar(number);
             }
             CoverageExtExpr::StrIndex { expr, substr } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(substr));
+                acc |= function_flags_in_scalar(expr);
+                acc |= function_flags_in_scalar(substr);
             }
             CoverageExtExpr::Mod { left, right, .. }
             | CoverageExtExpr::Power { left, right }
@@ -5793,17 +5822,27 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
             | CoverageExtExpr::PgSearchVectorConcat { left, right }
             | CoverageExtExpr::PgSearchQueryCombine { left, right, .. }
             | CoverageExtExpr::PgTrigram { left, right, .. } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(left));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(right));
+                acc |= function_flags_in_scalar(left);
+                acc |= function_flags_in_scalar(right);
             }
             CoverageExtExpr::BoolFilter(node) => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_filter(node));
+                acc |= function_flags_in_filter(node);
             }
-            CoverageExtExpr::MathFunc { args, .. }
-            | CoverageExtExpr::TextFunc { args, .. }
-            | CoverageExtExpr::GenericFunc { args, .. } => {
+            CoverageExtExpr::GenericFunc { function, args } => {
+                if function
+                    .strip_prefix(EXT_AGG_FUNC_PREFIX)
+                    .or_else(|| function.strip_prefix(EXT_AGG_FILTERED_FUNC_PREFIX))
+                    == Some("ANY_VALUE")
+                {
+                    acc |= FUNCTION_ANY_VALUE;
+                }
                 for a in args {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+                    acc |= function_flags_in_scalar(a);
+                }
+            }
+            CoverageExtExpr::MathFunc { args, .. } | CoverageExtExpr::TextFunc { args, .. } => {
+                for a in args {
+                    acc |= function_flags_in_scalar(a);
                 }
             }
             CoverageExtExpr::PgSearchVector {
@@ -5812,19 +5851,19 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
                 weight,
             } => {
                 for (e, _) in items {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(e));
+                    acc |= function_flags_in_scalar(e);
                 }
                 if let Some(c) = config {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(c));
+                    acc |= function_flags_in_scalar(c);
                 }
                 if let Some(w) = weight {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(w));
+                    acc |= function_flags_in_scalar(w);
                 }
             }
             CoverageExtExpr::PgSearchQuery { value, config, .. } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(value));
+                acc |= function_flags_in_scalar(value);
                 if let Some(c) = config {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(c));
+                    acc |= function_flags_in_scalar(c);
                 }
             }
             CoverageExtExpr::PgSearchRank {
@@ -5833,44 +5872,44 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
                 normalization,
                 ..
             } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(vector));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(query));
+                acc |= function_flags_in_scalar(vector);
+                acc |= function_flags_in_scalar(query);
                 if let Some(n) = normalization {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(n));
+                    acc |= function_flags_in_scalar(n);
                 }
             }
         },
         ScalarExpr::BinOp { left, right, .. } => {
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(left));
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(right));
+            acc |= function_flags_in_scalar(left);
+            acc |= function_flags_in_scalar(right);
         }
         ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
             for a in args {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+                acc |= function_flags_in_scalar(a);
             }
         }
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
         | ScalarExpr::Neg(arg)
         | ScalarExpr::OuterExpr { expr: arg, .. } => {
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(arg));
+            acc |= function_flags_in_scalar(arg);
         }
         ScalarExpr::NullIf { a, b } => {
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(b));
+            acc |= function_flags_in_scalar(a);
+            acc |= function_flags_in_scalar(b);
         }
         ScalarExpr::Case { branches, default } => {
             for (c, r) in branches {
-                acc = merge_uuid_flags(acc, uuid_flags_in_filter(c));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(r));
+                acc |= function_flags_in_filter(c);
+                acc |= function_flags_in_scalar(r);
             }
-            acc = merge_uuid_flags(acc, uuid_flags_in_scalar(default));
+            acc |= function_flags_in_scalar(default);
         }
         ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
-            acc = merge_uuid_flags(acc, uuid_flags_in_subquery(subq));
+            acc |= function_flags_in_subquery(subq);
         }
         ScalarExpr::Agg(agg) => {
-            acc = merge_uuid_flags(acc, uuid_flags_in_agg(agg));
+            acc |= function_flags_in_agg(agg);
         }
         ScalarExpr::ExtFunc(func) => match func.as_ref() {
             crate::windows::ExtFuncExpr::Abs(e)
@@ -5878,18 +5917,18 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
             | crate::windows::ExtFuncExpr::LTrim(e)
             | crate::windows::ExtFuncExpr::RTrim(e)
             | crate::windows::ExtFuncExpr::Cast { expr: e, .. } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(e));
+                acc |= function_flags_in_scalar(e);
             }
             crate::windows::ExtFuncExpr::Left { expr, length }
             | crate::windows::ExtFuncExpr::Right { expr, length } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(length));
+                acc |= function_flags_in_scalar(expr);
+                acc |= function_flags_in_scalar(length);
             }
             crate::windows::ExtFuncExpr::Substr { expr, pos, length } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(pos));
+                acc |= function_flags_in_scalar(expr);
+                acc |= function_flags_in_scalar(pos);
                 if let Some(l) = length {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(l));
+                    acc |= function_flags_in_scalar(l);
                 }
             }
             crate::windows::ExtFuncExpr::Replace {
@@ -5897,20 +5936,20 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
                 text,
                 replacement,
             } => {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(expr));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(text));
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(replacement));
+                acc |= function_flags_in_scalar(expr);
+                acc |= function_flags_in_scalar(text);
+                acc |= function_flags_in_scalar(replacement);
             }
             crate::windows::ExtFuncExpr::Greatest(args)
             | crate::windows::ExtFuncExpr::Least(args) => {
                 for a in args {
-                    acc = merge_uuid_flags(acc, uuid_flags_in_scalar(a));
+                    acc |= function_flags_in_scalar(a);
                 }
             }
         },
         ScalarExpr::JsonObject(pairs) => {
             for (_, v) in pairs {
-                acc = merge_uuid_flags(acc, uuid_flags_in_scalar(v));
+                acc |= function_flags_in_scalar(v);
             }
         }
         ScalarExpr::Window(_)
@@ -5922,43 +5961,43 @@ pub fn uuid_flags_in_scalar(expr: &ScalarExpr) -> (bool, bool, bool) {
     acc
 }
 
-pub fn uuid_flags_in_agg(agg: &AggSpec) -> (bool, bool, bool) {
+pub(crate) fn function_flags_in_agg(agg: &AggSpec) -> u8 {
     let mut acc = match &agg.func {
-        AggFunc::CountStar => (false, false, false),
+        AggFunc::CountStar => 0,
         AggFunc::Count { expr, .. }
         | AggFunc::Sum(expr)
         | AggFunc::SumDistinct(expr)
         | AggFunc::Min(expr)
         | AggFunc::Max(expr)
         | AggFunc::Avg(expr)
-        | AggFunc::AvgDistinct(expr) => uuid_flags_in_scalar(expr),
+        | AggFunc::AvgDistinct(expr) => function_flags_in_scalar(expr),
         AggFunc::BoolAnd(expr)
         | AggFunc::BoolOr(expr)
         | AggFunc::BitAnd(expr)
         | AggFunc::BitOr(expr)
-        | AggFunc::BitXor(expr) => uuid_flags_in_scalar(expr),
+        | AggFunc::BitXor(expr) => function_flags_in_scalar(expr),
         AggFunc::StringAgg {
             expr,
             delimiter,
             order_by,
             ..
         } => {
-            let mut f = merge_uuid_flags(uuid_flags_in_scalar(expr), uuid_flags_in_scalar(delimiter));
+            let mut f = function_flags_in_scalar(expr) | function_flags_in_scalar(delimiter);
             for o in order_by {
                 match &o.target {
-                    OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
-                    OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+                    OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
+                    OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
                     OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
                 }
             }
             f
         }
         AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
-            let mut f = uuid_flags_in_scalar(expr);
+            let mut f = function_flags_in_scalar(expr);
             for o in order_by {
                 match &o.target {
-                    OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
-                    OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+                    OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
+                    OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
                     OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
                 }
             }
@@ -5966,89 +6005,97 @@ pub fn uuid_flags_in_agg(agg: &AggSpec) -> (bool, bool, bool) {
         }
     };
     if let Some(flt) = &agg.filter {
-        acc = merge_uuid_flags(acc, uuid_flags_in_filter(flt));
+        acc |= function_flags_in_filter(flt);
     }
     acc
 }
 
-pub fn uuid_flags_in_filter(node: &FilterNode) -> (bool, bool, bool) {
+pub(crate) fn function_flags_in_filter(node: &FilterNode) -> u8 {
     match node {
         FilterNode::CoverageExt(ext) => match ext.as_ref() {
             CoverageExtFilter::ExprInList { lhs, .. }
             | CoverageExtFilter::ExprRange { lhs, .. }
             | CoverageExtFilter::ExprTextLookup { lhs, .. }
-            | CoverageExtFilter::PgArrayExprLookup { lhs, .. } => uuid_flags_in_scalar(lhs),
-            CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => merge_uuid_flags(
-                merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_scalar(lo)),
-                uuid_flags_in_scalar(hi),
-            ),
+            | CoverageExtFilter::PgArrayExprLookup { lhs, .. } => function_flags_in_scalar(lhs),
+            CoverageExtFilter::ExprRangeExpr { lhs, lo, hi, .. } => {
+                function_flags_in_scalar(lhs)
+                    | function_flags_in_scalar(lo)
+                    | function_flags_in_scalar(hi)
+            }
             CoverageExtFilter::ExprTextLookupExpr { lhs, rhs, .. }
             | CoverageExtFilter::PgBinaryOp { lhs, rhs, .. } => {
-                merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_scalar(rhs))
+                function_flags_in_scalar(lhs) | function_flags_in_scalar(rhs)
             }
             CoverageExtFilter::PgSearchMatch { vector, query, .. } => {
-                merge_uuid_flags(uuid_flags_in_scalar(vector), uuid_flags_in_scalar(query))
+                function_flags_in_scalar(vector) | function_flags_in_scalar(query)
             }
-            CoverageExtFilter::DecimalAggCmp { agg, .. } => uuid_flags_in_agg(agg),
+            CoverageExtFilter::DecimalAggCmp { agg, .. } => function_flags_in_agg(agg),
             CoverageExtFilter::JsonLookup { op, .. } => match op {
                 JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } => {
-                    uuid_flags_in_scalar(rhs)
+                    function_flags_in_scalar(rhs)
                 }
-                _ => (false, false, false),
+                _ => 0,
             },
             CoverageExtFilter::PgArrayLookup { .. }
             | CoverageExtFilter::TupleCmp { .. }
-            | CoverageExtFilter::TupleIn { .. } => (false, false, false),
+            | CoverageExtFilter::TupleIn { .. } => 0,
         },
         FilterNode::ExprCmp { lhs, rhs, .. } => {
-            let mut f = uuid_flags_in_scalar(lhs);
+            let mut f = function_flags_in_scalar(lhs);
             if let Some(r) = rhs {
-                f = merge_uuid_flags(f, uuid_flags_in_scalar(r));
+                f |= function_flags_in_scalar(r);
             }
             f
         }
         FilterNode::ExprInSubquery { lhs, subq, .. } => {
-            merge_uuid_flags(uuid_flags_in_scalar(lhs), uuid_flags_in_subquery(subq))
+            function_flags_in_scalar(lhs) | function_flags_in_subquery(subq)
         }
-        FilterNode::AggCmp { agg, .. } => uuid_flags_in_agg(agg),
+        FilterNode::AggCmp { agg, .. } => function_flags_in_agg(agg),
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
-            uuid_flags_in_subquery(subq)
+            function_flags_in_subquery(subq)
         }
         FilterNode::And(a, b) | FilterNode::Or(a, b) => {
-            merge_uuid_flags(uuid_flags_in_filter(a), uuid_flags_in_filter(b))
+            function_flags_in_filter(a) | function_flags_in_filter(b)
         }
-        FilterNode::Not(inner) => uuid_flags_in_filter(inner),
-        FilterNode::Atom { .. }
-        | FilterNode::CombinatorSubquery { .. }
-        | FilterNode::AlwaysTrue
-        | FilterNode::AlwaysFalse => (false, false, false),
+        FilterNode::Not(inner) => function_flags_in_filter(inner),
+        FilterNode::CombinatorSubquery { subplan, .. } => function_flags_in_combinator(subplan),
+        FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => 0,
     }
 }
 
-pub fn uuid_flags_in_subquery(subq: &SubqueryPlan) -> (bool, bool, bool) {
-    let mut f = uuid_flags_in_filter(&subq.filter);
-    f = merge_uuid_flags(f, uuid_flags_in_filter(&subq.having));
+pub(crate) fn function_flags_in_combinator(plan: &crate::combinators::CombinatorPlan) -> u8 {
+    let mut flags = 0;
+    plan.visit_subqueries(&mut |subq| flags |= function_flags_in_subquery(subq));
+    flags
+}
+
+pub(crate) fn function_flags_in_subquery(subq: &SubqueryPlan) -> u8 {
+    let mut f = function_flags_in_filter(&subq.having);
+    if f & FUNCTION_ANY_VALUE != 0 && subq.is_statically_empty() {
+        f &= !FUNCTION_ANY_VALUE;
+    }
+    f |= function_flags_in_filter(&subq.filter);
     for j in &subq.joins {
         if let Some(eo) = &j.extra_on {
-            f = merge_uuid_flags(f, uuid_flags_in_filter(eo));
+            f |= function_flags_in_filter(eo);
         }
     }
     for item in &subq.select_items {
         match item {
             SelectItem::Col(_) => {}
-            SelectItem::Expr { expr, .. } => f = merge_uuid_flags(f, uuid_flags_in_scalar(expr)),
-            SelectItem::Agg(agg) => f = merge_uuid_flags(f, uuid_flags_in_agg(agg)),
+            SelectItem::Expr { expr, .. } => f |= function_flags_in_scalar(expr),
+            SelectItem::Agg(agg) => f |= function_flags_in_agg(agg),
         }
     }
     for g in &subq.group_by {
         if let GroupByTerm::Expr(e) = g {
-            f = merge_uuid_flags(f, uuid_flags_in_scalar(e));
+            f |= function_flags_in_scalar(e);
         }
     }
     for o in &subq.order_by {
         match &o.target {
-            OrderTarget::Expr(e) => f = merge_uuid_flags(f, uuid_flags_in_scalar(e)),
-            OrderTarget::Agg(a) => f = merge_uuid_flags(f, uuid_flags_in_agg(a)),
+            OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
+            OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
             OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
         }
     }
@@ -7819,6 +7866,9 @@ mod tests {
             function: format!("{EXT_AGG_FUNC_PREFIX}ANY_VALUE"),
             args: vec![ScalarExpr::Col(ColRef::base("name"))],
         }));
+        assert_eq!(function_flags_in_scalar(&any_val), FUNCTION_ANY_VALUE);
+        assert_eq!(function_flags_in_scalar(&stddev_filtered), 0);
+        assert_eq!(uuid_flags_in_scalar(&any_val), (false, false, false));
         let stddev_with_default = ScalarExpr::Coalesce(vec![
             stddev_filtered.clone(),
             ScalarExpr::BinOp {
