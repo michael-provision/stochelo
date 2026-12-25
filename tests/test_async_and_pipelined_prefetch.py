@@ -770,6 +770,37 @@ def test_async_reads_honor_queryset_overrides(pg_unified_alias, cached):
         asyncio.run(read(publishers, excluded))
 
 
+def test_delete_uses_custom_clone_scope(pg_unified_alias):
+    from django.db import NotSupportedError
+
+    alias, _ = pg_unified_alias
+    items = W15StandaloneItem.objects.using(alias)
+    kept = items.create(code="custom-keep", active=False)
+
+    class ActiveItems(QuerySet):
+        def _clone(self):
+            clone = super()._clone()
+            if getattr(self, "active_only", False):
+                clone.query.add_q(Q(active=True))
+            return clone
+
+    async def remove(qs):
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(NotSupportedError, match="separate connection"):
+                await qs.adelete()
+        return await qs.adelete()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for asynchronous in (False, True):
+            target = items.create(code=f"custom-remove-{asynchronous}")
+            qs = ActiveItems(W15StandaloneItem, using=alias).filter(pk__in=[kept.pk, target.pk])
+            qs.active_only = True
+            result = asyncio.run(remove(qs)) if asynchronous else qs.delete()
+            assert result[0] == 1
+            assert not items.filter(pk=target.pk).exists()
+            assert items.filter(pk=kept.pk).exists()
+
+
 def test_aatomic_resolves_callable_only_after_finding_locked_row(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem.objects.using(alias).create(code="lock-default", score=1)

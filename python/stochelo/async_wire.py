@@ -7708,7 +7708,7 @@ async def patched_adelete_impl(
         check_not_supported_on_combinator(self, "delete")
     if not _is_async_wire_active():
         return await orig_adelete(self)
-    if not _has_standard_qs_methods(self, ("delete",)):
+    if not _has_standard_qs_methods(self, ("delete", "_chain", "_clone")):
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_adelete(self)
 

@@ -228,7 +228,6 @@ from stochelo.related_defer import (
 )
 from stochelo.query_recovery import (
     can_recover_clean_queryset,
-    can_recover_queryset,
     collect_unrestricted_select_related,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
@@ -243,6 +242,7 @@ from stochelo.telemetry import (
 )
 from stochelo.upserts import (
     _execute_native_insert,
+    _has_standard_qs_methods,
     _is_nested_fallback,
     execute_bulk_create_returning_group,
     native_bulk_create_with_conflicts,
@@ -1791,19 +1791,11 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
         )
     ):
         return None
-    if type(qs) is QuerySet:
-        return try_build_recovered_clone(qs, joins_mask=_MASK_JOINS)
-    if can_recover_queryset(qs) is None:
-        return None
-    recovered = qs._clone()
-    if recovered._native_plan is None:
-        if (
-            recovered._native_fallback_reason is not None
-            and recovered._native_fallback_reason != "direct_query_access"
-        ) or not try_recover_native_plan_on_clone(
-            recovered, recovered, joins_mask=_MASK_JOINS, allow_cached=False
-        ):
-            return None
+    recovered = try_build_recovered_clone(qs, joins_mask=_MASK_JOINS)
+    if recovered is not None and type(qs) is not QuerySet:
+        for name, value in qs.__dict__.items():
+            if name not in _NATIVE_ATTRS:
+                recovered.__dict__.setdefault(name, value)
     return recovered
 
 
@@ -10199,6 +10191,8 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["delete"](self)
+    if not _has_standard_qs_methods(self, ("_chain", "_clone")):
+        return _ORIG_METHODS["delete"](self)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "delete")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
@@ -10317,11 +10311,15 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
 
 
-def _patched_raw_delete(self: QuerySet, using: str) -> int:
+def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["_raw_delete"](self, using)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
+    if plan is None and self._native_fallback_reason in (None, "direct_query_access"):
+        recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, for_delete=True)
+        if recovered is not None:
+            return _patched_raw_delete(recovered, using)
     schema: ModelNativeSchema | None = self._native_schema
     if (
         plan is None
@@ -10354,7 +10352,7 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int:
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
-        return 0
+        return None
 
     wire_ok, wire_res = try_execute_wire_write(conn, sql_str, params)
     if wire_ok and wire_res is not None:
