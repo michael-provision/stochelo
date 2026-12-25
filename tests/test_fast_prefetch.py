@@ -910,6 +910,37 @@ def test_prefetched_m2m_reuses_membership_for_chained_queries(request, aliases, 
         assert scenario(native) == expected
 
 
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_explicit_through_model_shares_join_with_membership(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        authors = W16Author.objects.using(alias)
+        club = models.Q(clubs__name="GuildAlpha")
+        role = models.Q(w16membership__role="advisor")
+        members = authors.filter(club)
+        with transaction.atomic(using=alias):
+            results = (
+                list(authors.filter(club & role).values_list("name", flat=True)),
+                list(authors.filter(role & club).values_list("name", flat=True)),
+                list(members.filter(role).values_list("name", flat=True)),
+                sorted(members.values_list("w16membership__role", flat=True)),
+                sorted(authors.filter(role).values_list("clubs__name", flat=True)),
+                members.aggregate(total=Count("w16membership")),
+                authors.filter(club & role).update(name="changed"),
+                authors.filter(name="changed").count(),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (
+        [], [], ["Ada", "Ada"], ["emeritus", "founder"], ["GuildBeta"], {"total": 2}, 0, 0
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
 def test_fast_prefetch_equivalence_sqlite(sqlite_aliases):
     std_alias, uni_alias, _ = sqlite_aliases
 

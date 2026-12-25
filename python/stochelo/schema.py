@@ -339,6 +339,7 @@ class M2MRelSpec:
     is_reverse: bool
     source_join_key: str | None = None
     is_auto_created: bool = True
+    through_query_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2316,6 +2317,12 @@ def _get_single_column_target(field: Any) -> Any:
     return getattr(field, "target_field", None)
 
 
+def _through_query_name(through: type[models.Model], field: models.ForeignKey) -> str | None:
+    if through._meta.auto_created or field.remote_field.hidden:
+        return None
+    return field.related_query_name()
+
+
 def _get_relation_maps(
     schema: ModelNativeSchema,
 ) -> tuple[
@@ -2437,6 +2444,7 @@ def _get_relation_maps(
                 through_to_col=to_field.column,
                 is_reverse=True,
                 source_join_key=src_jk_m2m_r,
+                through_query_name=_through_query_name(through, from_field),
                 is_auto_created=bool(through._meta.auto_created),
             )
             if not is_hidden and accessor:
@@ -2495,6 +2503,7 @@ def _get_relation_maps(
             through_to_col=to_field.column,
             is_reverse=False,
             source_join_key=src_jk_m2m_f,
+            through_query_name=_through_query_name(through, from_field),
             is_auto_created=bool(through._meta.auto_created),
         )
         m2m_by_accessor[m2m_field.name] = spec
@@ -3188,6 +3197,7 @@ def _build_rust_schema_meta(schema: ModelNativeSchema) -> RustSchemaMeta:
                 t_model.__dict__,
                 t_meta,
                 _collect_related_field_names(t_model),
+                m2m.through_query_name,
             )
         )
 
