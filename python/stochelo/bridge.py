@@ -502,6 +502,11 @@ class DeferredDbPrep:
 
 
 @dataclass(frozen=True)
+class DeferredIExact:
+    value: Any
+
+
+@dataclass(frozen=True)
 class DeferredTzParam:
     tzinfo: Any
     role: str
@@ -546,7 +551,7 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     has_deferred = False
     for p in params:
         tp = type(p)
-        if tp is DeferredDbPrep or tp is DeferredTzParam:
+        if tp is DeferredDbPrep or tp is DeferredTzParam or tp is DeferredIExact:
             has_deferred = True
             break
     if not has_deferred:
@@ -569,6 +574,9 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                 out.append(p.field.get_db_prep_save(p.value, connection=conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
+        elif tp is DeferredIExact:
+            value, = resolve_db_params((p.value,), conn)
+            out.append(conn.ops.prep_for_iexact_query(value))
         elif tp is DeferredTzParam:
             if p.role == "sqlite_conn_tz":
                 out.append(conn.timezone_name)

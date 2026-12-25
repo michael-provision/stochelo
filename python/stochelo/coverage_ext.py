@@ -933,7 +933,7 @@ def _prep_raw_sql_param(bridge: Any, val: Any) -> tuple[bool, Any]:
     if type(val) is float and math.isfinite(val):
         return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
     if type(val) is bytearray:
-        return True, bytes(val)
+        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
     if isinstance(val, Decimal):
         if val.is_finite():
             return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "lit")

@@ -4176,6 +4176,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         lhs,
                     );
                     out.push_str(" LIKE ");
+                    let rhs_start = params.len();
                     render_text_lookup_rhs_expr(
                         out,
                         params,
@@ -4189,6 +4190,14 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         *strip_hyphens_sqlite,
                         false,
                     );
+                    if let Some(first) = params.get_mut(rhs_start) {
+                        if let SqlParam::Str(pattern) = first {
+                            *pattern = escape_like(pattern);
+                        } else {
+                            let value = std::mem::replace(first, SqlParam::Null);
+                            *first = SqlParam::SqliteIExact(Box::new(value));
+                        }
+                    }
                     out.push_str(" ESCAPE '\\'");
                 }
                 Dialect::Postgres => {

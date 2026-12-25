@@ -232,7 +232,7 @@ pub fn sql_param_primitive_to_wire(param: SqlParam) -> Option<WireParam> {
         }
         SqlParam::Str(s) => Some(WireParam::Str(s)),
         SqlParam::Bytes(b) => Some(WireParam::Bytes(b)),
-        SqlParam::OpaqueIndex(_) | SqlParam::DecimalDefault { .. } => None,
+        SqlParam::OpaqueIndex(_) | SqlParam::DecimalDefault { .. } | SqlParam::SqliteIExact(_) => None,
     }
 }
 
@@ -730,6 +730,7 @@ pub(crate) mod py_plan_exec {
                 SqlParam::Bytes(b) => stmt
                     .raw_bind_parameter(bind_idx, b.as_slice())
                     .map_err(|e| WireError::QueryFailed(e.to_string())),
+                SqlParam::SqliteIExact(_) => Err(WireError::UnsupportedParam),
                 SqlParam::OpaqueIndex(opaque_idx)
                 | SqlParam::DecimalDefault { index: opaque_idx, .. } => match opaque_values.get(*opaque_idx) {
                     Some(py_obj) => bind_sqlite_plan_param_one(
