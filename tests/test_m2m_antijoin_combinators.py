@@ -483,7 +483,8 @@ def test_empty_slice_preserves_queryset_state_sqlite(compound, bounds):
         rows = S9Widget.objects.order_by()
         source = rows.filter(num__lte=2).union(rows.filter(num=4)) if compound else rows
         limited = source[:3]
-        empty = limited[slice(*bounds)]
+        start, stop = bounds
+        empty = limited[start:stop]
         tail = rows.filter(num=8)
         return (
             limited.ordered,
