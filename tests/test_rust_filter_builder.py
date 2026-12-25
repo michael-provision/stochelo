@@ -876,6 +876,58 @@ def test_annotation_replay_keeps_join_filters_and_aggregate_defaults(kind):
         ]
 
 
+@pytest.mark.parametrize(
+    "kind", ["field", "joined", "alias", "annotation", "aggregate", "correlated", "transform"]
+)
+def test_exact_subquery_requires_a_single_row_slice_before_sql(kind):
+    from django.db.models.functions import Length
+    from django.test.utils import CaptureQueriesContext, register_lookup
+
+    data = _seed_dataset()
+    with stochelo.patch_django(), register_lookup(models.CharField, Length):
+        books = W11Book.objects.all()
+        inner = books.filter(pk=data["books"][0].pk).values("pk")
+        lookup = "pk"
+        if kind == "joined":
+            lookup, inner = "author__gt", inner[:2]
+        elif kind == "annotation":
+            books = books.annotate(points=F("score"))
+            lookup, inner = "points__exact", inner[:0]
+        elif kind == "aggregate":
+            books = books.annotate(total=models.Count("tags"))
+            lookup = "total"
+        elif kind == "correlated":
+            inner = books.filter(pk=OuterRef("pk")).values("pk")
+        elif kind == "transform":
+            lookup = "title__length"
+        rhs = Subquery(inner)
+        if kind == "alias":
+            books = books.alias(ref=rhs)
+            rhs = F("ref")
+        with CaptureQueriesContext(connection) as queries:
+            with pytest.raises(ValueError, match="must be limited to one result using slicing"):
+                if kind == "joined":
+                    books.exclude(Q(**{lookup: rhs}))
+                else:
+                    books.filter(**{lookup: rhs})
+        assert len(queries) == 0
+
+
+def test_exact_subquery_allows_offset_and_wrapped_results():
+    data = _seed_dataset()
+    first, second = data["books"][:2]
+    with stochelo.patch_django():
+        ids = W11Book.objects.order_by("pk").values("pk")
+        selected = W11Book.objects.filter(pk=Subquery(ids[1:3][:1]))
+        assert selected._query is None
+        assert selected.get().pk == second.pk
+        one = ids.filter(pk=first.pk)
+        wrapped = Subquery(one, output_field=models.IntegerField())
+        assert W11Book.objects.get(pk=wrapped).pk == first.pk
+        assert W11Book.objects.filter(pk__gt=Subquery(one)).count() == 3
+        assert W11Book.objects.filter(pk__in=Subquery(ids)).count() == 4
+
+
 def test_rust_filter_parity_sqlite():
     data = _seed_dataset("default")
     for fn in _build_all_native_parity_cases(data):

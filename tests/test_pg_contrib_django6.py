@@ -1254,6 +1254,14 @@ def test_pg_full_text_search_and_trigrams(pg_env, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.parametrize("model, field", [(W16RangeRow, "int_range"), (W16HStoreRow, "data")])
+def test_pg_exact_subquery_requires_a_single_row_slice(model, field):
+    with stochelo.patch_django():
+        inner = model.objects.values(field)
+        with pytest.raises(ValueError, match="must be limited to one result using slicing"):
+            model.objects.filter(**{field: models.Subquery(inner)})
+
+
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_range_fields(pg_env, mode):

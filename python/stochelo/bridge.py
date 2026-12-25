@@ -749,6 +749,11 @@ class ScalarExprMeta:
     is_raw_sql: bool = False
     trimmed_join: str | None = None
 
+    def requires_lookup_fallback(self, lookup_name: str) -> bool:
+        return self.contains_window or (
+            lookup_name == "exact" and self.native_expr.needs_exact_lookup_validation()
+        )
+
     def __post_init__(self) -> None:
         if self.is_col or self.value_kind not in NUMERIC_KINDS:
             return
@@ -7420,7 +7425,7 @@ def _build_col_vs_expr_filter(
         subquery_dbs=subquery_dbs,
         allow_aggregates=allow_aggregates,
     )
-    if reason is not None or rhs_meta is None or rhs_meta.contains_window:
+    if reason is not None or rhs_meta is None or rhs_meta.requires_lookup_fallback(lookup_name):
         return None, reason or "has_annotations_or_expressions"
     if rhs_meta.value_kind == "null":
         return None, "has_annotations_or_expressions"
@@ -7828,7 +7833,7 @@ def _build_annotation_filter(
                     reason is not None
                     or rhs_meta is None
                     or rhs_meta.value_kind != "json"
-                    or rhs_meta.contains_window
+                    or rhs_meta.requires_lookup_fallback(lookup_name)
                 ):
                     return None, None, None, reason or "has_annotations_or_expressions"
                 return (
@@ -8104,7 +8109,7 @@ def _build_annotation_filter(
                 reason is not None
                 or rhs_meta is None
                 or rhs_meta.value_kind == "null"
-                or rhs_meta.contains_window
+                or rhs_meta.requires_lookup_fallback(lookup_name)
             ):
                 return None, None, None, reason or "has_annotations_or_expressions"
             if not _kinds_comparable(scalar_meta.value_kind, rhs_meta.value_kind):
