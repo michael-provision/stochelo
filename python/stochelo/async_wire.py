@@ -5702,9 +5702,26 @@ async def _supports_async_combinator(plan: Any, target: _AsyncExecTarget) -> boo
     return target.conn.features.supports_any_value
 
 
+@dataclass(slots=True)
+class _AsyncIteratorPeers:
+    fetch_mode: Any
+    rel_chain: tuple[tuple[str, int | None], ...] = ()
+    base: list[Any] = field(default_factory=list)
+    related: list[list[Any]] = field(default_factory=list)
+
+    def include(self, batch: list[Model]) -> None:
+        if self.rel_chain and not self.related:
+            self.related = [[] for _ in self.rel_chain]
+        apply_fetch_mode_to_models(
+            batch, self.fetch_mode, self.rel_chain, base_peers=self.base, rel_peers=self.related
+        )
+
+
 async def _try_async_wire_combinator_select(
     qs: QuerySet,
     comb_plan: Any,
+    *,
+    defer_peers: bool = False,
 ) -> tuple[bool, list[Any] | None]:
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
@@ -5801,7 +5818,7 @@ async def _try_async_wire_combinator_select(
         )
         if result is not None and custom_converters:
             _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
-        if result and HAS_FETCH_MODES:
+        if result and HAS_FETCH_MODES and not defer_peers:
             apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
     else:
         exec_items = qs._native_select_items
@@ -5962,14 +5979,19 @@ async def _try_async_wire_combinator_exists(
 
 
 async def try_async_wire_select(
-    qs: QuerySet, *, prefetch_chunk_size: int | None = None
+    qs: QuerySet,
+    *,
+    prefetch_chunk_size: int | None = None,
+    iterator_peers: _AsyncIteratorPeers | None = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _is_async_wire_active():
         return False, None
 
     comb_plan = getattr(qs, "_native_combinator_plan", None)
     if comb_plan is not None:
-        return await _try_async_wire_combinator_select(qs, comb_plan)
+        return await _try_async_wire_combinator_select(
+            qs, comb_plan, defer_peers=iterator_peers is not None
+        )
 
     _flush_async_deferred_filter(qs)
     plan = getattr(qs, "_native_plan", None)
@@ -6077,7 +6099,7 @@ async def try_async_wire_select(
             filtered_relations=getattr(qs, "_native_filtered_relations", None),
             target=target,
             for_update_args=for_update_args,
-            fetch_mode=qs_fetch_mode,
+            fetch_mode=None if iterator_peers is not None else qs_fetch_mode,
         )
         if not ok_spec or model_spec is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback(spec_reason or "async_wire_exec_fallback")
@@ -6089,6 +6111,8 @@ async def try_async_wire_select(
             record_external_wire_execution()
             return True, []
 
+        if iterator_peers is not None:
+            iterator_peers.rel_chain = model_spec.get("rel_chain", ())
         result = await _exec_async_model_select_spec(model_spec, target)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -6101,6 +6125,8 @@ async def try_async_wire_select(
             batch = result
             if prefetch_chunk_size is not None and len(result) > prefetch_chunk_size:
                 batch = result[:prefetch_chunk_size]
+            if iterator_peers is not None:
+                iterator_peers.include(batch)
             ok_pf, pf_reason = await _run_async_prefetch_related(
                 batch,
                 prefetch_lookups,
@@ -6633,16 +6659,26 @@ async def patched_aiterator_impl(
     if chunk_size <= 0:
         raise ValueError("Chunk size must be strictly positive.")
     if _is_async_wire_active():
-        ok, rows = await try_async_wire_select(self, prefetch_chunk_size=chunk_size)
+        mode = getattr(self, "_fetch_mode", None)
+        peers = None
+        if self._iterable_class is ModelIterable and getattr(mode, "track_peers", False):
+            peers = _AsyncIteratorPeers(mode)
+        ok, rows = await try_async_wire_select(
+            self, prefetch_chunk_size=chunk_size, iterator_peers=peers
+        )
         if ok and rows is not None:
             lookups = self._prefetch_related_lookups
             if len(rows) <= chunk_size:
+                if peers is not None and not lookups:
+                    peers.include(rows)
                 for item in rows:
                     yield item
                 return
             rows.reverse()
             for offset in range(0, len(rows), chunk_size):
                 batch = [rows.pop() for _ in range(min(chunk_size, len(rows)))]
+                if peers is not None and (offset or not lookups):
+                    peers.include(batch)
                 if lookups and offset:
                     target, reason = await _resolve_async_pg_target(self)
                     if target is not None:
