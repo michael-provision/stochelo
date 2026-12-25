@@ -198,6 +198,7 @@ from stochelo.upserts import (
     _get_write_meta,
     _has_non_defer_ops,
     _has_standard_qs_methods,
+    _has_standard_read_methods,
     _pg_cast_types,
     _prep_upsert_write_scalar,
     _prepare_bulk_create_extended_params,
@@ -6656,7 +6657,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
 
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
-    if not _has_standard_qs_methods(self, ("get",)):
+    if not _has_standard_read_methods(self, "get"):
         return await orig_aget(self, *args, **kwargs)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
@@ -6751,7 +6752,7 @@ def _async_first_last_preserves_ordering(qs: QuerySet) -> bool:
 
 
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
-    if not _has_standard_qs_methods(self, ("first",)):
+    if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
@@ -6780,7 +6781,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 
 
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
-    if not _has_standard_qs_methods(self, ("last",)):
+    if not _has_standard_read_methods(self, "last"):
         return await orig_alast(self)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
@@ -6801,6 +6802,8 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
 
 
 async def alist(qs: QuerySet) -> list[Any]:
+    if not _has_standard_qs_methods(qs, ("__aiter__", "_fetch_all")):
+        return [obj async for obj in qs]
     if qs._result_cache is not None and (not qs._prefetch_related_lookups or qs._prefetch_done):
         return list(qs._result_cache)
     if _is_async_wire_active():
@@ -6814,6 +6817,9 @@ async def alist(qs: QuerySet) -> list[Any]:
 
 
 def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
+    if not _has_standard_qs_methods(self, ("_fetch_all",)):
+        return orig_aiter(self)
+
     async def generator():
         if self._result_cache is not None and (
             not self._prefetch_related_lookups or self._prefetch_done
@@ -6821,7 +6827,7 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
             for item in self._result_cache:
                 yield item
             return
-        if _is_async_wire_active() and _has_standard_qs_methods(self, ("_fetch_all",)):
+        if _is_async_wire_active():
             ok, rows = await try_async_wire_select(self)
             if ok and rows is not None:
                 self._result_cache = rows
@@ -6918,7 +6924,7 @@ async def patched_ain_bulk_impl(
     *,
     field_name: str = "pk",
 ) -> dict[Any, Any]:
-    if not _is_async_wire_active() or not _has_standard_qs_methods(self, ("in_bulk",)):
+    if not _is_async_wire_active() or not _has_standard_read_methods(self, "in_bulk"):
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
     conn_in_bulk = connections[self.db]
@@ -7081,7 +7087,7 @@ async def _patched_aearliest_or_alatest_impl(
     _flush_async_deferred_filter(self)
     if (
         _is_async_wire_active()
-        and _has_standard_qs_methods(self, (method_name, "_earliest", "get"))
+        and _has_standard_read_methods(self, method_name)
         and getattr(self, "_native_plan", None) is not None
     ):
         plan = self._native_plan

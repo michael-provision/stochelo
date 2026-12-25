@@ -770,6 +770,76 @@ def test_async_reads_honor_queryset_overrides(pg_unified_alias, cached):
         asyncio.run(read(publishers, excluded))
 
 
+def test_queryset_evaluation_hooks_apply_to_reads(pg_unified_alias):
+    alias, seeded = pg_unified_alias
+    north, south, _ = seeded["publishers"]
+
+    class BritishPublishers(QuerySet):
+        def _fetch_all(self):
+            super()._fetch_all()
+            self._result_cache[:] = [row for row in self._result_cache if row.country == "UK"]
+
+    def publishers():
+        return BritishPublishers(W15Publisher, using=alias)
+
+    async def read():
+        with pytest.raises(W15Publisher.DoesNotExist):
+            await publishers().aget(pk=north.pk)
+        assert await publishers().afirst() is None
+        assert await publishers().alast() is None
+        assert await publishers().ain_bulk() == {south.pk: south}
+        assert await stochelo.alist(publishers()) == [south]
+        with pytest.raises(W15Publisher.DoesNotExist):
+            await publishers().aearliest("pk")
+        with pytest.raises(W15Publisher.DoesNotExist):
+            await publishers().alatest("pk")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert publishers().in_bulk() == {south.pk: south}
+        asyncio.run(read())
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_alist_calls_custom_async_iterator(pg_unified_alias, cached):
+    alias, seeded = pg_unified_alias
+
+    class BritishPublishers(QuerySet):
+        async def __aiter__(self):
+            async for row in super().__aiter__():
+                if row.country == "UK":
+                    yield row
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        qs = BritishPublishers(W15Publisher, using=alias)
+        if cached:
+            list(qs)
+        assert asyncio.run(stochelo.alist(qs)) == [seeded["publishers"][1]]
+
+
+def test_single_row_queries_respect_custom_slicing(pg_unified_alias):
+    alias, seeded = pg_unified_alias
+    north, south, east = seeded["publishers"]
+
+    class BritishSlice(QuerySet):
+        def __getitem__(self, key):
+            return super(BritishSlice, self.filter(country="UK")).__getitem__(key)
+
+    async def read(qs):
+        assert await qs.aget(pk=north.pk) == north
+        assert await qs.aearliest("pk") == north
+        assert await qs.alatest("pk") == east
+        assert await qs.afirst() == south
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        qs = BritishSlice(W15Publisher, using=alias)
+        list(qs)
+        assert qs.get(pk=north.pk) == north
+        assert qs.earliest("pk") == north
+        assert qs.latest("pk") == east
+        assert qs.first() == south
+        asyncio.run(read(qs))
+
+
 def test_delete_uses_custom_clone_scope(pg_unified_alias):
     from django.db import NotSupportedError
 

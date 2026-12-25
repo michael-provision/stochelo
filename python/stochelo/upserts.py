@@ -1350,6 +1350,22 @@ def _has_standard_qs_methods(qs: QuerySet, names: tuple[str, ...]) -> bool:
     return all(getattr(qs_cls, name) is getattr(QuerySet, name) for name in names)
 
 
+_GET_METHODS = ("get", "filter", "order_by", "_chain", "_clone", "__getitem__", "__len__", "_fetch_all")
+_EDGE_METHODS = ("_chain", "_clone", "__getitem__", "__iter__", "_fetch_all", "order_by")
+_READ_METHODS = {
+    "get": _GET_METHODS,
+    "first": ("first", *_EDGE_METHODS),
+    "last": ("last", "reverse", *_EDGE_METHODS),
+    "earliest": ("earliest", "_earliest", *_GET_METHODS),
+    "latest": ("latest", "reverse", "_earliest", *_GET_METHODS),
+    "in_bulk": ("in_bulk", "filter", "_chain", "_clone", "__iter__", "_fetch_all"),
+}
+
+
+def _has_standard_read_methods(qs: QuerySet, method: str) -> bool:
+    return type(qs) is QuerySet or _has_standard_qs_methods(qs, _READ_METHODS[method])
+
+
 def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
     known_map = getattr(qs, "_known_related_objects", None)
     if not known_map or not objs:
