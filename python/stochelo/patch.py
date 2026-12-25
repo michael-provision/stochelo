@@ -1799,7 +1799,12 @@ def _try_recover_clean_clone(
         )
     ):
         return None
-    recovered = try_build_recovered_clone(qs, joins_mask=_MASK_JOINS, allow_cached=allow_cached)
+    recovered = try_build_recovered_clone(
+        qs,
+        joins_mask=_MASK_JOINS,
+        allow_cached=allow_cached,
+        allow_empty=type(qs) is QuerySet and qs._native_fallback_reason is None,
+    )
     if recovered is not None and type(qs) is not QuerySet:
         for name, value in qs.__dict__.items():
             if name not in _NATIVE_ATTRS:
