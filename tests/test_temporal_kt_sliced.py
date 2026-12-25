@@ -596,6 +596,54 @@ def _run_subquery_kt_suite(stock_alias: str, test_alias: str, *, is_unified: boo
         )
 
 
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+def test_json_alias_respects_lookup_names_before_updates(env, request):
+    from django.db import NotSupportedError
+
+    stock, unified = request.getfixturevalue(env)
+    _clear_tables(stock)
+    parent = W14Parent.objects.using(stock).create(name="parent")
+    rows = W14Target.objects.using(stock)
+    rows.create(parent=parent, label="match", snapshot={"key": {"nested": {"x": 1}}})
+    rows.create(
+        parent=parent,
+        label="literal",
+        snapshot={"key": {"nested": {"contains": {"x": 1}}, "isnull": None}},
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        qs = W14Target.objects.using(unified).alias(payload=F("snapshot__key"))
+        with pytest.raises(ValueError):
+            qs.filter(payload__isnull=None).update(weight=7)
+        assert qs.get(payload__nested__contains__exact={"x": 1}).label == "literal"
+        matches = qs.filter(payload__nested__contains={"x": 1})
+        if connections[stock].vendor == "sqlite":
+            with pytest.raises(NotSupportedError):
+                matches.update(weight=3)
+        else:
+            assert matches.update(weight=3) == 1
+    expected = 0 if connections[stock].vendor == "sqlite" else 3
+    assert list(rows.values_list("weight", flat=True)) == [expected, 0]
+
+
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+def test_json_annotation_in_deduplicates_before_encoding(env, request):
+    stock, unified = request.getfixturevalue(env)
+    _clear_tables(stock)
+    parent = W14Parent.objects.using(stock).create(name="parent")
+    rows = W14Target.objects.using(stock)
+    rows.create(parent=parent, label="flag", snapshot={"key": True})
+    rows.create(parent=parent, label="number", snapshot={"key": 1})
+
+    def labels(alias, values):
+        qs = W14Target.objects.using(alias).annotate(payload=F("snapshot__key"))
+        return list(qs.filter(payload__in=iter(values)).values_list("label", flat=True))
+
+    for values in ([True, 1], [1, True], [True, 1, {}]):
+        expected = labels(stock, values)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert labels(unified, values) == expected
+
+
 def test_subquery_kt_and_lookups_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_subquery_kt_suite(stock_alias, stock_alias, is_unified=False)

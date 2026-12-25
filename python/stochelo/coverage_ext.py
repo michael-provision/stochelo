@@ -4100,13 +4100,9 @@ def build_json_path_filter(
             return None, "has_unsupported_lookup"
         if bridge._DJANGO_61 and any(item is None for item in value):
             return None, "has_unsupported_lookup"
-        try:
-            items = dict.fromkeys(value)
-        except TypeError:
-            items = value
         sqlite_items: list[tuple[str, bool]] = []
         pg_vals: list[Any] = []
-        for item in items:
+        for item in bridge._json_in_items(value):
             if item is None:
                 continue
             if not bridge._is_valid_json_value(item):

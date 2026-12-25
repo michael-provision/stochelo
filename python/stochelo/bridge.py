@@ -3446,6 +3446,14 @@ def _build_key_transform_scalar_expr(
     return _make_json_extract_meta(spec, col_ref, full_path, as_text), None
 
 
+def _json_in_items(value: Iterable[Any]) -> Iterable[Any]:
+    items, _ = _materialize_in_value(value)
+    try:
+        return dict.fromkeys(items)
+    except TypeError:
+        return items
+
+
 def _build_json_key_annotation_filter(
     spec: FieldSpec,
     col_ref: tuple[str | None, str],
@@ -3538,7 +3546,7 @@ def _build_json_key_annotation_filter(
             return None, "has_unsupported_lookup"
         sqlite_items: list[tuple[str, bool]] = []
         pg_vals: list[Any] = []
-        for item in value:
+        for item in _json_in_items(value):
             if item is None:
                 continue
             if not _is_valid_json_value(item):
@@ -7781,23 +7789,10 @@ def _build_atom_filter(
                 j_spec, j_col_ref, j_path, j_as_text = ann.scalar.json_key
                 if not j_as_text and not isinstance(value, (BaseExpression, Combinable, QuerySet)):
                     last_seg = parts[-1]
-                    is_known_json_lookup = (
-                        last_seg
-                        in (
-                            "isnull",
-                            "exact",
-                            "in",
-                            "gt",
-                            "gte",
-                            "lt",
-                            "lte",
-                            "has_key",
-                            "has_keys",
-                            "has_any_keys",
-                        )
-                        or (last_seg in TEXT_LOOKUPS and last_seg != "contains")
-                    )
-                    if is_known_json_lookup and len(parts) >= 3:
+                    if (
+                        last_seg in KeyTransform.get_class_lookups()
+                        or j_spec.field.get_lookup(last_seg) is not None
+                    ):
                         extra_path = parts[1:-1]
                         j_lookup = last_seg
                     else:
