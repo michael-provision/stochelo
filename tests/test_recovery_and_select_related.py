@@ -19,7 +19,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connection, connections, models, transaction
+from django.db import NotSupportedError, connection, connections, models, transaction
 from django.db.models import Count, FilteredRelation, Prefetch, Q, sql
 from django.db.models.query import QuerySet
 from django.test.utils import CaptureQueriesContext
@@ -484,6 +484,47 @@ def test_prebuilt_combinator_keeps_custom_operand_filter(pg_w9_pair):
     assert left.union(right).count() == 1
     with stochelo.patch_django():
         assert left.union(right).count() == 1
+
+
+@pytest.mark.parametrize("alias_idx", [0, 1])
+def test_prebuilt_none_in_async_transaction(pg_w9_pair, alias_idx):
+    alias = pg_w9_pair[alias_idx]
+    rows = W9AuditRecord.objects.using(alias)
+    empty = rows.none()
+    original = empty._query
+    repeated = rows.none().filter(summary="active audit").none()
+    extra = rows.extra(where=["1 = 1"]).none()
+    negated = rows.none()
+    negated.query.where.negate()
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                current = W9AuditRecord.objects.using(alias)
+                assert await empty.acount() == 0
+                assert not await empty.aexists()
+                assert await empty.afirst() is None
+                assert [obj async for obj in empty.aiterator()] == []
+                assert await empty.aaggregate(n=Count("pk")) == {"n": 0}
+                assert await empty.aupdate(summary="untouched") == 0
+                assert await empty.adelete() == (0, {})
+                assert await repeated.aupdate(summary="untouched") == 0
+                assert not await repeated.aexists()
+                assert await current.union(empty).acount() == 2
+                assert await current.difference(empty).acount() == 2
+                assert [x async for x in current.intersection(empty).values_list("pk")] == []
+                assert not await current.filter(summary="untouched").aexists()
+                assert empty._query is original and empty._native_plan is None
+                for unsafe in [extra, negated]:
+                    with pytest.raises(NotSupportedError, match="aatomic"):
+                        await unsafe.acount()
+                raise Rollback
+
+    with stochelo.patch_django(), direct_driver():
+        asyncio.run(read())
 
 
 def test_import_time_clean_queryset_recovery_full_matrix(sqlite_data):

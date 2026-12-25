@@ -14,7 +14,7 @@ from django.db.models.expressions import Col
 from django.db.models.fields import related_lookups
 from django.db.models.query import ModelIterable, QuerySet
 from django.db.models.sql.datastructures import BaseTable, Join
-from django.db.models.sql.where import AND, OR, WhereNode
+from django.db.models.sql.where import AND, OR, NothingNode, WhereNode
 
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
@@ -617,6 +617,13 @@ def can_recover_queryset(
     (empty, filtered, `select_related`, and/or simple `order_by`) with default
     `QuerySet` presentation state. Never mutates `qs`.
     """
+    query = _get_recovery_candidate(qs, allow_cached)
+    if query is None:
+        return None
+    return extract_recoverable_django_query(query, qs.model, for_delete=for_delete)
+
+
+def _get_recovery_candidate(qs: QuerySet, allow_cached: bool) -> sql.Query | None:
     if (
         qs._native_plan is not None
         or qs._native_combinator_plan is not None
@@ -631,7 +638,7 @@ def can_recover_queryset(
         or (not allow_cached and qs._result_cache is not None)
     ):
         return None
-    return extract_recoverable_django_query(qs._query, qs.model, for_delete=for_delete)
+    return qs._query
 
 
 def _attach_recovered_plan(
@@ -731,18 +738,41 @@ def try_build_recovered_clone(
     joins_mask: int,
     allow_cached: bool = False,
     for_delete: bool = False,
+    allow_empty: bool = False,
 ) -> QuerySet | None:
     """Fast-path native clone builder for `QuerySet` instances carrying a
     recoverable `sql.Query`. Never mutates `qs`.
     """
-    spec = can_recover_queryset(qs, allow_cached=allow_cached, for_delete=for_delete)
+    query = _get_recovery_candidate(qs, allow_cached)
+    if query is None:
+        return None
+    empty = (
+        allow_empty
+        and type(query) is sql.Query
+        and type(query.where) is WhereNode
+        and any(type(child) is NothingNode for child in query.where.children)
+    )
+    if empty:
+        if query.where.connector != AND or query.where.negated:
+            return None
+        query = query.clone()
+        query.where.children = [
+            child for child in query.where.children if type(child) is not NothingNode
+        ]
+    spec = extract_recoverable_django_query(query, qs.model, for_delete=for_delete)
     if spec is None:
         return None
     shell = _make_blank_shell(qs)
     if spec.filter_q is None and not spec.select_related_paths and not spec.order_by_terms:
         _attach_recovered_plan(shell, spec.schema, joins_mask)
-        return shell
-    return _apply_recovered_spec(shell, spec, joins_mask=joins_mask)
+    else:
+        shell = _apply_recovered_spec(shell, spec, joins_mask=joins_mask)
+        if shell is None:
+            return None
+    if empty:
+        shell._native_plan = shell._native_plan.with_empty()
+        shell._native_ops = _push_op(shell._native_ops, "empty", None)
+    return shell
 
 
 def try_recover_native_plan_on_clone(
