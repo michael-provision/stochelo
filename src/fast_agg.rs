@@ -424,7 +424,7 @@ pub mod py_fast_agg {
                 if kind == VAL_KIND_OTHER && !allow_other_col {
                     return Ok(None);
                 }
-                let column = ctx.resolve_joined_column(&mut hops, &join_key, field);
+                let (column, _) = ctx.resolve_joined_column(&mut hops, &join_key, field);
                 ctx.commit_hops(hops);
                 return Ok(Some((column, kind)));
             }

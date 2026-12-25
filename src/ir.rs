@@ -841,9 +841,30 @@ impl FilterNode {
         }
     }
 
+    pub fn retain_trimmed_joins(&mut self, keep: &mut impl FnMut(&str) -> bool) {
+        match self {
+            Self::TrimmedJoin { key, inner, .. } => {
+                inner.retain_trimmed_joins(keep);
+                if !keep(key) {
+                    *self = std::mem::replace(inner.as_mut(), Self::AlwaysTrue);
+                }
+            }
+            Self::Not(inner) => inner.retain_trimmed_joins(keep),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.retain_trimmed_joins(keep);
+                right.retain_trimmed_joins(keep);
+            }
+            _ => {}
+        }
+    }
+
     fn negated_join_strict(&self, fk_name: &str) -> bool {
         match self {
             Self::TrimmedJoin { key, is_null, .. } => key == fk_name && *is_null,
+            Self::Atom {
+                col_ref,
+                lookup: Lookup::IsNull(true),
+            } => col_ref.join_key.as_deref() == Some(fk_name),
             Self::Not(inner) => inner.join_strict(fk_name),
             Self::And(left, right) => {
                 left.negated_join_strict(fk_name) && right.negated_join_strict(fk_name)
@@ -1537,14 +1558,15 @@ pub fn combine_joins(
                 combined.push(cloned);
             }
 
-            // Promote any join that is not INNER on both sides to LEFT OUTER (via fk_nullable = true).
             for spec in &mut combined {
                 let inner_both = lhs_inner.contains(&spec.fk_name)
                     && rhs_inner_reused_in_lhs.contains(&spec.fk_name);
-                if !inner_both && !spec.fk_nullable {
+                let parent_is_outer = spec
+                    .parent_join_key
+                    .as_ref()
+                    .is_some_and(|parent| promoted_keys.contains(parent));
+                if !inner_both && (spec.fk_nullable || parent_is_outer) {
                     spec.fk_nullable = true;
-                    promoted_keys.push(spec.fk_name.clone());
-                } else if !inner_both {
                     promoted_keys.push(spec.fk_name.clone());
                 }
             }
@@ -1851,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn combine_joins_splits_mv_for_and_and_promotes_one_sided_for_or() {
+    fn combine_joins_splits_multi_valued_paths_and_preserves_required_joins() {
         use std::collections::HashSet;
 
         let mv_join = JoinSpec {
@@ -1909,7 +1931,7 @@ mod tests {
         };
         let empty_mv = HashSet::new();
         let or_res = combine_joins(
-            &[nn_fk_join],
+            std::slice::from_ref(&nn_fk_join),
             &f_fk,
             &[],
             &f_base,
@@ -1918,9 +1940,24 @@ mod tests {
             &empty_mv,
         );
         assert_eq!(or_res.joins.len(), 1);
-        assert!(or_res.joins[0].fk_nullable);
+        assert!(!or_res.joins[0].fk_nullable);
+        assert!(or_res.promoted_keys.is_empty());
+        let mut child = nn_fk_join;
+        child.parent_join_key = Some("items".to_string());
+        let nested = combine_joins(
+            &[mv_join, child],
+            &f_fk,
+            &[],
+            &f_base,
+            BitwiseOp::Or,
+            &mv,
+            &empty_mv,
+        );
+        assert_eq!(nested.promoted_keys, ["items", "creator"]);
         let combined_flt = combine_filters(f_fk, f_base, BitwiseOp::Or);
         let resolved = resolve_join_kinds(&or_res.joins, &combined_flt);
-        assert_eq!(resolved[0].1, JoinKind::LeftOuter);
+        assert_eq!(resolved[0].1, JoinKind::Inner);
+        let nested_resolved = resolve_join_kinds(&nested.joins, &combined_flt);
+        assert_eq!(nested_resolved[1].1, JoinKind::LeftOuter);
     }
 }

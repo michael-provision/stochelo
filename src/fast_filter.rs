@@ -1749,11 +1749,23 @@ pub mod py_fast_filter {
             hops: &mut Vec<ResolvedHop<'py>>,
             join_key: &str,
             field: &FastFieldMeta,
-        ) -> ColRef {
+        ) -> (ColRef, bool) {
             let mut column = ColRef {
                 join_key: resolve_mti_join_key(Some(join_key), field.parent_join_key.as_deref()),
                 col: field.column.clone(),
             };
+            let mut nullable = field.nullable;
+            self.trim_joined_column(hops, &mut column, &mut nullable);
+            (column, nullable)
+        }
+
+        fn trim_joined_column(
+            &self,
+            hops: &mut Vec<ResolvedHop<'py>>,
+            column: &mut ColRef,
+            nullable: &mut bool,
+        ) -> Option<String> {
+            let mut trimmed = None;
             while let Some((edge, prior)) = hops.split_last() {
                 if edge.is_mti_parent
                     || edge.is_multi_valued
@@ -1771,11 +1783,15 @@ pub mod py_fast_filter {
                 if fk.fk_col != edge.left_col {
                     break;
                 }
+                if trimmed.is_none() {
+                    trimmed = column.join_key.take();
+                }
                 column.join_key.clone_from(&edge.parent_join_key);
                 column.col.clone_from(&edge.left_col);
+                *nullable = fk.nullable;
                 hops.pop();
             }
-            column
+            trimmed
         }
 
         pub(crate) fn commit_hops(&mut self, hops: Vec<ResolvedHop<'py>>) {
@@ -2236,7 +2252,7 @@ pub mod py_fast_filter {
             &mut self,
             lhs_field: &FastFieldMeta,
             lookup: StdLookup,
-            col_join_key: Option<String>,
+            col_ref: ColRef,
             hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
         ) -> PyResult<AtomCompileResult<'py>> {
@@ -2276,10 +2292,7 @@ pub mod py_fast_filter {
                     self.commit_hops(hops);
                     return Ok(AtomCompileResult::Node(
                         FilterNode::ExprCmp {
-                            lhs: ScalarExpr::Col(ColRef {
-                                join_key: col_join_key,
-                                col: lhs_field.column.clone(),
-                            }),
+                            lhs: ScalarExpr::Col(col_ref),
                             op: cmp_op,
                             rhs: Some(ScalarExpr::Col(rhs_col_ref)),
                             guard_lhs_null: true,
@@ -2296,7 +2309,7 @@ pub mod py_fast_filter {
                 if self.is_annotated_name(f_parts[0])? {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                let Some((rhs_hops, rhs_target_meta, rhs_join_key)) =
+                let Some((mut rhs_hops, rhs_target_meta, rhs_join_key)) =
                     self.resolve_forward_fk_chain_only(&f_parts[..f_parts.len() - 1])?
                 else {
                     return Ok(AtomCompileResult::Fallback);
@@ -2308,31 +2321,13 @@ pub mod py_fast_filter {
                 if !kinds_comparable(lhs_kind, rhs_field.value_kind()) {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                let last_hop = rhs_hops.last().unwrap();
-                let is_trimmed_fk = rhs_field.parent_join_key.is_none()
-                    && !last_hop.is_mti_parent
-                    && rhs_field.column == last_hop.right_col;
-                let guard_rhs_null = if is_trimmed_fk {
-                    last_hop.nullable
-                } else {
-                    rhs_field.nullable
-                };
-                let eff_rhs_jk = resolve_mti_join_key(
-                    Some(&rhs_join_key),
-                    rhs_field.parent_join_key.as_deref(),
-                );
-                let rhs_col_ref = ColRef {
-                    join_key: eff_rhs_jk,
-                    col: rhs_field.column.clone(),
-                };
+                let (rhs_col_ref, guard_rhs_null) =
+                    self.resolve_joined_column(&mut rhs_hops, &rhs_join_key, rhs_field);
                 self.commit_hops(hops);
                 self.commit_hops(rhs_hops);
                 return Ok(AtomCompileResult::Node(
                     FilterNode::ExprCmp {
-                        lhs: ScalarExpr::Col(ColRef {
-                            join_key: col_join_key,
-                            col: lhs_field.column.clone(),
-                        }),
+                        lhs: ScalarExpr::Col(col_ref),
                         op: cmp_op,
                         rhs: Some(ScalarExpr::Col(rhs_col_ref)),
                         guard_lhs_null: true,
@@ -2358,10 +2353,7 @@ pub mod py_fast_filter {
                 self.commit_hops(hops);
                 return Ok(AtomCompileResult::Node(
                     FilterNode::ExprCmp {
-                        lhs: ScalarExpr::Col(ColRef {
-                            join_key: col_join_key,
-                            col: lhs_field.column.clone(),
-                        }),
+                        lhs: ScalarExpr::Col(col_ref),
                         op: cmp_op,
                         rhs: Some(ScalarExpr::OuterCol {
                             col_ref: ColRef {
@@ -2506,7 +2498,7 @@ pub mod py_fast_filter {
             field_lookup_name: &str,
             is_reverse_rel: bool,
             reverse_target_model: Option<&Py<PyAny>>,
-            col_join_key: Option<String>,
+            col_ref: ColRef,
             hops: Vec<ResolvedHop<'py>>,
             inner_qs: &Bound<'py, PyAny>,
         ) -> PyResult<AtomCompileResult<'py>> {
@@ -2522,12 +2514,7 @@ pub mod py_fast_filter {
                 .getattr(intern!(self.py, "_native_combinator_plan"))?
                 .is_none()
             {
-                return self.compile_in_combinator_subquery(
-                    lhs_field,
-                    col_join_key,
-                    hops,
-                    inner_qs,
-                );
+                return self.compile_in_combinator_subquery(lhs_field, col_ref, hops, inner_qs);
             }
             if !inner_qs
                 .getattr(intern!(self.py, "_result_cache"))?
@@ -2729,10 +2716,7 @@ pub mod py_fast_filter {
             self.commit_hops(hops);
             Ok(AtomCompileResult::Node(
                 FilterNode::InSubquery {
-                    col_ref: ColRef {
-                        join_key: col_join_key,
-                        col: lhs_field.column.clone(),
-                    },
+                    col_ref,
                     subq: Box::new(subq),
                 },
                 None,
@@ -2743,7 +2727,7 @@ pub mod py_fast_filter {
         fn compile_in_combinator_subquery(
             &mut self,
             lhs_field: &FastFieldMeta,
-            col_join_key: Option<String>,
+            col_ref: ColRef,
             hops: Vec<ResolvedHop<'py>>,
             inner_qs: &Bound<'py, PyAny>,
         ) -> PyResult<AtomCompileResult<'py>> {
@@ -2865,10 +2849,7 @@ pub mod py_fast_filter {
             self.new_opaque_values.extend(sub_opaque);
             self.commit_hops(hops);
             let node = FilterNode::CombinatorSubquery {
-                col_ref: ColRef {
-                    join_key: col_join_key,
-                    col: lhs_field.column.clone(),
-                },
+                col_ref,
                 subplan: Box::new(subplan),
             };
             if crate::windows::filter_window_flags(&node).0 {
@@ -3087,7 +3068,10 @@ pub mod py_fast_filter {
                         return self.compile_f_or_outer_ref_rhs(
                             pk_field,
                             StdLookup::Exact,
-                            Some(join_key),
+                            ColRef {
+                                join_key: Some(join_key),
+                                col: pk_field.column.clone(),
+                            },
                             hops,
                             val,
                         );
@@ -3119,7 +3103,10 @@ pub mod py_fast_filter {
                             "pk",
                             true,
                             Some(&target_meta.model),
-                            Some(join_key),
+                            ColRef {
+                                join_key: Some(join_key),
+                                col: pk_field.column.clone(),
+                            },
                             hops,
                             val,
                         );
@@ -3216,7 +3203,7 @@ pub mod py_fast_filter {
             field_lookup_name: &str,
             lookup: StdLookup,
             col_join_key: Option<String>,
-            hops: Vec<ResolvedHop<'py>>,
+            mut hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
             current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
@@ -3224,6 +3211,56 @@ pub mod py_fast_filter {
                 return Ok(AtomCompileResult::Fallback);
             }
 
+            let mut col_ref = ColRef {
+                join_key: col_join_key,
+                col: field.column.clone(),
+            };
+            let mut nullable = field.nullable;
+            let trimmed = if hops.is_empty() {
+                (field.is_fk && owner_schema.forward_fks.contains_key(&field.field_name))
+                    .then(|| field.field_name.clone())
+            } else {
+                self.trim_joined_column(&mut hops, &mut col_ref, &mut nullable)
+            };
+            let result = self.build_column_atom(
+                field,
+                field_lookup_name,
+                lookup,
+                col_ref,
+                nullable,
+                hops,
+                val,
+                current_negated,
+            )?;
+            match (trimmed, result) {
+                (Some(key), AtomCompileResult::Node(inner, snapshot)) => {
+                    let is_null = (lookup == StdLookup::IsNull && val.is_truthy()?)
+                        || (lookup == StdLookup::Exact && val.is_none());
+                    Ok(AtomCompileResult::Node(
+                        FilterNode::TrimmedJoin {
+                            key,
+                            is_null,
+                            inner: Box::new(inner),
+                        },
+                        snapshot,
+                    ))
+                }
+                (_, result) => Ok(result),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_column_atom(
+            &mut self,
+            field: &FastFieldMeta,
+            field_lookup_name: &str,
+            lookup: StdLookup,
+            col_ref: ColRef,
+            nullable: bool,
+            hops: Vec<ResolvedHop<'py>>,
+            val: &Bound<'py, PyAny>,
+            current_negated: bool,
+        ) -> PyResult<AtomCompileResult<'py>> {
             if lookup == StdLookup::IsNull {
                 if !val.is_instance_of::<PyBool>() {
                     return Ok(AtomCompileResult::Fallback);
@@ -3232,10 +3269,7 @@ pub mod py_fast_filter {
                 self.commit_hops(hops);
                 return Ok(AtomCompileResult::Node(
                     FilterNode::Atom {
-                        col_ref: ColRef {
-                            join_key: col_join_key,
-                            col: field.column.clone(),
-                        },
+                        col_ref,
                         lookup: Lookup::IsNull(is_null),
                     },
                     None,
@@ -3250,7 +3284,7 @@ pub mod py_fast_filter {
             if (vt_addr == self.types.f_type_addr || vt_addr == self.types.outer_ref_type_addr)
                 && lookup.to_expr_cmp_op().is_some()
             {
-                return self.compile_f_or_outer_ref_rhs(field, lookup, col_join_key, hops, val);
+                return self.compile_f_or_outer_ref_rhs(field, lookup, col_ref, hops, val);
             }
 
             match lookup {
@@ -3266,10 +3300,7 @@ pub mod py_fast_filter {
                     self.commit_hops(hops);
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: col_join_key,
-                                col: field.column.clone(),
-                            },
+                            col_ref,
                             lookup: compiled_lookup,
                         },
                         None,
@@ -3292,10 +3323,7 @@ pub mod py_fast_filter {
                     self.commit_hops(hops);
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: col_join_key,
-                                col: field.column.clone(),
-                            },
+                            col_ref,
                             lookup: compiled_lookup,
                         },
                         None,
@@ -3311,7 +3339,7 @@ pub mod py_fast_filter {
                                 field_lookup_name,
                                 false,
                                 None,
-                                col_join_key,
+                                col_ref,
                                 hops,
                                 val,
                             );
@@ -3344,17 +3372,14 @@ pub mod py_fast_filter {
                     let or_is_null = self.types.in_none_excludes_null
                         && current_negated
                         && has_null
-                        && (field.nullable || hops.iter().any(|h| h.nullable));
+                        && (nullable || hops.iter().any(|h| h.nullable));
 
                     if !has_non_null {
                         if or_is_null {
                             self.commit_hops(hops);
                             return Ok(AtomCompileResult::Node(
                                 FilterNode::Atom {
-                                    col_ref: ColRef {
-                                        join_key: col_join_key,
-                                        col: field.column.clone(),
-                                    },
+                                    col_ref,
                                     lookup: Lookup::IsNull(true),
                                 },
                                 snap_val,
@@ -3364,10 +3389,6 @@ pub mod py_fast_filter {
                     }
 
                     self.commit_hops(hops);
-                    let col_ref = ColRef {
-                        join_key: col_join_key,
-                        col: field.column.clone(),
-                    };
                     if or_is_null {
                         let non_nulls: Vec<SqlParam> =
                             params.into_iter().filter(|p| !p.is_null()).collect();
@@ -3428,10 +3449,7 @@ pub mod py_fast_filter {
                     self.commit_hops(hops);
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: col_join_key,
-                                col: field.column.clone(),
-                            },
+                            col_ref,
                             lookup: Lookup::Range(lo_p, hi_p),
                         },
                         snap_val,
@@ -3457,10 +3475,7 @@ pub mod py_fast_filter {
                     self.commit_hops(hops);
                     Ok(AtomCompileResult::Node(
                         FilterNode::Atom {
-                            col_ref: ColRef {
-                                join_key: col_join_key,
-                                col: field.column.clone(),
-                            },
+                            col_ref,
                             lookup: compiled_lookup,
                         },
                         None,
