@@ -64,7 +64,7 @@ from django.db.models.query import (
 from django.db.models.query_utils import FilteredRelation
 from django.db.models.sql.query import EXPLAIN_OPTIONS_PATTERN
 from django.utils.functional import empty as _EMPTY_SETTING
-from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
+from django.db.models.signals import class_prepared, post_delete, post_save, pre_delete, pre_save
 from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
@@ -11506,6 +11506,18 @@ def _invalidate_queryset_getitem_cache() -> None:
             method.__defaults__ = method.__defaults__
 
 
+def _guard_contenttype_managers(**kwargs: Any) -> None:
+    module = sys.modules.get("django.contrib.contenttypes.fields")
+    if module is None and hasattr(sys.modules.get("django.contrib.contenttypes.models"), "ContentType"):
+        from django.contrib.contenttypes import fields as module
+    if not hasattr(module, "sync_to_async"):
+        return
+    if module not in _ORIG_RELATED_BRIDGES:
+        _ORIG_RELATED_BRIDGES[module] = module.sync_to_async
+        module.sync_to_async = guard_related_manager_fallback(module.sync_to_async)
+    class_prepared.disconnect(_guard_contenttype_managers)
+
+
 def install(
     *,
     accelerate_migrations: bool = True,
@@ -11658,10 +11670,11 @@ def install(
         _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
         _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
-    for module in (_rel_desc_mod, _ct_fields_mod):
-        if module is not None and hasattr(module, "sync_to_async"):
-            _ORIG_RELATED_BRIDGES[module] = module.sync_to_async
-            module.sync_to_async = guard_related_manager_fallback(module.sync_to_async)
+    if hasattr(_rel_desc_mod, "sync_to_async"):
+        _ORIG_RELATED_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
+        _rel_desc_mod.sync_to_async = guard_related_manager_fallback(_rel_desc_mod.sync_to_async)
+    class_prepared.connect(_guard_contenttype_managers)
+    _guard_contenttype_managers()
 
     if accelerate_post_migrate:
         install_post_migrate_accel()
@@ -11720,10 +11733,12 @@ def uninstall() -> None:
         from django.db.models.fields import related_descriptors as _rel_desc_mod
 
         _rel_desc_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["related_descriptors"]
-    if "contenttypes_fields" in _ORIG_PREFETCH_FUNCS:
-        _ct_fields_mod = sys.modules.get("django.contrib.contenttypes.fields")
-        if _ct_fields_mod is not None:
-            _ct_fields_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["contenttypes_fields"]
+    class_prepared.disconnect(_guard_contenttype_managers)
+    _ct_fields_mod = sys.modules.get("django.contrib.contenttypes.fields")
+    if getattr(_ct_fields_mod, "prefetch_related_objects", None) is _patched_prefetch_related_objects_fn:
+        _ct_fields_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS.get(
+            "contenttypes_fields", _ORIG_PREFETCH_FUNCS["query"]
+        )
     _ORIG_PREFETCH_FUNCS.clear()
     for module, bridge in _ORIG_RELATED_BRIDGES.items():
         module.sync_to_async = bridge

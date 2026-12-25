@@ -1303,6 +1303,41 @@ def test_async_concurrent_prefetch_related_and_pgbouncer_postgres(pg_setup):
         asyncio.run(_check_zero_prepared_statements())
 
 
+def test_late_generic_manager_respects_transactions(pg_setup):
+    import subprocess
+    import sys
+
+    code = """
+import asyncio
+import sys
+from asgiref.sync import sync_to_async
+import pytest
+import stochelo
+
+sys.path.insert(0, sys.argv[1])
+with stochelo.patch_django(), stochelo.direct_driver():
+    from test_async_coverage import W17Author, W17GenericNote, _register_alias, _pg_cfg
+    from django.contrib.contenttypes import fields
+    from django.db import NotSupportedError, models
+
+    _register_alias("late", _pg_cfg())
+    manager = W17Author.objects.using("late").first().generic_notes
+
+    async def write():
+        async with stochelo.aatomic(using="late"):
+            await manager.acreate(body="escaped")
+
+    with pytest.raises(NotSupportedError, match="separate connection"):
+        asyncio.run(write())
+    assert not W17GenericNote.objects.using("late").filter(body="escaped").exists()
+
+assert fields.sync_to_async is sync_to_async
+if hasattr(fields, "prefetch_related_objects"):
+    assert fields.prefetch_related_objects is models.query.prefetch_related_objects
+"""
+    subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__)], check=True)
+
+
 def test_async_prefetch_sound_fallback_no_partial_leak_postgres(pg_setup):
     uni_alias, std_alias, _pgb_alias, _seeded = pg_setup
 
