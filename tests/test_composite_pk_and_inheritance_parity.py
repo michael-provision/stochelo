@@ -61,6 +61,24 @@ class CpiUser(models.Model):
         ordering = ["tenant_id", "id"]
 
 
+class CpiTextKey(models.Model):
+    code = models.CharField(max_length=12, primary_key=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_text_key"
+
+
+class CpiImplicitKey(models.Model):
+    pk = models.CompositePrimaryKey("number", "code")
+    number = models.IntegerField(default=0)
+    code = models.CharField(max_length=12)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_implicit_key"
+
+
 class CpiDefaultKey(models.Model):
     pk = models.CompositePrimaryKey("tenant_id", "number")
     tenant_id = models.IntegerField()
@@ -366,6 +384,8 @@ class CpiTag(models.Model):
 CONCRETE_MODELS = (
     CpiTenant,
     CpiUser,
+    CpiTextKey,
+    CpiImplicitKey,
     CpiDefaultKey,
     CpiComment,
     CpiArticle,
@@ -1583,6 +1603,60 @@ def test_composite_bulk_update_partial_failure(pg_read_env):
     with stochelo.patch_django(), stochelo.direct_driver():
         for alias in (stock, native):
             asyncio.run(write(alias))
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_create_missing_key_components(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def create(alias):
+        with transaction.atomic(using=alias):
+            assert CpiTextKey.objects.using(alias).create(pk=None).pk == ""
+            entries = CpiImplicitKey.objects.using(alias)
+            assert entries.create(pk=(2, None)).pk == (2, "")
+            assert entries.create(code="omitted").pk == (0, "omitted")
+            with pytest.raises(IntegrityError), transaction.atomic(using=alias):
+                entries.create(number=None, code="explicit")
+            assert not entries.filter(code="explicit").exists()
+            batch = [CpiImplicitKey(pk=(3, None)), CpiImplicitKey(pk=(4, "ok"))]
+            entries.bulk_create(batch)
+            assert [obj.pk for obj in batch] == [(3, ""), (4, "ok")]
+            assert entries.get(number=3).code == ""
+            transaction.set_rollback(True, using=alias)
+
+    create(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            create(alias)
+
+
+def test_async_create_missing_key_components(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def create(alias):
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                assert (await CpiTextKey.objects.using(alias).acreate(pk=None)).pk == ""
+                entries = CpiImplicitKey.objects.using(alias)
+                obj, created = await entries.aget_or_create(pk=(2, None))
+                assert created and obj.pk == (2, "")
+                with pytest.raises(IntegrityError):
+                    async with stochelo.aatomic(using=alias):
+                        await entries.acreate(pk=None)
+                row = await CpiDefaultKey.objects.using(alias).acreate(pk=(3, None), label="new")
+                assert row.pk == (3, 1)
+                batch = [CpiImplicitKey(pk=(3, None)), CpiImplicitKey(pk=(4, "ok"))]
+                await entries.abulk_create(batch)
+                assert [obj.pk for obj in batch] == [(3, ""), (4, "ok")]
+                assert (await entries.aget(number=3)).code == ""
+                raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(create(alias))
 
 
 @pytest.mark.parametrize("mode", ["full", "partial", "deferred"])

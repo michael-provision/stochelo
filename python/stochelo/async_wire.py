@@ -164,7 +164,6 @@ from stochelo.schema import (
     ModelNativeSchema,
     ReverseRelSpec,
     _signal_has_listeners,
-    apply_bulk_auto_now_fields,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -209,6 +208,7 @@ from stochelo.upserts import (
     clear_refresh_caches,
     iter_bulk_create_statements,
     needs_bulk_returning_plan,
+    prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
     prepare_save_insert,
     try_fast_create_instance_and_params,
@@ -7956,24 +7956,7 @@ async def patched_abulk_create_impl(
         if type(obj) is not model_cls:
             return await _fb("unsupported_filter_or_value")
 
-    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
-
-    objs_with_pk: list[Any] = []
-    objs_without_pk: list[Any] = []
-    auto_fields = schema.auto_now_or_add_fields
-    if auto_fields:
-        apply_bulk_auto_now_fields(objs_list, auto_fields)
-    for obj in objs_list:
-        if (
-            not schema.pk_is_auto
-            and obj.__dict__.get(pk_attname) is None
-            and schema.pk_spec.field.has_default()
-        ):
-            obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
-            objs_without_pk.append(obj)
-        else:
-            objs_with_pk.append(obj)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
 
     if objs_without_pk and not schema.insert_columns_without_pk:
         return await _fb("unsupported_write_option")

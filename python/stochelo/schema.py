@@ -3537,7 +3537,7 @@ def _build_fast_create_meta(schema: ModelNativeSchema) -> NativeFastCreateMeta |
     if "pk" not in seen_kw:
         kwarg_entries.append(("pk", pk_idx, False))
 
-    pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default())
+    pk_has_default = bool(opts.pk.has_default() or opts.pk.has_db_default() or opts.pk.empty_strings_allowed)
     return NativeFastCreateMeta(
         model,
         ModelState,

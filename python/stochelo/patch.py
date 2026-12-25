@@ -134,7 +134,6 @@ from stochelo.bridge import (
     prepare_create_payload,
     prepare_internal_update_assignments,
     prepare_pg_update_binding,
-    prepare_related_fields_for_bulk,
     retire_overlapping_mv_joins,
     prepare_update_assignments,
     resolve_db_params,
@@ -203,7 +202,6 @@ from stochelo.schema import (
     ModelNativeSchema,
     _field_supports_native_insert,
     _signal_has_listeners,
-    apply_bulk_auto_now_fields,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -254,6 +252,7 @@ from stochelo.upserts import (
     native_model_save,
     native_update_or_create,
     needs_bulk_returning_plan,
+    prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
     suppress_nested_fallback_telemetry,
     try_fast_create_instance_and_params,
@@ -8688,10 +8687,6 @@ def _patched_bulk_create(
         return objs_list
 
     pk_attname = schema.pk_spec.attname
-    objs_with_pk: list[Any] = []
-    objs_without_pk: list[Any] = []
-
-    auto_fields = schema.auto_now_or_add_fields
 
     for obj in objs_list:
         if type(obj) is not model_cls:
@@ -8700,24 +8695,18 @@ def _patched_bulk_create(
                 self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
             )
 
-    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
 
-    if auto_fields:
-        apply_bulk_auto_now_fields(objs_list, auto_fields)
-
-    for obj in objs_list:
-        if schema.is_composite_pk:
-            for pks in schema.pk_specs:
-                if obj.__dict__.get(pks.attname) is None and pks.field.has_default():
-                    obj.__dict__[pks.attname] = pks.field.get_default()
-        elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
-            obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
-            objs_without_pk.append(obj)
-        else:
-            objs_with_pk.append(obj)
-
-    if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
+    if objs_without_pk and (
+        (not schema.insert_columns_without_pk and not schema.generated_fields)
+        or (
+            conn.vendor == "sqlite"
+            and not ignore_conflicts
+            and not schema.is_composite_pk
+            and schema.pk_spec.is_fast_int
+            and not schema.pk_spec.field.db_returning
+        )
+    ):
         record_fallback_execution("unsupported_write_option")
         return _ORIG_METHODS["bulk_create"](
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts

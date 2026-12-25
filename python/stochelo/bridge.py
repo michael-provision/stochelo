@@ -11369,6 +11369,8 @@ def prepare_create_payload(
 
     for key, val in kwargs.items():
         if schema.is_composite_pk and key == "pk":
+            if val is None:
+                val = (None,) * len(schema.pk_specs)
             if not isinstance(val, (tuple, list)) or len(val) != len(schema.pk_specs):
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
             for pks, pk_v in zip(schema.pk_specs, val):
@@ -11487,32 +11489,25 @@ def prepare_create_payload(
         provided_db_by_attname[spec.attname] = db_p
 
     pk_attname = schema.pk_spec.attname
-    if schema.is_composite_pk:
+    if not schema.pk_is_auto:
         for pks in schema.pk_specs:
-            if provided_py_by_attname.get(pks.attname) is None and pks.field.has_default():
-                gen_pk = pks.field.get_default()
-                ok_pk, pk_db, pk_py = _prep_write_scalar(pks, gen_pk)
-                if not ok_pk:
+            if pks.attname not in provided_py_by_attname or provided_py_by_attname[pks.attname] is not None:
+                continue
+            if type(pks.field).get_pk_value_on_save is not models.Field.get_pk_value_on_save:
+                return False, None, None, None, False, (), "custom_field_presave_or_default"
+            gen_pk = pks.field.get_pk_value_on_save(None)
+            if isinstance(gen_pk, DatabaseDefault):
+                if not (pks.has_const_db_default or pks.has_now_db_default):
                     return False, None, None, None, False, (), "custom_field_presave_or_default"
-                provided_py_by_attname[pks.attname] = pk_py
-                provided_db_by_attname[pks.attname] = pk_db
-        include_pk = True
-    else:
-        if (
-            not schema.pk_is_auto
-            and provided_py_by_attname.get(pk_attname) is None
-            and schema.pk_spec.field.has_default()
-        ):
-            gen_pk = schema.pk_spec.field.get_default()
-            ok_pk, pk_db, pk_py = _prep_write_scalar(schema.pk_spec, gen_pk)
+                explicit_db_default_attnames.add(pks.attname)
+                continue
+            ok_pk, pk_db, pk_py = _prep_write_scalar(pks, gen_pk)
             if not ok_pk:
                 return False, None, None, None, False, (), "custom_field_presave_or_default"
-            provided_py_by_attname[pk_attname] = pk_py
-            provided_db_by_attname[pk_attname] = pk_db
+            provided_py_by_attname[pks.attname] = pk_py
+            provided_db_by_attname[pks.attname] = pk_db
 
-        explicit_pk = provided_py_by_attname.get(pk_attname)
-        include_pk = (not schema.pk_is_auto) or (explicit_pk is not None)
-
+    include_pk = not schema.pk_is_auto or provided_py_by_attname.get(pk_attname) is not None
     insert_fields = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
     db_params: list[Any] = []
     all_values: list[Any] = []
