@@ -2740,8 +2740,8 @@ def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["filter"](target, *args, **kwargs)
-    if self._native_combinator_op is not None:
-        check_not_supported_on_combinator(self, "filter")
+    if self._native_combinator_op is not None or self._query is not None:
+        _patched_not_support_combined_queries(self, "filter")
     if type(self) is QuerySet:
         return _patched_filter_or_exclude(self, False, args, kwargs)
     return self._filter_or_exclude(False, args, kwargs)
@@ -2755,8 +2755,8 @@ def _patched_exclude(self: QuerySet, *args, **kwargs) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["exclude"](target, *args, **kwargs)
-    if self._native_combinator_op is not None:
-        check_not_supported_on_combinator(self, "exclude")
+    if self._native_combinator_op is not None or self._query is not None:
+        _patched_not_support_combined_queries(self, "exclude")
     if type(self) is QuerySet:
         return _patched_filter_or_exclude(self, True, args, kwargs)
     return self._filter_or_exclude(True, args, kwargs)
@@ -4132,8 +4132,8 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["select_related"](target, *fields)
-    if self._native_combinator_op is not None:
-        check_not_supported_on_combinator(self, "select_related")
+    if self._native_combinator_op is not None or self._query is not None:
+        _patched_not_support_combined_queries(self, "select_related")
     if self._fields is not None:
         raise TypeError("Cannot call select_related() after .values() or .values_list()")
 
@@ -4317,8 +4317,8 @@ def _patched_defer(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["defer"](target, *fields)
-    if self._native_combinator_op is not None:
-        check_not_supported_on_combinator(self, "defer")
+    if self._native_combinator_op is not None or self._query is not None:
+        _patched_not_support_combined_queries(self, "defer")
     if self._fields is not None:
         raise TypeError("Cannot call defer() after .values() or .values_list()")
     plan = _ensure_native_plan(self)
@@ -4364,6 +4364,8 @@ def _patched_only(self: QuerySet, *fields) -> QuerySet:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["only"](target, *fields)
+    if self._native_combinator_op is not None or self._query is not None:
+        _patched_not_support_combined_queries(self, "only")
     if self._fields is not None:
         raise TypeError("Cannot call only() after .values() or .values_list()")
     if fields == (None,):
