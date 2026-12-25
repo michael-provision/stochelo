@@ -38,6 +38,7 @@ from django.db.models.aggregates import AggregateFilter
 from django.db.models.base import ModelState
 from django.db.models.expressions import (
     BaseExpression,
+    Col,
     Combinable,
     DatabaseDefault,
     Exists,
@@ -111,6 +112,7 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     prepare_count_plan,
+    prepare_exists_plan,
     build_native_agg,
     build_native_distinct_fields,
     build_native_filter,
@@ -2729,6 +2731,8 @@ def _filter_or_exclude_inplace_materialized(
         if new_mv:
             self._native_sticky_used_mv = sticky_used_mv | new_mv
             self._native_state_mask |= _MASK_STICKY_MV
+        if having_filter is not None:
+            _with_correlated_groups(self, plan)
         return
 
     if self._query is None:
@@ -2764,6 +2768,67 @@ def _patched_exclude(self: QuerySet, *args, **kwargs) -> QuerySet:
     if type(self) is QuerySet:
         return _patched_filter_or_exclude(self, True, args, kwargs)
     return self._filter_or_exclude(True, args, kwargs)
+
+
+def _can_group_correlated_expression(query: sql.Query, having: Any, expr: Any) -> bool:
+    if len(list(having.leaves())) != 1 or any(
+        ann.contains_subquery for ann in query.annotation_select.values()
+    ):
+        return False
+    for part in expr.flatten():
+        if isinstance(part, Value):
+            return False
+        if isinstance(part, sql.Query) and any(
+            not isinstance(getattr(leaf, "rhs", None), Col) for leaf in part.where.leaves()
+        ):
+            return False
+    return True
+
+
+def _with_correlated_groups(qs: QuerySet, previous: NativeQueryPlan) -> QuerySet:
+    plan = qs._native_plan
+    if qs._fields is None or not qs._native_group_by:
+        return qs
+    if not plan.has_subquery():
+        if previous.has_subquery():
+            qs._native_plan = plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
+        return qs
+
+    query = _build_django_query_from_native(qs)
+    groups = list(qs._native_group_by)
+    grouped = _group_by_identity_keys(groups)
+
+    def add_columns(columns):
+        for column in columns:
+            if type(column) is Col and column.alias == query.base_table:
+                item = ("col", (None, column.target.column))
+                if item not in grouped:
+                    groups.append(item)
+                    grouped.add(item)
+
+    if isinstance(query.group_by, tuple):
+        add_columns(query.group_by)
+    _, having, _ = query.where.split_having_qualify()
+    if having:
+        columns = having.get_group_by_cols()
+        add_columns(columns)
+        for column in columns:
+            if not column.contains_subquery:
+                continue
+            if all(
+                c.alias == query.base_table and ("col", (None, c.target.column)) in grouped
+                for c in query._gen_cols([column], include_external=True)
+            ):
+                continue
+            if not _can_group_correlated_expression(query, having, column):
+                _materialize_django_query(qs, "has_annotations_or_expressions")
+                return qs
+    qs._native_group_by = tuple(groups)
+    for name, ann in query.annotation_select.items():
+        if ("expr", name) not in grouped and isinstance(ann, (Subquery, sql.Query)):
+            add_columns(ann.get_group_by_cols())
+    qs._native_plan = plan.with_group_by_items(_group_by_items_to_rust(groups))
+    return qs
 
 
 def _apply_native_annotate(
@@ -3039,7 +3104,9 @@ def _apply_native_annotate(
                     if packs_list is not None:
                         packs_list.append((alias, new_sql_idx))
 
-        if next_has_agg:
+        if was_agg and added_has_window:
+            return _fallback("has_annotations_or_expressions")
+        if added_has_agg:
             group_terms: list[tuple[str, Any]] = []
             seen_cols: set[tuple[str | None, str]] = set()
             seen_expr_aliases: set[str] = set()
@@ -3076,6 +3143,21 @@ def _apply_native_annotate(
                 and _group_by_identity_keys(group_terms) != _group_by_identity_keys(next_group_by)
             ):
                 return _fallback("has_annotations_or_expressions")
+            if (
+                was_agg
+                and _has_op_kind(self._native_ops, ("filter", "filter_sticky", "combine"))
+                and any(k == "col" and p not in seen_cols for k, p in next_group_by)
+            ):
+                query = _build_django_query_from_native(self)
+                _, having, _ = query.where.split_having_qualify()
+                if having:
+                    for column in having.get_group_by_cols():
+                        if type(column) is not Col or column.alias != query.base_table:
+                            return _fallback("has_annotations_or_expressions")
+                        ref = (None, column.target.column)
+                        if ref not in seen_cols:
+                            seen_cols.add(ref)
+                            group_terms.append(("col", ref))
             if all(k == "col" for k, _ in group_terms):
                 next_plan = next_plan.with_group_by([p for _, p in group_terms])
             else:
@@ -3177,7 +3259,7 @@ def _apply_native_annotate(
     new_ann_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
     if new_ann_raw_sqls:
         clone._native_raw_sqls = self._native_raw_sqls + new_ann_raw_sqls
-    return clone
+    return _with_correlated_groups(clone, plan)
 
 
 def _patched_annotate(self: QuerySet, *args, **kwargs) -> QuerySet:
@@ -4231,13 +4313,11 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         cur_gb = self._native_group_by
         grp_col_set = {p for k, p in cur_gb if k == "col"}
         if not all(ref in grp_col_set for ref in self._native_schema.select_refs):
-            selected_expr_aliases = {
+            allowed_grp_exprs = frozenset(
                 p[0]
                 for k, p in self._native_select_items
-                if k == "expr" and not p[1].contains_agg
-            }
-            grp_expr_aliases = {p[0] for k, p in cur_gb if k == "expr"}
-            allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
+                if k == "expr" and not p[1].contains_agg and not p[1].contains_window
+            )
     raw_sql_seq_before = get_raw_sql_seq()
     order_items, required_joins, reason, has_non_col = build_native_order_by(
         self._native_schema,
@@ -4932,7 +5012,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return clone
+    return _with_correlated_groups(clone, plan)
 
 
 def _patched_values_list(
@@ -5138,7 +5218,7 @@ def _patched_values_list(
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return clone
+    return _with_correlated_groups(clone, plan)
 
 
 def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
@@ -6783,7 +6863,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             )
 
     for_update = self._native_for_update
-    exec_plan = plan
+    exec_plan = prepare_exists_plan(self, plan)
     distinct_aliases = exec_plan.distinct_on_aliases()
     if distinct_aliases and self._fields is None:
         ann_select_items_ex: list[tuple[str, Any]] = []

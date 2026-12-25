@@ -2132,6 +2132,7 @@ fn push_group_by_with_order_cols(
         return;
     }
     out.push_str(" GROUP BY ");
+    let mut group_subqueries = *subq_counter;
     let mut emitted_cols: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
     let mut emitted_exprs: Vec<&ScalarExpr> = Vec::new();
     let mut emitted_ordinals: Vec<usize> = Vec::new();
@@ -2176,7 +2177,7 @@ fn push_group_by_with_order_cols(
                         base_qualifier,
                         joins,
                         outer_ctx,
-                        subq_counter,
+                        &mut group_subqueries,
                         expr,
                     );
                     emitted_exprs.push(expr);
@@ -2185,10 +2186,28 @@ fn push_group_by_with_order_cols(
             }
         }
     }
-    for term in order_by {
-        if let OrderTarget::Col(cref) = &term.target
-            && !emitted_cols.contains(&cref)
+    for (index, item) in select_items.unwrap_or_default().iter().enumerate() {
+        if let SelectItem::Expr { expr, .. } = item
+            && !emitted_exprs.contains(&expr)
+            && groupable_projection(expr)
         {
+            let _ = write!(out, ", {}", index + 1);
+            emitted_exprs.push(expr);
+        }
+    }
+    let projected_cols = select_items
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Col(col) => Some(col),
+            _ => None,
+        });
+    let ordered_cols = order_by.iter().filter_map(|term| match &term.target {
+        OrderTarget::Col(col) => Some(col),
+        _ => None,
+    });
+    for cref in projected_cols.chain(ordered_cols) {
+        if !emitted_cols.contains(&cref) {
             if emitted_count > 0 {
                 out.push_str(", ");
             }
@@ -3831,6 +3850,41 @@ pub fn compile_count_with_options(
     )
 }
 
+pub(crate) fn groupable_projection(expr: &ScalarExpr) -> bool {
+    !matches!(
+        expr,
+        ScalarExpr::Lit(_)
+            | ScalarExpr::Window(_)
+            | ScalarExpr::Subquery(_)
+            | ScalarExpr::Exists(_)
+            | ScalarExpr::OuterCol { .. }
+            | ScalarExpr::OuterExpr { .. }
+    ) && !expr.contains_agg()
+}
+
+pub(crate) fn extra_group_items(
+    items: &[SelectItem],
+    group_by: &[GroupByTerm],
+) -> Vec<SelectItem> {
+    let mut extra = Vec::new();
+    for item in items {
+        let needed = match item {
+            SelectItem::Col(col) => !group_by
+                .iter()
+                .any(|term| matches!(term, GroupByTerm::Col(c) if c == col)),
+            SelectItem::Expr { expr, .. } => {
+                groupable_projection(expr)
+                    && !group_by.iter().any(|term| matches!(term, GroupByTerm::Expr(e) if e == expr))
+            }
+            SelectItem::Agg(_) => false,
+        };
+        if needed {
+            extra.push(item.clone());
+        }
+    }
+    extra
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_count_with_distinct_targets(
     schema: &TableSchema,
@@ -3907,13 +3961,17 @@ pub fn compile_count_with_distinct_targets(
                 &pruned_items
             }
         } else if !distinct && distinct_on.is_empty() && !group_by.is_empty() && !slice.is_sliced() {
-            pruned_items = vec![match &group_by[0] {
-                GroupByTerm::Col(c) => SelectItem::Col(c.clone()),
-                GroupByTerm::Expr(e) => SelectItem::Expr {
-                    alias: "__g0".to_string(),
-                    expr: e.clone(),
-                },
-            }];
+            let mut projected = extra_group_items(select_items, group_by);
+            if projected.is_empty() {
+                projected.push(match &group_by[0] {
+                    GroupByTerm::Col(c) => SelectItem::Col(c.clone()),
+                    GroupByTerm::Expr(e) => SelectItem::Expr {
+                        alias: "__g0".to_string(),
+                        expr: e.clone(),
+                    },
+                });
+            }
+            pruned_items = projected;
             &pruned_items
         } else {
             select_items

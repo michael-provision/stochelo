@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::{
     compile_aggregate_items, compile_count_with_distinct_targets,
     compile_exists_with_distinct_targets, compile_filter, compile_select_with_distinct_targets,
-    escape_like, quote_identifier, render_expr_ctx, CompiledQuery,
+    escape_like, extra_group_items, quote_identifier, render_expr_ctx, CompiledQuery,
 };
 use crate::ir::{
     AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp, FilterNode,
@@ -1589,11 +1589,12 @@ pub fn compile_count_cached(
         return None;
     }
 
-    let eff_select: &[SelectItem] = if !is_subquery_count
-        || !distinct_on.is_empty()
-        || (!distinct && !group_by.is_empty() && !slice.is_sliced())
-    {
+    let projected;
+    let eff_select: &[SelectItem] = if !is_subquery_count || !distinct_on.is_empty() {
         &[]
+    } else if !distinct && !group_by.is_empty() && !slice.is_sliced() {
+        projected = extra_group_items(select_items, group_by);
+        &projected
     } else {
         select_items
     };
@@ -2446,6 +2447,36 @@ mod tests {
                 assert_eq!(compiled.params, vec![param]);
             }
         }
+    }
+
+    #[test]
+    fn grouped_count_cache_keeps_additional_projection_columns() {
+        let schema = test_schema(true);
+        let count = |column: &str| {
+            compile_count_cached(
+                &schema,
+                &[],
+                Dialect::Postgres,
+                &[SelectItem::Col(ColRef::base(column))],
+                &FilterNode::AlwaysTrue,
+                &[GroupByTerm::Col(ColRef::base("score"))],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                &[],
+                SliceSpec::default(),
+                false,
+            )
+            .unwrap()
+            .sql
+        };
+        let expanded = count("id");
+        let original = count("score");
+        assert!(expanded.contains(r#"GROUP BY "books"."score", "books"."id""#));
+        assert!(!original.contains(r#""books"."id""#));
+        assert_eq!(expanded, count("id"));
+        assert_eq!(original, count("score"));
     }
 
     #[test]
