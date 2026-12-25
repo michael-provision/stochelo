@@ -1566,6 +1566,62 @@ def test_projected_set_exists_async_pg_wire(pg_db):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_reverse_unordered_queryset(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        invoices = JogInvoice.objects.using(alias)
+        reversed_rows = invoices.order_by().reverse()
+        statuses = reversed_rows.values_list("status", flat=True).distinct()
+        ids = invoices.reverse().order_by().values_list("id", flat=True)
+        return (
+            reversed_rows.ordered,
+            sorted(statuses.all()),
+            statuses.count(),
+            reversed_rows.values("status").annotate(total=Count("id")).count(),
+            list(reversed_rows.order_by("amount", "id").values_list("id", flat=True)),
+            reversed_rows.union(invoices.order_by()).count(),
+            (ids.first(), ids.last()) if django.VERSION < (6, 1) else (),
+        )
+
+    expected = scenario()
+    assert expected[:4] == (False, ["closed", "open"], 2, 2)
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "pg_db"])
+def test_reverse_combined_projection(request, fixture):
+    alias = request.getfixturevalue(fixture)
+    rows = JogInvoice.objects.using(alias).order_by("-id")
+    ids = list(rows.values_list("id", flat=True))
+    statuses = list(rows.values_list("status", flat=True))
+
+    def scenario():
+        base = JogInvoice.objects.using(alias).order_by()
+        combined = base.union(base)
+        projected = combined.reverse().order_by().values_list("status", flat=True)
+        restored = base.union(base).reverse().order_by().values_list("status", flat=True).reverse()
+        return (
+            list(base.reverse().union(base).order_by("id").values_list("id", flat=True)),
+            list(combined.reverse().order_by("id").values_list("id", flat=True)),
+            list(projected.order_by("id")),
+            list(restored.order_by("id")),
+        )
+
+    expected = scenario()
+    assert expected == (ids, ids, statuses, statuses[::-1])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_union_exists_async_pg_wire(pg_db):
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
