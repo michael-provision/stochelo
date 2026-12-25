@@ -1355,6 +1355,30 @@ def test_grouped_distinct_default_ordering_async_pg_wire(pg_db):
     assert asyncio.run(scenario()) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_aggregate_ordering_validation_and_grouping(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        groups = _invoice_groups(alias)
+        for expr in (Count("id"), Sum("amount").desc(), Coalesce(Sum("amount"), 0)):
+            with pytest.raises(FieldError, match="Using an aggregate in order_by"):
+                groups.order_by(expr)
+        mixed = groups.order_by(F("amount") + Sum("amount"))
+        return mixed.count(), sorted((row["status"], row["total"]) for row in mixed)
+
+    expected = scenario()
+    assert len(expected[1]) == 5
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            assert scenario() == expected
+            stochelo.reset_telemetry()
+            named = _invoice_groups(alias).order_by(F("total").desc(), "status")
+            assert [row["total"] for row in named] == [3, 3]
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 

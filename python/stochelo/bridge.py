@@ -9766,6 +9766,10 @@ def build_native_order_by(
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
+            if expr_meta.contains_agg and (
+                expr_meta.ungrouped_col_refs or getattr(item, "contains_aggregate", False)
+            ):
+                return None, {}, "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 if nulls_first is None:
                     items.append(("col", expr_meta.col_ref, desc))
@@ -9846,6 +9850,10 @@ def build_native_order_by(
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
+            if expr_meta.contains_agg and (
+                expr_meta.ungrouped_col_refs or getattr(item, "contains_aggregate", False)
+            ):
+                return None, {}, "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
             else:
