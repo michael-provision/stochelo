@@ -78,6 +78,7 @@ class W12LedgerEntry(models.Model):
 
 
 class W12Note(models.Model):
+    id = models.BigAutoField(primary_key=True)
     entry = models.ForeignKey(
         W12LedgerEntry, on_delete=models.CASCADE, related_name="notes"
     )
@@ -297,6 +298,11 @@ def _assert_agg_parity(alias: str, data: dict) -> None:
                 min_amt=Min("amount"),
                 max_amt=Max("amount"),
             ),
+            "auto_field": W12Note.objects.using(alias).aggregate(
+                total=Sum("id", default=4.5),
+                plain=Sum("id"),
+                explicit=Sum("id", output_field=models.IntegerField()),
+            ),
             "simple_repeated": qs.aggregate(cnt=Count("id"), sum_qty=Sum("qty")),
             "distinct_cat": qs.aggregate(cats=Count("category_id", distinct=True)),
             "filtered_q": qs.aggregate(
@@ -401,6 +407,8 @@ def _assert_agg_parity(alias: str, data: dict) -> None:
     assert native == stock
     assert native_extra == stock_extra
     assert native_repeat == stock["simple_repeated"]
+    for key, value in stock["auto_field"].items():
+        assert type(native["auto_field"][key]) is type(value)
     assert native["coalesce_empty_match"] == {"total": Decimal("0.00"), "cnt": 0}
     assert native["coalesce_always_false"] == {"total": Decimal("0.00"), "cnt": 0}
     assert native["always_false_elided"] == {
