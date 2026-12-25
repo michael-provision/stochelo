@@ -6693,7 +6693,7 @@ def _build_lex_tuple_expr_cmp(
     return result
 
 
-def _build_tuple_in_subquery_exists_filter(
+def _build_tuple_in_subquery_filter(
     lhs_cols: list[tuple[str | None, str]],
     lhs_specs: tuple[FieldSpec, ...],
     value: Any,
@@ -6747,18 +6747,27 @@ def _build_tuple_in_subquery_exists_filter(
     if getattr(inner_qs, "_native_has_outer_ref", False):
         if outer is None:
             return None, "has_annotations_or_expressions"
-        inner_plan, inner_select_items, inner_joins, _, _, _, _, reason = (
-            _replay_inner_ops_with_outer(inner_qs, inner_schema, outer, subquery_dbs=local_sub_dbs)
-        )
+        (
+            inner_plan,
+            inner_select_items,
+            inner_joins,
+            inner_order_joins,
+            _,
+            order_explicit,
+            has_expr_order,
+            reason,
+        ) = _replay_inner_ops_with_outer(inner_qs, inner_schema, outer, subquery_dbs=local_sub_dbs)
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, reason or "has_annotations_or_expressions"
     else:
         inner_select_items = getattr(inner_qs, "_native_select_items", ())
         inner_joins = getattr(inner_qs, "_native_joins", {})
+        inner_order_joins = getattr(inner_qs, "_native_order_joins", {})
+        order_explicit = bool(getattr(inner_qs, "_native_order_explicit", False))
+        has_expr_order = bool(getattr(inner_qs, "_native_has_expr_order", False))
 
     if (
-        inner_plan.is_sliced()
-        or inner_plan.has_group_by()
+        inner_plan.has_group_by()
         or bool(getattr(inner_qs, "_native_has_agg_annotations", False))
         or inner_plan.has_qualify()
         or inner_plan.has_distinct_on()
@@ -6838,12 +6847,42 @@ def _build_tuple_in_subquery_exists_filter(
             else:
                 return None, "has_annotations_or_expressions"
 
+    use_row = inner_plan.is_sliced()
     for l_sp, (_, r_kind, r_null) in zip(lhs_specs, rhs_entries):
         l_kind = _field_value_kind(l_sp)
         if l_kind == "other" or not _kinds_comparable(l_kind, r_kind):
             return None, "has_annotations_or_expressions"
-        if under_negation and (l_sp.nullable or r_null):
+        if under_negation and l_sp.nullable:
             return None, "has_annotations_or_expressions"
+        if under_negation and r_null:
+            use_row = True
+
+    if use_row:
+        if (
+            outer is None
+            or any(jk is not None for jk, _ in lhs_cols)
+            or any(s.nullable for s in lhs_specs)
+        ):
+            return None, "has_annotations_or_expressions"
+        if fields is None:
+            inner_plan = inner_plan.with_select_columns(
+                [(s.parent_join_key, s.column) for s in inner_schema.pk_specs]
+            )
+        if inner_plan.is_sliced():
+            if inner_plan.is_distinct():
+                return None, "distinct_on_fields"
+            if has_expr_order or (
+                inner_schema.has_unsupported_default_ordering and not order_explicit
+            ):
+                return None, "has_annotations_or_expressions"
+            inner_plan, _ = attach_default_ordering_joins(
+                inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
+            )
+        else:
+            inner_plan = inner_plan.with_order_by([])
+        if local_sub_dbs and subquery_dbs is not None:
+            subquery_dbs.update(local_sub_dbs)
+        return NativeFilter.tuple_in_subquery(lhs_cols, inner_plan), None
 
     corr_filter: NativeFilter | None = None
     for (l_jk, l_col), l_sp, (r_expr, _, _) in zip(lhs_cols, lhs_specs, rhs_entries):
@@ -6972,7 +7011,7 @@ def _build_composite_pk_filter_ext(
 
     if lookup_name == "in":
         if isinstance(value, (QuerySet, Subquery)):
-            return _build_tuple_in_subquery_exists_filter(
+            return _build_tuple_in_subquery_filter(
                 cols,
                 pk_specs,
                 value,
@@ -7054,7 +7093,7 @@ def _build_foreign_object_filter_ext(
             (resolve_mti_join_key(join_key, s.parent_join_key), s.column)
             for s in fo_spec.from_specs
         ]
-        wf, reason = _build_tuple_in_subquery_exists_filter(
+        wf, reason = _build_tuple_in_subquery_filter(
             cols,
             fo_spec.from_specs,
             value,
@@ -7472,7 +7511,7 @@ def _build_reverse_rel_in_subquery(
             (resolve_mti_join_key(join_key, s.parent_join_key), s.column)
             for s in target_schema.pk_specs
         ]
-        return _build_tuple_in_subquery_exists_filter(
+        return _build_tuple_in_subquery_filter(
             cols,
             target_schema.pk_specs,
             value,

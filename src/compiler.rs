@@ -202,6 +202,7 @@ pub fn scalar_expr_can_be_null(
         }
         ScalarExpr::NullIf { .. } => true,
         ScalarExpr::Concat(_) => false,
+        ScalarExpr::Row(args) => args.iter().any(|a| scalar_expr_can_be_null(schema, joins, a)),
         ScalarExpr::Case { branches, default } => {
             scalar_expr_can_be_null(schema, joins, default)
                 || branches
@@ -812,8 +813,11 @@ pub(crate) fn render_scalar_expr_ctx(
                 out.push(')');
             }
         },
-        ScalarExpr::Coalesce(args) => {
-            out.push_str("COALESCE(");
+        ScalarExpr::Coalesce(args) | ScalarExpr::Row(args) => {
+            if matches!(expr, ScalarExpr::Coalesce(_)) {
+                out.push_str("COALESCE");
+            }
+            out.push('(');
             for (idx, arg) in args.iter().enumerate() {
                 if idx > 0 {
                     out.push_str(", ");
@@ -4677,6 +4681,59 @@ mod tests {
             fk_nullable,
             target_nullable_by_col: target_nullable,
             extra_on: None,
+        }
+    }
+
+    #[test]
+    fn composite_membership_preserves_nullable_rows_and_slice() {
+        let schema = sample_schema();
+        let cols = ["base", "id"].map(ColRef::base);
+        let node = FilterNode::Not(Box::new(FilterNode::ExprInSubquery {
+            lhs: ScalarExpr::Row(cols.into_iter().map(ScalarExpr::Col).collect()),
+            subq: Box::new(SubqueryPlan {
+                schema: schema.clone(),
+                joins: vec![],
+                select_items: vec![
+                    SelectItem::Col(ColRef::base("base")),
+                    SelectItem::Col(ColRef::base("score")),
+                ],
+                filter: FilterNode::AlwaysTrue,
+                group_by: vec![],
+                having: FilterNode::AlwaysTrue,
+                order_by: vec![],
+                reversed: false,
+                distinct: false,
+                slice: SliceSpec {
+                    start: 1,
+                    stop: Some(3),
+                },
+                force_empty: false,
+            }),
+            guard_lhs_null: false,
+        }));
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let result = compile_select(
+                &schema,
+                &[],
+                dialect,
+                &default_select_items(&schema),
+                &node,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert!(
+                result.sql.ends_with(concat!(
+                    r#"WHERE NOT (("items"."base", "items"."id") IN ("#,
+                    r#"SELECT "u0"."base", "u0"."score" FROM "items" AS "u0" LIMIT 2 OFFSET 1))"#,
+                )),
+                "{}",
+                result.sql
+            );
         }
     }
 

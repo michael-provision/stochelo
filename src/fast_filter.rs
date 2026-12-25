@@ -218,7 +218,7 @@ pub fn scalar_contains_outer_ref(expr: &ScalarExpr) -> bool {
         ScalarExpr::BinOp { left, right, .. } => {
             scalar_contains_outer_ref(left) || scalar_contains_outer_ref(right)
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => {
             args.iter().any(scalar_contains_outer_ref)
         }
         ScalarExpr::UnaryFunc { arg, .. }
