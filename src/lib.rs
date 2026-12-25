@@ -2142,6 +2142,32 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        #[pyo3(signature = (col, op, matches_all, sqlite_value=None, join_key=None))]
+        fn integer_overflow(
+            col: String,
+            op: &str,
+            matches_all: bool,
+            sqlite_value: Option<i64>,
+            join_key: Option<String>,
+        ) -> PyResult<Self> {
+            let op = parse_cmp_op(op)?;
+            if matches!(op, ExprCmpOp::IsNull(_)) {
+                return Err(PyValueError::new_err("expected an integer comparison"));
+            }
+            Ok(Self {
+                node: FilterNode::Atom {
+                    col_ref: ColRef { join_key, col },
+                    lookup: Lookup::IntegerOverflow(crate::ir::IntegerOverflow {
+                        op,
+                        matches_all,
+                        sqlite_value,
+                    }),
+                },
+                opaque_values: Vec::new(),
+            })
+        }
+
+        #[staticmethod]
         #[pyo3(signature = (col, op, value, join_key=None))]
         fn atom(
             col: String,

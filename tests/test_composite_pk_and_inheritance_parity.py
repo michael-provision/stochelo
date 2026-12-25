@@ -1871,6 +1871,70 @@ def test_invalid_async_integer_key_component(pg_read_env, lookup):
             asyncio.run(read(alias))
 
 
+@pytest.mark.parametrize(
+    "lookup, value",
+    [
+        ("user_id", 32768),
+        ("user_id__lt", 32768),
+        ("user_id__gte", -32769),
+        ("user_id__gt", 2**63),
+        ("user_id__lte", -(2**80)),
+        ("score__lte", 2**40),
+        ("score__gte", -(2**40)),
+    ],
+)
+def test_integer_lookup_bounds(pg_read_env, sqlite_read_env, lookup, value):
+    pg_stock, pg_native, _ = pg_read_env
+    sq_stock, sq_native, _ = sqlite_read_env
+    kwargs = {lookup: value}
+    entries = CpiComment.objects.all()
+
+    def queries(rows):
+        return [
+            query.order_by("id").values_list("id", flat=True)
+            for query in (rows.filter(**kwargs), rows.exclude(**kwargs))
+        ]
+
+    expected = {
+        alias: [list(query) for query in queries(entries.using(alias))]
+        for alias in (pg_stock, sq_stock)
+    }
+
+    async def read(alias, querysets):
+        async with stochelo.aatomic(using=alias):
+            return [[item async for item in query.using(alias)] for query in querysets]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        querysets = queries(CpiComment.objects.all())
+        assert [list(query.using(sq_native)) for query in querysets] == expected[sq_stock]
+        for alias in (pg_stock, pg_native):
+            assert asyncio.run(read(alias, querysets)) == expected[pg_stock]
+
+
+def test_impossible_integer_lookups_skip_postgres(pg_read_env):
+    stock, native, _ = pg_read_env
+    statements = []
+
+    def observe(execute, sql, params, many, context):
+        if sql.startswith("SELECT"):
+            statements.append(sql)
+        return execute(sql, params, many, context)
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            with connections[alias].execute_wrapper(observe):
+                for n in (32768, -(2**80)):
+                    entries = CpiComment.objects.using(alias).filter(id=n, score=10)
+                    assert await entries.acount() == 0
+                    assert not await entries.aexists()
+                    assert not [obj async for obj in entries]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+            assert not statements
+
+
 def test_upsert_defaults_with_key(pg_read_env):
     stock, native, seed = pg_read_env
     first, second = seed["tenants"]

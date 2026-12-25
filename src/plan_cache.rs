@@ -40,6 +40,7 @@ struct JoinShape {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LookupShape {
+    IntegerOverflow(ExprCmpOp, bool, bool),
     ExactNull,
     ExactVal,
     IExact,
@@ -482,6 +483,12 @@ fn hash_lookup(h: &mut FastHasher, lookup: &Lookup) -> bool {
         Lookup::IEndsWith(_) => h.write_u8(16),
         Lookup::Regex(_) => h.write_u8(17),
         Lookup::IRegex(_) => h.write_u8(18),
+        Lookup::IntegerOverflow(overflow) => {
+            h.write_u8(19);
+            hash_cmp_op(h, overflow.op);
+            h.write_bool(overflow.matches_all);
+            h.write_bool(overflow.sqlite_value.is_some());
+        }
     }
     true
 }
@@ -834,6 +841,9 @@ fn matches_joins(shapes: &[JoinShape], joins: &[JoinSpec]) -> bool {
 
 fn matches_lookup(shape: &LookupShape, lookup: &Lookup) -> bool {
     match (shape, lookup) {
+        (LookupShape::IntegerOverflow(..), Lookup::IntegerOverflow(_)) => {
+            *shape == build_lookup_shape(lookup)
+        }
         (LookupShape::ExactNull, Lookup::Exact(p)) => p.is_null(),
         (LookupShape::ExactVal, Lookup::Exact(p)) => !p.is_null(),
         (LookupShape::IExact, Lookup::IExact(_))
@@ -1083,6 +1093,11 @@ fn build_join_shapes(joins: &[JoinSpec]) -> Vec<JoinShape> {
 
 fn build_lookup_shape(lookup: &Lookup) -> LookupShape {
     match lookup {
+        Lookup::IntegerOverflow(overflow) => LookupShape::IntegerOverflow(
+            overflow.op,
+            overflow.matches_all,
+            overflow.sqlite_value.is_some(),
+        ),
         Lookup::Exact(p) if p.is_null() => LookupShape::ExactNull,
         Lookup::Exact(_) => LookupShape::ExactVal,
         Lookup::IExact(_) => LookupShape::IExact,
@@ -1372,6 +1387,11 @@ fn extract_filter_params(node: &FilterNode, dialect: Dialect, out: &mut Vec<SqlP
                 }
             }
             Lookup::IsNull(_) => {}
+            Lookup::IntegerOverflow(overflow) => {
+                if let (Dialect::Sqlite, Some(value)) = (dialect, overflow.sqlite_value) {
+                    out.push(SqlParam::Int(value));
+                }
+            }
             Lookup::Range(lo, hi) => {
                 out.push(lo.clone());
                 out.push(hi.clone());

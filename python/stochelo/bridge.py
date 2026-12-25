@@ -6521,6 +6521,31 @@ def _build_typed_iexact(
     )
 
 
+def _integer_overflow_filter(
+    spec: FieldSpec, lookup_name: str, value: Any, join_key: str | None
+) -> tuple[NativeFilter | None, str | None]:
+    if not spec.is_fast_int or spec.is_foreign_key or type(value) not in (
+        int, float, Decimal, str, bytes, bytearray, memoryview
+    ):
+        return None, "has_unsupported_lookup"
+    try:
+        number = int(value)
+    except (ValueError, OverflowError, TypeError):
+        return None, "has_unsupported_lookup"
+    low = spec.int_min if spec.int_min is not None else I64_MIN
+    high = spec.int_max if spec.int_max is not None else I64_MAX
+    if low <= number <= high:
+        return None, "has_unsupported_lookup"
+    matches_all = (
+        lookup_name in ("gt", "gte") if number < low else lookup_name in ("lt", "lte")
+    )
+    sqlite_low = 0 if low == 0 else I64_MIN
+    sqlite_value = number if sqlite_low <= number <= I64_MAX else None
+    return NativeFilter.integer_overflow(
+        spec.column, lookup_name, matches_all, sqlite_value, join_key
+    ), None
+
+
 def _build_lookup_atom(
     spec: FieldSpec,
     lookup_name: str,
@@ -6579,7 +6604,7 @@ def _build_lookup_atom(
             return NativeFilter.atom(spec.column, "exact", None, join_key), None
         ok, prepped = _prep_scalar_value(spec, value, "exact")
         if not ok:
-            return None, "has_unsupported_lookup"
+            return _integer_overflow_filter(spec, lookup_name, value, join_key)
         return NativeFilter.atom(spec.column, "exact", prepped, join_key), None
 
     if lookup_name in ("gt", "gte", "lt", "lte"):
@@ -6595,7 +6620,7 @@ def _build_lookup_atom(
             value = math.ceil(value)
         ok, prepped = _prep_scalar_value(spec, value, lookup_name)
         if not ok:
-            return None, "has_unsupported_lookup"
+            return _integer_overflow_filter(spec, lookup_name, value, join_key)
         return NativeFilter.atom(spec.column, lookup_name, prepped, join_key), None
 
     if lookup_name in TEXT_LOOKUPS:
