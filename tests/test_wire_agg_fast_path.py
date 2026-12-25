@@ -487,6 +487,55 @@ def test_aggregate_alias_reuses_annotation(sqlite_unified_alias):
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+@pytest.mark.parametrize(
+    "expression",
+    [
+        Coalesce(Count("id"), Sum("id")),
+        Coalesce(Count("id"), Value(0, output_field=models.BigIntegerField())),
+        Coalesce(Max("body"), Value("empty", output_field=models.TextField())),
+    ],
+)
+def test_coalesce_mixed_aggregate_types(request, env, expression):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    with pytest.raises(FieldError) as expected:
+        W12Note.objects.using(alias).aggregate(total=expression)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(FieldError) as actual:
+            W12Note.objects.using(alias).aggregate(total=expression)
+        assert actual.value.args == expected.value.args
+        if connections[alias].vendor == "postgresql":
+            with pytest.raises(FieldError) as asynchronous:
+                asyncio.run(W12Note.objects.using(alias).aaggregate(total=expression))
+            assert asynchronous.value.args == expected.value.args
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_coalesce_auto_field_result_types(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+
+    def metrics():
+        return {
+            "total": Coalesce(Sum("id"), Value(0)),
+            "typed": Coalesce(Sum("id"), Value(0), output_field=models.IntegerField()),
+            "filtered": Coalesce(Sum("id", filter=Q(id__lt=0)), Count("id")),
+        }
+
+    expected = W12Note.objects.using(alias).aggregate(**metrics())
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        actual = W12Note.objects.using(alias).aggregate(**metrics())
+        assert stochelo.get_telemetry().fallback_executions == 0
+        assert actual == expected
+        assert list(map(type, actual.values())) == list(map(type, expected.values()))
+        if connections[alias].vendor == "postgresql":
+            asynchronous = asyncio.run(W12Note.objects.using(alias).aaggregate(**metrics()))
+            assert asynchronous == expected
+            assert list(map(type, asynchronous.values())) == list(map(type, expected.values()))
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
 def test_auto_field_result_types(request, env):
     alias = request.getfixturevalue(env)
     _reset_and_seed(alias)
