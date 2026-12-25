@@ -7,7 +7,7 @@ import os
 import statistics
 import time
 
-from asgiref.sync import async_to_sync, sync_to_async
+from asgiref.sync import ThreadSensitiveContext, async_to_sync, sync_to_async
 import django
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist
@@ -1538,6 +1538,78 @@ def test_manual_transaction_blocks_asyncio_run_signal_fallbacks(pg_aliases, back
         pre_save.disconnect(record_save, sender=AsyncTxCategory)
     assert saved == []
     assert not AsyncTxCategory.objects.using(alias).exists()
+
+
+@sync_to_async
+def _rollback_thread_transaction(block, alias):
+    try:
+        transaction.set_rollback(True, using=alias)
+        block.__exit__(None, None, None)
+    finally:
+        connections[alias].close()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_async_queries_share_thread_sensitive_transaction(pg_aliases, backend, scoped, nested):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    block = transaction.atomic(using=alias)
+
+    async def run():
+        async with ThreadSensitiveContext() if scoped else nullcontext():
+            await sync_to_async(lambda: connections[alias].close())()
+            assert await rows.acount() == 0
+            await sync_to_async(block.__enter__)()
+            try:
+                await sync_to_async(rows.create)(slug="parent", title="parent")
+                async with stochelo.aatomic(using=alias) if nested else nullcontext():
+                    count = await rows.acount()
+                    await rows.acreate(slug="child", title="child")
+                    visible = await rows.filter(slug="parent").aexists()
+            finally:
+                await _rollback_thread_transaction(block, alias)
+            reset_async_wire_telemetry()
+            assert await rows.acount() == 0
+            assert get_async_wire_telemetry().async_wire_executions == 1
+            return count, visible
+
+    result = asyncio.run(run())
+    assert list(rows.values_list("slug", flat=True)) == []
+    assert result == (1, True)
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_async_queries_wait_for_thread_sensitive_transaction(pg_aliases, backend):
+    import threading
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    block = transaction.atomic(using=alias)
+    proceed = threading.Event()
+
+    def begin():
+        assert proceed.wait(5)
+        block.__enter__()
+        rows.create(slug="parent", title="parent")
+
+    async def run():
+        async with ThreadSensitiveContext():
+            await sync_to_async(rows.count)()
+            assert await rows.acount() == 0
+            opening = asyncio.create_task(sync_to_async(begin)())
+            await asyncio.sleep(0)
+            read = asyncio.create_task(rows.acount())
+            await asyncio.sleep(0)
+            proceed.set()
+            await opening
+            try:
+                return await read
+            finally:
+                await _rollback_thread_transaction(block, alias)
+
+    assert asyncio.run(run()) == 1
 
 
 @pytest.mark.parametrize("backend", ["stock", "uni"])
