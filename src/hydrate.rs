@@ -29,6 +29,18 @@ pub(crate) unsafe fn maybe_convert_bool_ptr(
 }
 
 #[cfg(feature = "python")]
+#[inline]
+fn ensure_row_width(row: &Bound<'_, PyTuple>, required: usize) -> PyResult<()> {
+    let actual = row.len();
+    if actual < required {
+        return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+            "Expected at least {required} columns in the result row, got {actual}."
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn hydrate_models<'py>(
     py: Python<'py>,
@@ -59,6 +71,7 @@ pub fn hydrate_models<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, field_count)?;
 
         let instance = model_new.call1((model_cls,))?;
         let state = state_new.call1((state_cls,))?;
@@ -111,6 +124,7 @@ pub fn hydrate_values<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, field_count)?;
         let row_dict = PyDict::new(py);
         unsafe {
             for col_idx in 0..field_count {
@@ -142,6 +156,7 @@ pub fn hydrate_values_list<'py>(
         for row_idx in 0..row_count {
             let row = rows.get_item(row_idx)?;
             let row_tuple = row.cast::<PyTuple>()?;
+            ensure_row_width(row_tuple, 1)?;
             unsafe {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), 0);
                 let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
@@ -157,6 +172,7 @@ pub fn hydrate_values_list<'py>(
         for row_idx in 0..row_count {
             let row = rows.get_item(row_idx)?;
             let row_tuple = row.cast::<PyTuple>()?;
+            ensure_row_width(row_tuple, field_count)?;
             if row_tuple.len() == field_count {
                 result.append(row)?;
             } else {
@@ -180,6 +196,7 @@ pub fn hydrate_values_list<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, field_count)?;
         unsafe {
             let out_tuple = Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(field_count as isize))?;
             for col_idx in 0..field_count {
@@ -208,6 +225,7 @@ pub fn hydrate_single_model<'py>(
     fields_cache: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let field_count = attnames.len();
+    ensure_row_width(values, field_count)?;
     let key_state = PyString::intern(py, "_state");
     let key_db = PyString::intern(py, "db");
     let key_adding = PyString::intern(py, "adding");
@@ -471,18 +489,20 @@ pub fn finalize_bulk_insert_objs<'py>(
 
     unsafe {
         for row_idx in 0..row_count {
+            let returned_pk = match returned_rows {
+                Some(rows) if row_idx < rows.len() => {
+                    Some(rows.get_item(row_idx)?.cast::<PyTuple>()?.get_item(0)?)
+                }
+                _ => None,
+            };
             let obj_ptr = ffi::PyList_GET_ITEM(objs.as_ptr(), row_idx as isize);
             let obj_dict = ffi::PyObject_GenericGetDict(obj_ptr, std::ptr::null_mut());
             if obj_dict.is_null() {
                 return Err(PyErr::fetch(py));
             }
 
-            if let Some(rows) = returned_rows {
-                if row_idx < rows.len() {
-                    let ret_row_ptr = ffi::PyList_GET_ITEM(rows.as_ptr(), row_idx as isize);
-                    let pk_ptr = ffi::PyTuple_GET_ITEM(ret_row_ptr, 0);
-                    ffi::PyDict_SetItem(obj_dict, pk_attname.as_ptr(), pk_ptr);
-                }
+            if let Some(pk) = returned_pk {
+                ffi::PyDict_SetItem(obj_dict, pk_attname.as_ptr(), pk.as_ptr());
             }
 
             let state_ptr = ffi::PyDict_GetItem(obj_dict, key_state.as_ptr());
@@ -529,6 +549,7 @@ pub fn hydrate_models_with_relations<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let row_count = rows.len();
     let base_count = base_attnames.len();
+    let mut required = base_count;
     let result = PyList::empty(py);
 
     let key_state = PyString::intern(py, "_state");
@@ -556,6 +577,9 @@ pub fn hydrate_models_with_relations<'py>(
         let rel_bool_mask: Vec<bool> = tup.get_item(3)?.extract()?;
         let col_start: usize = tup.get_item(4)?.extract()?;
         let pk_col_offset: usize = tup.get_item(5)?.extract()?;
+        required = required
+            .max(col_start.saturating_add(rel_attnames.len()))
+            .max(pk_col_offset.saturating_add(1));
         let rev_name_obj = tup.get_item(6)?;
         let reverse_cache_name_ptr = if rev_name_obj.is_none() {
             None
@@ -589,6 +613,7 @@ pub fn hydrate_models_with_relations<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, required)?;
 
         let base_inst = base_new.call1((model_cls,))?;
         let base_state = state_new.call1((state_cls,))?;
@@ -708,6 +733,7 @@ pub fn hydrate_and_group_by_key<'py>(
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyDict>)> {
     let row_count = rows.len();
     let field_count = attnames.len();
+    let required = field_count.max(key_col_idx.saturating_add(1));
     let all_objects = PyList::empty(py);
     let grouped = PyDict::new(py);
 
@@ -731,6 +757,7 @@ pub fn hydrate_and_group_by_key<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, required)?;
 
         let instance = model_new.call1((model_cls,))?;
         let state = state_new.call1((state_cls,))?;
@@ -800,6 +827,7 @@ pub fn hydrate_named_values_list<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, field_count)?;
         if !has_bool {
             if row_tuple.len() == field_count {
                 let named_row = tuple_new.call1((tuple_cls, &row))?;
@@ -873,6 +901,7 @@ pub fn hydrate_in_bulk<'py>(
     for row_idx in 0..row_count {
         let row = rows.get_item(row_idx)?;
         let row_tuple = row.cast::<PyTuple>()?;
+        ensure_row_width(row_tuple, field_count)?;
 
         let instance = model_new.call1((model_cls,))?;
         let state = state_new.call1((state_cls,))?;
