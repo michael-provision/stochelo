@@ -30,7 +30,6 @@ from django.db import (
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
-from django.db.models.deletion import CASCADE, get_candidate_relations_to_delete
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
@@ -51,7 +50,7 @@ from django.db.models.query import (
     ValuesListIterable,
     aprefetch_related_objects,
 )
-from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
+from django.db.models.signals import post_save, pre_save
 from django.db.models.sql.subqueries import InsertQuery, UpdateQuery
 from django.db.models.utils import create_namedtuple_class, resolve_callables
 from django.db.transaction import Atomic as _DjangoAtomic, TransactionManagementError
@@ -122,9 +121,11 @@ from stochelo.bridge import (
     validate_update_fields,
 )
 from stochelo.cascade import (
+    CascadeEdge,
     _field_is_supported_scalar,
-    _pk_is_supported_scalar,
+    _model_has_delete_signals,
     _prep_pk_param,
+    build_cascade_graph,
     compile_instance_delete,
     compile_joined_delete,
     supports_native_delete_pk,
@@ -162,7 +163,6 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
-    DELETION_SKIP_COLLECTION,
     FieldSpec,
     ForwardFkSpec,
     HAS_FETCH_MODES,
@@ -170,7 +170,6 @@ from stochelo.schema import (
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
-    _signal_has_listeners,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -7715,47 +7714,29 @@ async def _exec_atomic_write_batch(
     return results
 
 
-def _resolve_async_m2m_only_delete_edges(
-    schema: ModelNativeSchema,
-) -> list[tuple[str, str, str]] | None:
-    if schema.is_mti or not _pk_is_supported_scalar(schema):
+def _resolve_async_delete_edges(
+    schema: ModelNativeSchema, alias: str
+) -> tuple[CascadeEdge, ...] | None:
+    active = _get_active_async_tx(alias)
+    if active is None and not schema.model._meta.many_to_many:
         return None
-    model = schema.model
-    wref = schema._model_weakref
-    if (pre_delete.receivers and _signal_has_listeners(pre_delete, model, wref)) or (
-        post_delete.receivers and _signal_has_listeners(post_delete, model, wref)
-    ):
+    if _model_has_delete_signals(schema.model) or not can_hydrate_model_natively(schema):
         return None
-    opts = model._meta
-    if not opts.many_to_many:
+    graph, _ = build_cascade_graph(schema)
+    if graph is None:
         return None
-    if any(hasattr(field, "bulk_related_objects") for field in opts.private_fields):
-        return None
-    edges: list[tuple[str, str, str]] = []
-    for rel in get_candidate_relations_to_delete(opts):
-        if rel.field.remote_field.on_delete in DELETION_SKIP_COLLECTION:
-            continue
-        if rel.field.remote_field.on_delete is not CASCADE:
-            return None
-        through = rel.related_model
-        through_opts = through._meta
-        if not through_opts.auto_created:
-            return None
-        if rel.field.target_field is not opts.pk:
-            return None
-        if (pre_delete.receivers and _signal_has_listeners(pre_delete, through, None)) or (
-            post_delete.receivers and _signal_has_listeners(post_delete, through, None)
+    edges = graph.edges_by_parent[schema.model]
+    for edge in edges:
+        if (
+            edge.action != "cascade"
+            or (active is None and not edge.child_model._meta.auto_created)
+            or edge.child_model not in graph.fast_deletable_leaves
+            or edge.parent_target_spec is not schema.pk_spec
+            or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
+            or _model_has_delete_signals(edge.child_model)
         ):
             return None
-        if any(hasattr(field, "bulk_related_objects") for field in through_opts.private_fields):
-            return None
-        if any(
-            sub_rel.field.remote_field.on_delete not in DELETION_SKIP_COLLECTION
-            for sub_rel in get_candidate_relations_to_delete(through_opts)
-        ):
-            return None
-        edges.append((through_opts.db_table, rel.field.column, through_opts.label))
-    return edges if edges else None
+    return edges or None
 
 
 async def patched_adelete_impl(
@@ -7793,17 +7774,17 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
         return await orig_adelete(self)
 
-    ok_del, del_reason = can_native_delete(schema)
-    m2m_edges: list[tuple[str, str, str]] | None = None
-    if not ok_del:
-        m2m_edges = _resolve_async_m2m_only_delete_edges(schema)
-        if not m2m_edges:
-            _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
-            return await orig_adelete(self)
-
     del_qs = self._chain()
     del_qs._for_write = True
     db_alias = del_qs.db
+    ok_del, del_reason = can_native_delete(schema)
+    delete_edges = None
+    if not ok_del:
+        delete_edges = _resolve_async_delete_edges(schema, db_alias)
+        if not delete_edges:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
+            return await orig_adelete(self)
+
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
@@ -7816,7 +7797,7 @@ async def patched_adelete_impl(
     if function_flags and await _validate_async_function_features(function_flags, target):
         plan = plan.with_pg_legacy_uuid4()
 
-    if m2m_edges:
+    if delete_edges:
         if self._native_deferred[0]:
             del_qs.query.get_select_mask()
         if self._prefetch_related_lookups:
@@ -7881,15 +7862,16 @@ async def patched_adelete_impl(
         for start in range(0, len(resolved_del_pks), chunk_size):
             chunk = resolved_del_pks[start : start + chunk_size]
             placeholders = ", ".join(["%s"] * len(chunk))
-            for through_table, fk_col, through_label in m2m_edges:
+            for edge in delete_edges:
                 statements.append(
                     (
-                        f"DELETE FROM {qn(through_table)} WHERE {qn(fk_col)} IN ({placeholders})",
+                        f"DELETE FROM {qn(edge.child_schema.table)} "
+                        f"WHERE {qn(edge.fk_col)} IN ({placeholders})",
                         chunk,
                         None,
                     )
                 )
-                stmt_labels.append(through_label)
+                stmt_labels.append(edge.child_model._meta.label)
             statements.append(
                 (
                     f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({placeholders})",
@@ -10038,14 +10020,14 @@ async def patched_model_adelete_impl(
     if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
         return await _fb("has_cascade_or_private_relations")
 
+    db_alias = using or router.db_for_write(model, instance=self)
     ok_del, del_reason = can_native_delete(schema)
-    m2m_edges: list[tuple[str, str, str]] | None = None
+    delete_edges = None
     if not ok_del:
-        m2m_edges = _resolve_async_m2m_only_delete_edges(schema)
-        if not m2m_edges:
+        delete_edges = _resolve_async_delete_edges(schema, db_alias)
+        if not delete_edges:
             return await _fb(del_reason or "has_cascade_or_private_relations")
 
-    db_alias = using or router.db_for_write(model, instance=self)
     target, reason = await _resolve_async_pg_target_for_db(db_alias)
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
@@ -10061,19 +10043,19 @@ async def patched_model_adelete_impl(
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
 
-    if m2m_edges:
+    if delete_edges:
         qn = conn.ops.quote_name
         statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
         stmt_labels: list[str] = []
-        for through_table, fk_col, through_label in m2m_edges:
+        for edge in delete_edges:
             statements.append(
                 (
-                    f"DELETE FROM {qn(through_table)} WHERE {qn(fk_col)} IN (%s)",
+                    f"DELETE FROM {qn(edge.child_schema.table)} WHERE {qn(edge.fk_col)} IN (%s)",
                     resolved_params,
                     None,
                 )
             )
-            stmt_labels.append(through_label)
+            stmt_labels.append(edge.child_model._meta.label)
         statements.append((sql_str, resolved_params, None))
         stmt_labels.append(model._meta.label)
         batch_res = await _exec_atomic_write_batch(target, statements)

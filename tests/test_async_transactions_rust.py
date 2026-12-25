@@ -989,6 +989,36 @@ def test_async_bulk_update_rolls_back_caught_exception(pg_aliases, backend, batc
     assert list(accounts.values_list("note", "balance")) == [(note, 0), (note, 0)]
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
+@pytest.mark.parametrize("instance", [False, True])
+def test_async_reverse_many_to_many_delete(pg_aliases, backend, instance):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    tags = AsyncTxTag.objects.using(alias)
+    through = AsyncTxAccount.tags.through
+
+    account = accounts.create(code="keep", created_at=_base_dt())
+    tag = tags.create(code="remove", label="remove")
+    other = tags.create(code="keep", label="keep")
+    account.tags.add(tag, other)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            if instance:
+                result = await tag.adelete(using=alias)
+                assert tag.pk is None
+            else:
+                result = await tags.filter(pk=tag.pk).adelete()
+            assert result == (2, {through._meta.label: 1, AsyncTxTag._meta.label: 1})
+            assert await account.tags.acount() == 1
+            assert await accounts.acount() == 1
+
+    asyncio.run(write())
+    assert list(accounts.get().tags.values_list("code", flat=True)) == ["keep"]
+    assert list(tags.values_list("code", flat=True)) == ["keep"]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_async_delete_allows_plain_distinct(pg_aliases):
     alias = pg_aliases["uni"]
 
