@@ -1630,6 +1630,9 @@ def test_outer_reference_group_in_inner_query(sqlite_aliases):
         (Q(n__lt=2, label="s1"), True),
         (Q(n__gt=F("id")), False),
         (Q(n__gte=2) | Q(label__in=[]), False),
+        (Q(factor_int__gte=F("n")), False),
+        (Q(factor_int__lt=F("n") + 2), True),
+        (Q(id__lte=Count("id")) | Q(factor_int__isnull=True), False),
     ],
 )
 def test_mixed_having_group_columns(pg_aliases, condition, exclude):

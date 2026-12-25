@@ -7243,6 +7243,7 @@ def _build_col_vs_expr_filter(
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
+    allow_aggregates: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS and lookup_name not in TEXT_LOOKUPS:
         return None, "has_annotations_or_expressions"
@@ -7259,6 +7260,7 @@ def _build_col_vs_expr_filter(
         allow_multi_valued=False,
         outer_ctx=outer_ctx,
         subquery_dbs=subquery_dbs,
+        allow_aggregates=allow_aggregates,
     )
     if reason is not None or rhs_meta is None or rhs_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
@@ -8037,6 +8039,7 @@ def _build_atom_filter(
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
     allow_split_mv: bool = False,
     current_negated: bool | None = None,
+    allow_having: bool = False,
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None]:
     if not isinstance(key, str) or not key:
         return None, None, None, "has_unsupported_lookup"
@@ -8133,6 +8136,7 @@ def _build_atom_filter(
         *,
         in_cur_neg: bool | None = None,
         path_nullable: bool = False,
+        allow_aggregates: bool = False,
     ) -> tuple[NativeFilter | None, str | None]:
         if lookup_name == "in" and is_subq_rhs:
             return _build_col_in_subquery_filter(
@@ -8296,6 +8300,7 @@ def _build_atom_filter(
                 under_negation,
                 outer_ctx,
                 subquery_dbs=subquery_dbs,
+                allow_aggregates=allow_aggregates,
             )
         if target_spec.is_json and lookup_name not in ("isnull", "exact"):
             return build_json_path_filter(
@@ -8360,11 +8365,16 @@ def _build_atom_filter(
 
     def _build_local_filter(
         spec: FieldSpec, name: str, lookup: str
-    ) -> tuple[NativeFilter | None, str | None]:
-        wf, reason = _build_field_filter(spec, name, lookup, spec.parent_join_key)
+    ) -> tuple[NativeFilter | None, NativeFilter | None, None, str | None]:
+        aggregate_rhs = allow_having and is_expr_rhs and lookup in EXPR_CMP_LOOKUPS
+        wf, reason = _build_field_filter(
+            spec, name, lookup, spec.parent_join_key, allow_aggregates=aggregate_rhs
+        )
         if wf is not None and spec.is_foreign_key and spec.name in schema.forward_fks_by_name:
             wf = wf.with_trimmed_join(spec.name, _is_null_lookup(lookup, value))
-        return wf, reason
+        if aggregate_rhs and wf is not None and wf.contains_agg():
+            return None, wf, None, reason
+        return wf, None, None, reason
 
     def _trim_lookup_column(
         edges: list[JoinEdge] | tuple[JoinEdge, ...],
@@ -8462,8 +8472,7 @@ def _build_atom_filter(
             return wf, None, None, reason
         spec = schema.fields_by_lookup_name.get(parts[0])
         if spec is not None:
-            wf, reason = _build_local_filter(spec, parts[0], "exact")
-            return wf, None, None, reason
+            return _build_local_filter(spec, parts[0], "exact")
         fo_spec = schema.forward_foreign_objects_by_name.get(parts[0])
         if fo_spec is not None:
             wf, reason = _build_foreign_object_filter_ext(
@@ -8588,8 +8597,7 @@ def _build_atom_filter(
                 return wf, None, None, None
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
             if not _field_name_exists_on_related(base_fk_field_spec, part1):
-                wf, reason = _build_local_filter(base_fk_field_spec, part0, part1)
-                return wf, None, None, reason
+                return _build_local_filter(base_fk_field_spec, part0, part1)
         else:
             fo_spec = schema.forward_foreign_objects_by_name.get(part0)
             if fo_spec is not None:
@@ -8673,8 +8681,7 @@ def _build_atom_filter(
             if spec is not None and not (
                 spec.is_foreign_key and _field_name_exists_on_related(spec, part1)
             ):
-                wf, reason = _build_local_filter(spec, part0, part1)
-                return wf, None, None, reason
+                return _build_local_filter(spec, part0, part1)
 
     # Base JSONField nested path (e.g. payload__nested__key=val, payload__arr__0=val, payload__k__isnull=True)
     # and base transform chains (e.g. dt__year__gt=2020, dt__date__range=(d1, d2), title__lower__startswith="a")
@@ -9351,6 +9358,7 @@ def _build_q_filter(
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
                 current_negated=child_cur_negated,
+                allow_having=promote_where_to_having_cols is not None,
             )
             if reason is not None:
                 return None, None, None, reason, False
@@ -9874,6 +9882,7 @@ def build_native_filter(
             qualify_refs=qualify_refs,
             sticky_multi_valued_joins=sticky_multi_valued_joins,
             allow_split_mv=allow_split_mv,
+            allow_having=promote_where_to_having_cols is not None,
         )
         if reason is not None:
             return None, None, {}, reason, False
