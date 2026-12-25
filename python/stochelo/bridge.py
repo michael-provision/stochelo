@@ -6294,10 +6294,13 @@ def build_native_agg(
     if reason is not None or src_meta is None or src_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
 
-    if agg_type is Sum:
+    if agg_type in (Sum, Avg):
         if src_meta.value_kind not in ("int", "float", "decimal"):
             return None, "has_annotations_or_expressions"
-        target_kind = explicit_kind if explicit_kind is not None else src_meta.value_kind
+        target_kind = explicit_kind or src_meta.value_kind
+        if agg_type is Avg and explicit_kind is None and target_kind != "decimal":
+            target_kind = "float"
+        func_name = "sum" if agg_type is Sum else "avg"
         if target_kind == "decimal":
             def_param = None
             if has_default:
@@ -6305,7 +6308,7 @@ def build_native_agg(
                 if not ok:
                     return None, "has_annotations_or_expressions"
             native_agg = NativeAgg.make(
-                alias, "sum", src_meta.native_expr, is_distinct, def_param, native_agg_filter,
+                alias, func_name, src_meta.native_expr, is_distinct, def_param, native_agg_filter,
                 sqlite_decimal_default_as_real=_DJANGO_61 and isinstance(def_val, Decimal),
             )
             return (
@@ -6321,109 +6324,50 @@ def build_native_agg(
             )
         if target_kind not in NUMERIC_KINDS:
             return None, "has_annotations_or_expressions"
-        empty_def = def_val if has_default else None
+        def_param = def_val
         if has_default:
             if type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
-                if target_kind == "float":
-                    empty_def = float(def_val)
-            elif type(def_val) is float and math.isfinite(def_val):
-                if target_kind == "int" and explicit_kind == "int":
-                    empty_def = int(def_val)
-            else:
-                return None, "has_annotations_or_expressions"
-        if explicit_kind is not None:
-            coerce_kind = "sum_float" if target_kind == "float" else "sum_int"
-        else:
-            coerce_kind = (
-                "sum_float"
-                if (src_meta.value_kind == "float" or type(def_val) is float)
-                else "sum_int"
-            )
-        val_kind = "float" if coerce_kind == "sum_float" else "int"
-        native_agg = NativeAgg.make(
-            alias,
-            "sum",
-            src_meta.native_expr,
-            is_distinct,
-            def_val if has_default else None,
-            native_agg_filter,
-        )
-        return (
-            AggMeta(
-                alias=alias,
-                native_agg=native_agg,
-                coerce_kind=coerce_kind,
-                empty_default=empty_def,
-                nullable=(not has_default) or (def_val is None),
-                value_kind=val_kind,
-                output_type=type(explicit_out) if explicit_out is not None else src_meta.output_type,
-            ),
-            None,
-        )
-
-    if agg_type is Avg:
-        if src_meta.value_kind not in ("int", "float", "decimal"):
-            return None, "has_annotations_or_expressions"
-        target_kind = (
-            explicit_kind
-            if explicit_kind is not None
-            else ("decimal" if src_meta.value_kind == "decimal" else "float")
-        )
-        if target_kind == "decimal":
-            def_param = None
-            if has_default:
-                ok, def_param = _prep_kind_value("decimal", def_val, allow_str=False)
-                if not ok:
-                    return None, "has_annotations_or_expressions"
-            native_agg = NativeAgg.make(
-                alias, "avg", src_meta.native_expr, is_distinct, def_param, native_agg_filter,
-                sqlite_decimal_default_as_real=_DJANGO_61 and isinstance(def_val, Decimal),
-            )
-            return (
-                AggMeta(
-                    alias=alias,
-                    native_agg=native_agg,
-                    coerce_kind="decimal",
-                    empty_default=def_val,
-                    nullable=(not has_default) or (def_val is None),
-                    value_kind="decimal",
-                ),
-                None,
-            )
-        if target_kind not in NUMERIC_KINDS:
-            return None, "has_annotations_or_expressions"
-        empty_def = def_val if has_default else None
-        if has_default:
-            if type(def_val) is int and I64_MIN <= def_val <= I64_MAX:
-                if target_kind == "float":
-                    empty_def = float(def_val)
+                if target_kind == "float" and type(raw_default) is not Value:
+                    def_param = float(def_val)
             elif type(def_val) is float and math.isfinite(def_val):
                 if target_kind == "int":
-                    empty_def = int(def_val)
+                    if type(raw_default) is Value:
+                        def_param = DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(str(def_val)), "exact")
+                    else:
+                        def_param = int(def_val)
+                        if not I64_MIN <= def_param <= I64_MAX:
+                            return None, "has_annotations_or_expressions"
             else:
                 return None, "has_annotations_or_expressions"
-        coerce_kind = "sum_int" if target_kind == "int" else "avg_float"
+        output_type = (
+            type(explicit_out)
+            if explicit_out is not None
+            else models.FloatField if agg_type is Avg else src_meta.output_type
+        )
+        if output_type in (models.AutoField, models.BigAutoField, models.SmallAutoField):
+            coerce_kind = "none"
+        elif target_kind == "int":
+            coerce_kind = "sum_int"
+        else:
+            coerce_kind = "sum_float" if agg_type is Sum else "avg_float"
         native_agg = NativeAgg.make(
             alias,
-            "avg",
+            func_name,
             src_meta.native_expr,
             is_distinct,
-            def_val if has_default else None,
+            def_param,
             native_agg_filter,
+            sqlite_decimal_default_as_real=True if isinstance(def_param, DeferredDbPrep) else None,
         )
         return (
             AggMeta(
                 alias=alias,
                 native_agg=native_agg,
                 coerce_kind=coerce_kind,
-                empty_default=empty_def,
+                empty_default=def_val,
                 nullable=(not has_default) or (def_val is None),
                 value_kind=target_kind,
-                output_type=(
-                    type(explicit_out)
-                    if explicit_out is not None
-                    else models.FloatField if target_kind == "float" else src_meta.output_type
-                ),
+                output_type=output_type,
             ),
             None,
         )

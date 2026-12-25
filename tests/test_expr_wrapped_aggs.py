@@ -709,6 +709,53 @@ def test_sqlite_aggregate_and_empty_semantics(sqlite_db):
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])
+@pytest.mark.parametrize("aggregate", [Sum, Avg])
+def test_numeric_aggregate_default_in_updates(request, env, aggregate):
+    alias = request.getfixturevalue(env)
+
+    def scenario():
+        entries = EwaLedgerEntry.objects.using(alias)
+        results = []
+        for default in (4.5, Value(4.5)):
+            total = aggregate(
+                "qty", default=default, filter=Q(qty__lt=0), output_field=IntegerField()
+            )
+            ids = entries.values("pk").annotate(total=total).filter(total__gt=4).values("pk")
+            selected = entries.filter(pk__in=ids)
+            results.append(list(selected.values_list("pk", flat=True)))
+            with transaction.atomic(using=alias):
+                results.append(selected.update(status="checked"))
+                transaction.set_rollback(True, using=alias)
+        return results
+
+    (plain, changed, explicit, explicit_changed), _ = _assert_parity(
+        scenario, use_direct_wire=True
+    )
+    assert plain == [] and changed == 0
+    assert explicit and explicit_changed == len(explicit)
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])
+def test_numeric_aggregate_default_result_types(request, env):
+    alias = request.getfixturevalue(env)
+
+    def scenario():
+        entries = EwaLedgerEntry.objects.using(alias)
+        return [
+            qs.aggregate(
+                units=Sum("qty", default=-1.25),
+                ids=Sum("id", default=Value(4.5)),
+                mean=Avg("qty", default=4),
+                rate_sum=Sum("rate", default=1),
+                rate_avg=Avg("rate", default=4.5, output_field=IntegerField()),
+            )
+            for qs in (entries, entries.filter(pk=-1), entries.none(), entries.filter(pk__in=[]))
+        ]
+
+    _assert_parity(scenario, use_direct_wire=True)
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])
 def test_integer_annotation_float_lookups(request, env):
     alias = request.getfixturevalue(env)
 

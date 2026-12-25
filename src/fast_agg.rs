@@ -168,6 +168,7 @@ pub mod py_fast_agg {
         pub decimal_type_addr: usize,
         pub decimal_field_type_addr: usize,
         sqlite_decimal_literal_as_real: bool,
+        auto_field_types: [usize; 3],
         pub output_field_kind_by_type_addr: HashMap<usize, u8>,
     }
 
@@ -192,6 +193,12 @@ pub mod py_fast_agg {
             output_field_specs: Vec<(Bound<'_, PyAny>, u8)>,
             decimal_field_cls: Bound<'_, PyAny>,
         ) -> PyResult<Self> {
+            let models = py.import("django.db.models")?;
+            let auto_field_types = [
+                models.getattr("AutoField")?.as_ptr() as usize,
+                models.getattr("BigAutoField")?.as_ptr() as usize,
+                models.getattr("SmallAutoField")?.as_ptr() as usize,
+            ];
             let coalesce_default_template: String = coalesce_cls
                 .getattr(intern!(py, "template"))?
                 .extract()?;
@@ -221,6 +228,7 @@ pub mod py_fast_agg {
                 decimal_cls: decimal_cls.unbind(),
                 synth_decimal_field: synth_decimal_field.unbind(),
                 coalesce_default_template,
+                auto_field_types,
                 output_field_kind_by_type_addr,
             })
         }
@@ -370,7 +378,7 @@ pub mod py_fast_agg {
         f_name: &str,
         allow_other_col: bool,
         allow_mv: bool,
-    ) -> PyResult<Option<(ColRef, u8)>> {
+    ) -> PyResult<Option<(ColRef, u8, Option<usize>)>> {
         if f_name.is_empty() {
             return Ok(None);
         }
@@ -386,6 +394,7 @@ pub mod py_fast_agg {
                         col: field.column.clone(),
                     },
                     kind,
+                    Some(field.target_field.bind(ctx.py).get_type_ptr() as usize),
                 )));
             }
             if allow_other_col
@@ -398,7 +407,7 @@ pub mod py_fast_agg {
                     return Ok(None);
                 };
                 ctx.commit_hops(hops);
-                return Ok(Some(value));
+                return Ok(Some((value.0, value.1, None)));
             }
             return Ok(None);
         }
@@ -417,9 +426,10 @@ pub mod py_fast_agg {
                 if kind == VAL_KIND_OTHER && !allow_other_col {
                     return Ok(None);
                 }
+                let field_type = field.target_field.bind(ctx.py).get_type_ptr() as usize;
                 let (column, _) = ctx.resolve_joined_column(&mut hops, &join_key, field);
                 ctx.commit_hops(hops);
-                return Ok(Some((column, kind)));
+                return Ok(Some((column, kind, Some(field_type))));
             }
         }
         if allow_other_col
@@ -431,7 +441,7 @@ pub mod py_fast_agg {
                 return Ok(None);
             };
             ctx.commit_hops(hops);
-            return Ok(Some(value));
+            return Ok(Some((value.0, value.1, None)));
         }
         Ok(None)
     }
@@ -461,8 +471,9 @@ pub mod py_fast_agg {
             return Ok(None);
         }
 
-        let explicit_kind: Option<u8> = match get_explicit_output_field(py, agg_obj)? {
-            Some(of) => match classify_explicit_output_field(py, &of, agg_types)? {
+        let output_field = get_explicit_output_field(py, agg_obj)?;
+        let explicit_kind: Option<u8> = match &output_field {
+            Some(of) => match classify_explicit_output_field(py, of, agg_types)? {
                 Some(k) => Some(k),
                 None => return Ok(None),
             },
@@ -485,11 +496,12 @@ pub mod py_fast_agg {
 
         let raw_default = agg_obj.getattr(intern!(py, "default"))?;
         let has_default = !raw_default.is_none();
+        let value_default = raw_default.get_type_ptr() as usize == agg_types.value_type_addr;
         let def_val: Bound<'py, PyAny> = if has_default {
             if agg_kind == AggKind::Count {
                 return Ok(None);
             }
-            if raw_default.get_type_ptr() as usize == agg_types.value_type_addr {
+            if value_default {
                 if has_ctor_output_field(py, &raw_default)? {
                     return Ok(None);
                 }
@@ -547,7 +559,7 @@ pub mod py_fast_agg {
                     return Ok(None);
                 }
                 let f_name = name_any.cast::<PyString>()?.to_str()?;
-                let Some((col_ref, _)) = resolve_f_col(ctx, f_name, true, allow_mv)? else {
+                let Some((col_ref, _, _)) = resolve_f_col(ctx, f_name, true, allow_mv)? else {
                     return Ok(None);
                 };
                 AggFunc::Count {
@@ -603,210 +615,82 @@ pub mod py_fast_agg {
             return Ok(None);
         }
         let f_name = name_any.cast::<PyString>()?.to_str()?;
-        let Some((col_ref, src_kind)) = resolve_f_col(ctx, f_name, false, allow_mv)? else {
+        let Some((col_ref, src_kind, field_type)) = resolve_f_col(ctx, f_name, false, allow_mv)?
+        else {
             return Ok(None);
         };
         let col_expr = ScalarExpr::Col(col_ref);
 
         match agg_kind {
-            AggKind::Sum => {
+            AggKind::Sum | AggKind::Avg => {
                 if !matches!(src_kind, VAL_KIND_INT | VAL_KIND_FLOAT | VAL_KIND_DECIMAL) {
                     return Ok(None);
                 }
-                let target_kind = explicit_kind.unwrap_or(src_kind);
-                if target_kind == VAL_KIND_DECIMAL {
-                    let def_param = if has_default {
-                        let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
-                            return Ok(None);
-                        };
-                        Some(p)
+                let target_kind = explicit_kind.unwrap_or(
+                    if agg_kind == AggKind::Avg && src_kind != VAL_KIND_DECIMAL {
+                        VAL_KIND_FLOAT
                     } else {
-                        None
-                    };
-                    let func = if is_distinct {
-                        AggFunc::SumDistinct(col_expr)
-                    } else {
-                        AggFunc::Sum(col_expr)
-                    };
-                    return Ok(Some(CompiledAggItem {
-                        spec: AggSpec {
-                            alias: alias.to_owned(),
-                            func,
-                            default_val: def_param,
-                            filter: filter_node,
-                        },
-                        coerce_kind: "decimal",
-                        value_kind: VAL_KIND_DECIMAL,
-                        empty_default: def_val.clone(),
-                        raw_empty_for_coalesce: def_val,
-                    }));
-                }
-
-                if !matches!(target_kind, VAL_KIND_INT | VAL_KIND_FLOAT) {
-                    return Ok(None);
-                }
-                let mut default_is_float = false;
-                let (def_param, empty_def) = if has_default {
-                    let dv_addr = def_val.get_type_ptr() as usize;
-                    if dv_addr == agg_types.int_type_addr {
-                        let Ok(n) = def_val.extract::<i64>() else {
-                            return Ok(None);
-                        };
-                        let ed = if target_kind == VAL_KIND_FLOAT {
-                            (n as f64).into_pyobject(py)?.into_any()
-                        } else {
-                            def_val.clone()
-                        };
-                        (Some(SqlParam::Int(n)), ed)
-                    } else if dv_addr == agg_types.float_type_addr {
-                        let f: f64 = def_val.extract()?;
-                        if !f.is_finite() {
-                            return Ok(None);
-                        }
-                        default_is_float = true;
-                        let ed = if target_kind == VAL_KIND_INT && explicit_kind == Some(VAL_KIND_INT)
-                        {
-                            if f.abs() >= ((1i64 << 53) as f64) {
-                                return Ok(None);
-                            }
-                            (f as i64).into_pyobject(py)?.into_any()
-                        } else {
-                            def_val.clone()
-                        };
-                        (Some(SqlParam::Float(f)), ed)
-                    } else {
-                        return Ok(None);
-                    }
-                } else {
-                    (None, py.None().into_bound(py))
-                };
-
-                let coerce_kind = if explicit_kind.is_some() {
-                    if target_kind == VAL_KIND_FLOAT {
-                        "sum_float"
-                    } else {
-                        "sum_int"
-                    }
-                } else if src_kind == VAL_KIND_FLOAT || default_is_float {
-                    "sum_float"
-                } else {
-                    "sum_int"
-                };
-                let value_kind = if coerce_kind == "sum_float" {
-                    VAL_KIND_FLOAT
-                } else {
-                    VAL_KIND_INT
-                };
-                let func = if is_distinct {
-                    AggFunc::SumDistinct(col_expr)
-                } else {
-                    AggFunc::Sum(col_expr)
-                };
-                let raw_empty = if has_default {
-                    def_val
-                } else {
-                    py.None().into_bound(py)
-                };
-                Ok(Some(CompiledAggItem {
-                    spec: AggSpec {
-                        alias: alias.to_owned(),
-                        func,
-                        default_val: def_param,
-                        filter: filter_node,
+                        src_kind
                     },
-                    coerce_kind,
-                    value_kind,
-                    empty_default: empty_def,
-                    raw_empty_for_coalesce: raw_empty,
-                }))
-            }
-            AggKind::Avg => {
-                if !matches!(src_kind, VAL_KIND_INT | VAL_KIND_FLOAT | VAL_KIND_DECIMAL) {
-                    return Ok(None);
-                }
-                let target_kind = explicit_kind.unwrap_or(if src_kind == VAL_KIND_DECIMAL {
-                    VAL_KIND_DECIMAL
+                );
+                let is_auto_field = output_field
+                    .as_ref()
+                    .map(|of| of.get_type_ptr() as usize)
+                    .or(field_type)
+                    .is_some_and(|t| agg_types.auto_field_types.contains(&t));
+                let coerce_kind = match target_kind {
+                    VAL_KIND_DECIMAL => "decimal",
+                    VAL_KIND_INT if is_auto_field => "none",
+                    VAL_KIND_INT => "sum_int",
+                    VAL_KIND_FLOAT if agg_kind == AggKind::Avg => "avg_float",
+                    VAL_KIND_FLOAT => "sum_float",
+                    _ => return Ok(None),
+                };
+                let def_param = if !has_default {
+                    None
+                } else if target_kind == VAL_KIND_DECIMAL {
+                    let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
+                        return Ok(None);
+                    };
+                    Some(p)
                 } else {
-                    VAL_KIND_FLOAT
-                });
-                if target_kind == VAL_KIND_DECIMAL {
-                    let def_param = if has_default {
-                        let Some(p) = make_decimal_default(ctx, agg_types, &def_val)? else {
-                            return Ok(None);
-                        };
-                        Some(p)
-                    } else {
-                        None
-                    };
-                    let func = if is_distinct {
-                        AggFunc::AvgDistinct(col_expr)
-                    } else {
-                        AggFunc::Avg(col_expr)
-                    };
-                    return Ok(Some(CompiledAggItem {
-                        spec: AggSpec {
-                            alias: alias.to_owned(),
-                            func,
-                            default_val: def_param,
-                            filter: filter_node,
-                        },
-                        coerce_kind: "decimal",
-                        value_kind: VAL_KIND_DECIMAL,
-                        empty_default: def_val.clone(),
-                        raw_empty_for_coalesce: def_val,
-                    }));
-                }
-
-                if !matches!(target_kind, VAL_KIND_INT | VAL_KIND_FLOAT) {
-                    return Ok(None);
-                }
-                let (def_param, empty_def) = if has_default {
                     let dv_addr = def_val.get_type_ptr() as usize;
                     if dv_addr == agg_types.int_type_addr {
                         let Ok(n) = def_val.extract::<i64>() else {
                             return Ok(None);
                         };
-                        let ed = if target_kind == VAL_KIND_FLOAT {
-                            (n as f64).into_pyobject(py)?.into_any()
+                        Some(if target_kind == VAL_KIND_FLOAT && !value_default {
+                            SqlParam::Float(n as f64)
                         } else {
-                            def_val.clone()
-                        };
-                        (Some(SqlParam::Int(n)), ed)
+                            SqlParam::Int(n)
+                        })
                     } else if dv_addr == agg_types.float_type_addr {
                         let f: f64 = def_val.extract()?;
                         if !f.is_finite() {
                             return Ok(None);
                         }
-                        let ed = if target_kind == VAL_KIND_INT {
+                        Some(if target_kind == VAL_KIND_INT && value_default {
+                            let decimal =
+                                agg_types.decimal_cls.bind(py).call1((def_val.str()?,))?;
+                            make_decimal_deferred_prep(ctx, agg_types, &decimal, "exact")?
+                                .decimal_default(true)
+                        } else if target_kind == VAL_KIND_INT {
                             if f.abs() >= ((1i64 << 53) as f64) {
                                 return Ok(None);
                             }
-                            (f as i64).into_pyobject(py)?.into_any()
+                            SqlParam::Int(f as i64)
                         } else {
-                            def_val.clone()
-                        };
-                        (Some(SqlParam::Float(f)), ed)
+                            SqlParam::Float(f)
+                        })
                     } else {
                         return Ok(None);
                     }
-                } else {
-                    (None, py.None().into_bound(py))
                 };
-
-                let coerce_kind = if target_kind == VAL_KIND_INT {
-                    "sum_int"
-                } else {
-                    "avg_float"
-                };
-                let func = if is_distinct {
-                    AggFunc::AvgDistinct(col_expr)
-                } else {
-                    AggFunc::Avg(col_expr)
-                };
-                let raw_empty = if has_default {
-                    def_val
-                } else {
-                    py.None().into_bound(py)
+                let func = match (agg_kind, is_distinct) {
+                    (AggKind::Sum, false) => AggFunc::Sum(col_expr),
+                    (AggKind::Sum, true) => AggFunc::SumDistinct(col_expr),
+                    (_, false) => AggFunc::Avg(col_expr),
+                    (_, true) => AggFunc::AvgDistinct(col_expr),
                 };
                 Ok(Some(CompiledAggItem {
                     spec: AggSpec {
@@ -817,8 +701,8 @@ pub mod py_fast_agg {
                     },
                     coerce_kind,
                     value_kind: target_kind,
-                    empty_default: empty_def,
-                    raw_empty_for_coalesce: raw_empty,
+                    empty_default: def_val.clone(),
+                    raw_empty_for_coalesce: def_val,
                 }))
             }
             AggKind::Min | AggKind::Max => {
