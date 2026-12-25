@@ -5505,7 +5505,7 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
         },
         ScalarExpr::BinOp { left, right, .. } => find_sqlite_compile_error_in_scalar(left)
             .or_else(|| find_sqlite_compile_error_in_scalar(right)),
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => args
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => args
             .iter()
             .find_map(find_sqlite_compile_error_in_scalar),
         ScalarExpr::UnaryFunc { arg, .. }
@@ -5929,7 +5929,7 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
             acc |= function_flags_in_scalar(left);
             acc |= function_flags_in_scalar(right);
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => {
             for a in args {
                 acc |= function_flags_in_scalar(a);
             }
@@ -6168,7 +6168,7 @@ pub fn rewrite_uuid4_pg_legacy_in_scalar(expr: &mut ScalarExpr) {
             rewrite_uuid4_pg_legacy_in_scalar(left);
             rewrite_uuid4_pg_legacy_in_scalar(right);
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => {
             for a in args {
                 rewrite_uuid4_pg_legacy_in_scalar(a);
             }

@@ -314,7 +314,7 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
         ScalarExpr::BinOp { left, right, .. } => {
             merge_flags(scalar_window_flags(left), scalar_window_flags(right))
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => args
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => args
             .iter()
             .fold((false, false, false), |acc, e| merge_flags(acc, scalar_window_flags(e))),
         ScalarExpr::UnaryFunc { arg, .. } | ScalarExpr::CastNumeric(arg) => scalar_window_flags(arg),

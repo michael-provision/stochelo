@@ -220,6 +220,7 @@ pub enum ScalarExpr {
         b: Box<ScalarExpr>,
     },
     Concat(Vec<ScalarExpr>),
+    Row(Vec<ScalarExpr>),
     Case {
         branches: Vec<(FilterNode, ScalarExpr)>,
         default: Box<ScalarExpr>,
@@ -399,7 +400,7 @@ impl ScalarExpr {
         match self {
             Self::Subquery(subq) | Self::Exists(subq) => 1 + subq.subquery_depth(),
             Self::BinOp { left, right, .. } => left.subquery_depth().max(right.subquery_depth()),
-            Self::Coalesce(args) | Self::Concat(args) => {
+            Self::Coalesce(args) | Self::Concat(args) | Self::Row(args) => {
                 args.iter().map(Self::subquery_depth).max().unwrap_or(0)
             }
             Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) => arg.subquery_depth(),
@@ -437,7 +438,9 @@ impl ScalarExpr {
             | Self::UnaryFunc { arg: inner, .. }
             | Self::CastNumeric(inner) => inner.contains_agg(),
             Self::BinOp { left, right, .. } => left.contains_agg() || right.contains_agg(),
-            Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_agg),
+            Self::Coalesce(args) | Self::Concat(args) | Self::Row(args) => {
+                args.iter().any(Self::contains_agg)
+            }
             Self::NullIf { a, b } => a.contains_agg() || b.contains_agg(),
             Self::Case { branches, default } => {
                 default.contains_agg()
@@ -470,7 +473,7 @@ impl ScalarExpr {
                 left.collect_ungrouped_col_refs(out);
                 right.collect_ungrouped_col_refs(out);
             }
-            Self::Coalesce(args) | Self::Concat(args) => {
+            Self::Coalesce(args) | Self::Concat(args) | Self::Row(args) => {
                 for arg in args {
                     arg.collect_ungrouped_col_refs(out);
                 }
@@ -515,7 +518,7 @@ impl ScalarExpr {
             Self::BinOp { left, right, .. } => {
                 left.contains_json_object() || right.contains_json_object()
             }
-            Self::Coalesce(args) | Self::Concat(args) => {
+            Self::Coalesce(args) | Self::Concat(args) | Self::Row(args) => {
                 args.iter().any(Self::contains_json_object)
             }
             Self::UnaryFunc { arg, .. }
@@ -1169,7 +1172,7 @@ pub fn rename_join_keys_in_scalar(
             rename_join_keys_in_scalar(left, remap, subq_depth);
             rename_join_keys_in_scalar(right, remap, subq_depth);
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+        ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => {
             for arg in args {
                 rename_join_keys_in_scalar(arg, remap, subq_depth);
             }

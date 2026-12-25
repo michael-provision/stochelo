@@ -25,7 +25,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError, ObjectDoesNotExist
-from django.db import connections, models, transaction
+from django.db import ProgrammingError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Subquery, Value
 import pytest
@@ -1473,6 +1473,62 @@ def test_composite_in_subquery_validation(request, fixture):
         )
 
     assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_in_membership_update(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def update(alias, distinct):
+        rows = CpiComment.objects.using(alias)
+        keys = rows.order_by("id")
+        if distinct:
+            keys = keys.distinct()
+        try:
+            with transaction.atomic(using=alias):
+                changed = rows.filter(pk__in=keys[1:3]).update(score=0)
+                scores = list(rows.order_by("id").values_list("score", flat=True))
+                transaction.set_rollback(True, using=alias)
+                return changed, scores
+        except ProgrammingError:
+            return ProgrammingError
+
+    expected = update(stock, False)
+    assert expected == (2, [10, 0, 0, 40, 50])
+    expected_distinct = update(stock, True)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert update(native, False) == expected
+        assert update(native, True) == expected_distinct
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [("slice", [3, 4]), ("excluded_slice", [1, 2, 5]), ("nullable", [4])],
+)
+def test_composite_in_membership_transaction(pg_read_env, shape, expected):
+    stock, native, _ = pg_read_env
+
+    def matches(alias):
+        rows = CpiComment.objects.using(alias)
+        if shape == "nullable":
+            return rows.exclude(pk__in=rows.values("tenant_id", "user_id"))
+        keys = rows.order_by("-id")[1:3]
+        if shape == "excluded_slice":
+            return rows.exclude(pk__in=keys)
+        return rows.filter(pk__in=keys.values("pk"))
+
+    assert list(matches(stock).order_by("id").values_list("id", flat=True)) == expected
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = matches(alias)
+            assert await rows.acount() == len(expected)
+            assert await rows.aexists()
+            assert [row.id async for row in rows.order_by("id")] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
 
 
 @pytest.mark.parametrize("projection", ["pk", "columns", "subquery"])

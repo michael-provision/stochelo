@@ -252,7 +252,7 @@ pub(crate) mod py_bindings {
                 map_opaque_scalar(left, map_idx);
                 map_opaque_scalar(right, map_idx);
             }
-            ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+            ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) | ScalarExpr::Row(args) => {
                 for a in args {
                     map_opaque_scalar(a, map_idx);
                 }
@@ -2294,6 +2294,30 @@ pub(crate) mod py_bindings {
                 },
                 opaque_values,
             }
+        }
+
+        #[staticmethod]
+        fn tuple_in_subquery(
+            py: Python<'_>,
+            cols: Vec<(Option<String>, String)>,
+            plan: &NativeQueryPlan,
+        ) -> PyResult<Self> {
+            if cols.len() < 2 || cols.len() != plan.select_items.len() {
+                return Err(PyValueError::new_err("tuple and subquery widths must match"));
+            }
+            let lhs = cols
+                .into_iter()
+                .map(|(join_key, col)| ScalarExpr::Col(ColRef { join_key, col }))
+                .collect();
+            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            Ok(Self {
+                node: FilterNode::ExprInSubquery {
+                    lhs: ScalarExpr::Row(lhs),
+                    subq: Box::new(subq),
+                    guard_lhs_null: false,
+                },
+                opaque_values,
+            })
         }
 
         #[staticmethod]
