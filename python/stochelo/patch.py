@@ -10767,6 +10767,13 @@ def _patched_xor(self: QuerySet, other: Any) -> QuerySet:
     return _combine_native_querysets(self, other, "^", sql.XOR, _ORIG_METHODS["__xor__"])
 
 
+def _recover_combinator_operand(qs: Any) -> Any:
+    if not isinstance(qs, QuerySet) or type(qs)._clone is not QuerySet._clone:
+        return qs
+    recovered = _try_recover_clean_clone(qs, allow_cached=True)
+    return recovered if recovered is not None else qs
+
+
 def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
     if not _FAST_NATIVE_OK and _should_bypass_for_builder():
         reason = _bypass_reason()
@@ -10789,16 +10796,18 @@ def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
         return _ORIG_METHODS["union"](lhs_t, *others_t, all=all)
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["union"](self, *other_qs, all=all)
-    primary = _try_recover_clean_clone(self) or self
-    recovered_others = tuple(
-        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
-    )
-    if _has_qualify_in_combinator_args(primary, recovered_others):
-        clone = primary._chain()
+    if _has_qualify_in_combinator_args(self, other_qs):
+        clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["union"](clone, *recovered_others, all=all)
+        return _ORIG_METHODS["union"](clone, *other_qs, all=all)
     return combine_querysets(
-        primary, "union", recovered_others, all, _ORIG_METHODS["union"], _materialize_django_query
+        self,
+        "union",
+        other_qs,
+        all,
+        _ORIG_METHODS["union"],
+        _materialize_django_query,
+        _recover_combinator_operand,
     )
 
 
@@ -10824,21 +10833,18 @@ def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
         return _ORIG_METHODS["intersection"](lhs_t, *others_t)
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["intersection"](self, *other_qs)
-    primary = _try_recover_clean_clone(self) or self
-    recovered_others = tuple(
-        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
-    )
-    if _has_qualify_in_combinator_args(primary, recovered_others):
-        clone = primary._chain()
+    if _has_qualify_in_combinator_args(self, other_qs):
+        clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["intersection"](clone, *recovered_others)
+        return _ORIG_METHODS["intersection"](clone, *other_qs)
     return combine_querysets(
-        primary,
+        self,
         "intersection",
-        recovered_others,
+        other_qs,
         False,
         _ORIG_METHODS["intersection"],
         _materialize_django_query,
+        _recover_combinator_operand,
     )
 
 
@@ -10864,21 +10870,18 @@ def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
         return _ORIG_METHODS["difference"](lhs_t, *others_t)
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["difference"](self, *other_qs)
-    primary = _try_recover_clean_clone(self) or self
-    recovered_others = tuple(
-        (_try_recover_clean_clone(q) or q) if isinstance(q, QuerySet) else q for q in other_qs
-    )
-    if _has_qualify_in_combinator_args(primary, recovered_others):
-        clone = primary._chain()
+    if _has_qualify_in_combinator_args(self, other_qs):
+        clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["difference"](clone, *recovered_others)
+        return _ORIG_METHODS["difference"](clone, *other_qs)
     return combine_querysets(
-        primary,
+        self,
         "difference",
-        recovered_others,
+        other_qs,
         False,
         _ORIG_METHODS["difference"],
         _materialize_django_query,
+        _recover_combinator_operand,
     )
 
 
