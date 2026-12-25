@@ -19930,24 +19930,82 @@ pub(crate) enum AsyncSelectForUpdateOutcome {
 
 #[cfg(feature = "python")]
 fn extract_pg_row_pk_wire_param(row: &PgRow, idx: usize) -> Option<WireParam> {
+    use postgres::types::Type;
+
     let col = row.columns().get(idx)?;
     match *col.type_() {
-        postgres::types::Type::INT2 => row
+        Type::BOOL => row.try_get::<_, bool>(idx).ok().map(WireParam::Bool),
+        Type::FLOAT4 => row
+            .try_get::<_, f32>(idx)
+            .ok()
+            .map(|n| WireParam::Float(f64::from(n))),
+        Type::FLOAT8 => row.try_get::<_, f64>(idx).ok().map(WireParam::Float),
+        Type::BYTEA => row.try_get::<_, Vec<u8>>(idx).ok().map(WireParam::Bytes),
+        Type::NUMERIC => row
+            .try_get::<_, crate::wire_exec::PgNumeric>(idx)
+            .ok()?
+            .to_decimal_string()
+            .map(WireParam::Decimal),
+        Type::DATE => {
+            let raw = row.try_get::<_, PgRawBytes>(idx).ok()?;
+            let pg_days = i32::from_be_bytes(raw.0.try_into().ok()?);
+            let (y, m, d) = pg_days_to_ymd(pg_days)?;
+            Some(WireParam::Date {
+                pg_days,
+                iso: format!("{y:04}-{m:02}-{d:02}"),
+            })
+        }
+        Type::TIME => {
+            let raw = row.try_get::<_, PgRawBytes>(idx).ok()?;
+            let micros = i64::from_be_bytes(raw.0.try_into().ok()?);
+            if !(0..MICROS_PER_DAY).contains(&micros) {
+                return None;
+            }
+            let secs = micros / 1_000_000;
+            let (h, m, s, us) = (secs / 3600, secs / 60 % 60, secs % 60, micros % 1_000_000);
+            Some(WireParam::Time {
+                micros,
+                iso: format!("{h:02}:{m:02}:{s:02}.{us:06}"),
+            })
+        }
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => {
+            let raw = row.try_get::<_, PgRawBytes>(idx).ok()?;
+            let pg_micros = i64::from_be_bytes(raw.0.try_into().ok()?);
+            let (y, m, d, h, min, s, us) = pg_micros_to_ymdhmsu(pg_micros)?;
+            let aware = *col.type_() == Type::TIMESTAMPTZ;
+            let offset = if aware { "+00:00" } else { "" };
+            Some(WireParam::DateTime {
+                pg_micros,
+                iso: format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{us:06}{offset}"),
+                aware,
+            })
+        }
+        Type::INTERVAL => {
+            let raw = row.try_get::<_, PgRawBytes>(idx).ok()?;
+            let bytes: [u8; 16] = raw.0.try_into().ok()?;
+            let months = i32::from_be_bytes(bytes[12..].try_into().ok()?);
+            if months != 0 {
+                return None;
+            }
+            let days = i32::from_be_bytes(bytes[8..12].try_into().ok()?);
+            let micros = i64::from_be_bytes(bytes[..8].try_into().ok()?);
+            pg_interval_to_dsu(days, micros, months)?;
+            Some(WireParam::Duration { days, micros })
+        }
+        Type::INT2 => row
             .try_get::<_, Option<i16>>(idx)
             .ok()?
             .map(|v| WireParam::Int(i64::from(v))),
-        postgres::types::Type::INT4 => row
+        Type::INT4 => row
             .try_get::<_, Option<i32>>(idx)
             .ok()?
             .map(|v| WireParam::Int(i64::from(v))),
-        postgres::types::Type::INT8 => row.try_get::<_, Option<i64>>(idx).ok()?.map(WireParam::Int),
-        postgres::types::Type::TEXT
-        | postgres::types::Type::VARCHAR
-        | postgres::types::Type::BPCHAR => row
+        Type::INT8 => row.try_get::<_, Option<i64>>(idx).ok()?.map(WireParam::Int),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR => row
             .try_get::<_, Option<String>>(idx)
             .ok()?
             .map(WireParam::Str),
-        postgres::types::Type::UUID => {
+        Type::UUID => {
             let raw = row.try_get::<_, Option<PgRawBytes>>(idx).ok()??;
             let arr: [u8; 16] = raw.0.try_into().ok()?;
             Some(WireParam::Uuid(arr))

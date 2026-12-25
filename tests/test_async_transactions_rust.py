@@ -36,6 +36,7 @@ from django.db import (
 from django.db.models import Count, F, Sum
 from django.db.models.signals import pre_save
 from django.db.transaction import TransactionManagementError
+from django.test.utils import isolate_apps
 import psycopg
 import pytest
 
@@ -518,6 +519,53 @@ def test_async_upsert_invalid_defaults(pg_aliases, backend, method, field):
     asyncio.run(write())
     assert rows.count() == 2
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (models.BooleanField(primary_key=True), False),
+        (models.FloatField(primary_key=True), 1.125),
+        (models.DecimalField(primary_key=True, max_digits=20, decimal_places=4), Decimal("-12345.0625")),
+        (models.BinaryField(primary_key=True), b"key\x00"),
+        (models.DateField(primary_key=True), datetime.date(1980, 1, 2)),
+        (models.TimeField(primary_key=True), datetime.time(23, 5, 41, 23)),
+        (models.DateTimeField(primary_key=True), _base_dt().replace(microsecond=123456)),
+        (models.DurationField(primary_key=True), datetime.timedelta(days=-1, microseconds=12)),
+    ],
+)
+@isolate_apps()
+def test_async_upsert_locked_key_types(pg_aliases, backend, field, value):
+    alias = pg_aliases[backend]
+
+    class Item(models.Model):
+        key = field.clone()
+        name = models.CharField(max_length=20)
+        count = models.IntegerField(default=0)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = f"stochelo_async_tx_locked_{field.get_internal_type().lower()}"
+
+    async def update():
+        items = Item.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await items.acreate(pk=value, name="target")
+            obj, created = await items.aupdate_or_create(name="target", defaults={"count": 2})
+            assert not created and obj.pk == value
+            assert (await items.aget(pk=value)).count == 2
+
+    conn = connections[alias]
+    with conn.schema_editor() as editor:
+        editor.create_model(Item)
+    try:
+        reset_async_wire_telemetry()
+        asyncio.run(update())
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(Item)
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
