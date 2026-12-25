@@ -129,7 +129,7 @@ pub mod py_fast_agg {
 
     use pyo3::intern;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyString, PyTuple};
+    use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyString, PyTuple, PyType};
 
     use super::{
         agg_distinct_allowed, coalesce_coerce_kind, is_safe_ascii_identifier,
@@ -169,6 +169,9 @@ pub mod py_fast_agg {
         pub decimal_field_type_addr: usize,
         sqlite_decimal_literal_as_real: bool,
         auto_field_types: [usize; 3],
+        integer_field: usize,
+        char_field: usize,
+        field_subclasses: HashSet<(usize, usize)>,
         pub output_field_kind_by_type_addr: HashMap<usize, u8>,
     }
 
@@ -190,7 +193,7 @@ pub mod py_fast_agg {
             f_cls: Bound<'_, PyAny>,
             decimal_cls: Bound<'_, PyAny>,
             synth_decimal_field: Bound<'_, PyAny>,
-            output_field_specs: Vec<(Bound<'_, PyAny>, u8)>,
+            output_field_specs: Vec<(Bound<'_, PyType>, u8)>,
             decimal_field_cls: Bound<'_, PyAny>,
         ) -> PyResult<Self> {
             let models = py.import("django.db.models")?;
@@ -203,8 +206,15 @@ pub mod py_fast_agg {
                 .getattr(intern!(py, "template"))?
                 .extract()?;
             let mut output_field_kind_by_type_addr = HashMap::with_capacity(output_field_specs.len());
-            for (field_cls, kind) in output_field_specs {
-                output_field_kind_by_type_addr.insert(field_cls.as_ptr() as usize, kind);
+            let mut field_subclasses = HashSet::new();
+            for (field_cls, kind) in &output_field_specs {
+                let addr = field_cls.as_ptr() as usize;
+                output_field_kind_by_type_addr.insert(addr, *kind);
+                for (other, other_kind) in &output_field_specs {
+                    if kind == other_kind && !field_cls.is(other) && field_cls.is_subclass(other)? {
+                        field_subclasses.insert((addr, other.as_ptr() as usize));
+                    }
+                }
             }
             Ok(Self {
                 count_type_addr: count_cls.as_ptr() as usize,
@@ -229,6 +239,9 @@ pub mod py_fast_agg {
                 synth_decimal_field: synth_decimal_field.unbind(),
                 coalesce_default_template,
                 auto_field_types,
+                integer_field: models.getattr("IntegerField")?.as_ptr() as usize,
+                char_field: models.getattr("CharField")?.as_ptr() as usize,
+                field_subclasses,
                 output_field_kind_by_type_addr,
             })
         }
@@ -450,6 +463,7 @@ pub mod py_fast_agg {
         spec: AggSpec,
         coerce_kind: &'static str,
         value_kind: u8,
+        field_type: Option<usize>,
         empty_default: Bound<'py, PyAny>,
         raw_empty_for_coalesce: Bound<'py, PyAny>,
     }
@@ -602,6 +616,9 @@ pub mod py_fast_agg {
                 },
                 coerce_kind,
                 value_kind,
+                field_type: Some(
+                    output_field.as_ref().map_or(agg_types.integer_field, |of| of.get_type_ptr() as usize),
+                ),
                 empty_default,
                 raw_empty_for_coalesce: raw_empty,
             }));
@@ -620,11 +637,11 @@ pub mod py_fast_agg {
             return Ok(None);
         };
         let col_expr = ScalarExpr::Col(col_ref);
-        let is_auto_field = output_field
+        let field_type = output_field
             .as_ref()
             .map(|of| of.get_type_ptr() as usize)
-            .or(field_type)
-            .is_some_and(|t| agg_types.auto_field_types.contains(&t));
+            .or(field_type);
+        let is_auto_field = field_type.is_some_and(|t| agg_types.auto_field_types.contains(&t));
 
         match agg_kind {
             AggKind::Sum | AggKind::Avg => {
@@ -701,6 +718,7 @@ pub mod py_fast_agg {
                     },
                     coerce_kind,
                     value_kind: target_kind,
+                    field_type,
                     empty_default: def_val.clone(),
                     raw_empty_for_coalesce: def_val,
                 }))
@@ -820,6 +838,7 @@ pub mod py_fast_agg {
                     },
                     coerce_kind,
                     value_kind: out_kind,
+                    field_type,
                     empty_default: empty_def,
                     raw_empty_for_coalesce: raw_empty,
                 }))
@@ -832,15 +851,9 @@ pub mod py_fast_agg {
         ctx: &mut FilterBuildCtx<'_, 'py>,
         agg_types: &FastAggTypes,
         val_expr: &Bound<'py, PyAny>,
+        explicit_kind: Option<u8>,
     ) -> PyResult<Option<(ScalarExpr, u8, Bound<'py, PyAny>)>> {
         let py = ctx.py;
-        let explicit_kind: Option<u8> = match get_explicit_output_field(py, val_expr)? {
-            Some(of) => match classify_explicit_output_field(py, &of, agg_types)? {
-                Some(k) => Some(k),
-                None => return Ok(None),
-            },
-            None => None,
-        };
         let val = val_expr.getattr(intern!(py, "value"))?;
         if val.is_none() {
             let kind = explicit_kind.unwrap_or(VAL_KIND_NULL);
@@ -950,8 +963,10 @@ pub mod py_fast_agg {
         if tmpl != agg_types.coalesce_default_template {
             return Ok(None);
         }
-        let explicit_kind: Option<u8> = match get_explicit_output_field(py, expr)? {
-            Some(of) => match classify_explicit_output_field(py, &of, agg_types)? {
+        let explicit_field = get_explicit_output_field(py, expr)?;
+        let mut output_type = explicit_field.as_ref().map(|of| of.get_type_ptr() as usize);
+        let explicit_kind: Option<u8> = match &explicit_field {
+            Some(of) => match classify_explicit_output_field(py, of, agg_types)? {
                 Some(k) => Some(k),
                 None => return Ok(None),
             },
@@ -974,7 +989,7 @@ pub mod py_fast_agg {
         for idx in 0..n_src {
             let sub = src_list.get_item(idx)?;
             let sub_addr = sub.get_type_ptr() as usize;
-            if let Some(sub_agg_kind) = classify_agg_kind(sub_addr, agg_types) {
+            let (value_kind, field_type) = if let Some(sub_agg_kind) = classify_agg_kind(sub_addr, agg_types) {
                 let Some(compiled) = compile_single_agg(
                     ctx,
                     agg_types,
@@ -993,23 +1008,47 @@ pub mod py_fast_agg {
                     sc = ScalarExpr::CastNumeric(Box::new(sc));
                 }
                 sub_exprs.push(sc);
-                arg_kinds.push(compiled.value_kind);
                 if empty_default.is_none() && !compiled.raw_empty_for_coalesce.is_none() {
                     empty_default = Some(compiled.raw_empty_for_coalesce);
                 }
+                (compiled.value_kind, compiled.field_type)
             } else if sub_addr == agg_types.value_type_addr {
+                let field = get_explicit_output_field(py, &sub)?;
+                let kind = if let Some(of) = &field {
+                    let Some(kind) = classify_explicit_output_field(py, of, agg_types)? else {
+                        return Ok(None);
+                    };
+                    Some(kind)
+                } else {
+                    None
+                };
                 let Some((val_sc, val_kind, val_empty)) =
-                    compile_value_for_coalesce(ctx, agg_types, &sub)?
+                    compile_value_for_coalesce(ctx, agg_types, &sub, kind)?
                 else {
                     return Ok(None);
                 };
+                let field_type = field.as_ref().map(|of| of.get_type_ptr() as usize).or(match val_kind {
+                    VAL_KIND_INT => Some(agg_types.integer_field),
+                    VAL_KIND_STR => Some(agg_types.char_field),
+                    _ => None,
+                });
                 sub_exprs.push(val_sc);
-                arg_kinds.push(val_kind);
                 if empty_default.is_none() && !val_empty.is_none() {
                     empty_default = Some(val_empty);
                 }
+                (val_kind, field_type)
             } else {
                 return Ok(None);
+            };
+            arg_kinds.push(value_kind);
+            if explicit_kind.is_none() && matches!(value_kind, VAL_KIND_INT | VAL_KIND_STR) {
+                let Some(current) = field_type else {
+                    return Ok(None);
+                };
+                let first = *output_type.get_or_insert(current);
+                if first != current && !agg_types.field_subclasses.contains(&(first, current)) {
+                    return Ok(None);
+                }
             }
         }
 
@@ -1023,7 +1062,11 @@ pub mod py_fast_agg {
         if res_kind == VAL_KIND_DECIMAL {
             coal = ScalarExpr::CastNumeric(Box::new(coal));
         }
-        let coerce_kind = coalesce_coerce_kind(res_kind, explicit_kind);
+        let coerce_kind = if output_type.is_some_and(|t| agg_types.auto_field_types.contains(&t)) {
+            "none"
+        } else {
+            coalesce_coerce_kind(res_kind, explicit_kind)
+        };
         let final_empty = empty_default.unwrap_or_else(|| py.None().into_bound(py));
         Ok(Some((coal, coerce_kind, res_kind, final_empty)))
     }
