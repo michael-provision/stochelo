@@ -1041,6 +1041,7 @@ def prepare_bulk_create_returning_group(
     is_with_pk: bool,
     on_conflict: Any,
     can_return: bool,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> _BulkCreatePlan | None:
     if not objs:
         return None
@@ -1080,6 +1081,8 @@ def prepare_bulk_create_returning_group(
                     return None
                 raw_val = resolve_const_db_default(spec)
             ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            if not ok and prepare_value is not None:
+                ok, prepped = prepare_value(spec, raw_val)
             if not ok:
                 return None
             rvals.append(prepped)

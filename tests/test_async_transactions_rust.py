@@ -858,6 +858,68 @@ def test_invalid_bulk_update_value(pg_aliases, backend, batch_size, field, expre
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("shape", ["one", "single_batch", "multiple", "mixed", "conflict"])
+def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def insert():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="existing", created_at=_base_dt())
+            first = AsyncTxAccount(code="existing" if shape == "conflict" else "a", created_at=_base_dt())
+            if shape in ("mixed", "conflict"):
+                first.pk = 90
+            second = AsyncTxAccount(code="b", balance="bad", created_at=_base_dt())
+            objects = [second] if shape == "one" else [first, second]
+            batch_size = 1 if shape == "multiple" else None
+            atomic = shape in ("mixed", "conflict", "multiple")
+            async with stochelo.aatomic(using=alias):
+                await accounts.aupdate(note="pending")
+                with pytest.raises(IntegrityError if shape == "conflict" else ValueError):
+                    await accounts.abulk_create(objects, batch_size=batch_size)
+                if atomic:
+                    with pytest.raises(TransactionManagementError):
+                        await accounts.acount()
+                else:
+                    assert await accounts.acount() == 1
+            assert (await accounts.aget()).note == ("" if atomic else "pending")
+            assert first._state.adding == (shape != "mixed")
+            assert first._state.db == (alias if shape == "mixed" else None)
+            assert second._state.adding and second.pk is None
+
+            second.balance = Decimal("9.5")
+            await accounts.abulk_create([second])
+            assert second.balance == Decimal("9.5")
+            assert (await accounts.aget(pk=second.pk)).balance == 9
+
+    asyncio.run(insert())
+    assert list(accounts.order_by("code").values_list("code", flat=True)) == ["b", "existing"]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("balance", [3, Decimal("3.25"), "bad"])
+def test_async_bulk_create_conflict_in_sync_parent(pg_aliases, balance):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.create(code="existing", created_at=_base_dt())
+    objects = [
+        AsyncTxAccount(pk=90, code="existing", created_at=_base_dt()),
+        AsyncTxAccount(code="b", balance=balance, created_at=_base_dt()),
+    ]
+    with transaction.atomic(using=alias):
+        with transaction.atomic(using=alias):
+            accounts.update(note="pending")
+            with pytest.raises(IntegrityError):
+                async_to_sync(accounts.abulk_create)(objects)
+            with pytest.raises(TransactionManagementError) as blocked:
+                accounts.count()
+            assert blocked.value.__cause__ is None
+        assert accounts.get().note == ""
+    assert all(obj._state.adding for obj in objects)
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
