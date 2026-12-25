@@ -5089,12 +5089,13 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeCombinatorPlan {
         #[staticmethod]
-        #[pyo3(signature = (op, all, branches))]
+        #[pyo3(signature = (op, all, branches, *, limits_from=None))]
         fn make(
             py: Python<'_>,
             op: &str,
             all: bool,
             branches: Vec<Bound<'_, PyAny>>,
+            limits_from: Option<&Self>,
         ) -> PyResult<Self> {
             let comb_op = CombinatorOp::from_name(op, all)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported combinator: {op} (all={all})")))?;
@@ -5132,8 +5133,8 @@ pub(crate) mod py_bindings {
                     branches: parsed_branches,
                     order_by: Vec::new(),
                     reversed: false,
-                    slice: SliceSpec::default(),
-                    force_empty: false,
+                    slice: limits_from.map(|source| source.plan.slice).unwrap_or_default(),
+                    force_empty: limits_from.is_some_and(|source| source.plan.force_empty),
                 },
                 opaque_values,
             })

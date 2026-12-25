@@ -1511,6 +1511,61 @@ def test_nested_union_exists_selected_fields_async_pg_wire(pg_db):
     asyncio.run(scenario())
 
 
+def _invoice_sets(alias):
+    rows = JogInvoice.objects.using(alias).order_by()
+    return rows.filter(amount__in=[50, 100]), rows.filter(amount=25)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_projected_set_exists(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        left, right = _invoice_sets(alias)
+        diff = left.difference(right).order_by().values_list("status", flat=True)
+        common = left.intersection(right).order_by().values("status")
+        first, second = left.values("status"), right.values("status")
+        return (
+            diff.exists(),
+            diff[1:].exists(),
+            diff[2:].exists(),
+            common.exists(),
+            common.none().exists(),
+            first.difference(second).exists(),
+            first.intersection(second).exists(),
+            list(diff),
+            list(common),
+        )
+
+    def sliced_distinct():
+        left, right = _invoice_sets(alias)
+        with pytest.raises(FieldError):
+            left.distinct().difference(right).values("status")[:1].exists()
+
+    expected = scenario()
+    assert expected == (True, True, False, False, False, False, True, [], [{"status": "open"}])
+    sliced_distinct()
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+            sliced_distinct()
+
+
+def test_projected_set_exists_async_pg_wire(pg_db):
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            left, right = _invoice_sets(pg_db)
+            stochelo.reset_async_wire_telemetry()
+            assert await left.difference(right).values("status")[1:].aexists()
+            assert not await left.intersection(right).values_list("status", flat=True).aexists()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+
+    asyncio.run(scenario())
+
+
 def test_union_exists_async_pg_wire(pg_db):
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
