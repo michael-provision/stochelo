@@ -7,7 +7,7 @@ import math
 import os
 import sys
 import threading
-from typing import Any
+from typing import Any, cast
 import uuid
 import warnings
 import weakref
@@ -1856,6 +1856,33 @@ def resolve_join_path(
             rel_snaps,
         )
     return edges_t, cur_schema, cur_key, has_multi_valued, None
+
+
+def _trim_projected_column(
+    schema: ModelNativeSchema,
+    edges: list[JoinEdge] | tuple[JoinEdge, ...],
+    join_key: str,
+    target: FieldSpec,
+) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str | None, FieldSpec]:
+    while edges and edges[-1].join_key == join_key:
+        edge = edges[-1]
+        if type(edge) is not JoinEdge:
+            return _trim_foreign_object_column(schema, edges, join_key, target)
+        if (
+            edge.is_mti_parent
+            or edge.is_multi_valued
+            or target.parent_join_key is not None
+            or edge.right_col != target.column
+        ):
+            break
+        parent = schema if len(edges) == 1 else edges[-2].target_schema
+        fk = parent.forward_fks_by_name.get(edge.cache_name)
+        if fk is None or fk.fk_col != edge.left_col or fk.is_parent_link:
+            break
+        target = parent.fields_by_column[fk.fk_col]
+        edges = edges[:-1]
+        join_key = edges[-1].join_key if edges else None
+    return edges, join_key, target
 
 
 def _trim_foreign_object_column(
@@ -3827,7 +3854,7 @@ def build_native_scalar_expr(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
-                    edges, join_key, target_spec = _trim_foreign_object_column(
+                    edges, join_key, target_spec = _trim_projected_column(
                         target_ctx.schema, edges, join_key, target_spec
                     )
                     kind = _field_value_kind(target_spec)
@@ -3921,7 +3948,7 @@ def build_native_scalar_expr(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
-                    edges, join_key, target_spec = _trim_foreign_object_column(
+                    edges, join_key, target_spec = _trim_projected_column(
                         schema, edges, join_key, target_spec
                     )
                     kind = _field_value_kind(target_spec)
@@ -10016,7 +10043,7 @@ def build_native_order_by(
                 if target_spec is not None and not (
                     target_spec.is_foreign_key and target_field_name == target_spec.name
                 ):
-                    edges, join_key, target_spec = _trim_foreign_object_column(
+                    edges, join_key, target_spec = _trim_projected_column(
                         schema, edges, join_key, target_spec
                     )
                     _record_edges(required_joins, edges)
@@ -10205,7 +10232,7 @@ def build_native_distinct_fields(
             target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
             if target_spec is None:
                 return None, {}, "distinct_on_fields"
-            edges, join_key, target_spec = _trim_foreign_object_column(
+            edges, join_key, target_spec = _trim_projected_column(
                 schema, edges, join_key, target_spec
             )
             _record_edges(required_joins, edges)
@@ -10284,7 +10311,7 @@ def build_native_select_fields(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
-                    edges, join_key, target_spec = _trim_foreign_object_column(
+                    edges, join_key, target_spec = _trim_projected_column(
                         schema, edges, join_key, target_spec
                     )
                     _record_edges(required_joins, edges)
@@ -10515,6 +10542,8 @@ def build_native_select_fields_with_packs(
         pack_entries.append((single_keys[0], idx))
 
     if not has_tuple_pack:
+        if len(sql_items) != len(out_keys):
+            sql_items = [sql_items[cast(int, idx)] for _, idx in pack_entries]
         return tuple(out_keys), tuple(sql_items), required_joins, None, None
     return tuple(out_keys), tuple(sql_items), required_joins, tuple(pack_entries), None
 
