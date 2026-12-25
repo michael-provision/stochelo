@@ -1032,6 +1032,36 @@ class _BulkCreatePlan(NamedTuple):
     row_values: list[list[Any]]
 
 
+def prepare_bulk_create_groups(
+    objs: list[Any], schema: ModelNativeSchema, db_alias: str
+) -> tuple[list[Any], list[Any]]:
+    prepare_related_fields_for_bulk(objs, schema, "bulk_create", db_alias)
+    if schema.auto_now_or_add_fields:
+        apply_bulk_auto_now_fields(objs, schema.auto_now_or_add_fields)
+    with_pk: list[Any] = []
+    without_pk: list[Any] = []
+    pk_attname = schema.pk_spec.attname
+    for obj in objs:
+        if schema.pk_is_auto:
+            has_pk = obj.__dict__.get(pk_attname) is not None
+        elif not schema.is_composite_pk and isinstance(obj.__dict__.get(pk_attname), DatabaseDefault):
+            has_pk = False
+        else:
+            has_pk = True
+            for spec in schema.pk_specs:
+                value = obj.__dict__.get(spec.attname)
+                if value is None or isinstance(value, DatabaseDefault):
+                    if not obj._is_pk_set():
+                        obj.pk = obj._meta.pk.get_pk_value_on_save(obj)
+                    has_pk = obj._is_pk_set()
+                    break
+        if has_pk:
+            with_pk.append(obj)
+        else:
+            without_pk.append(obj)
+    return with_pk, without_pk
+
+
 def prepare_bulk_create_returning_group(
     schema: ModelNativeSchema,
     objs: list[Any],
@@ -1983,31 +2013,12 @@ def native_bulk_create_with_conflicts(
 
     model_cls = qs.model
     pk_attname = schema.pk_spec.attname
-    objs_with_pk: list[Any] = []
-    objs_without_pk: list[Any] = []
-
-    auto_fields = schema.auto_now_or_add_fields
 
     for obj in objs_list:
         if type(obj) is not model_cls:
             return _fallback("unsupported_filter_or_value")
 
-    prepare_related_fields_for_bulk(objs_list, schema, "bulk_create", db_alias)
-
-    if auto_fields:
-        apply_bulk_auto_now_fields(objs_list, auto_fields)
-
-    for obj in objs_list:
-        if schema.is_composite_pk:
-            for pks in schema.pk_specs:
-                if obj.__dict__.get(pks.attname) is None and pks.field.has_default():
-                    obj.__dict__[pks.attname] = pks.field.get_default()
-        elif not schema.pk_is_auto and obj.__dict__.get(pk_attname) is None and schema.pk_spec.field.has_default():
-            obj.__dict__[pk_attname] = schema.pk_spec.field.get_default()
-        if schema.pk_is_auto and obj.__dict__.get(pk_attname) is None:
-            objs_without_pk.append(obj)
-        else:
-            objs_with_pk.append(obj)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
 
     if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
         return _fallback("unsupported_write_option")
