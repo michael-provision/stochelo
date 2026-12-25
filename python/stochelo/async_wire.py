@@ -8767,13 +8767,13 @@ async def _upsert_savepoint(target: _AsyncExecTarget) -> AsyncIterator[None]:
         yield
         await _target_release_savepoint(target, sid)
     except BaseException:
+        state = target.tx_state if target.tx_state is not None else target.conn
         try:
             await _await_shielded(_target_rollback_and_release_savepoint(target, sid))
         except Exception:
-            if target.tx_state is not None:
-                target.tx_state.needs_rollback = True
-            else:
-                target.conn.needs_rollback = True
+            state.needs_rollback = True
+        else:
+            state.needs_rollback = False
         raise
 
 
@@ -9192,9 +9192,7 @@ async def patched_aupdate_or_create_impl(
     ):
         return await _fb("custom_save_or_init")
 
-    concrete_non_pk_names = cls._meta._non_pk_concrete_field_names
-    if update_defaults and not concrete_non_pk_names.issuperset(update_defaults):
-        return await _fb("unsupported_write_option")
+    full_save = not cls._meta._non_pk_concrete_field_names.issuperset(update_defaults)
 
     self._for_write = True
     db_alias = self.db
@@ -9204,9 +9202,12 @@ async def patched_aupdate_or_create_impl(
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
     has_update_callables = any(callable(v) for v in update_defaults.values())
-    if has_update_callables and _can_delegate_upsert(target):
-        return await _fb("callable_defaults")
-    preserved = tuple(
+    if _can_delegate_upsert(target):
+        if full_save:
+            return await _fb("unsupported_write_option")
+        if has_update_callables:
+            return await _fb("callable_defaults")
+    preserved = () if full_save else tuple(
         s for s in write_meta.extra_uoc_specs
         if not s.auto_now and s.name not in update_defaults and s.attname not in update_defaults
     )
@@ -9252,10 +9253,18 @@ async def patched_aupdate_or_create_impl(
         else attnames.index(schema.pk_spec.attname)
     )
 
-    async def _run_locked_update() -> tuple[str, Any]:
+    def _locked_object(rows: list[Any]) -> Any:
+        if sel_converters:
+            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
+        if HAS_FETCH_MODES:
+            apply_fetch_mode_to_models(rows, getattr(self, "_fetch_mode", None))
+        _apply_known_related_objects(self, rows)
+        return rows[0]
+
+    async def _run_locked_update() -> Any | None:
         probe_rows = None
         prepared = None
-        if not has_update_callables and blocked_field is None:
+        if not full_save and not has_update_callables and blocked_field is None:
             prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, target, preserved)
         if prepared is None or not prepared[0]:
             if _can_delegate_upsert(target):
@@ -9268,7 +9277,13 @@ async def patched_aupdate_or_create_impl(
             if len(probe_rows) > 1:
                 _raise_multiple_objects(cls, len(probe_rows))
             if not probe_rows:
-                return "missing", None
+                return None
+            if full_save:
+                obj = _locked_object(probe_rows)
+                for name, value in resolve_callables(update_defaults):
+                    setattr(obj, name, value)
+                await patched_model_asave_impl(obj, None, using=db_alias, save_target=target)
+                return obj
             resolved_upd = (
                 dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
             )
@@ -9313,26 +9328,21 @@ async def patched_aupdate_or_create_impl(
         if len(rows) > 1:
             _raise_multiple_objects(cls, len(rows))
         if len(rows) == 0:
-            return "missing", None
-        if sel_converters:
-            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
-        if HAS_FETCH_MODES:
-            apply_fetch_mode_to_models(rows, getattr(self, "_fetch_mode", None))
-        obj = rows[0]
+            return None
+        obj = _locked_object(rows)
         if sql_upd is not None and affected <= 0 and not target.last_short_circuited:
             raise obj.NotUpdated("Save with update_fields did not affect any rows.")
-        _apply_known_related_objects(self, [obj])
         if returned and ret_meta:
             attr_updates.extend(_generated_updates(generated, returned, ret_meta[1], conn))
         _apply_uoc_obj_updates(obj, attr_updates, fk_cache_updates, db_alias)
-        return "updated", obj
+        _record_target_wire_execution(target)
+        return obj
 
     async def _update_or_create() -> tuple[Any, bool]:
         if not lookup_is_empty:
             async with _upsert_savepoint(target):
-                status, updated_obj = await _run_locked_update()
-            if status == "updated":
-                _record_target_wire_execution(target)
+                updated_obj = await _run_locked_update()
+            if updated_obj is not None:
                 return updated_obj, False
 
         params = self._extract_model_params(effective_create_defaults, **kwargs)
@@ -9346,11 +9356,10 @@ async def patched_aupdate_or_create_impl(
                 raise
             try:
                 async with _upsert_savepoint(target):
-                    status, updated_obj = await _run_locked_update()
+                    updated_obj = await _run_locked_update()
             except _UpsertFallback:
-                status = "fallback"
-            if status == "updated":
-                _record_target_wire_execution(target)
+                updated_obj = None
+            if updated_obj is not None:
                 return updated_obj, False
             raise
 
@@ -9367,14 +9376,16 @@ async def _load_deferred_save_fields(
     if not missing or not instance._is_pk_set():
         return True
     try:
-        return await _fetch_deferred_save_fields(instance, missing)
+        return await _fetch_deferred_save_fields(instance, missing, save_target)
     except (FieldError, instance.DoesNotExist) as exc:
         if save_target is not None:
             save_target.mark_for_rollback(exc)
         raise
 
 
-async def _fetch_deferred_save_fields(instance: models.Model, missing: list[str]) -> bool:
+async def _fetch_deferred_save_fields(
+    instance: models.Model, missing: list[str], save_target: _AsyncExecTarget | None
+) -> bool:
     cls = type(instance)
     if (
         cls.refresh_from_db is not models.Model.refresh_from_db
@@ -9400,7 +9411,12 @@ async def _fetch_deferred_save_fields(instance: models.Model, missing: list[str]
                 if name not in instance.__dict__:
                     raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")
             return True
-    await instance.arefresh_from_db(fields=missing)
+    if save_target is not None and save_target.writing:
+        await patched_model_arefresh_from_db_impl(
+            instance, None, fields=missing, save_target=save_target
+        )
+    else:
+        await instance.arefresh_from_db(fields=missing)
     return True
 
 
@@ -9412,8 +9428,9 @@ async def patched_model_asave_impl(
     force_update: bool = False,
     using: str | None = None,
     update_fields: Any = None,
+    save_target: _AsyncExecTarget | None = None,
 ) -> None:
-    if not _is_async_wire_active():
+    if save_target is None and not _is_async_wire_active():
         return await orig_asave(
             self,
             force_insert=force_insert,
@@ -9423,6 +9440,8 @@ async def patched_model_asave_impl(
         )
 
     def _fb(reason: str) -> Any:
+        if save_target is not None:
+            raise _UpsertFallback(reason)
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
         return orig_asave(
             self,
@@ -9464,9 +9483,11 @@ async def patched_model_asave_impl(
         raise ValueError("Cannot force both insert and updating in model saving.")
 
     db_alias = using or router.db_for_write(origin, instance=self)
-    target, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or target is None:
-        return await _fb(reason or "guard_rejected")
+    target = save_target
+    if target is None:
+        target, reason = await _resolve_async_pg_target_for_db(db_alias)
+        if reason is not None or target is None:
+            return await _fb(reason or "guard_rejected")
     conn = target.conn
 
     if (schema.has_foreign_keys or write_meta.has_private_relations) and self._state.fields_cache:
@@ -9834,13 +9855,17 @@ async def patched_model_arefresh_from_db_impl(
     using: str | None = None,
     fields: Any = None,
     from_queryset: Any = None,
+    *,
+    save_target: _AsyncExecTarget | None = None,
 ) -> None:
-    if not _is_async_wire_active():
+    if save_target is None and not _is_async_wire_active():
         return await orig_arefresh(
             self, using=using, fields=fields, from_queryset=from_queryset
         )
 
     def _fb(reason: str) -> Any:
+        if save_target is not None:
+            raise _UpsertFallback(reason)
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
         return orig_arefresh(self, using=using, fields=fields, from_queryset=from_queryset)
 
@@ -9858,10 +9883,14 @@ async def patched_model_arefresh_from_db_impl(
     if not can_hydrate_model_natively(schema):
         return await _fb("custom_model_hydration")
 
-    db_alias = using or router.db_for_read(cls, instance=self)
-    target, reason = await _resolve_async_pg_target_for_db(db_alias)
-    if reason is not None or target is None:
-        return await _fb(reason or "guard_rejected")
+    target = save_target
+    if target is not None:
+        db_alias = target.conn.alias
+    else:
+        db_alias = using or router.db_for_read(cls, instance=self)
+        target, reason = await _resolve_async_pg_target_for_db(db_alias)
+        if reason is not None or target is None:
+            return await _fb(reason or "guard_rejected")
     conn = target.conn
 
     inst_dict = self.__dict__

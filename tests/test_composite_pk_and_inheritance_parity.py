@@ -73,6 +73,7 @@ class CpiImplicitKey(models.Model):
     pk = models.CompositePrimaryKey("number", "code")
     number = models.IntegerField(default=0)
     code = models.CharField(max_length=12)
+    label = models.CharField(max_length=12, default="")
 
     class Meta:
         app_label = "contenttypes"
@@ -1675,6 +1676,63 @@ def test_composite_locked_upsert(pg_read_env, deferred):
                 raise Rollback
         assert (await comments.aget(pk=(first.pk, 1))).score == 10
         assert not await comments.filter(pk=other).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            stochelo.reset_async_wire_telemetry()
+            asyncio.run(upsert(alias))
+            assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_upsert_defaults_with_key(pg_read_env):
+    stock, native, seed = pg_read_env
+    first, second = seed["tenants"]
+
+    class Rollback(Exception):
+        pass
+
+    async def upsert(alias):
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                entries = CpiDatabaseKey.objects.using(alias)
+                calls = []
+
+                def key():
+                    calls.append(True)
+                    return 11
+
+                obj, created = await entries.aupdate_or_create(
+                    label="one", defaults={"pk": key}, create_defaults={"number": 10}
+                )
+                assert created and obj.pk == 10 and not calls
+                obj, created = await entries.aupdate_or_create(label="one", defaults={"pk": key})
+                assert not created and obj.pk == 11 and calls == [True]
+                assert (await entries.aget(pk=10)).label == "one"
+                assert (await entries.aget(pk=11)).label == "one"
+
+                keys = CpiImplicitKey.objects.using(alias)
+                await keys.acreate(pk=(6, "orig"), label="original")
+                await keys.acreate(pk=(6, ""), label="existing")
+                obj, created = await keys.only("number").aupdate_or_create(
+                    code="orig", defaults={"code": None}
+                )
+                assert not created and obj.pk == (6, "") and obj.label == "existing"
+
+                comments = CpiComment.objects.using(alias)
+                obj, created = await comments.aupdate_or_create(
+                    text="added", defaults={"tenant_id": second.pk, "id": 2, "score": 7}
+                )
+                assert created and obj.pk == (second.pk, 2)
+                obj, created = await comments.aupdate_or_create(
+                    text="second", defaults={"tenant_id": second.pk, "score": 88}
+                )
+                assert not created and obj.pk == (second.pk, 2)
+                assert (await comments.aget(pk=(second.pk, 2))).text == "second"
+                assert (await comments.aget(pk=(first.pk, 2))).score == 20
+                with pytest.raises(CpiComment.NotUpdated):
+                    await comments.only("score").aupdate_or_create(text="first", defaults={"id": 27})
+                assert (await comments.aget(pk=(first.pk, 1))).score == 10
+                raise Rollback
 
     with stochelo.patch_django(), stochelo.direct_driver():
         for alias in (stock, native):
