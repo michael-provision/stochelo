@@ -4037,11 +4037,19 @@ pub(crate) mod py_bindings {
                 .collect()
         }
 
-        fn rename_join_keys(&self, py: Python<'_>, remap: HashMap<String, String>) -> Self {
+        fn rename_join_keys(&self, py: Python<'_>, mut remap: HashMap<String, String>) -> Self {
             let mut next = self.clone_with_py(py);
             if remap.is_empty() {
                 return next;
             }
+            self.filter.visit_trimmed_joins(&mut |key| {
+                if !remap.contains_key(key)
+                    && let Some((parent, field)) = key.rsplit_once("__")
+                    && let Some(renamed) = remap.get(parent)
+                {
+                    remap.insert(key.to_owned(), format!("{renamed}__{field}"));
+                }
+            });
             for (key, _) in &mut next.join_history.0 {
                 if let Some(new_key) = remap.get(key) {
                     key.clone_from(new_key);

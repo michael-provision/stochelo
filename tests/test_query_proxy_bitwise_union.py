@@ -18,7 +18,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, connections, models, transaction
 from django.db.models import F, Q, Value, sql
 from django.db.models.query import EmptyQuerySet
 from django.db.models.sql.where import NothingNode
@@ -240,6 +240,28 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
         return list(qs.order_by(*ordering, "pk").values_list("name", flat=True))
 
     _assert_parity_zero_fallback(_inspect_order_by_and_rechain)
+
+    def _separate_backup_owner_joins():
+        owners = W14Owner.objects.using(db)
+        backed = owners.filter(items__backup_owner__isnull=False)
+        mixed = backed.filter(items__backup_owner__label__isnull=True)
+        combined = (backed | backed).filter(items__backup_owner__label__isnull=True)
+        with transaction.atomic(using=db):
+            results = (
+                sorted(mixed.values_list("label", "items__name")),
+                combined.count(),
+                mixed.update(active=False),
+                sorted(owners.filter(active=False).values_list("label", flat=True)),
+            )
+            transaction.set_rollback(True, using=db)
+            return results
+
+    assert _assert_parity_zero_fallback(_separate_backup_owner_joins) == (
+        [("null-rank-owner", "gamma"), ("split-owner", "beta")],
+        2,
+        2,
+        ["empty-owner", "null-rank-owner", "split-owner"],
+    )
 
     def _inspect_clone_detached_from_owner():
         qs = W14Item.objects.using(db).filter(score__gte=10).order_by("id")
