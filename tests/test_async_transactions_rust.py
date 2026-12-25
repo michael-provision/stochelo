@@ -255,6 +255,106 @@ def clean_tx_tables(pg_aliases):
     yield
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("mode", ["one", "peers", "raise"])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_async_save_deferred_fields(pg_aliases, backend, mode, bulk):
+    if mode != "one" and not hasattr(models, "FETCH_PEERS"):
+        pytest.skip("Fetch modes require Django 6.1")
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.create(code="one", note="before", created_at=_base_dt(1))
+    accounts.create(code="two", note="other", created_at=_base_dt(2))
+
+    class Rollback(Exception):
+        pass
+
+    async def save():
+        source = accounts.only("balance").order_by("id")
+        if mode == "peers":
+            source = source.fetch_mode(models.FETCH_PEERS)
+        if mode == "raise":
+            source = source.fetch_mode(models.FETCH_RAISE)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                first, second = [obj async for obj in source]
+                await accounts.filter(pk=first.pk).aupdate(note="pending")
+                first.balance = 42
+
+                async def write():
+                    if bulk:
+                        assert await accounts.abulk_update([first], ["note", "balance"]) == 1
+                    else:
+                        await first.asave(using=alias, update_fields=["note", "balance"])
+
+                if mode == "raise":
+                    from django.core.exceptions import FieldFetchBlocked
+
+                    async with stochelo.aatomic(using=alias):
+                        with pytest.raises(FieldFetchBlocked):
+                            await write()
+                        if not bulk:
+                            with pytest.raises(TransactionManagementError):
+                                await accounts.acount()
+                        else:
+                            assert await accounts.acount() == 2
+                    assert (await accounts.aget(pk=first.pk)).balance == 0
+                else:
+                    await write()
+                    assert first.note == "pending"
+                    assert "code" in first.get_deferred_fields()
+                    assert ("note" in second.get_deferred_fields()) == (mode == "one")
+                    saved = await accounts.aget(pk=first.pk)
+                    assert (saved.note, saved.balance) == ("pending", 42)
+                raise Rollback
+
+    asyncio.run(save())
+    original = accounts.get(code="one")
+    assert (original.note, original.balance) == ("before", 0)
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("insert", [False, True])
+def test_async_save_deferred_missing_row_rollback(pg_aliases, insert):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.create(code="a", created_at=_base_dt(1))
+
+    async def save():
+        async with stochelo.aatomic(using=alias):
+            account = await accounts.only("balance").aget()
+            await accounts.filter(pk=account.pk).adelete()
+            options = {"force_insert": True} if insert else {"update_fields": ["note"]}
+            with pytest.raises(AsyncTxAccount.DoesNotExist):
+                await account.asave(using=alias, **options)
+            with pytest.raises(TransactionManagementError):
+                await accounts.acount()
+
+    asyncio.run(save())
+    assert accounts.get().code == "a"
+
+
+def test_abulk_update_deferred_missing_row(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            for code in ("a", "b", "c"):
+                await accounts.acreate(code=code, balance=7, created_at=_base_dt(1))
+            first, second, last = [obj async for obj in accounts.only("pk").order_by("id")]
+            first.balance = 12
+            await accounts.filter(pk=first.pk).adelete()
+            with pytest.raises(AsyncTxAccount.DoesNotExist):
+                await accounts.abulk_update([first, second, last], ["balance", "note"], batch_size=2)
+            assert second.balance == 7
+            assert "note" in second.get_deferred_fields()
+            assert "balance" in last.get_deferred_fields()
+            assert await accounts.acount() == 2
+
+    asyncio.run(update())
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 

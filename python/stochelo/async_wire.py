@@ -8314,6 +8314,14 @@ async def patched_abulk_update_impl(
     )
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
+    size = min(batch_size, max_batch_size) if batch_size else max_batch_size
+    for start in range(0, len(objs_list), size):
+        batch = objs_list[start : start + size]
+        for spec in field_specs:
+            for obj in batch:
+                if spec.attname not in obj.__dict__ and not await _load_deferred_save_fields(obj, (spec,)):
+                    return await _fb("deferred_fields")
+
     batches_params = _prepare_bulk_update_batches(
         conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
         where_is_empty=where_is_empty,
@@ -8322,7 +8330,6 @@ async def patched_abulk_update_impl(
     )
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
-        size = min(batch_size, max_batch_size) if batch_size else max_batch_size
         expr_statements = _bulk_update_expression_statements(
             self, schema, objs_list, field_specs, size, conn
         )
@@ -9063,6 +9070,53 @@ async def patched_aupdate_or_create_impl(
     return await _execute_upsert(target, _update_or_create, _fb)
 
 
+async def _load_deferred_save_fields(
+    instance: models.Model,
+    specs: tuple[FieldSpec, ...],
+    *,
+    save_target: _AsyncExecTarget | None = None,
+) -> bool:
+    missing = [s.attname for s in specs if s.attname not in instance.__dict__]
+    if not missing or not instance._is_pk_set():
+        return True
+    try:
+        return await _fetch_deferred_save_fields(instance, missing)
+    except (FieldError, instance.DoesNotExist) as exc:
+        if save_target is not None:
+            save_target.mark_for_rollback(exc)
+        raise
+
+
+async def _fetch_deferred_save_fields(instance: models.Model, missing: list[str]) -> bool:
+    cls = type(instance)
+    if (
+        cls.refresh_from_db is not models.Model.refresh_from_db
+        or cls.arefresh_from_db is not models.Model.arefresh_from_db
+    ):
+        return False
+    if HAS_FETCH_MODES and instance._state.fetch_mode is not DEFAULT_FETCH_MODE:
+        from django.db.models.fetch_modes import FETCH_PEERS, FETCH_RAISE
+
+        if instance._state.fetch_mode is FETCH_RAISE:
+            getattr(instance, missing[0])
+        if instance._state.fetch_mode is not FETCH_PEERS:
+            return False
+        peers = [obj for ref in instance._state.peers if (obj := ref()) is not None]
+        if len(peers) > 1:
+            manager = cls._base_manager.using(peers[0]._state.db)
+            for name in missing:
+                pending = [obj for obj in peers if name not in obj.__dict__ and obj._is_pk_set()]
+                rows = await manager.only(name).ain_bulk([obj.pk for obj in pending])
+                for obj in pending:
+                    if obj.pk in rows:
+                        setattr(obj, name, getattr(rows[obj.pk], name))
+                if name not in instance.__dict__:
+                    raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")
+            return True
+    await instance.arefresh_from_db(fields=missing)
+    return True
+
+
 async def patched_model_asave_impl(
     self: models.Model,
     orig_asave: Any,
@@ -9238,6 +9292,8 @@ async def patched_model_asave_impl(
             upd_all_fast = write_meta.all_fields_fast
             sql_upd = write_meta.full_update_sql
 
+        if not await _load_deferred_save_fields(self, upd_specs, save_target=target):
+            return await _fb("deferred_fields")
         pending_upd_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
             self,
@@ -9317,6 +9373,8 @@ async def patched_model_asave_impl(
         )
         returning_pk = (not include_pk) and schema.pk_is_auto
 
+        if not await _load_deferred_save_fields(self, insert_specs, save_target=target):
+            return await _fb("deferred_fields")
         pending_ins_defaults: list[tuple[str, Any]] = []
         if schema.allowed_db_returning_field_objs:
             prepared = prepare_save_insert(self, insert_specs, conn, pending_ins_defaults)
