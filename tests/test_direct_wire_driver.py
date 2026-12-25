@@ -477,6 +477,70 @@ def _assert_full_read_parity(alias: str, seeded: dict) -> None:
     assert wsnap.direct_wire_executions == 16, wsnap
 
 
+@pytest.mark.parametrize("origin", ["active", "existing", "raw"])
+@pytest.mark.parametrize("operation", ["insert", "cte_update", "wal_reader"])
+def test_sqlite_direct_reads_follow_pending_cursor(tmp_path, origin, operation):
+    from contextlib import closing
+    import sqlite3
+
+    alias = "s11_pending_cursor"
+    path = tmp_path / "pending.db"
+    _register_db_alias(alias, {"ENGINE": "django.db.backends.sqlite3", "NAME": path})
+    conn = connections[alias]
+    original_cursor = type(conn).create_cursor
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            assert cursor.fetchone()[0] == "wal"
+        del cursor
+        with conn.schema_editor() as editor:
+            editor.create_model(S11Org)
+        orgs = S11Org.objects.using(alias)
+        orgs.bulk_create([S11Org(name="a"), S11Org(name="b")])
+        if origin == "existing":
+            cursor = conn.cursor()
+        with stochelo.patch_django(), stochelo.direct_driver():
+            if origin == "active":
+                cursor = conn.cursor()
+            if origin == "raw":
+                cursor = conn.connection.cursor()
+            if operation == "wal_reader":
+                cursor.execute("SELECT name FROM stochelo_s11_org ORDER BY id")
+                with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+                    writer.execute("INSERT INTO stochelo_s11_org(name, verified) VALUES ('c', 1)")
+                visible = ["a", "b"]
+                committed = ["a", "b", "c"]
+            elif operation == "insert":
+                cursor.execute(
+                    "INSERT INTO stochelo_s11_org(name, verified) VALUES ('c', 1), ('d', 1) RETURNING name"
+                )
+                visible = committed = ["a", "b", "c", "d"]
+            else:
+                cursor.execute(
+                    "WITH v(s) AS (SELECT 'z') UPDATE stochelo_s11_org "
+                    "SET name = (SELECT s FROM v) RETURNING name"
+                )
+                visible = committed = ["z", "z"]
+            assert not conn.connection.in_transaction
+            assert orgs.count() == len(visible)
+            assert cursor.fetchone() is not None
+            assert list(orgs.order_by("id").values_list("name", flat=True)) == visible
+            assert cursor.fetchall()
+            if origin != "active":
+                cursor.close()
+                del cursor
+            stochelo.reset_wire_telemetry()
+            assert list(orgs.order_by("id").values_list("name", flat=True)) == committed
+            if stochelo._SHARED_SQLITE:
+                assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+            if origin == "active":
+                cursor.close()
+        assert type(conn).create_cursor is original_cursor
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
 def test_direct_driver_public_api_lifecycle():
     assert stochelo.is_direct_driver_enabled() is False
     stochelo.enable_direct_driver()
