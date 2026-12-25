@@ -386,6 +386,38 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+@pytest.mark.parametrize("params", [None, (), {}])
+@pytest.mark.parametrize("server_binding, threshold", [(True, 0), (True, None), (True, 2), (False, 0)])
+def test_pg_batch_respects_server_preparation_before_writing(pg_pair, params, server_binding, threshold):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE batch_log (n int)")
+                cur.execute("INSERT INTO batch_log VALUES (1); -- one statement", params)
+                errors = []
+                for _ in range(3):
+                    cur.execute("BEGIN")
+                    try:
+                        cur.execute("INSERT INTO batch_log VALUES (2); SELECT 1", params)
+                    except ProgrammingError as exc:
+                        errors.append(exc.__cause__.sqlstate)
+                    cur.execute("COMMIT")
+                cur.execute("SELECT n FROM batch_log ORDER BY n")
+                return errors, cur.fetchall()
+
+    expected = run(stock)
+    if server_binding and threshold == 0:
+        assert expected == (["42601"] * 3, [(1,)])
+    else:
+        assert expected == ([], [(1,), (2,), (2,), (2,)])
+    assert run(unified) == expected
+
+
 @pytest.mark.parametrize("threshold", [0, None, 2])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_pg_row_description_does_not_depend_on_result_size(pg_pair, threshold, server_binding):
