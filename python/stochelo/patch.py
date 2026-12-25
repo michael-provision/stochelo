@@ -141,6 +141,7 @@ from stochelo.bridge import (
     resolve_join_path,
     validate_bit_agg_features,
     validate_function_features,
+    validate_update_fields,
 )
 from stochelo.cascade import (
     compile_joined_delete,
@@ -9900,6 +9901,8 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    if "pk" in kwargs:
+        validate_update_fields(schema, kwargs)
     update_annotations = self._native_annotations
     has_blocking_annotations = bool(
         update_annotations
