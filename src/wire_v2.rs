@@ -4655,6 +4655,7 @@ mod py_wire_v2 {
     use rusqlite::{ErrorCode as SqliteErrorCode, Row as SqliteRow};
 
     use super::{
+        PgKeyColumns,
         apply_pg_error_state, build_pg_advanced_seq_direct_chunk_sqls, build_pg_control_batch,
         build_pg_nonempty_chunk_sqls, build_pg_prepare_types, close_all_async_pg_pools,
         contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_nd,
@@ -15162,7 +15163,7 @@ mod py_wire_v2 {
             py: Python<'py>,
             select_sql: &str,
             select_params: &Bound<'py, PyTuple>,
-            pk_col_idx: usize,
+            pk_col_idx: PgKeyColumns,
             update_sql: Option<&str>,
             update_params_prefix: Option<&Bound<'py, PyTuple>>,
             model_cls: &Bound<'py, PyAny>,
@@ -15202,13 +15203,10 @@ mod py_wire_v2 {
                         return Ok(super::AsyncSelectForUpdateOutcome::Done { rows, affected: 0 });
                     }
                     let (upd_sql, upd_prefix) = upd_spec.as_ref().expect("some");
-                    let Some(pk_param) = super::extract_pg_row_pk_wire_param(&rows[0], pk_col_idx)
+                    let Some(full_upd_params) = pk_col_idx.update_params(&rows[0], upd_prefix)
                     else {
                         return Ok(super::AsyncSelectForUpdateOutcome::Fallback);
                     };
-                    let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
-                    full_upd_params.extend_from_slice(upd_prefix);
-                    full_upd_params.push(pk_param);
                     match guard
                         .exec_wire_write_step(upd_sql, &full_upd_params, false)
                         .map_err(PgExecErr::Pg)?
@@ -17603,7 +17601,7 @@ mod py_wire_v2 {
         dsn: &str,
         select_sql: &str,
         select_params: &Bound<'py, PyTuple>,
-        pk_col_idx: usize,
+        pk_col_idx: PgKeyColumns,
         update_sql: Option<&str>,
         update_params_prefix: Option<&Bound<'py, PyTuple>>,
         model_cls: &Bound<'py, PyAny>,
@@ -19170,7 +19168,7 @@ mod py_wire_v2 {
             err_cb: Py<PyAny>,
             select_sql: &str,
             select_params: &Bound<'_, PyTuple>,
-            pk_col_idx: usize,
+            pk_col_idx: PgKeyColumns,
             update_sql: Option<&str>,
             update_params_prefix: Option<&Bound<'_, PyTuple>>,
             model_cls: Py<PyAny>,
@@ -19929,6 +19927,32 @@ pub(crate) enum AsyncSelectForUpdateOutcome {
 }
 
 #[cfg(feature = "python")]
+#[derive(pyo3::FromPyObject)]
+pub(crate) enum PgKeyColumns {
+    #[pyo3(transparent)]
+    Single(usize),
+    #[pyo3(transparent)]
+    Composite(Vec<usize>),
+}
+
+#[cfg(feature = "python")]
+impl PgKeyColumns {
+    fn update_params(&self, row: &PgRow, prefix: &[WireParam]) -> Option<Vec<WireParam>> {
+        let indices = match self {
+            Self::Single(index) => std::slice::from_ref(index),
+            Self::Composite(indices) if !indices.is_empty() => indices.as_slice(),
+            Self::Composite(_) => return None,
+        };
+        let mut params = Vec::with_capacity(prefix.len() + indices.len());
+        params.extend_from_slice(prefix);
+        for &index in indices {
+            params.push(extract_pg_row_pk_wire_param(row, index)?);
+        }
+        Some(params)
+    }
+}
+
+#[cfg(feature = "python")]
 fn extract_pg_row_pk_wire_param(row: &PgRow, idx: usize) -> Option<WireParam> {
     use postgres::types::Type;
 
@@ -20187,7 +20211,7 @@ impl AsyncPgClientEntry {
         &mut self,
         select_sql: &str,
         select_params: &[WireParam],
-        pk_col_idx: usize,
+        pk_col_idx: PgKeyColumns,
         update_spec: Option<(&str, &[WireParam])>,
     ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
         let rows = match self.exec_query_in_tx(select_sql, select_params).await {
@@ -20199,12 +20223,9 @@ impl AsyncPgClientEntry {
             return Ok(AsyncSelectForUpdateOutcome::Done { rows, affected: 0 });
         }
         let (upd_sql, upd_prefix) = update_spec.expect("some");
-        let Some(pk_param) = extract_pg_row_pk_wire_param(&rows[0], pk_col_idx) else {
+        let Some(full_upd_params) = pk_col_idx.update_params(&rows[0], upd_prefix) else {
             return Ok(AsyncSelectForUpdateOutcome::Fallback);
         };
-        let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
-        full_upd_params.extend_from_slice(upd_prefix);
-        full_upd_params.push(pk_param);
         match self.exec_write_in_tx(upd_sql, &full_upd_params, false).await? {
             AsyncWriteOutcome::Fallback => Ok(AsyncSelectForUpdateOutcome::Fallback),
             AsyncWriteOutcome::Affected(n) => Ok(AsyncSelectForUpdateOutcome::Done {
@@ -20592,7 +20613,7 @@ impl AsyncPgDsnPool {
         &self,
         select_sql: &str,
         select_params: &[WireParam],
-        pk_col_idx: usize,
+        pk_col_idx: PgKeyColumns,
         update_spec: Option<(&str, &[WireParam])>,
     ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
         let _permit = self.acquire_permit_write().await?;
@@ -20649,7 +20670,7 @@ impl AsyncPgDsnPool {
                 return Ok(AsyncSelectForUpdateOutcome::Done { rows, affected: 0 });
             }
             let (upd_sql, upd_prefix) = update_spec.expect("some");
-            let Some(pk_param) = extract_pg_row_pk_wire_param(&rows[0], pk_col_idx) else {
+            let Some(full_upd_params) = pk_col_idx.update_params(&rows[0], upd_prefix) else {
                 if !entry.client.is_closed()
                     && entry.client.batch_execute("ROLLBACK").await.is_ok()
                 {
@@ -20657,9 +20678,6 @@ impl AsyncPgDsnPool {
                 }
                 return Ok(AsyncSelectForUpdateOutcome::Fallback);
             };
-            let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
-            full_upd_params.extend_from_slice(upd_prefix);
-            full_upd_params.push(pk_param);
             let affected = match entry
                 .exec_unnamed_write_step(upd_sql, &full_upd_params, false)
                 .await
@@ -20772,15 +20790,12 @@ impl AsyncPgDsnPool {
         }
 
         let (upd_sql, upd_prefix) = update_spec.expect("some");
-        let Some(pk_param) = extract_pg_row_pk_wire_param(&rows[0], pk_col_idx) else {
+        let Some(full_upd_params) = pk_col_idx.update_params(&rows[0], upd_prefix) else {
             if !entry.client.is_closed() && entry.client.batch_execute("ROLLBACK").await.is_ok() {
                 self.checkin(entry).await;
             }
             return Ok(AsyncSelectForUpdateOutcome::Fallback);
         };
-        let mut full_upd_params = Vec::with_capacity(upd_prefix.len() + 1);
-        full_upd_params.extend_from_slice(upd_prefix);
-        full_upd_params.push(pk_param);
         let upd_oids = infer_wire_param_oids_inline(&full_upd_params);
         let (upd_stmt, upd_expected) = match entry
             .get_or_prepare_pg(upd_sql, upd_oids.as_slice())
@@ -20897,7 +20912,7 @@ pub(crate) fn run_async_pg_select_for_update_and_write(
     prepare_threshold: Option<usize>,
     select_sql: &str,
     select_params: &[WireParam],
-    pk_col_idx: usize,
+    pk_col_idx: PgKeyColumns,
     update_spec: Option<(&str, &[WireParam])>,
 ) -> Result<AsyncSelectForUpdateOutcome, AsyncPgWriteErr> {
     let pool = get_async_pg_pool_with_threshold(dsn, prepare_threshold)

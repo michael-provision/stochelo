@@ -1640,6 +1640,49 @@ def test_create_missing_key_components(request, fixture):
             create(alias)
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_composite_locked_upsert(pg_read_env, deferred):
+    stock, native, seed = pg_read_env
+    first, second = seed["tenants"]
+
+    class Rollback(Exception):
+        pass
+
+    async def upsert(alias):
+        comments = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                other = (second.pk, 1)
+                obj, created = await comments.aupdate_or_create(
+                    pk=other, defaults={"text": "other", "score": 77}
+                )
+                assert created and obj.pk == other
+                query = comments.only("score") if deferred else comments
+                calls = []
+
+                def score():
+                    calls.append(True)
+                    return 42
+
+                obj, created = await query.aupdate_or_create(
+                    text="first", defaults={"score": score if deferred else 42}
+                )
+                assert not created and obj.pk == (first.pk, 1) and obj.score == 42
+                assert calls == ([True] if deferred else [])
+                assert (await comments.aget(pk=obj.pk)).score == 42
+                assert (await comments.aget(pk=other)).score == 77
+                assert (await comments.aget(pk=(first.pk, 2))).score == 20
+                raise Rollback
+        assert (await comments.aget(pk=(first.pk, 1))).score == 10
+        assert not await comments.filter(pk=other).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            stochelo.reset_async_wire_telemetry()
+            asyncio.run(upsert(alias))
+            assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_async_create_missing_key_components(pg_read_env):
     stock, native, _ = pg_read_env
 
