@@ -110,6 +110,7 @@ from stochelo.cascade import (
 )
 from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
+    _combinator_exists_plan,
     _compile_combinator_count,
     _has_combinator_order_error,
     _raise_combinator_compile_error,
@@ -5909,12 +5910,9 @@ async def _try_async_wire_combinator_exists(
     qs: QuerySet,
     comb_plan: Any,
 ) -> tuple[bool, bool]:
-    if (
-        getattr(qs, "_native_combinator_visible_cols", None) is not None
-        and qs._native_combinator_op != "union"
-        and not comb_plan.is_sliced()
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("combinator_visible_cols")
+    comb_plan = _combinator_exists_plan(qs, comb_plan)
+    if comb_plan is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
 
     target, reason = await _resolve_async_pg_target(qs)

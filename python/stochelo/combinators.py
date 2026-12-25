@@ -1579,13 +1579,27 @@ def _union_exists_projection(
     return has_fields
 
 
+def _combinator_exists_plan(
+    qs: QuerySet, plan: NativeCombinatorPlan
+) -> NativeCombinatorPlan | None:
+    if qs._native_combinator_op == "union" or qs._fields is None:
+        return plan
+    branches = qs._native_combinator_branches
+    if branches[0]._fields is not None:
+        return plan
+    if qs._fields and plan.keeps_distinct_fields():
+        return None
+    return NativeCombinatorPlan.make(
+        qs._native_combinator_op,
+        False,
+        [_get_branch_plan(branch) for branch in branches],
+        limits_from=plan,
+    )
+
+
 def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
-    comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if (
-        getattr(qs, "_native_combinator_visible_cols", None) is not None
-        and qs._native_combinator_op != "union"
-        and not comb_plan.is_sliced()
-    ):
+    comb_plan = _combinator_exists_plan(qs, qs._native_combinator_plan)
+    if comb_plan is None:
         materialize_combinator_query(qs, "has_annotations_or_expressions")
         record_fallback_execution("has_annotations_or_expressions")
         return orig_exists(qs)
