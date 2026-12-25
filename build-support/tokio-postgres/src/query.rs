@@ -194,6 +194,10 @@ pub async fn query_portal(
 
 /// Extract the number of rows affected from [`CommandCompleteBody`].
 pub fn extract_row_affected(body: &CommandCompleteBody) -> Result<u64, Error> {
+    Ok(command_row_count(body)?.unwrap_or(0))
+}
+
+pub(crate) fn command_row_count(body: &CommandCompleteBody) -> Result<Option<u64>, Error> {
     let rows = body
         .tag()
         .map_err(Error::parse)?
@@ -201,7 +205,7 @@ pub fn extract_row_affected(body: &CommandCompleteBody) -> Result<u64, Error> {
         .next()
         .unwrap()
         .parse()
-        .unwrap_or(0);
+        .ok();
     Ok(rows)
 }
 

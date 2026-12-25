@@ -301,7 +301,7 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
@@ -516,6 +516,66 @@ def test_pg_text_results_load_intervals_with_session_settings(pg_pair):
                 return cur.fetchone()
 
     assert read(unified) == read(stock)
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("factory", [psycopg.rows.tuple_row, psycopg.rows.dict_row])
+def test_pg_batch_preserves_independent_typed_results(pg_pair, server_binding, factory):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=None
+            )
+            conn.ensure_connection()
+            with conn.connection.cursor(row_factory=factory) as cur:
+                cur.execute("CREATE TEMP TABLE batch_values (v int)")
+                cur.execute(
+                    "SELECT n AS first FROM generate_series(1, 2) t(n);"
+                    "INSERT INTO batch_values VALUES (4);"
+                    "SELECT v, v::numeric(7, 2) AS amount FROM batch_values;"
+                    "SELECT v AS empty FROM batch_values WHERE false;"
+                    "UPDATE batch_values SET v=3 WHERE false"
+                )
+                result = []
+                while True:
+                    desc = None if cur.description is None else list(map(tuple, cur.description))
+                    result.append((cur.rowcount, cur.rownumber, desc))
+                    if desc is None:
+                        with pytest.raises(psycopg.ProgrammingError):
+                            cur.fetchall()
+                    else:
+                        result.append(cur.fetchone())
+                    if cur.nextset() is None:
+                        break
+                cur.execute("SELECT 1 AS a; SELECT 2 AS b")
+                cur.execute("SELECT v AS c FROM batch_values")
+                assert cur.nextset() is None
+                return result, cur.fetchall()
+
+    assert read(unified) == read(stock)
+
+
+def test_pg_batch_can_revisit_results_and_change_factory(pg_pair):
+    for alias in pg_pair[:2]:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = False
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                if not hasattr(psycopg.Cursor, "set_result"):
+                    pytest.skip("requires psycopg result selection")
+                cur.execute("SELECT 1 AS first; SELECT 'x;y' AS second")
+                assert cur.set_result(-1).fetchall() == [("x;y",)]
+                cur.row_factory = psycopg.rows.dict_row
+                assert [item.fetchall() for item in cur.set_result(0).results()] == [
+                    [{"first": 1}], [{"second": "x;y"}]
+                ]
+                with pytest.raises(IndexError):
+                    cur.set_result(2)
+                cur.execute("SELECT 3")
+                with pytest.raises(IndexError):
+                    cur.set_result(1)
 
 
 @pytest.mark.parametrize("params", [None, (), {}])

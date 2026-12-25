@@ -1083,6 +1083,8 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._last_params: Any = None
         self._last_query_cache: str | None = None
         self._rows: list[tuple[Any, ...]] = []
+        self._results: list[tuple] = []
+        self._result_index = 0
         self._idx: int = 0
         self._closed: bool = False
 
@@ -1122,6 +1124,8 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
     def _reset_result(self) -> None:
         self._rows.clear()
+        self._results.clear()
+        self._result_index = 0
         self._has_result = False
         self._idx = 0
         self._col_meta = None
@@ -1161,21 +1165,45 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._last_query_cache = None
 
         use_tz, tz = _resolve_wrapper_tz(self._wrapper)
-        rows, col_meta, rowcount = self._session.dbapi_execute(
+        results = []
+        first = self._session.dbapi_execute(
             sql_str,
             exec_params,
             use_tz=use_tz,
             tz=tz,
             text_loader=self.connection.load_text,
             client_binding=client_binding,
+            nextsets=results,
         )
-        self.rowcount = rowcount
+        results.insert(0, first)
+        self._results = results
+        return self.set_result(0)
+
+    def set_result(self, index: int) -> "_RustPgDbapiCursor":
+        count = len(self._results)
+        if not -count <= index < count:
+            raise IndexError(f"index {index} out of range: {count} result(s) available")
+        self._result_index = index % count
+        rows, col_meta, self.rowcount = self._results[self._result_index]
         self._col_meta = col_meta
-        if col_meta is not None:
-            self._rows = rows
-        self._result_size = len(self._rows)
+        self._description_cache = None
+        self._rows = rows
+        self._idx = 0
+        self._result_size = len(rows)
         self._set_row_maker()
         return self
+
+    def nextset(self) -> bool | None:
+        if self._result_index + 1 >= len(self._results):
+            return None
+        self.set_result(self._result_index + 1)
+        return True
+
+    def results(self) -> Iterator["_RustPgDbapiCursor"]:
+        if self._has_result:
+            yield self
+            while self.nextset():
+                yield self
 
     def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
         self._check_open()

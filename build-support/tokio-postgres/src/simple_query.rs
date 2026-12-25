@@ -1,7 +1,7 @@
 use crate::client::{InnerClient, Responses};
 use crate::codec::FrontendMessage;
 use crate::connection::RequestMessages;
-use crate::query::extract_row_affected;
+use crate::query::command_row_count;
 use crate::{Error, SimpleQueryMessage, SimpleQueryRow};
 use bytes::Bytes;
 use fallible_iterator::FallibleIterator;
@@ -18,11 +18,19 @@ use std::task::{Context, Poll, ready};
 #[derive(Debug)]
 pub struct SimpleColumn {
     name: String,
+    type_oid: u32,
+    type_modifier: i32,
 }
 
 impl SimpleColumn {
-    pub(crate) fn new(name: String) -> SimpleColumn {
-        SimpleColumn { name }
+    /// Returns the PostgreSQL type OID.
+    pub fn type_oid(&self) -> u32 {
+        self.type_oid
+    }
+
+    /// Returns the type modifier from the row description.
+    pub fn type_modifier(&self) -> i32 {
+        self.type_modifier
     }
 
     /// Returns the name of the column.
@@ -40,6 +48,7 @@ pub async fn simple_query(client: &InnerClient, query: &str) -> Result<SimpleQue
     Ok(SimpleQueryStream {
         responses,
         columns: None,
+        command_row_count: None,
     })
 }
 
@@ -74,6 +83,14 @@ pin_project! {
     pub struct SimpleQueryStream {
         responses: Responses,
         columns: Option<Arc<[SimpleColumn]>>,
+        command_row_count: Option<u64>,
+    }
+}
+
+impl SimpleQueryStream {
+    /// Returns the row count from the last completed command, if present.
+    pub fn command_row_count(&self) -> Option<u64> {
+        self.command_row_count
     }
 }
 
@@ -84,16 +101,26 @@ impl Stream for SimpleQueryStream {
         let this = self.project();
         match ready!(this.responses.poll_next(cx)?) {
             Message::CommandComplete(body) => {
-                let rows = extract_row_affected(&body)?;
-                Poll::Ready(Some(Ok(SimpleQueryMessage::CommandComplete(rows))))
+                let count = command_row_count(&body)?;
+                *this.command_row_count = count;
+                Poll::Ready(Some(Ok(SimpleQueryMessage::CommandComplete(
+                    count.unwrap_or(0),
+                ))))
             }
             Message::EmptyQueryResponse => {
+                *this.command_row_count = None;
                 Poll::Ready(Some(Ok(SimpleQueryMessage::CommandComplete(0))))
             }
             Message::RowDescription(body) => {
                 let columns: Arc<[SimpleColumn]> = body
                     .fields()
-                    .map(|f| Ok(SimpleColumn::new(f.name().to_string())))
+                    .map(|f| {
+                        Ok(SimpleColumn {
+                            name: f.name().to_string(),
+                            type_oid: f.type_oid(),
+                            type_modifier: f.type_modifier(),
+                        })
+                    })
                     .collect::<Vec<_>>()
                     .map_err(Error::parse)?
                     .into();
