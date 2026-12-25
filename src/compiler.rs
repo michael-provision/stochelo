@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use crate::combinators::Projection;
 use crate::ir::{
     resolve_join_kinds, AggFunc, AggSpec, ArithOp, ColRef, Dialect, DistinctOnTarget, ExprCmpOp,
     FilterNode, GroupByTerm, JoinKind, JoinSpec, Lookup, OrderTarget, OrderTerm, ScalarExpr,
@@ -3381,6 +3382,20 @@ pub fn compile_subquery_for_combinator(
     dialect: Dialect,
     exists_mode: bool,
 ) -> CompiledQuery {
+    let projection = if exists_mode {
+        Projection::Exists { has_fields: false }
+    } else {
+        Projection::Rows
+    };
+    compile_combinator_leaf(subq, dialect, projection)
+}
+
+pub(crate) fn compile_combinator_leaf(
+    subq: &SubqueryPlan,
+    dialect: Dialect,
+    projection: Projection,
+) -> CompiledQuery {
+    let exists_mode = projection != Projection::Rows;
     let simplified_where = subq.filter.clone().simplify();
     let simplified_having = subq.having.clone().simplify();
     if subq.force_empty
@@ -3400,7 +3415,8 @@ pub fn compile_subquery_for_combinator(
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
 
-    let constant_only = exists_mode && !(subq.distinct && subq.slice.is_sliced());
+    let constant_only = matches!(projection, Projection::Exists { .. })
+        && !(subq.distinct && subq.slice.is_sliced());
     sql.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
     if constant_only {
         sql.push_str("1 AS \"a\"");

@@ -1559,19 +1559,24 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     return int(row[0]) if row else 0
 
 
-def _union_exists_projection(qs: QuerySet, plan: NativeCombinatorPlan) -> bool | None:
-    if qs._native_combinator_op != "union" or not qs._fields or not plan.is_sliced():
+def _union_exists_projection(
+    qs: QuerySet, plan: NativeCombinatorPlan, inherited: bool = False
+) -> bool | None:
+    if qs._native_combinator_op != "union" or qs._fields is None:
         return False
-    first = qs._native_combinator_branches[0]
-    while first._native_combinator_op is not None:
-        first = first._native_combinator_branches[0]
-    if not first._native_plan.is_distinct():
-        return False
-    if any(kind != "col" for kind, _ in qs._native_select_items):
+    has_fields = bool(qs._fields)
+    keep = inherited or plan.keeps_distinct_fields()
+    if keep and any(kind != "col" for kind, _ in qs._native_select_items):
         return None
-    if any(branch._fields != qs._fields for branch in qs._native_combinator_branches):
-        return None
-    return True
+    for branch in qs._native_combinator_branches:
+        if keep and branch._fields != qs._fields:
+            return None
+        if branch._fields is not None and bool(branch._fields) != has_fields:
+            return None
+        nested = branch._native_combinator_plan
+        if nested is not None and _union_exists_projection(branch, nested, keep) is None:
+            return None
+    return has_fields
 
 
 def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
