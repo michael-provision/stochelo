@@ -451,6 +451,35 @@ def test_install_uninstall_restores_queryset_and_base_wrapper():
     assert "_stochelo_is_unified_backend" not in BaseDatabaseWrapper.__dict__
 
 
+@pytest.mark.parametrize("action", ["all", "filter", "update", "delete"])
+def test_prefetched_reverse_filter_resolves_the_parent_on_first_use(action):
+    data = _seed_library("default")
+    north, south = data["orgs"]
+    original = list(north.authors.order_by("pk").values_list("pk", flat=True))
+    other = list(south.authors.order_by("pk").values_list("pk", flat=True))
+    with stochelo.patch_django():
+        parent = HdaOrg.objects.prefetch_related("authors").get(pk=north.pk)
+        authors = parent.authors.all()
+        parent.pk = south.pk
+        with CaptureQueriesContext(connection) as queries:
+            assert sorted(author.pk for author in authors) == original
+        assert len(queries) == 0
+        if action == "update":
+            assert authors.update(name="changed") == len(other)
+        elif action == "delete":
+            authors.delete()
+        else:
+            fresh = authors.all() if action == "all" else authors.filter(pk__gt=0)
+            assert list(fresh.order_by("pk").values_list("pk", flat=True)) == other
+            parent.pk = north.pk
+            assert list(authors.all().order_by("pk").values_list("pk", flat=True)) == other
+    assert list(north.authors.order_by("pk").values_list("pk", flat=True)) == original
+    if action == "update":
+        assert list(HdaAuthor.objects.filter(name="changed").values_list("pk", flat=True)) == other
+    if action == "delete":
+        assert not south.authors.exists()
+
+
 def test_queryset_indexing_across_repeated_patch_cycles():
     original = QuerySet.__getitem__
 
