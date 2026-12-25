@@ -21,7 +21,7 @@ if not settings.configured:
 from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import FieldError
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, NotSupportedError, connections, models
 from django.db.models import (
     Case,
     CharField,
@@ -1620,6 +1620,106 @@ def test_reverse_combined_projection(request, fixture):
         stochelo.reset_telemetry()
         assert scenario() == expected
         assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_projected_combination_default_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        base = JogInvoice.objects.using(alias).order_by()
+        combined = base.union(base)
+        names = combined.values_list("status", flat=True)
+        counts = names.count(), names[:4].count()
+        rows = list(names)
+        values = list(combined.reverse().values("status"))
+        if django.VERSION < (6, 1):
+            return counts, sorted(rows), sorted(row["status"] for row in values)
+        left, right = _invoice_sets(alias)
+        diff = left.difference(right).values_list("status", flat=True)
+        return (
+            counts,
+            rows,
+            [row["status"] for row in values],
+            list(combined.values_list("status", flat=True).order_by("status")),
+            diff[:1].count(),
+            list(diff),
+        )
+
+    expected = scenario()
+    if django.VERSION < (6, 1):
+        assert expected == ((2, 2), ["closed", "open"], ["closed", "open"])
+    else:
+        statuses = list(JogInvoice.objects.using(alias).order_by("id").values_list("status", flat=True))
+        assert expected == ((2, 4), statuses, statuses[::-1], ["closed", "open"], 1, ["open"] * 2)
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_projected_combination_default_ordering_tuples(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        base = JogInvoice.objects.using(alias).order_by()
+        combined = base.union(base)
+        return (
+            list(combined.order_by("id").values_list("status")),
+            list(combined.values_list("status", "pk").order_by("id")),
+            list(combined.values_list("status").order_by("archived", "id")),
+            list(combined.values_list("status").order_by("org_uuid", "cost", "pk", "id")),
+            list(combined.values_list("status", flat=True).order_by("cost", "id")),
+            list(combined.values("status").order_by("cost", "id")),
+        )
+
+    def invalid():
+        base = JogInvoice.objects.using(alias).order_by()
+        for fields in (("status", "status"), (F("status"),)):
+            with pytest.raises(NotSupportedError):
+                base.union(base).values_list(*fields)
+
+    expected = scenario()
+    assert all(len(row) == 2 for row in expected[0])
+    assert expected[0] == expected[1]
+    assert all(len(row) == 3 for row in expected[2])
+    assert all(len(row) == 5 and row[3] == row[4] for row in expected[3])
+    invalid()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        stochelo.reset_wire_telemetry()
+        actual = scenario()
+        assert actual == expected
+        assert type(actual[3][0][2]) is type(expected[3][0][2])
+        if fixture != "sqlite_db":
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 3
+        assert stochelo.get_telemetry().fallback_executions == 0
+        invalid()
+
+
+def test_projected_combination_default_ordering_async_pg_wire(pg_db):
+    base = JogInvoice.objects.using(pg_db).order_by()
+    expected = list(base.union(base).order_by("id").values_list("status"))
+
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = JogInvoice.objects.using(pg_db).order_by()
+            combined = rows.union(rows).order_by("id")
+            stochelo.reset_async_wire_telemetry()
+            tuples = [row async for row in combined.values_list("status")]
+            flat = [row async for row in combined.values_list("status", flat=True)]
+            values = [row async for row in combined.values("status")]
+            named = [tuple(row) async for row in combined.values_list("status", named=True)]
+            assert tuples == expected
+            assert flat == [row[0] for row in expected]
+            assert values == [{"status": row[0]} for row in expected]
+            assert named == expected
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 4
+
+    asyncio.run(scenario())
 
 
 def test_union_exists_async_pg_wire(pg_db):

@@ -5192,6 +5192,29 @@ pub(crate) mod py_bindings {
             next
         }
 
+        fn with_order_columns(
+            &self,
+            py: Python<'_>,
+            terms: Vec<(usize, bool)>,
+            visible: usize,
+            extra: Vec<String>,
+        ) -> Option<Self> {
+            let mut next = self.with_order_by(py, terms);
+            for branch in &mut next.plan.branches {
+                let CombinatorBranch::Leaf(leaf) = branch else {
+                    return None;
+                };
+                if leaf.select_items.len() < visible {
+                    return None;
+                }
+                leaf.select_items.truncate(visible);
+                leaf.select_items.extend(
+                    extra.iter().map(|col| SelectItem::Col(ColRef::base(col.clone()))),
+                );
+            }
+            Some(next)
+        }
+
         fn with_reversed(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             next.plan.reversed = !next.plan.reversed;
@@ -5222,18 +5245,24 @@ pub(crate) mod py_bindings {
             )
         }
 
-        #[pyo3(signature = (vendor, clear_branches=false))]
+        #[pyo3(signature = (vendor, clear_branches=false, visible_columns=None))]
         fn compile_count<'py>(
             &self,
             py: Python<'py>,
             vendor: &str,
             clear_branches: bool,
+            visible_columns: Option<usize>,
         ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             Self::compile_result_to_py(
                 py,
-                compile_combinator_count_with_ordering(&self.plan, dialect, clear_branches),
+                compile_combinator_count_with_ordering(
+                    &self.plan,
+                    dialect,
+                    clear_branches,
+                    visible_columns,
+                ),
                 &self.opaque_values,
             )
         }
