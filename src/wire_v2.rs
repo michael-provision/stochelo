@@ -10062,7 +10062,17 @@ mod py_wire_v2 {
             .flat_map(|row| row.columns())
             .enumerate()
             .filter_map(|(idx, col)| {
-                (!pg_type_has_native_binary_decoder(col.type_())).then_some(idx)
+                let ty = col.type_();
+                let requires_text = match *unwrap_pg_domain(ty) {
+                    PgType::INTERVAL | PgType::INTERVAL_ARRAY => session
+                        .parameter_status("IntervalStyle")
+                        .is_some_and(|value| value != "postgres"),
+                    PgType::TIMESTAMPTZ | PgType::TIMESTAMPTZ_ARRAY => session
+                        .parameter_status("DateStyle")
+                        .is_some_and(|value| !value.starts_with("ISO")),
+                    _ => false,
+                };
+                (requires_text || !pg_type_has_native_binary_decoder(ty)).then_some(idx)
             })
             .collect();
         let text_rows = if text_cols.is_empty() {
