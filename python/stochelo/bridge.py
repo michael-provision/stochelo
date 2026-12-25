@@ -12,7 +12,7 @@ import uuid
 import warnings
 import weakref
 
-from stochelo.oplog import _OPS_EMPTY, _iter_ops
+from stochelo.oplog import _OPS_EMPTY, _has_op_kind, _iter_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 
 import django
@@ -2598,6 +2598,19 @@ def attach_default_ordering_joins(
     ord_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
     next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, ord_joins)
     return next_plan, merged_joins
+
+
+def _validate_group_ordering(qs: QuerySet, method: str) -> None:
+    """Use Django's grouping when HAVING or a subquery may add extra SQL columns."""
+    schema = qs._native_schema
+    if (
+        schema is not None
+        and not _has_op_kind(qs._native_ops, ("filter", "filter_sticky", "combine"))
+        and not qs._native_plan.has_subquery()
+        and all(("col", (pk.parent_join_key, pk.column)) in qs._native_group_by for pk in schema.pk_specs)
+    ):
+        return
+    qs._check_ordering_first_last_queryset_aggregation(method=method)
 
 
 def _group_by_items_to_rust(items: list[tuple[str, Any]] | tuple[tuple[str, Any], ...]) -> list[tuple[str, Any]]:

@@ -102,6 +102,7 @@ from stochelo._native import (
 from stochelo.bridge import (
     PrepareWriteValue,
     _group_by_items_to_rust,
+    _validate_group_ordering,
     _prep_write_scalar,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -6813,18 +6814,18 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
             if ok and rows is not None:
                 return rows[0] if rows else None
         elif getattr(self, "_native_plan", None) is not None:
-            plan = self._native_plan
-            if not (plan.has_group_by() and not preserves_order):
-                if (
-                    preserves_order
-                    and self._result_cache is not None
-                    and (not self._prefetch_related_lookups or self._prefetch_done)
-                ):
-                    return self._result_cache[0] if self._result_cache else None
-                qs = self if preserves_order else self.order_by("pk")
-                ok, rows = await try_async_wire_select(qs[:1])
-                if ok and rows is not None:
-                    return rows[0] if rows else None
+            if not preserves_order and self._native_plan.has_group_by():
+                _validate_group_ordering(self, "first")
+            if (
+                preserves_order
+                and self._result_cache is not None
+                and (not self._prefetch_related_lookups or self._prefetch_done)
+            ):
+                return self._result_cache[0] if self._result_cache else None
+            qs = self if preserves_order else self.order_by("pk")
+            ok, rows = await try_async_wire_select(qs[:1])
+            if ok and rows is not None:
+                return rows[0] if rows else None
     return await orig_afirst(self)
 
 
@@ -6840,12 +6841,14 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
             if ok and rows is not None:
                 return rows[0] if rows else None
         elif getattr(self, "_native_plan", None) is not None:
-            plan = self._native_plan
-            if not (plan.has_group_by() and not preserves_order):
-                qs = self.reverse() if preserves_order else self.order_by("-pk")
-                ok, rows = await try_async_wire_select(qs[:1])
-                if ok and rows is not None:
-                    return rows[0] if rows else None
+            if self._native_plan.is_force_empty() and not self._native_plan.is_sliced():
+                return None
+            if not preserves_order and self._native_plan.has_group_by():
+                _validate_group_ordering(self, "last")
+            qs = self.reverse() if preserves_order else self.order_by("-pk")
+            ok, rows = await try_async_wire_select(qs[:1])
+            if ok and rows is not None:
+                return rows[0] if rows else None
     return await orig_alast(self)
 
 

@@ -1509,6 +1509,58 @@ def test_async_composite_projection(pg_read_env, projection):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("method", ["first", "last"])
+@pytest.mark.parametrize(
+    "shape", ["scalar", "composite", "components", "partial", "having", "cleared", "none", "sliced"]
+)
+def test_grouped_first_last(pg_read_env, method, shape):
+    stock, native, _ = pg_read_env
+
+    def project(alias):
+        if shape == "scalar":
+            return CpiTenant.objects.using(alias).values("id").annotate(n=Count("id"))
+        rows = CpiUser.objects.using(alias)
+        if shape == "components":
+            return rows.values("tenant_id", "id").annotate(n=Count("id"))
+        if shape == "partial":
+            return rows.values("tenant_id").annotate(n=Count("id"))
+        if shape == "having":
+            return rows.values("tenant_id").annotate(n=Count("id")).filter(Q(id=1) | Q(n__gt=1))
+        if shape == "cleared":
+            return rows.filter(id=1).values("id").annotate(n=Count("id")).order_by()
+        grouped = rows.values("pk").annotate(n=Count("id"))
+        if shape == "none":
+            return grouped.none()
+        if shape == "sliced":
+            return grouped[:1]
+        return grouped
+
+    def read_sync(alias):
+        try:
+            return getattr(project(alias), method)(), None
+        except TypeError as exc:
+            return None, exc.args
+
+    expected, error = read_sync(stock)
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            endpoint = getattr(project(alias), "a" + method)
+            if error is None:
+                assert await endpoint() == expected
+            else:
+                with pytest.raises(TypeError) as exc:
+                    await endpoint()
+                assert exc.value.args == error
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        for alias in (stock, native):
+            assert read_sync(alias) == (expected, error)
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_combined_composite_projections_async(pg_read_env):
     stock, native, _ = pg_read_env
     expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))
