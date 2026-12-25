@@ -1541,11 +1541,9 @@ def build_ext_scalar_expr(
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
         tz_params = _make_tz_params(expr_tzinfo) if source_kind == "datetime" else None
+        is_year_lookup = expr_type in (ExtractYear, ExtractIsoYear)
         year_lookup_explicit_tz = (
-            expr_type in (ExtractYear, ExtractIsoYear)
-            and source_kind == "datetime"
-            and expr_tzinfo is not None
-            and settings.USE_TZ
+            is_year_lookup and source_kind == "datetime" and expr_tzinfo is not None and settings.USE_TZ
         )
         return (
             bridge.ScalarExprMeta(
@@ -1561,6 +1559,7 @@ def build_ext_scalar_expr(
                 has_bounded_value_range=hb,
                 contains_agg=arg_meta.contains_agg,
                 ungrouped_col_refs=arg_meta.ungrouped_col_refs,
+                is_year_lookup=is_year_lookup,
                 year_lookup_explicit_tz=year_lookup_explicit_tz,
             ),
             None,
