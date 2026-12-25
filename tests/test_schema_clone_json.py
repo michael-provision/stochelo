@@ -934,6 +934,97 @@ def test_update_allows_local_case_condition_and_target_value(legacy_nodes):
         assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("python_filter", [False, True])
+def test_nested_filter_parent_joins(legacy_nodes, monkeypatch, python_filter):
+    rows = legacy_nodes
+    rows.create(id=4, slug="leaf", parent_id=3)
+
+    def scenario():
+        has_parent = Q(parent__isnull=False)
+        owner = Q(parent__owner__slug="root")
+        either = rows.filter(Q(parent_id=99) | owner)
+        excluded = rows.filter(has_parent & ~owner)
+        with transaction.atomic(using=rows.db):
+            results = (
+                list(either.values_list("id", flat=True)),
+                list(excluded.values_list("id", flat=True)),
+                list(rows.filter(has_parent).exclude(owner).values_list("id", flat=True)),
+                list(rows.filter(parent__owner__isnull=True).values_list("id", flat=True)),
+                either.update(reference_id="first"),
+                excluded.update(reference_id="second"),
+                list(rows.values_list("reference_id", flat=True)),
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return results
+
+    expected = scenario()
+    assert expected == ([2], [4], [], [1, 3], 1, 1, [None, "first", "unknown", "second"])
+    if python_filter:
+        monkeypatch.setattr(stochelo_patch.NativeQueryPlan, "apply_filter_fast", lambda *args: None)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("python_filter", [False, True])
+def test_nested_filter_joins_when_fetching_related_models(legacy_nodes, monkeypatch, python_filter):
+    rows = legacy_nodes
+    rows.create(id=4, slug="leaf", parent_id=3, owner_id=99)
+
+    def scenario():
+        has_parent = Q(parent__isnull=False)
+        key = Q(parent__owner_id=99)
+        root = Q(parent__owner__slug="root")
+        parent = rows.filter(has_parent)
+        queries = (
+            rows.filter(has_parent | key),
+            parent | rows.filter(key),
+            parent & rows.filter(parent__slug="missing"),
+            parent | rows.filter(root),
+            rows.filter(owner_id=F("parent__owner__pk")),
+        )
+        return [[node.pk for node in q.select_related("parent__owner")] for q in queries]
+
+    expected = scenario()
+    assert expected == [[2, 4], [2], [4], [2], [2, 4]]
+    if python_filter:
+        monkeypatch.setattr(stochelo_patch.NativeQueryPlan, "apply_filter_fast", lambda *args: None)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("python_filter", [False, True])
+def test_filter_after_queryset_intersection_preserves_aliases(legacy_nodes, monkeypatch, python_filter):
+    rows = legacy_nodes
+
+    def scenario():
+        present = rows.filter(parent__isnull=False)
+        missing = (rows.exclude(parent__slug="linked") & present).filter(parent_id=99)
+        with transaction.atomic(using=rows.db):
+            results = (
+                list(missing.values_list("pk", flat=True)),
+                list(missing.select_related("parent")),
+                missing.update(reference_id="changed"),
+                rows.get(pk=3).reference_id,
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return results
+
+    expected = scenario()
+    assert expected == ([3], [], 1, "changed")
+    if python_filter:
+        monkeypatch.setattr(stochelo_patch.NativeQueryPlan, "apply_filter_fast", lambda *args: None)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario() == expected
+        stochelo.reset_telemetry()
+        strict = rows.filter(parent__slug="root") & rows.filter(parent__isnull=False)
+        assert list(strict.filter(parent_id=1).values_list("pk", flat=True)) == [2]
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_queryset_key_combinations_keep_alias_scope(legacy_nodes):
     def scenario():
         rows = legacy_nodes

@@ -2323,18 +2323,30 @@ pub mod py_fast_filter {
                 }
                 let (rhs_col_ref, guard_rhs_null) =
                     self.resolve_joined_column(&mut rhs_hops, &rhs_join_key, rhs_field);
+                let trimmed = if rhs_field.is_fk {
+                    Some(format!("{rhs_join_key}__{}", rhs_field.field_name))
+                } else if rhs_col_ref.join_key.as_deref() != Some(&rhs_join_key) {
+                    Some(rhs_join_key)
+                } else {
+                    None
+                };
                 self.commit_hops(hops);
                 self.commit_hops(rhs_hops);
-                return Ok(AtomCompileResult::Node(
-                    FilterNode::ExprCmp {
-                        lhs: ScalarExpr::Col(col_ref),
-                        op: cmp_op,
-                        rhs: Some(ScalarExpr::Col(rhs_col_ref)),
-                        guard_lhs_null: true,
-                        guard_rhs_null,
-                    },
-                    None,
-                ));
+                let mut node = FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(col_ref),
+                    op: cmp_op,
+                    rhs: Some(ScalarExpr::Col(rhs_col_ref)),
+                    guard_lhs_null: true,
+                    guard_rhs_null,
+                };
+                if let Some(key) = trimmed {
+                    node = FilterNode::TrimmedJoin {
+                        key,
+                        is_null: None,
+                        inner: Box::new(node),
+                    };
+                }
+                return Ok(AtomCompileResult::Node(node, None));
             }
 
             if vt_addr == self.types.outer_ref_type_addr {
@@ -3216,12 +3228,14 @@ pub mod py_fast_filter {
                 col: field.column.clone(),
             };
             let mut nullable = field.nullable;
-            let trimmed = if hops.is_empty() {
-                (field.is_fk && owner_schema.forward_fks.contains_key(&field.field_name))
-                    .then(|| field.field_name.clone())
-            } else {
-                self.trim_joined_column(&mut hops, &mut col_ref, &mut nullable)
-            };
+            let relation = (field.is_fk
+                && owner_schema.forward_fks.contains_key(&field.field_name))
+            .then(|| match &col_ref.join_key {
+                Some(parent) => format!("{parent}__{}", field.field_name),
+                None => field.field_name.clone(),
+            });
+            let trimmed = self.trim_joined_column(&mut hops, &mut col_ref, &mut nullable);
+            let trimmed = relation.or(trimmed);
             let result = self.build_column_atom(
                 field,
                 field_lookup_name,
@@ -3239,7 +3253,7 @@ pub mod py_fast_filter {
                     Ok(AtomCompileResult::Node(
                         FilterNode::TrimmedJoin {
                             key,
-                            is_null,
+                            is_null: Some(is_null),
                             inner: Box::new(inner),
                         },
                         snapshot,

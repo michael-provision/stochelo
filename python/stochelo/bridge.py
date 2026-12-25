@@ -637,6 +637,7 @@ class ScalarExprMeta:
     year_lookup_explicit_tz: bool = False
     pg_search_config: Any = None
     is_raw_sql: bool = False
+    trimmed_join: str | None = None
 
 
 def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
@@ -1856,6 +1857,10 @@ def resolve_join_path(
             rel_snaps,
         )
     return edges_t, cur_schema, cur_key, has_multi_valued, None
+
+
+def _lookup_join_key(key: str, target: FieldSpec) -> str:
+    return f"{key}__{target.name}" if target.is_foreign_key else key
 
 
 def _trim_projected_column(
@@ -3957,6 +3962,7 @@ def build_native_scalar_expr(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
+                    original_key = _lookup_join_key(join_key, target_spec)
                     edges, join_key, target_spec = _trim_projected_column(
                         schema, edges, join_key, target_spec
                     )
@@ -3989,6 +3995,7 @@ def build_native_scalar_expr(
                             output_type=_column_output_type(target_spec),
                             ungrouped_col_refs=((eff_jk, target_spec.column),),
                             col_target_nullable=col_target_nullable,
+                            trimmed_join=original_key if original_key != join_key else None,
                         ),
                         None,
                     )
@@ -7265,16 +7272,16 @@ def _build_col_vs_expr_filter(
         )
     if not _kinds_comparable(lhs_kind, rhs_meta.value_kind):
         return None, "has_annotations_or_expressions"
-    return (
-        NativeFilter.expr_cmp(
-            lhs_expr,
-            lookup_name,
-            rhs_meta.native_expr,
-            guard_lhs_null=True,
-            guard_rhs_null=_rhs_needs_null_guard(rhs_meta),
-        ),
-        None,
+    predicate = NativeFilter.expr_cmp(
+        lhs_expr,
+        lookup_name,
+        rhs_meta.native_expr,
+        guard_lhs_null=True,
+        guard_rhs_null=_rhs_needs_null_guard(rhs_meta),
     )
+    if rhs_meta.trimmed_join is not None:
+        predicate = predicate.with_trimmed_join(rhs_meta.trimmed_join, None)
+    return predicate, None
 
 
 def _build_combinator_in_subquery_filter(
@@ -8475,10 +8482,9 @@ def _build_atom_filter(
                 and fk_jk is not None
                 and part1 in target_schema.fields_by_lookup_name
             ):
-                original_key = fk_jk
-                edges_fk, fk_jk, target_spec = _trim_lookup_column(
-                    edges_fk, fk_jk, target_schema.fields_by_lookup_name[part1]
-                )
+                target_spec = target_schema.fields_by_lookup_name[part1]
+                original_key = _lookup_join_key(fk_jk, target_spec)
+                edges_fk, fk_jk, target_spec = _trim_lookup_column(edges_fk, fk_jk, target_spec)
                 eff_fk_jk = resolve_mti_join_key(fk_jk, target_spec.parent_join_key)
                 wf, reason = _build_field_filter(
                     target_spec,
@@ -8691,7 +8697,7 @@ def _build_atom_filter(
         and parts[-1] in target_schema1.fields_by_lookup_name
     ):
         target_spec = target_schema1.fields_by_lookup_name[parts[-1]]
-        original_key = join_key1
+        original_key = _lookup_join_key(join_key1, target_spec)
         edges1, join_key1, target_spec = _trim_lookup_column(
             edges1, join_key1, target_spec
         )
@@ -8762,6 +8768,7 @@ def _build_atom_filter(
         and join_key1 is not None
         and parts[-1] in ("isnull", "exact", "in", "gt", "gte", "lt", "lte")
         and parts[-1] not in target_schema1.fields_by_lookup_name
+        and not (len(edges1) >= 2 and parts[-2] in edges1[-2].target_schema.forward_fks_by_name)
     ):
         if (
             parts[-1] not in get_reverse_rels_by_query_name(target_schema1)
@@ -8870,7 +8877,7 @@ def _build_atom_filter(
                 target_spec.is_foreign_key
                 and _field_name_exists_on_related(target_spec, lookup_name)
             ):
-                original_key = join_key2
+                original_key = _lookup_join_key(join_key2, target_spec)
                 edges2, join_key2, target_spec = _trim_lookup_column(
                     edges2, join_key2, target_spec
                 )

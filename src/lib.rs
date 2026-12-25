@@ -2297,7 +2297,8 @@ pub(crate) mod py_bindings {
             }
         }
 
-        fn with_trimmed_join(&self, py: Python<'_>, key: String, is_null: bool) -> Self {
+        #[pyo3(signature = (key, is_null))]
+        fn with_trimmed_join(&self, py: Python<'_>, key: String, is_null: Option<bool>) -> Self {
             let mut next = self.clone_with_py(py);
             next.node = FilterNode::TrimmedJoin {
                 key,
@@ -3015,8 +3016,52 @@ pub(crate) mod py_bindings {
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct AliasState {
+        inherited_outer: bool,
+        reused_inner: bool,
+        split: bool,
+        split_child: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct JoinHistory(Vec<(String, AliasState)>);
+
+    impl JoinHistory {
+        fn get(&self, key: &str) -> AliasState {
+            self.0
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, state)| *state)
+                .unwrap_or_default()
+        }
+
+        fn entry(&mut self, key: &str) -> &mut AliasState {
+            let index = self
+                .0
+                .iter()
+                .position(|(name, _)| name == key)
+                .unwrap_or_else(|| {
+                    self.0.push((key.to_owned(), AliasState::default()));
+                    self.0.len() - 1
+                });
+            &mut self.0[index].1
+        }
+
+        fn split(&mut self, key: &str) {
+            let state = self.entry(join_root(key));
+            state.split = true;
+            state.split_child |= key.contains("__");
+        }
+    }
+
+    fn join_root(key: &str) -> &str {
+        key.split_once("__").map_or(key, |(root, _)| root)
+    }
+
     #[pyclass]
     pub struct NativeQueryPlan {
+        join_history: JoinHistory,
         schema: Arc<TableSchema>,
         joins: Vec<JoinSpec>,
         select_items: Vec<SelectItem>,
@@ -3040,6 +3085,7 @@ pub(crate) mod py_bindings {
     impl NativeQueryPlan {
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
+                join_history: self.join_history.clone(),
                 schema: Arc::clone(&self.schema),
                 joins: self.joins.clone(),
                 select_items: self.select_items.clone(),
@@ -3191,13 +3237,116 @@ pub(crate) mod py_bindings {
             &self.joins
         }
 
+        fn needs_separate_alias(&self, node: &FilterNode, negate: bool) -> bool {
+            self.join_history.0.iter().any(|(key, state)| {
+                state.split
+                    && self
+                        .joins
+                        .iter()
+                        .any(|j| j.fk_nullable && j.fk_name == *key)
+                    && node.requires_join(key, &self.joins, negate)
+                    && (state.split_child
+                        || !self.filter.join_strict(key)
+                        || self
+                            .joins
+                            .iter()
+                            .any(|j| j.parent_join_key.as_ref() == Some(key)))
+            })
+        }
+
+        fn add_filter(&mut self, node: FilterNode) {
+            if matches!(self.filter, FilterNode::AlwaysTrue) {
+                self.filter = node;
+                return;
+            }
+            for (key, state) in &mut self.join_history.0 {
+                if state.split && node.join_strict(key) {
+                    state.split = false;
+                    state.split_child = false;
+                }
+            }
+            node.visit_trimmed_joins(&mut |key| {
+                if let Some((parent, _)) = key.rsplit_once("__")
+                    && self.filter.join_strict(parent)
+                    && !self.filter.has_trimmed_join(key)
+                {
+                    self.join_history.entry(key).reused_inner = true;
+                }
+            });
+            let prior = std::mem::replace(&mut self.filter, FilterNode::AlwaysTrue);
+            self.filter = FilterNode::And(Box::new(prior), Box::new(node));
+        }
+
+        fn add_join(&mut self, mut join: JoinSpec) {
+            if !join.fk_nullable
+                && let Some(parent) = &join.parent_join_key
+            {
+                let parent_nullable = self
+                    .joins
+                    .iter()
+                    .any(|j| j.fk_name == *parent && j.fk_nullable);
+                let inherited = parent_nullable
+                    && (!self.filter.join_strict(parent)
+                        || self.join_history.get(join_root(parent)).split);
+                let reused = (parent_nullable || self.join_history.get(parent).inherited_outer)
+                    && self.filter.has_trimmed_join(&join.fk_name)
+                    && !self.join_history.get(&join.fk_name).reused_inner;
+                if inherited || reused {
+                    self.join_history.entry(&join.fk_name).inherited_outer = true;
+                    join.fk_nullable = true;
+                }
+            }
+            self.joins.push(join);
+        }
+
+        fn reuse_inner_joins(
+            &self,
+            other: &Self,
+            right: &FilterNode,
+            combined: &mut crate::ir::CombinedJoins,
+            history: &mut JoinHistory,
+        ) {
+            let mut required = HashSet::new();
+            let both_require = |key: &str| self.filter.join_strict(key) && right.join_strict(key);
+            for join in &mut combined.joins {
+                let Some(parent) = &join.parent_join_key else {
+                    continue;
+                };
+                let key = &join.fk_name;
+                let inherited = self.join_history.get(key).inherited_outer
+                    || other.join_history.get(key).inherited_outer;
+                if !inherited || !(both_require(parent) || required.contains(parent)) {
+                    continue;
+                }
+                let on_left = self.filter.has_trimmed_join(key)
+                    || self.joins.iter().any(|j| j.fk_name == *key);
+                if !on_left || self.filter.join_strict(key) {
+                    join.fk_nullable = false;
+                    combined.promoted_keys.retain(|k| k != key);
+                    required.insert(key.clone());
+                }
+            }
+            for filter in [&self.filter, right] {
+                filter.visit_trimmed_joins(&mut |key| {
+                    if let Some((parent, _)) = key.rsplit_once("__")
+                        && (both_require(parent) || required.contains(parent))
+                        && (self.filter.join_strict(key) || !self.filter.has_trimmed_join(key))
+                    {
+                        history.entry(key).reused_inner = true;
+                    }
+                });
+            }
+        }
+
         pub(crate) fn clone_with_extra_joins(
             &self,
             py: Python<'_>,
             extra_joins: Vec<JoinSpec>,
         ) -> Self {
             let mut next = self.clone_with_py(py);
-            next.joins.extend(extra_joins);
+            for join in extra_joins {
+                next.add_join(join);
+            }
             next
         }
 
@@ -3700,6 +3849,7 @@ pub(crate) mod py_bindings {
                 .map(|c| SelectItem::Col(ColRef::base(c)))
                 .collect();
             Self {
+                join_history: JoinHistory::default(),
                 schema: Arc::clone(&schema.inner),
                 joins: Vec::new(),
                 select_items,
@@ -3773,7 +3923,7 @@ pub(crate) mod py_bindings {
             next.opaque_values
                 .extend(other.opaque_values.iter().map(|v| v.clone_ref(py)));
 
-            let combined_joins = combine_joins(
+            let mut combined_joins = combine_joins(
                 &next.joins,
                 &next.filter,
                 &rhs_joins,
@@ -3789,15 +3939,16 @@ pub(crate) mod py_bindings {
             let mut xor_inner = Vec::new();
             match bitwise_op {
                 BitwiseOp::And => {
-                    let mut rhs_keys = HashSet::new();
                     rhs_filter.retain_trimmed_joins(&mut |key| {
-                        rhs_keys.insert(key.to_owned());
+                        next.join_history.split(key);
                         false
                     });
+                    for join in &rhs_joins {
+                        next.join_history.split(&join.fk_name);
+                    }
                     next.filter.retain_trimmed_joins(&mut |key| {
                         self.joins.iter().any(|j| j.fk_name == key)
-                            || (!rhs_keys.contains(key)
-                                && !rhs_joins.iter().any(|j| j.fk_name == key))
+                            || !next.join_history.get(join_root(key)).split
                     });
                 }
                 BitwiseOp::Xor => {
@@ -3809,14 +3960,21 @@ pub(crate) mod py_bindings {
                     });
                     rhs_filter.retain_trimmed_joins(&mut |_| false);
                 }
-                BitwiseOp::Or => {}
+                BitwiseOp::Or => {
+                    self.reuse_inner_joins(
+                        other,
+                        &rhs_filter,
+                        &mut combined_joins,
+                        &mut next.join_history,
+                    );
+                }
             }
             next.joins = combined_joins.joins;
             next.filter = combine_filters(next.filter, rhs_filter, bitwise_op);
             for key in xor_inner {
                 next.filter = FilterNode::TrimmedJoin {
                     key,
-                    is_null: false,
+                    is_null: Some(false),
                     inner: Box::new(next.filter),
                 };
             }
@@ -3883,6 +4041,11 @@ pub(crate) mod py_bindings {
             let mut next = self.clone_with_py(py);
             if remap.is_empty() {
                 return next;
+            }
+            for (key, _) in &mut next.join_history.0 {
+                if let Some(new_key) = remap.get(key) {
+                    key.clone_from(new_key);
+                }
             }
             for join in &mut next.joins {
                 rename_join_keys_in_join_spec(join, &remap);
@@ -4197,7 +4360,7 @@ pub(crate) mod py_bindings {
                 next.opaque_values.extend(cloned.opaque_values);
                 cloned.node
             });
-            next.joins.push(JoinSpec {
+            next.add_join(JoinSpec {
                 fk_name,
                 parent_join_key,
                 fk_col,
@@ -4211,6 +4374,10 @@ pub(crate) mod py_bindings {
             next
         }
 
+        fn needs_filter_alias(&self, expr: &NativeFilter, negate: bool) -> bool {
+            self.needs_separate_alias(&expr.node, negate)
+        }
+
         fn with_filter(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
             let mut next = self.clone_with_py(py);
             let mut added = expr.clone_with_py(py);
@@ -4222,10 +4389,7 @@ pub(crate) mod py_bindings {
             } else {
                 added.node
             };
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.add_filter(node);
             next
         }
 
@@ -4254,10 +4418,7 @@ pub(crate) mod py_bindings {
             } else {
                 atom
             };
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.add_filter(node);
             Ok(next)
         }
 
@@ -4282,10 +4443,7 @@ pub(crate) mod py_bindings {
             } else {
                 atom
             };
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.add_filter(node);
             Ok(next)
         }
 
@@ -4353,7 +4511,7 @@ pub(crate) mod py_bindings {
                 for (col, nullable) in target_columns {
                     target_nullable_by_col.insert(col, nullable);
                 }
-                next.joins.push(JoinSpec {
+                next.add_join(JoinSpec {
                     fk_name: fk_name.clone(),
                     parent_join_key,
                     fk_col,
@@ -4378,10 +4536,7 @@ pub(crate) mod py_bindings {
             } else {
                 atom
             };
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.add_filter(node);
             Ok(next)
         }
 
@@ -4411,7 +4566,7 @@ pub(crate) mod py_bindings {
                 for (col, nullable) in target_columns {
                     target_nullable_by_col.insert(col, nullable);
                 }
-                next.joins.push(JoinSpec {
+                next.add_join(JoinSpec {
                     fk_name,
                     parent_join_key,
                     fk_col,
@@ -4499,10 +4654,13 @@ pub(crate) mod py_bindings {
             let Some(node) = out.filter_node else {
                 return Ok(Some((None, None, None, None, false, false, None, None)));
             };
+            if self.needs_separate_alias(&node, false) {
+                return Ok(None);
+            }
             let has_outer_ref = !out.unbound_outer_refs.is_empty();
             let mut next = self.clone_with_py(py);
-            if !out.added_joins.is_empty() {
-                next.joins.extend(out.added_joins);
+            for join in out.added_joins {
+                next.add_join(join);
             }
             if !out.new_opaque_values.is_empty() {
                 next.opaque_values.extend(out.new_opaque_values);
@@ -4510,10 +4668,7 @@ pub(crate) mod py_bindings {
             if has_outer_ref {
                 next.unbound_outer_refs.extend(out.unbound_outer_refs);
             }
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.add_filter(node);
             Ok(Some((
                 Some(next),
                 out.added_join_edges,
