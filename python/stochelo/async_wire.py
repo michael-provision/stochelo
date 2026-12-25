@@ -248,6 +248,7 @@ from stochelo.wire import (
     _get_items_wire_coercions_hybrid,
     _get_model_wire_meta_hybrid,
     _get_returning_wire_coercions,
+    _has_database_transaction,
     _is_cursor_wrapper_instrumented,
     _is_debug_cursor_wrapper_instrumented,
     _is_make_debug_cursor_overridden,
@@ -924,7 +925,9 @@ def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
 
 def _has_sync_transaction(conn: Any) -> bool:
     return conn is not None and (
-        conn.in_atomic_block or (conn.connection is not None and not conn.autocommit)
+        conn.in_atomic_block
+        or (conn.connection is not None and not conn.autocommit)
+        or _has_database_transaction(conn)
     )
 
 
@@ -3827,13 +3830,15 @@ def _inspect_conn_for_async_route(conn: Any) -> tuple[str | None, Any | None, An
     else:
         autocommit = bool(conn.settings_dict.get("AUTOCOMMIT", True))
 
-    if conn.in_atomic_block or not autocommit:
+    if conn.in_atomic_block or not autocommit or _has_database_transaction(conn):
         session = getattr(conn, "_stochelo_rust_session", None)
         if session is not None and not session.is_closed():
             return None, conn, session
         if conn.in_atomic_block:
             return "in_atomic_block", None, None
-        return "autocommit_disabled", None, None
+        if not autocommit:
+            return "autocommit_disabled", None, None
+        return "active_transaction", None, None
 
     return None, conn, None
 
