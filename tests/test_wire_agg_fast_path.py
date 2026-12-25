@@ -21,6 +21,7 @@ if not settings.configured:
     )
     django.setup()
 
+from django.core.exceptions import FieldError
 from django.db import connection, connections, models, transaction
 from django.db.models import Avg, Count, Max, Min, Q, Sum, Value
 from django.db.models.functions import Coalesce
@@ -465,6 +466,44 @@ def test_auto_field_result_types(request, env):
         assert stochelo.get_telemetry().fallback_executions == 0
     assert actual == expected
     assert list(map(type, actual)) == list(map(type, expected))
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_subquery_output_fields(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+
+    def entries():
+        totals = (
+            W12Note.objects.using(alias)
+            .filter(entry_id=models.OuterRef("pk"))
+            .order_by()
+            .values("entry_id")
+            .annotate(total=Sum("id"))
+            .values("total")
+        )
+        return W12LedgerEntry.objects.using(alias).annotate(
+            result=models.Subquery(totals),
+            overridden=models.Subquery(totals, output_field=models.IntegerField()),
+        )
+
+    def results():
+        return list(entries().order_by("code").values_list("result", "overridden"))
+
+    expected = results()
+    with pytest.raises(FieldError) as exc:
+        list(entries().annotate(mixed=Coalesce("qty", "result")))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        actual = results()
+        assert stochelo.get_telemetry().fallback_executions == 0
+        with pytest.raises(FieldError) as actual_error:
+            list(entries().annotate(mixed=Coalesce("qty", "result")))
+
+    assert str(actual_error.value) == str(exc.value)
+    assert actual == expected
+    assert [tuple(map(type, row)) for row in actual] == [tuple(map(type, row)) for row in expected]
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
