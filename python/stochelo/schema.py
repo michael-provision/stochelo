@@ -144,8 +144,10 @@ def pg_requires_cursor(conn: Any) -> bool:
     ):
         return True
     cursor = getattr(raw, "cursor_factory", None)
+    if hasattr(raw, "_default_cursor_factory"):
+        return cursor is not raw._default_cursor_factory
     if cursor is None:
-        return False
+        return hasattr(raw, "cursor_factory")
     pg = sys.modules.get("django.db.backends.postgresql.base")
     return cursor is not getattr(pg, "Cursor", None) and cursor is not getattr(
         pg, "ServerBindingCursor", None

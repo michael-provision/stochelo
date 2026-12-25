@@ -1399,3 +1399,98 @@ def test_pg_direct_reads_notice_psycopg_factory_changes(on_connect):
             editor.delete_model(W23FailoverItem)
         stochelo.close_direct_connections()
         _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("on_connect", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_pg_live_cursor_factory_rejects_update_in_place(on_connect, direct):
+    from contextlib import nullcontext
+
+    from django.db.backends.signals import connection_created
+    import stochelo
+
+    alias = "w23_live_cursor"
+    events = []
+
+    class RejectUpdate(DjangoPgCursor):
+        def execute(self, query, params=None, **kwargs):
+            if str(query).startswith("UPDATE"):
+                events.append(self.connection)
+                raise ValueError("rejected update")
+            return super().execute(query, params, **kwargs)
+
+    def configure(connection, **kwargs):
+        if connection.alias == alias:
+            connection.connection.cursor_factory = RejectUpdate
+
+    _register_alias(alias)
+    conn = connections[alias]
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W23FailoverItem)
+        if on_connect:
+            conn.close()
+            connection_created.connect(configure)
+        with (
+            stochelo.patch_django() if direct else nullcontext(),
+            stochelo.direct_driver() if direct else nullcontext(),
+            transaction.atomic(using=alias),
+        ):
+            raw = conn.connection
+            items = W23FailoverItem.objects.using(alias)
+            obj = items.create(label="pending")
+            if not on_connect:
+                configure(conn)
+            with transaction.atomic(using=alias):
+                with pytest.raises(ValueError, match="rejected update"):
+                    items.filter(pk=obj.pk).update(label="bad")
+            assert events == [raw]
+            assert conn.connection is raw
+            assert items.get(pk=obj.pk).label == "pending"
+            raw.cursor_factory = DjangoPgCursor
+            items.filter(pk=obj.pk).update(label="ok")
+            assert events == [raw]
+            transaction.set_rollback(True, using=alias)
+        assert not W23FailoverItem.objects.using(alias).exists()
+    finally:
+        connection_created.disconnect(configure)
+        with conn.schema_editor() as editor:
+            editor.delete_model(W23FailoverItem)
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize(
+    "base", [DjangoPgCursor, ServerBindingCursor, psycopg.ClientCursor, psycopg.Cursor]
+)
+def test_pg_live_cursor_factory_uses_selected_binding(base):
+    alias = "w23_live_binding"
+
+    class ReadTwice(base):
+        def fetchone(self):
+            row = super().fetchone()
+            if row and isinstance(row[0], int):
+                return (row[0] * 2,)
+            return row
+
+    _register_alias(alias)
+    conn = connections[alias]
+    try:
+        conn.ensure_connection()
+        raw = conn.connection
+        raw.cursor_factory = ReadTwice
+        assert raw.cursor_factory is ReadTwice
+        with conn.cursor() as cur:
+            assert isinstance(cur.cursor, ReadTwice)
+            cur.execute("SELECT %s::integer", [4])
+            assert cur.fetchone() == (8,)
+            if issubclass(base, psycopg.ClientCursor):
+                assert cur.mogrify("SELECT %s", ["it's"]) == "SELECT 'it''s'"
+                cur.execute("SELECT pg_typeof(%s)::text", ["x"])
+                assert cur.fetchone() == ("unknown",)
+            else:
+                with pytest.raises(ProgrammingError) as exc:
+                    cur.execute("SELECT pg_typeof(%s)::text", ["x"])
+                assert isinstance(exc.value.__cause__, psycopg.errors.IndeterminateDatatype)
+    finally:
+        _unregister_alias(alias)
