@@ -49,6 +49,7 @@ from django.db.models.query import (
     aprefetch_related_objects,
 )
 from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
+from django.db.models.sql.subqueries import UpdateQuery
 from django.db.models.utils import create_namedtuple_class, resolve_callables
 from django.db.transaction import Atomic as _DjangoAtomic, TransactionManagementError
 
@@ -57,6 +58,7 @@ from stochelo._native import (
     FUNCTION_ANY_VALUE,
     NativeExpr,
     NativeFilter,
+    NativeQueryPlan,
     RustAsyncPgTx,
     apply_refresh_row,
     async_wire_close_pools,
@@ -8995,11 +8997,11 @@ def _updated_generated_specs(
     )
 
 
-def _with_generated_returning(sql: str, specs: tuple[FieldSpec, ...], conn: Any) -> str:
+def _with_update_returning(sql: str, specs: tuple[FieldSpec, ...], conn: Any) -> str:
     return sql + " RETURNING " + ", ".join(conn.ops.quote_name(s.column) for s in specs)
 
 
-def _generated_updates(
+def _returned_updates(
     specs: tuple[FieldSpec, ...],
     rows: list[Any],
     converters: tuple[Any, ...],
@@ -9312,6 +9314,16 @@ async def patched_aupdate_or_create_impl(
             if blocked_field is not None:
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
+            if any(_is_save_expression(value) for value in resolved_upd.values()):
+                obj = _locked_object(probe_rows)
+                for name, value in resolved_upd.items():
+                    setattr(obj, name, value)
+                fields = set(resolved_upd)
+                fields.update(spec.name for spec in write_meta.extra_uoc_specs)
+                await patched_model_asave_impl(
+                    obj, None, using=db_alias, update_fields=fields, save_target=target
+                )
+                return obj
             prepared = _prepare_async_uoc_update(
                 schema, write_meta, resolved_upd, target, preserved, prepare_value=target.prepare_field_value
             )
@@ -9328,7 +9340,7 @@ async def patched_aupdate_or_create_impl(
                 ret_meta = _get_returning_wire_coercions(schema, generated, conn)
                 if ret_meta is None:
                     raise _UpsertFallback("async_wire_exec_fallback")
-                sql_upd = _with_generated_returning(sql_upd, generated, conn)
+                sql_upd = _with_update_returning(sql_upd, generated, conn)
         res = await _target_exec_select_for_update_and_write(
             target,
             sql_sel_fu,
@@ -9355,7 +9367,7 @@ async def patched_aupdate_or_create_impl(
         if sql_upd is not None and affected <= 0 and not target.last_short_circuited:
             raise obj.NotUpdated("Save with update_fields did not affect any rows.")
         if returned and ret_meta:
-            attr_updates.extend(_generated_updates(generated, returned, ret_meta[1], conn))
+            attr_updates.extend(_returned_updates(generated, returned, ret_meta[1], conn))
         _apply_uoc_obj_updates(obj, attr_updates, fk_cache_updates, db_alias)
         _record_target_wire_execution(target)
         return obj
@@ -9440,6 +9452,56 @@ async def _fetch_deferred_save_fields(
     else:
         await instance.arefresh_from_db(fields=missing)
     return True
+
+
+def _is_save_expression(value: Any) -> bool:
+    return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
+
+
+def _compile_expression_save(
+    target: _AsyncExecTarget,
+    schema: ModelNativeSchema,
+    specs: tuple[FieldSpec, ...],
+    data: dict[str, Any],
+    update_fields: frozenset[str] | None,
+) -> tuple[str, tuple[Any, ...], tuple[FieldSpec, ...]] | None:
+    if any(spec.attname not in data for spec in specs + schema.pk_specs):
+        return None
+    values = {spec.attname: data[spec.attname] for spec in specs}
+    expressions = tuple(spec for spec in specs if _is_save_expression(values[spec.attname]))
+    if not expressions:
+        return None
+    dbs: set[str] = set()
+    assignments, reason = prepare_update_assignments(
+        schema, values, subquery_dbs=dbs, prepare_value=target.prepare_write_value
+    )
+    if reason or not assignments:
+        if not _can_delegate_upsert(target):
+            try:
+                query = UpdateQuery(schema.model)
+                query.add_update_fields([(s.field, None, values[s.attname]) for s in expressions])
+                query.get_compiler(connection=target.conn).as_sql()
+            except Exception as exc:
+                target.mark_for_rollback(exc)
+                raise
+        return None
+    if any(db != target.conn.alias for db in dbs):
+        return None
+    if any(type(value) is NativeExpr and value.function_flags() for _, value in assignments):
+        return None
+    plan = NativeQueryPlan(schema.native_schema)
+    for spec in schema.pk_specs:
+        ok, key = _prep_upsert_write_scalar(spec, data[spec.attname], target.conn)
+        if not ok or key is None:
+            return None
+        plan = plan.with_filter(NativeFilter.atom(spec.column, "exact", key, None), False)
+    empty, sql, params = plan.compile_update("postgresql", assignments)
+    if empty:
+        return None
+    returning = tuple(
+        spec for spec in expressions if update_fields is None or spec.name in update_fields
+    )
+    return sql, params, returning
 
 
 async def patched_model_asave_impl(
@@ -9637,7 +9699,15 @@ async def patched_model_asave_impl(
             prepare_value=target.prepare_write_value,
         )
         pk_count = len(schema.pk_specs)
-        if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
+        returning = ()
+        if upd_params is None:
+            compiled = _compile_expression_save(
+                target, schema, upd_specs[:-pk_count], self.__dict__, update_fields_set
+            )
+            if compiled is None:
+                return await _fb("unsupported_filter_or_value")
+            sql_upd, upd_params, returning = compiled
+        elif any(p is None for p in upd_params[-pk_count:]):
             return await _fb("unsupported_filter_or_value")
 
         resolved_upd = _resolve_wire_params(upd_params, conn)
@@ -9649,16 +9719,15 @@ async def patched_model_asave_impl(
             save_fields=update_fields_set or origin._meta._non_pk_concrete_field_names,
             async_tx=target.tx_state,
         )
-        generated = ()
         if schema.generated_fields:
-            generated = _updated_generated_specs(schema, set(upd_attnames[:-pk_count]))
-        if generated:
-            ret_meta = _get_returning_wire_coercions(schema, generated, conn)
+            returning = _updated_generated_specs(schema, set(upd_attnames[:-pk_count])) + returning
+        if returning:
+            ret_meta = _get_returning_wire_coercions(schema, returning, conn)
             if ret_meta is None:
                 return await _fb("non_primitive_or_converter")
             rows = await _target_exec_write_returning(
                 target,
-                _with_generated_returning(sql_upd, generated, conn),
+                _with_update_returning(sql_upd, returning, conn),
                 resolved_upd,
                 ret_meta[0],
                 client_binding=client_binding,
@@ -9667,7 +9736,7 @@ async def patched_model_asave_impl(
                 return await _fb("async_wire_exec_fallback")
             updated = bool(rows)
             if updated:
-                pending_upd_defaults.extend(_generated_updates(generated, rows, ret_meta[1], conn))
+                pending_upd_defaults.extend(_returned_updates(returning, rows, ret_meta[1], conn))
         else:
             wire_res = await _target_exec_write(
                 target, sql_upd, resolved_upd, client_binding=client_binding
