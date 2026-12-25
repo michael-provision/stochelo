@@ -17,6 +17,7 @@ pub struct CompiledQuery {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlExpr {
+    IntegerOverflow(ColRef, crate::ir::IntegerOverflow),
     Eq(ColRef, SqlParam),
     IExact(ColRef, String),
     Gt(ColRef, SqlParam),
@@ -252,6 +253,7 @@ pub fn escape_like(input: &str) -> String {
 
 fn compile_lookup_raw(col_ref: &ColRef, lookup: &Lookup) -> SqlExpr {
     match lookup {
+        Lookup::IntegerOverflow(overflow) => SqlExpr::IntegerOverflow(col_ref.clone(), *overflow),
         Lookup::Exact(SqlParam::Null) => SqlExpr::IsNull(col_ref.clone()),
         Lookup::Exact(v) => SqlExpr::Eq(col_ref.clone(), v.clone()),
         Lookup::IExact(s) => SqlExpr::IExact(col_ref.clone(), s.clone()),
@@ -507,7 +509,7 @@ fn render_subquery_body(
     let subq_id = *subq_counter;
     *subq_counter += 1;
     let sub_alias = format!("u{subq_id}");
-    let simplified_where = subq.filter.clone().simplify();
+    let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
     let simplified_having = subq.having.clone().simplify();
     let resolved_raw = resolve_joins(&subq.joins, &simplified_where);
     let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
@@ -1688,6 +1690,16 @@ pub(crate) fn render_expr_ctx(
     expr: &SqlExpr,
 ) {
     match expr {
+        SqlExpr::IntegerOverflow(col_ref, overflow) => {
+            if let (Dialect::Sqlite, Some(value)) = (dialect, overflow.sqlite_value) {
+                push_col_ref(out, base_qualifier, joins, col_ref);
+                push_cmp_op(out, overflow.op);
+                out.push_str("%s");
+                params.push(SqlParam::Int(value));
+            } else {
+                out.push_str(if overflow.matches_all { "1 = 1" } else { "1 = 0" });
+            }
+        }
         SqlExpr::Eq(col_ref, v) => {
             push_col_ref(out, base_qualifier, joins, col_ref);
             out.push_str(" = %s");
@@ -2571,7 +2583,7 @@ fn compile_select_internal(
 ) -> CompiledQuery {
     let simplified_where_owned;
     let simplified_where: &FilterNode = if filter.needs_simplify() {
-        simplified_where_owned = filter.clone().simplify();
+        simplified_where_owned = filter.clone().simplify_for(Some(dialect));
         &simplified_where_owned
     } else {
         filter
@@ -3021,7 +3033,7 @@ pub(crate) fn compile_qualify_select_with_options(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified_where = filter.clone().simplify();
+    let simplified_where = filter.clone().simplify_for(Some(dialect));
     let simplified_having = having.clone().simplify();
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
@@ -3335,7 +3347,7 @@ pub fn compile_qualify_count(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified_where = filter.clone().simplify();
+    let simplified_where = filter.clone().simplify_for(Some(dialect));
     let simplified_having = having.clone().simplify();
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
@@ -3406,7 +3418,7 @@ pub fn compile_qualify_exists(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified_where = filter.clone().simplify();
+    let simplified_where = filter.clone().simplify_for(Some(dialect));
     let simplified_having = having.clone().simplify();
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
@@ -3486,7 +3498,7 @@ pub(crate) fn compile_combinator_leaf(
     projection: Projection,
 ) -> CompiledQuery {
     let exists_mode = projection != Projection::Rows;
-    let simplified_where = subq.filter.clone().simplify();
+    let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
     let simplified_having = subq.having.clone().simplify();
     if subq.force_empty
         || subq.slice.is_empty()
@@ -3741,7 +3753,7 @@ pub fn compile_aggregate_items(
     force_empty: bool,
     elide_empty: bool,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify();
+    let simplified = filter.clone().simplify_for(Some(dialect));
     if items.is_empty() {
         return CompiledQuery {
             empty_result_set: true,
@@ -3934,7 +3946,7 @@ pub fn compile_count_with_distinct_targets(
 ) -> CompiledQuery {
     let simplified_owned;
     let simplified: &FilterNode = if filter.needs_simplify() {
-        simplified_owned = filter.clone().simplify();
+        simplified_owned = filter.clone().simplify_for(Some(dialect));
         &simplified_owned
     } else {
         filter
@@ -4163,7 +4175,7 @@ pub fn compile_exists_with_distinct_targets(
 ) -> CompiledQuery {
     let simplified_owned;
     let simplified: &FilterNode = if filter.needs_simplify() {
-        simplified_owned = filter.clone().simplify();
+        simplified_owned = filter.clone().simplify_for(Some(dialect));
         &simplified_owned
     } else {
         filter
@@ -4507,7 +4519,7 @@ pub fn compile_update_with_joins(
     filter: &FilterNode,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify();
+    let simplified = filter.clone().simplify_for(Some(dialect));
     if assignments.is_empty() || force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
         return CompiledQuery {
             empty_result_set: true,
@@ -4617,7 +4629,7 @@ pub fn compile_delete(
     filter: &FilterNode,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify();
+    let simplified = filter.clone().simplify_for(Some(dialect));
     if force_empty || matches!(simplified, FilterNode::AlwaysFalse) {
         return CompiledQuery {
             empty_result_set: true,
@@ -4748,6 +4760,43 @@ mod tests {
                 "{}",
                 result.sql
             );
+        }
+    }
+
+    #[test]
+    fn integer_overflow_keeps_the_sqlite_parameter_and_negated_null_guard() {
+        let schema = sample_schema();
+        let node = FilterNode::Not(Box::new(FilterNode::Atom {
+            col_ref: ColRef::base("score"),
+            lookup: Lookup::IntegerOverflow(crate::ir::IntegerOverflow {
+                op: ExprCmpOp::Lt,
+                matches_all: true,
+                sqlite_value: Some(32768),
+            }),
+        }));
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let res = compile_select(
+                &schema,
+                &[],
+                dialect,
+                &default_select_items(&schema),
+                &node,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert!(res.sql.contains("\"score\" IS NOT NULL"));
+            if dialect == Dialect::Sqlite {
+                assert!(res.sql.contains("\"score\" < %s"));
+                assert_eq!(res.params, vec![SqlParam::Int(32768)]);
+            } else {
+                assert!(res.sql.contains("1 = 1"));
+                assert!(res.params.is_empty());
+            }
         }
     }
 

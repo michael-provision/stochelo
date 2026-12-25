@@ -310,8 +310,16 @@ pub enum UpdateValue {
     Expr(ScalarExpr),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerOverflow {
+    pub op: ExprCmpOp,
+    pub matches_all: bool,
+    pub sqlite_value: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
+    IntegerOverflow(IntegerOverflow),
     Exact(SqlParam),
     IExact(String),
     Gt(SqlParam),
@@ -804,6 +812,10 @@ impl FilterNode {
     pub fn needs_simplify(&self) -> bool {
         match self {
             Self::Atom {
+                lookup: Lookup::IntegerOverflow(overflow),
+                ..
+            } => !overflow.matches_all,
+            Self::Atom {
                 lookup: Lookup::InList(vals),
                 ..
             } => !vals.iter().any(|v| !v.is_null()),
@@ -827,7 +839,19 @@ impl FilterNode {
     }
 
     pub fn simplify(self) -> Self {
+        self.simplify_for(None)
+    }
+
+    pub(crate) fn simplify_for(self, dialect: Option<Dialect>) -> Self {
         match self {
+            Self::Atom {
+                lookup: Lookup::IntegerOverflow(overflow),
+                ..
+            } if !overflow.matches_all
+                && (overflow.sqlite_value.is_none() || dialect == Some(Dialect::Postgres)) =>
+            {
+                Self::AlwaysFalse
+            }
             Self::Atom {
                 lookup: Lookup::InList(ref vals),
                 ..
@@ -885,8 +909,8 @@ impl FilterNode {
             }
             Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),
             Self::And(left, right) => {
-                let l = left.simplify();
-                let r = right.simplify();
+                let l = left.simplify_for(dialect);
+                let r = right.simplify_for(dialect);
                 match (l, r) {
                     (Self::AlwaysFalse, _) | (_, Self::AlwaysFalse) => Self::AlwaysFalse,
                     (Self::AlwaysTrue, x) | (x, Self::AlwaysTrue) => x,
@@ -894,8 +918,8 @@ impl FilterNode {
                 }
             }
             Self::Or(left, right) => {
-                let l = left.simplify();
-                let r = right.simplify();
+                let l = left.simplify_for(dialect);
+                let r = right.simplify_for(dialect);
                 match (l, r) {
                     (Self::AlwaysTrue, _) | (_, Self::AlwaysTrue) => Self::AlwaysTrue,
                     (Self::AlwaysFalse, x) | (x, Self::AlwaysFalse) => x,
@@ -906,7 +930,7 @@ impl FilterNode {
                 key,
                 is_null,
                 inner,
-            } => match inner.simplify() {
+            } => match inner.simplify_for(dialect) {
                 constant @ (Self::AlwaysTrue | Self::AlwaysFalse) => constant,
                 other => Self::TrimmedJoin {
                     key,
@@ -914,7 +938,7 @@ impl FilterNode {
                     inner: Box::new(other),
                 },
             },
-            Self::Not(inner) => match inner.simplify() {
+            Self::Not(inner) => match inner.simplify_for(dialect) {
                 Self::AlwaysFalse => Self::AlwaysTrue,
                 Self::AlwaysTrue => Self::AlwaysFalse,
                 other => Self::Not(Box::new(other)),
