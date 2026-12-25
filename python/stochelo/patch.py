@@ -1554,6 +1554,8 @@ def _can_execute_plan(
         return False, "has_annotations_or_expressions", None
 
     if qs._native_state_mask & _MASK_HAS_WINDOW:
+        if plan.qualify_matches_all():
+            return False, "has_annotations_or_expressions", None
         has_win, has_excl, has_bounded = plan.window_feature_flags()
         annotations = qs._native_annotations
         if annotations:

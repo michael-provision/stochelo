@@ -32,7 +32,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.core.exceptions import FieldError
+from django.core.exceptions import FieldError, FullResultSet
 from django.db import NotSupportedError, ProgrammingError, connections, models, transaction
 from django.db.models import (
     CharField,
@@ -1400,6 +1400,63 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
                 asyncio.run(read(alias))
             assert str(exc.value) == "rollback"
     _assert_equal(stock.aggregate(**metrics), expected)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        Q(previous=3) | Q(factor_int__isnull=True),
+        ~(Q(previous=3) | Q(factor_int=3)),
+        ~(Q(previous=2) & Q(factor_int__lt=3)),
+        ~(~(Q(previous=3) & Q(factor_int__lte=2)) | ~(Q(label="s2") & Q(previous=3))),
+        Q(previous=3) | Q(factor_int__gt=F("factor_float") + 1),
+        Q(previous=2) | Q(start__month=3),
+        Q(previous=2) | Q(factor_int__gte=Coalesce("factor_int", 0)),
+    ],
+)
+def test_window_filter_mixed_columns(pg_aliases, predicate):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def rows(alias):
+        return (
+            W14Schedule.objects.using(alias)
+            .annotate(previous=Window(Lag("factor_int"), order_by="id"))
+            .filter(predicate)
+            .order_by("id")
+        )
+
+    expected = list(rows(standard).values_list("label", flat=True))
+    summary = rows(standard).aggregate(total=models.Sum("previous"))
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            stochelo.reset_async_wire_telemetry()
+            labels = rows(alias).values_list("label", flat=True)
+            assert [label async for label in labels] == expected
+            assert await rows(alias).acount() == len(expected)
+            assert await rows(alias).aaggregate(total=models.Sum("previous")) == summary
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 3
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
+def test_window_filter_excludes_empty_list(sqlite_aliases):
+    standard, native = sqlite_aliases
+    _seed_schedule_data(standard)
+
+    def labels(alias):
+        rows = W14Schedule.objects.using(alias).annotate(
+            previous=Window(Lag("factor_int"), order_by="id")
+        )
+        return list(rows.exclude(previous__in=[]).values_list("label", flat=True))
+
+    with pytest.raises(FullResultSet):
+        labels(standard)
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(FullResultSet):
+        labels(native)
 
 
 def test_async_aggregate_preserves_masked_projection_error(pg_aliases):

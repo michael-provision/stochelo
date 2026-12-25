@@ -9123,6 +9123,37 @@ def _combine_filters(filters: list[NativeFilter], connector: str) -> NativeFilte
     return combined
 
 
+def _project_qualify_columns(
+    condition: Q,
+    filters: list[NativeFilter],
+    annotations: dict[str, AnnotationMeta],
+    qualify_refs: dict[str, NativeExpr] | None,
+) -> bool:
+    if qualify_refs is None:
+        return False
+    for node in condition.flatten():
+        if not isinstance(node, Q):
+            continue
+        for child in node.children:
+            if isinstance(child, tuple):
+                field, *lookups = child[0].split("__")
+                if "year" in lookups or "iso_year" in lookups:
+                    return False
+                ann = annotations.get(field)
+                if ann and ann.scalar and ann.scalar.is_year_lookup:
+                    return False
+    for predicate in filters:
+        columns = predicate.qualify_columns()
+        if columns is None:
+            return False
+        for column in columns:
+            if column in annotations:
+                return False
+            if column not in qualify_refs:
+                qualify_refs[column] = NativeExpr.col(column, None)
+    return True
+
+
 def _build_q_filter(
     schema: ModelNativeSchema,
     q_obj: Q,
@@ -9139,6 +9170,7 @@ def _build_q_filter(
     merge_having_into_where: bool = False,
     promote_where_to_having_cols: frozenset[tuple[str | None, str]] | None = None,
     force_having_on_mixed: bool = False,
+    force_qualify_on_mixed: bool = False,
     subquery_seen: list[bool] | None = None,
     sticky_multi_valued_joins: frozenset[str] = frozenset(),
     allow_split_mv: bool = False,
@@ -9152,6 +9184,7 @@ def _build_q_filter(
     child_negated = under_negation or bool(q_obj.negated)
     base_cur_neg = under_negation if current_negated is None else current_negated
     child_cur_negated = bool(base_cur_neg) ^ bool(q_obj.negated)
+    couple_qualify = force_qualify_on_mixed or child_cur_negated == (q_obj.connector == Q.AND)
     must_couple = (
         force_having_on_mixed
         or q_obj.connector != Q.AND
@@ -9182,6 +9215,7 @@ def _build_q_filter(
                 merge_having_into_where=merge_having_into_where,
                 promote_where_to_having_cols=promote_where_to_having_cols,
                 force_having_on_mixed=must_couple,
+                force_qualify_on_mixed=couple_qualify,
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
@@ -9354,6 +9388,23 @@ def _build_q_filter(
         int(bool(where_children)) + int(bool(having_children)) + int(bool(qualify_children))
     )
     if non_empty_buckets > 1:
+        if where_children and qualify_children and not having_children:
+            if couple_qualify:
+                if (
+                    local_subquery_seen[0]
+                    or set(required_joins) != joins_before
+                    or not _project_qualify_columns(q_obj, where_children, annotations, qualify_refs)
+                ):
+                    return None, None, None, "has_annotations_or_expressions", False
+                qualify_children = where_children + qualify_children
+                where_children = []
+            combined_w = _combine_filters(where_children, q_obj.connector) if where_children else None
+            combined_q = _combine_filters(qualify_children, q_obj.connector)
+            if q_obj.negated:
+                if combined_w is not None:
+                    combined_w = NativeFilter.negate(combined_w)
+                combined_q = NativeFilter.negate(combined_q)
+            return combined_w, None, combined_q, None, False
         if (
             must_couple
             and where_children
@@ -9654,6 +9705,7 @@ def build_native_filter(
                 merge_having_into_where=merge_having_into_where,
                 promote_where_to_having_cols=promote_where_to_having_cols,
                 force_having_on_mixed=under_negation,
+                force_qualify_on_mixed=under_negation,
                 subquery_seen=local_subquery_seen,
                 sticky_multi_valued_joins=sticky_multi_valued_joins,
                 allow_split_mv=allow_split_mv,
@@ -9840,6 +9892,16 @@ def build_native_filter(
             )
         ):
             having_parts = where_parts + having_parts
+            where_parts = []
+        elif (
+            where_parts
+            and qualify_parts
+            and not having_parts
+            and not local_subquery_seen[0]
+            and not required_joins
+            and _project_qualify_columns(Q(*args, **kwargs), where_parts, ann_map, qualify_refs)
+        ):
+            qualify_parts = where_parts + qualify_parts
             where_parts = []
         else:
             return None, None, {}, "has_annotations_or_expressions", False

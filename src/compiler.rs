@@ -2781,6 +2781,25 @@ fn rewrite_qualify_scalar(
             Some(mapped) => ScalarExpr::Col(ColRef::base(mapped.clone())),
             None => expr.clone(),
         },
+        ScalarExpr::BinOp { op, left, right } => ScalarExpr::BinOp {
+            op: *op,
+            left: Box::new(rewrite_qualify_scalar(left, alias_map)),
+            right: Box::new(rewrite_qualify_scalar(right, alias_map)),
+        },
+        ScalarExpr::Coalesce(args) => ScalarExpr::Coalesce(
+            args.iter()
+                .map(|arg| rewrite_qualify_scalar(arg, alias_map))
+                .collect(),
+        ),
+        ScalarExpr::CoverageExt(ext) => {
+            let mut rewritten = ext.clone();
+            crate::coverage_ext::visit_coverage_ext_expr_mut(
+                &mut rewritten,
+                &mut |arg| *arg = rewrite_qualify_scalar(arg, alias_map),
+                &mut |node| *node = rewrite_qualify_filter(node, alias_map),
+            );
+            ScalarExpr::CoverageExt(rewritten)
+        }
         ScalarExpr::CastNumeric(inner) => {
             ScalarExpr::CastNumeric(Box::new(rewrite_qualify_scalar(inner, alias_map)))
         }
