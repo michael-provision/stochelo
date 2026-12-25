@@ -973,6 +973,44 @@ def test_raw_sql_invalid_json_preserves_conversion_errors(env, request):
         read(unified)
 
 
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        Value("%"),
+        Lower(Value("A_B")),
+        Value(r"a\b"),
+        RawSQL("%s", ["a%b"], output_field=CharField()),
+        RawSQL("%s || %s", ["a", "%"], output_field=CharField()),
+        RawSQL("%s", [None], output_field=CharField()),
+        RawSQL("%s", [True], output_field=CharField()),
+        RawSQL("%s", [b"a_b"], output_field=CharField()),
+        RawSQL("%s", [bytearray(b"a_b")], output_field=CharField()),
+        F("alias"),
+    ],
+)
+def test_sqlite_iexact_expression_prepares_only_first_rhs_parameter(sqlite_env, rhs):
+    stock, unified, _ = sqlite_env
+    items = ErpItem.objects.using(stock)
+    names = ["%", "a_b", "a%b", r"a\b", "ab", "axb", "None", "True", "1", "b'a_b'", "bytearray(b'a_b')"]
+    created = items.bulk_create([ErpItem(name=name, alias="a%") for name in names])
+    keys = [obj.pk for obj in created]
+
+    def matches(alias):
+        return ErpItem.objects.using(alias).filter(pk__in=keys, name__iexact=rhs)
+
+    try:
+        expected = list(matches(stock).values_list("name", flat=True))
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            rows = matches(unified)
+            assert rows.update(active=False) == len(expected)
+            assert list(rows.values_list("name", flat=True)) == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+        assert list(items.filter(pk__in=keys, active=False).values_list("name", flat=True)) == expected
+    finally:
+        items.filter(pk__in=keys).delete()
+
+
 def test_sqlite_raw_sql_does_not_prepare_parameters_as_model_fields(sqlite_env):
     from django.db import ProgrammingError
 

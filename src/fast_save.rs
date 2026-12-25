@@ -105,7 +105,7 @@ pub mod py_fast_save {
     use pyo3::gc::PyVisit;
     use pyo3::prelude::*;
     use pyo3::types::{
-        PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat,
+        PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat,
         PyFrozenSet, PyList, PySet, PyString, PyTime, PyTimeAccess, PyTuple,
     };
     use pyo3::PyTraverseError;
@@ -118,8 +118,9 @@ pub mod py_fast_save {
         compute_sqlite_duration_us, format_sqlite_date, format_sqlite_datetime,
         format_sqlite_time, format_sqlite_uuid_u128, FastFieldKind,
     };
-    use crate::ir::{Dialect, SqlParam};
+    use crate::ir::Dialect;
     use crate::plan_cache::compile_simple_update_cached;
+    use crate::py_bindings::sql_param_to_py;
     use crate::wire_exec::py_wire::{
         get_cached_decimal_cls, get_cached_json_dumps, get_cached_utc_tz, get_cached_uuid_cls,
     };
@@ -803,7 +804,7 @@ pub mod py_fast_save {
             all_params.extend(set_params);
             let opaque = plan.opaque_values();
             for wp in &where_params {
-                all_params.push(sql_param_to_py_val(py, wp, opaque)?);
+                all_params.push(sql_param_to_py(py, wp, opaque)?);
             }
             let params_tuple = build_py_tuple(py, all_params)?;
             Ok(Some((false, sql, params_tuple)))
@@ -1021,24 +1022,6 @@ pub mod py_fast_save {
                 ffi::PyTuple_SET_ITEM(tup_ptr, idx as isize, val.into_ptr());
             }
             Ok(Bound::from_owned_ptr(py, tup_ptr).cast_into::<PyTuple>()?)
-        }
-    }
-
-    fn sql_param_to_py_val<'py>(
-        py: Python<'py>,
-        param: &SqlParam,
-        opaque_values: &[Py<PyAny>],
-    ) -> PyResult<Py<PyAny>> {
-        match param {
-            SqlParam::Null => Ok(py.None()),
-            SqlParam::Int(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
-            SqlParam::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
-            SqlParam::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
-            SqlParam::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-            SqlParam::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
-            SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
-                Ok(opaque_values[*idx].clone_ref(py))
-            }
         }
     }
 

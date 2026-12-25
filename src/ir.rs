@@ -73,6 +73,7 @@ pub enum SqlParam {
     Bytes(Vec<u8>),
     OpaqueIndex(usize),
     DecimalDefault { index: usize, sqlite_as_real: bool },
+    SqliteIExact(Box<SqlParam>),
 }
 
 impl SqlParam {

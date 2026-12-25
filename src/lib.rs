@@ -149,7 +149,7 @@ pub(crate) mod py_bindings {
         }
     }
 
-    fn sql_param_to_py<'py>(
+    pub(crate) fn sql_param_to_py<'py>(
         py: Python<'py>,
         param: &SqlParam,
         opaque_values: &[Py<PyAny>],
@@ -161,6 +161,10 @@ pub(crate) mod py_bindings {
             SqlParam::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
             SqlParam::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
             SqlParam::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
+            SqlParam::SqliteIExact(value) => {
+                let param = sql_param_to_py(py, value, opaque_values)?;
+                Ok(py.import("stochelo.bridge")?.getattr("DeferredIExact")?.call1((param,))?.unbind())
+            }
             SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
                 Ok(opaque_values[*idx].clone_ref(py))
             }
