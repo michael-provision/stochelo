@@ -4665,7 +4665,7 @@ async def _prepare_async_prefetch_model_task(
                 "needs_db": False,
                 "no_attach": True,
                 "already_objs": already_objs,
-                "extra_lookups": extra_lookups,
+                "extra_lookups": (),
             },
             None,
         )
@@ -4759,7 +4759,6 @@ async def _prepare_async_prefetch_model_task(
             "rev": rev,
             "to_attr": to_attr,
             "uncached": uncached,
-            "already_objs": already_objs,
             "extra_lookups": extra_lookups,
             "base_qs_cls": base_qs_cls,
             "source_qs": source_qs,
@@ -4847,7 +4846,7 @@ async def _prepare_async_prefetch_m2m_task(
                 "needs_db": False,
                 "no_attach": True,
                 "already_objs": already_objs,
-                "extra_lookups": extra_lookups,
+                "extra_lookups": (),
             },
             None,
         )
@@ -5103,7 +5102,6 @@ async def _prepare_async_prefetch_m2m_task(
             "m2m": m2m,
             "to_attr": to_attr,
             "uncached": uncached,
-            "already_objs": already_objs,
             "extra_lookups": extra_lookups,
             "base_qs_cls": base_qs_cls,
             "source_qs": source_qs,
@@ -5183,7 +5181,6 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
     kind = task["kind"]
     to_attr = task["to_attr"]
     uncached: list[Model] = task["uncached"]
-    already_objs: list[Model] = task["already_objs"]
 
     if kind == "forward_fk":
         fk: ForwardFkSpec = task["fk"]
@@ -5197,7 +5194,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             to_attr,
             reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
         )
-        return already_objs + hydrated_objs
+        return hydrated_objs
 
     if kind == "reverse_o2o":
         rev: ReverseRelSpec = task["rev"]
@@ -5211,7 +5208,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             to_attr,
             child_back_link_name=rev.target_fk_name if to_attr is None else None,
         )
-        return already_objs + hydrated_objs
+        return hydrated_objs
 
     if kind == "reverse_fk":
         rev = task["rev"]
@@ -5257,7 +5254,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
                 prepped_exact_by_key=task["prepped_exact_by_key"],
                 copy_mutable_dicts=copy_mut,
             )
-        return already_objs + all_children
+        return all_children
 
     m2m: M2MRelSpec = task["m2m"]
     if raw_result is None:
@@ -5319,7 +5316,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             prepped_exact_by_key=task["prepped_exact_by_key"],
             copy_mutable_dicts=copy_mut,
         )
-    return already_objs + all_targets
+    return all_targets
 
 
 def _build_async_prefetch_cursors(
