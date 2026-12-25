@@ -110,8 +110,10 @@ from stochelo.bridge import (
     validate_update_fields,
 )
 from stochelo.cascade import (
+    _field_is_supported_scalar,
     _pk_is_supported_scalar,
     _prep_pk_param,
+    compile_instance_delete,
     compile_joined_delete,
     supports_native_delete_pk,
 )
@@ -198,6 +200,7 @@ from stochelo.upserts import (
     _upsert_returns_supplied_pk,
     apply_bulk_create_results,
     build_insert_returning_sql,
+    clear_refresh_caches,
     iter_bulk_create_statements,
     needs_bulk_returning_plan,
     prepare_bulk_create_returning_group,
@@ -9407,7 +9410,7 @@ async def patched_model_adelete_impl(
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
         return await _fb("model_inheritance_or_proxy")
-    if not _pk_is_supported_scalar(schema):
+    if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
         return await _fb("has_cascade_or_private_relations")
 
     ok_del, del_reason = can_native_delete(schema)
@@ -9423,19 +9426,18 @@ async def patched_model_adelete_impl(
         return await _fb(reason or "guard_rejected")
     conn = target.conn
 
-    raw_pk = getattr(self, schema.pk_spec.attname)
     try:
-        pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
+        sql_str, pk_params = compile_instance_delete(self, schema, conn)
     except Exception as exc:
         if ok_del:
             target.mark_for_rollback(exc)
         raise
-    resolved_params = _resolve_wire_params((pk_param,), conn)
+    resolved_params = _resolve_wire_params(pk_params, conn)
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
 
-    qn = conn.ops.quote_name
     if m2m_edges:
+        qn = conn.ops.quote_name
         statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
         stmt_labels: list[str] = []
         for through_table, fk_col, through_label in m2m_edges:
@@ -9447,13 +9449,7 @@ async def patched_model_adelete_impl(
                 )
             )
             stmt_labels.append(through_label)
-        statements.append(
-            (
-                f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)",
-                resolved_params,
-                None,
-            )
-        )
+        statements.append((sql_str, resolved_params, None))
         stmt_labels.append(model._meta.label)
         batch_res = await _target_exec_write_batch(target, statements, not target.in_transaction)
         if batch_res is None:
@@ -9469,7 +9465,6 @@ async def patched_model_adelete_impl(
         _record_target_wire_execution(target)
         return total_deleted, counts
 
-    sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
     wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         return await _fb("async_wire_exec_fallback")
@@ -9505,19 +9500,10 @@ async def patched_model_arefresh_from_db_impl(
     schema = get_native_schema(cls)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
-    if schema.is_composite_pk:
-        return await _fb("composite_pk")
     if not is_standard_base_manager(cls):
         return await _fb("custom_save_or_init")
     if not can_hydrate_model_natively(schema):
         return await _fb("custom_model_hydration")
-
-    pk_val = self.__dict__.get(schema.pk_spec.attname)
-    if pk_val is None:
-        return await _fb("unsupported_filter_or_value")
-    ok_pk, prepped_pk, _ = _prep_write_scalar(schema.pk_spec, pk_val)
-    if not ok_pk:
-        return await _fb("unsupported_filter_or_value")
 
     db_alias = using or router.db_for_read(cls, instance=self)
     target, reason = await _resolve_async_pg_target_for_db(db_alias)
@@ -9565,10 +9551,13 @@ async def patched_model_arefresh_from_db_impl(
                 'Found "__" in fields argument. Relations and transforms '
                 "are not allowed in fields."
             )
-        wanted_attnames = {schema.pk_spec.attname}
+        wanted_attnames = {spec.attname for spec in schema.pk_specs}
         for fname in fields_set:
+            if (schema.is_composite_pk and fname == "pk") or fname in schema.forward_foreign_objects_by_name:
+                continue
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
+                cls._meta.get_field(fname)
                 return await _fb("unsupported_write_option")
             wanted_attnames.add(spec.attname)
         if prefetched_cache:
@@ -9595,10 +9584,18 @@ async def patched_model_arefresh_from_db_impl(
             return await _fb("non_primitive_or_converter")
         target_cols = tuple(s.column for s in target_specs)
         sql_str = _get_exact_lookup_sql(
-            schema.table, target_cols, ((schema.pk_column, False),), 2, False
+            schema.table, target_cols, tuple((s.column, False) for s in schema.pk_specs), 2, False
         )
 
-    resolved_params = _resolve_wire_params((prepped_pk,), conn)
+    prepped_pks = []
+    for spec in schema.pk_specs:
+        if spec.attname not in inst_dict:
+            return await _fb("unsupported_filter_or_value")
+        ok_pk, prepped_pk, _ = _prep_write_scalar(spec, inst_dict[spec.attname])
+        if not ok_pk:
+            return await _fb("unsupported_filter_or_value")
+        prepped_pks.append(prepped_pk)
+    resolved_params = _resolve_wire_params(tuple(prepped_pks), conn)
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
 
@@ -9620,35 +9617,5 @@ async def patched_model_arefresh_from_db_impl(
         rows = _apply_row_converters_fast(rows, refresh_converters, conn)
 
     apply_refresh_row(self, target_attnames, [False] * len(target_attnames), rows[0], db_alias)
-
-    if fields is None:
-        fields_cache = self._state.fields_cache
-        if fields_cache:
-            if not deferred_fields:
-                fields_cache.clear()
-            else:
-                refreshed_att = set(target_attnames)
-                for spec in schema.concrete_fields:
-                    if spec.is_foreign_key and spec.attname in refreshed_att:
-                        fields_cache.pop(spec.name, None)
-                for rel in cls._meta.related_objects:
-                    if rel.is_cached(self):
-                        rel.delete_cached_value(self)
-                for fld in cls._meta.private_fields:
-                    if fld.is_relation and fld.is_cached(self):
-                        fld.delete_cached_value(self)
-    else:
-        fields_cache = self._state.fields_cache
-        if fields_cache:
-            for spec in target_specs:
-                if spec.is_foreign_key:
-                    fields_cache.pop(spec.name, None)
-            if fields_set:
-                for rel in cls._meta.related_objects:
-                    if rel.name in fields_set and rel.is_cached(self):
-                        rel.delete_cached_value(self)
-                for fld in cls._meta.private_fields:
-                    if fld.name in fields_set and fld.is_relation and fld.is_cached(self):
-                        fld.delete_cached_value(self)
-
+    clear_refresh_caches(self, schema, target_specs, fields_set)
     _record_target_wire_execution(target)
