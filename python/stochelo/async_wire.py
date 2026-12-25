@@ -36,6 +36,7 @@ from django.db.models.fields.related_descriptors import (
     ReverseOneToOneDescriptor,
 )
 from django.db.models.functions import Cast
+from django.db.models.manager import BaseManager
 from django.db.models.query import (
     MAX_GET_RESULTS,
     FlatValuesListIterable,
@@ -917,6 +918,45 @@ def _has_sync_transaction(conn: Any) -> bool:
     )
 
 
+def _guard_fallback_alias(alias: str, name: str) -> None:
+    active_state = _get_active_async_tx(alias)
+    if active_state is not None and active_state.tx is not None:
+        raise NotSupportedError(
+            f"{name}() cannot fall back to a separate connection "
+            f"inside stochelo.aatomic() on {alias!r}."
+        )
+    if active_state is None:
+        conn = _get_same_thread_sync_conn(alias)
+        if _has_sync_transaction(conn):
+            raise NotSupportedError(
+                f"{name}() cannot fall back to a separate connection "
+                f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
+                "so Django can reuse this connection."
+            )
+
+
+def guard_related_manager_fallback(bridge: Any) -> Any:
+    @functools.wraps(bridge)
+    def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if _ACTIVE_ASYNC_TX.get() or (
+            is_direct_driver_enabled()
+            and any(_has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections)
+        ):
+            manager = getattr(method, "__self__", None)
+            if isinstance(manager, BaseManager) and hasattr(manager, "instance"):
+                instance = manager.instance
+                through = getattr(manager, "through", None)
+                name = method.__name__
+                if through is not None and name in ("create", "get_or_create", "update_or_create"):
+                    alias = router.db_for_write(type(instance), instance=instance)
+                    _guard_fallback_alias(alias, "a" + name)
+                alias = router.db_for_write(through or manager.model, instance=instance)
+                _guard_fallback_alias(alias, "a" + name)
+        return bridge(method, *args, **kwargs)
+
+    return guarded
+
+
 def guard_async_fallback(method: Any) -> Any:
     """Keep synchronous fallbacks on the connection that owns the transaction."""
     is_write = getattr(method, "alters_data", False)
@@ -937,20 +977,7 @@ def guard_async_fallback(method: Any) -> Any:
                 if not alias:
                     route = router.db_for_write if is_write else router.db_for_read
                     alias = route(type(instance), instance=instance)
-            active_state = _get_active_async_tx(alias) if active else None
-            if active_state is not None and active_state.tx is not None:
-                raise NotSupportedError(
-                    f"{method.__name__}() cannot fall back to a separate connection "
-                    f"inside stochelo.aatomic() on {alias!r}."
-                )
-            if active_state is None:
-                conn = _get_same_thread_sync_conn(alias)
-                if _has_sync_transaction(conn):
-                    raise NotSupportedError(
-                        f"{method.__name__}() cannot fall back to a separate connection "
-                        f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
-                        "so Django can reuse this connection."
-                    )
+            _guard_fallback_alias(alias, method.__name__)
         return method(instance, *args, **kwargs)
 
     return fallback

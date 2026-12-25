@@ -19,6 +19,7 @@ if not settings.configured:
 
 from django.db import IntegrityError, connections, models, transaction
 from django.db.models import Avg, Count, F, Max, Min, Prefetch, Q, QuerySet, Sum
+from django.db.models.fields import related_descriptors
 from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 import pytest
 
@@ -348,8 +349,10 @@ def test_install_uninstall_async_methods_and_route_predicate():
     assert not stochelo.is_installed()
     orig_qs = {name: QuerySet.__dict__[name] for name in qs_methods}
     orig_model = {name: models.Model.__dict__[name] for name in model_methods}
+    orig_bridge = related_descriptors.sync_to_async
 
     with stochelo.patch_django():
+        assert related_descriptors.sync_to_async is not orig_bridge
         for name in qs_methods:
             assert QuerySet.__dict__[name] is not orig_qs[name]
             if hasattr(orig_qs[name], "alters_data"):
@@ -367,6 +370,7 @@ def test_install_uninstall_async_methods_and_route_predicate():
                     == orig_model[name].alters_data
                 )
 
+    assert related_descriptors.sync_to_async is orig_bridge
     for name in qs_methods:
         assert QuerySet.__dict__[name] is orig_qs[name]
     for name in model_methods:

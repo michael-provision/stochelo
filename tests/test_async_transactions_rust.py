@@ -1299,6 +1299,75 @@ def test_aatomic_requires_patched_orm(pg_aliases):
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("relation", ["forward", "reverse", "foreign_key"])
+def test_related_manager_writes_cannot_escape_aatomic(pg_aliases, backend, relation):
+    alias = pg_aliases[backend]
+    category = AsyncTxCategory.objects.using(alias).create(slug="cat", title="cat")
+    accounts = AsyncTxAccount.objects.using(alias)
+    tags = AsyncTxTag.objects.using(alias)
+    account = accounts.create(code="a", created_at=_base_dt(), category=category)
+    other_account = accounts.create(code="b", created_at=_base_dt())
+    tag = tags.create(code="a", label="original")
+    other_tag = tags.create(code="b", label="other")
+    account.tags.add(tag)
+    if relation == "forward":
+        manager, current, other = account.tags, tag, other_tag
+        defaults = {"label": "new"}
+    else:
+        manager = tag.accounts if relation == "reverse" else category.accounts
+        current, other = account, other_account
+        defaults = {"created_at": _base_dt()}
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aadd(other)
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aremove(current)
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aclear()
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aset([other])
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.acreate(code="c", **defaults)
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aget_or_create(code="d", defaults=defaults)
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await manager.aupdate_or_create(code="e", defaults=defaults)
+            assert await manager.acount() == 1
+
+    asyncio.run(write())
+    assert list(manager.all()) == [current]
+    assert accounts.count() == tags.count() == 2
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_related_manager_fallback_respects_connection_ownership(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    aux = pg_aliases["aux"]
+    account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
+    other = AsyncTxAccount.objects.using(aux).create(code="b", created_at=_base_dt())
+    tag = AsyncTxTag.objects.using(alias).create(code="a", label="new")
+    other_tag = AsyncTxTag.objects.using(aux).get(pk=tag.pk)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await other.tags.aadd(other_tag)
+
+    asyncio.run(write())
+    assert list(other.tags.all()) == [tag]
+    with transaction.atomic(using=alias):
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            asyncio.run(account.tags.aadd(tag))
+        async_to_sync(account.tags.aadd)(tag)
+        assert list(account.tags.all()) == [tag]
+        transaction.set_rollback(True, using=alias)
+    assert not account.tags.exists()
+    asyncio.run(account.tags.aadd(tag))
+    assert list(account.tags.all()) == [tag]
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
 def test_sync_atomic_blocks_asyncio_run_fallbacks(pg_aliases, backend):
     alias = pg_aliases[backend]
     categories = AsyncTxCategory.objects.using(alias)
