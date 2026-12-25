@@ -461,6 +461,15 @@ def test_rust_fast_prefetch_helpers_direct():
     assert p1_dup.dup_kids == [c1, c2]
     assert p1.dup_kids is not p1_dup.dup_kids
 
+    c2._state.fields_cache["parent"] = p1
+    attach_prefetch_reverse_fk(
+        [p1, p2, p1_dup], [c1, c2, c3], "id", "pid", "kids", "linked", None,
+        back_link_name="parent",
+    )
+    assert c1._state.fields_cache["parent"] is p1_dup
+    assert c2._state.fields_cache["parent"] is p1
+    assert "parent" not in c3._state.fields_cache
+
     # Callable factory mode
     attach_prefetch_reverse_fk(
         [p1, p2], [c1, c2], "id", "pid", "kids", None, lambda parent, lst: (parent.id, lst)
@@ -748,6 +757,46 @@ def _run_prefetch_equivalence_suite(alias: str, *, use_direct_driver: bool) -> d
         assert snap.fallback_executions == 0, snap
         assert snap.native_executions > 0, snap
         return res
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_prefetch_duplicate_parent_backlinks(request, aliases, custom):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def query(alias):
+        lookup = Prefetch("books", to_attr="library") if custom else "books"
+        return (
+            W16Author.objects.using(alias)
+            .filter(books__active=True)
+            .order_by("id", "books__id")
+            .prefetch_related(lookup)
+        )
+
+    def read(authors):
+        assert [a.name for a in authors] == ["Ada", "Ada", "Grace"]
+        books = [a.library if custom else list(a.books.all()) for a in authors]
+        assert books[0][0] is books[1][0]
+        assert all(book.author is authors[1] for book in books[0])
+        assert books[2][0].author is authors[2]
+        return [[b.title for b in group] for group in books]
+
+    def sync_result(alias):
+        authors = list(query(alias))
+        with CaptureQueriesContext(connections[alias]) as queries:
+            result = read(authors)
+        assert len(queries) == 0
+        return result
+
+    async def async_result(alias):
+        return read([author async for author in query(alias)])
+
+    expected = sync_result(standard)
+    assert expected == [["Systems", "Kernels"], ["Systems", "Kernels"], ["Compilers"]]
+    assert asyncio.run(async_result(standard)) == expected
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert sync_result(native) == expected
+        assert asyncio.run(async_result(native)) == expected
 
 
 def test_fast_prefetch_equivalence_sqlite(sqlite_aliases):
