@@ -2570,8 +2570,7 @@ def _filter_or_exclude_inplace_materialized(
         sticky_used_mv: frozenset[str] = self._native_sticky_used_mv
         subquery_dbs: set[str] = set()
         can_qualify = (
-            not plan.is_distinct()
-            and not plan.has_distinct_on()
+            not plan.has_distinct_on()
             and not plan.has_group_by()
             and not self._native_has_agg_annotations
             and self._native_for_update is None
@@ -4625,7 +4624,7 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
     if plan.is_sliced():
         raise TypeError("Cannot create distinct fields once a slice has been taken.")
 
-    if plan.has_qualify():
+    if field_names and plan.has_qualify():
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
         return _ORIG_METHODS["distinct"](clone, *field_names)

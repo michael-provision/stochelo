@@ -2962,6 +2962,29 @@ pub fn compile_qualify_select(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
+    compile_qualify_select_with_options(
+        schema, joins, dialect, select_items, filter, group_by, having, qualify, qualify_exprs,
+        order_by, reversed, false, slice, force_empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_qualify_select_with_options(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    dialect: Dialect,
+    select_items: &[SelectItem],
+    filter: &FilterNode,
+    group_by: &[GroupByTerm],
+    having: &FilterNode,
+    qualify: &FilterNode,
+    qualify_exprs: &[(String, ScalarExpr)],
+    order_by: &[OrderTerm],
+    reversed: bool,
+    distinct: bool,
+    slice: SliceSpec,
+    force_empty: bool,
+) -> CompiledQuery {
     let simplified_where = filter.clone().simplify();
     let simplified_having = having.clone().simplify();
     let simplified_qualify = qualify.clone().simplify();
@@ -2988,7 +3011,7 @@ pub fn compile_qualify_select(
             &simplified_having,
             order_by,
             reversed,
-            false,
+            distinct,
             &[],
             slice,
             false,
@@ -3111,7 +3134,7 @@ pub fn compile_qualify_select(
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
     let mut inner_sql = String::with_capacity(256 + resolved_joins.len() * 96);
-    inner_sql.push_str("SELECT ");
+    inner_sql.push_str(if distinct { "SELECT DISTINCT " } else { "SELECT " });
     for (idx, (alias, proj)) in inner_projs.iter().enumerate() {
         if idx > 0 {
             inner_sql.push_str(", ");
