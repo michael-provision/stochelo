@@ -22,7 +22,7 @@ import weakref
 from asgiref.sync import AsyncToSync, sync_to_async
 import django
 from django.conf import settings
-from django.core.exceptions import FieldError, ValidationError
+from django.core.exceptions import EmptyResultSet, FieldError, ValidationError
 from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, connections, models, router
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
@@ -7268,8 +7268,11 @@ async def _async_create_on_target(
         payload_reason,
     ) = prepare_create_payload(schema, kwargs, prepare_value=prepare_value)
     if not ok_payload or db_params is None or all_values is None:
-        if payload_reason == "has_annotations_or_expressions" and any(
-            _is_save_expression(value) for value in kwargs.values()
+        if (
+            payload_reason == "unsupported_filter_or_value" and schema.is_composite_pk and "pk" in kwargs
+        ) or (
+            payload_reason == "has_annotations_or_expressions"
+            and any(_is_save_expression(value) for value in kwargs.values())
         ):
             instance = cls(**kwargs)
             try:
@@ -8672,7 +8675,7 @@ def _prepare_async_upsert_lookup(
     plan: Any,
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
-    conn: Any,
+    target: _AsyncExecTarget,
     db_alias: str,
     *,
     is_deferred_active: bool,
@@ -8689,6 +8692,7 @@ def _prepare_async_upsert_lookup(
     tuple[tuple[int, Any, list[Any]], ...],
     str | None,
 ]:
+    conn = target.conn
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
     select_refs = (
         tuple((s.parent_join_key, s.column) for s in selected_specs)
@@ -8747,6 +8751,13 @@ def _prepare_async_upsert_lookup(
         select_refs=select_refs,
     )
     if not ok_plan:
+        if kwargs and not _can_delegate_upsert(target) and sql.Query.add_q is _ORIG_QUERY_ADD_Q:
+            query = sql.Query(schema.model)
+            try:
+                query.add_q(models.Q(**kwargs))
+                query.get_compiler(connection=conn).as_sql()
+            except EmptyResultSet:
+                return True, True, "", (), attnames, coercions_b, use_inline, custom_converters, None
         return (
             False,
             False,
@@ -8931,7 +8942,7 @@ async def patched_aget_or_create_impl(
         plan,
         schema,
         kwargs,
-        conn,
+        target,
         db_alias,
         is_deferred_active=is_deferred_active,
         selected_specs=selected_specs,
@@ -9283,7 +9294,7 @@ async def patched_aupdate_or_create_impl(
         plan,
         schema,
         kwargs,
-        conn,
+        target,
         db_alias,
         is_deferred_active=is_deferred_active,
         selected_specs=selected_specs,

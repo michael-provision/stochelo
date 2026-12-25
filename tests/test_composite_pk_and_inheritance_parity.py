@@ -1784,6 +1784,36 @@ def test_async_insert_expressions(pg_read_env, operation):
             assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize(
+    "operation, kwargs, error",
+    [
+        ("acreate", {"pk": (1,)}, ValueError),
+        ("aget_or_create", {"pk": None}, ValueError),
+        ("aupdate_or_create", {"pk": (1,)}, ValueError),
+        ("aget_or_create", {"pk__in": [(1,)]}, ValueError),
+        ("aupdate_or_create", {"pk": (1, "bad")}, ValueError),
+        ("aget_or_create", {"unknown": 1}, FieldError),
+        ("aupdate_or_create", {"id": "bad"}, ValueError),
+    ],
+)
+def test_invalid_async_write_lookup(pg_read_env, operation, kwargs, error):
+    stock, native, _ = pg_read_env
+    with pytest.raises(error) as expected:
+        getattr(CpiComment.objects.using(stock), operation[1:])(**kwargs)
+
+    async def write(alias):
+        entries = CpiComment.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(error) as actual:
+                await getattr(entries, operation)(**kwargs)
+            assert str(actual.value) == str(expected.value)
+            assert await entries.acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(write(alias))
+
+
 def test_upsert_defaults_with_key(pg_read_env):
     stock, native, seed = pg_read_env
     first, second = seed["tenants"]
