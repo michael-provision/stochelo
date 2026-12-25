@@ -1414,6 +1414,69 @@ def test_sqlite_empty_lookup_precedes_later_keyword(sqlite_aliases):
             assert rows(alias) == []
 
 
+def test_sqlite_sliced_count_validates_selected_annotation(sqlite_aliases):
+    def count(alias):
+        rows = W14Schedule.objects.using(alias).annotate(rounded=Round("factor_int", -1))
+        return rows[:2].count()
+
+    with pytest.raises(ValueError) as expected:
+        count(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            with pytest.raises(ValueError) as actual:
+                count(alias)
+            assert str(actual.value) == str(expected.value)
+
+
+def test_sqlite_count_exists_ignore_unused_expressions(sqlite_aliases):
+    _seed_schedule_data(sqlite_aliases[0])
+
+    def scenario(alias):
+        rows = W14Schedule.objects.using(alias)
+        invalid = Round("factor_int", -1)
+        projected = rows.values(rounded=invalid)
+        ordered = rows.order_by(invalid)
+        return (
+            projected.count(),
+            projected[:2].exists(),
+            ordered.count(),
+            ordered[:2].exists(),
+            projected.none().count(),
+            ordered.none().exists(),
+        )
+
+    expected = scenario(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            stochelo.reset_telemetry()
+            assert scenario(alias) == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_sqlite_count_exists_distinguish_grouping_expressions(sqlite_aliases):
+    _seed_schedule_data(sqlite_aliases[0])
+
+    def scenario(alias):
+        rows = W14Schedule.objects.using(alias)
+        invalid = Round("factor_int", -1)
+        grouped = rows.annotate(total=models.Sum(invalid))
+        windowed = rows.annotate(total=Window(models.Sum(invalid)))
+        kept = rows.annotate(rounded=invalid, total=Count("pk"))
+        with pytest.raises(ValueError) as exc:
+            kept.exists()
+        return grouped.count(), grouped.exists(), windowed[:2].count(), str(exc.value)
+
+    expected = scenario(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            assert scenario(alias) == expected
+            stochelo.reset_telemetry()
+            rows = W14Schedule.objects.using(alias).annotate(total=Count("id"))
+            assert rows.count() == expected[0]
+            assert rows.exists()
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_sqlite_window_filter_validation(sqlite_aliases):
     def rows(alias):
         count = Count("id", filter=Q(snapshot__contains={"a": 1}))
