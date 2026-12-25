@@ -3334,12 +3334,16 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
+            let mut group_by = self.group_by.clone();
+            if !group_by.is_empty() {
+                self.having.add_outer_having_groups(&mut group_by);
+            }
             let subq = SubqueryPlan {
                 schema: (*self.schema).clone(),
                 joins: self.joins.clone(),
                 select_items: self.select_items.clone(),
                 filter: self.filter.clone(),
-                group_by: self.group_by.clone(),
+                group_by,
                 having: self.having.clone(),
                 order_by: self.effective_ordering().to_vec(),
                 reversed: self.reversed,

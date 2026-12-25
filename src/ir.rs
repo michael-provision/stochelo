@@ -114,6 +114,33 @@ pub enum GroupByTerm {
     Expr(ScalarExpr),
 }
 
+pub trait GroupingColumns {
+    fn add_local(&mut self, _col: &ColRef) {}
+    fn add_outer(&mut self, _expr: &ScalarExpr) {}
+}
+
+impl GroupingColumns for Vec<ColRef> {
+    fn add_local(&mut self, col: &ColRef) {
+        if !self.contains(col) {
+            self.push(col.clone());
+        }
+    }
+}
+
+struct OuterGroups<'a>(&'a mut Vec<GroupByTerm>);
+
+impl GroupingColumns for OuterGroups<'_> {
+    fn add_outer(&mut self, expr: &ScalarExpr) {
+        if !self
+            .0
+            .iter()
+            .any(|term| matches!(term, GroupByTerm::Expr(e) if e == expr))
+        {
+            self.0.push(GroupByTerm::Expr(expr.clone()));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubqueryPlan {
     pub schema: TableSchema,
@@ -521,12 +548,10 @@ impl ScalarExpr {
         }
     }
 
-    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+    pub fn collect_ungrouped_col_refs(&self, out: &mut impl GroupingColumns) {
         match self {
             Self::Col(cref) | Self::JsonExtract { col_ref: cref, .. } => {
-                if !out.contains(cref) {
-                    out.push(cref.clone());
-                }
+                out.add_local(cref);
             }
             Self::BinOp { left, right, .. } => {
                 left.collect_ungrouped_col_refs(out);
@@ -561,9 +586,8 @@ impl ScalarExpr {
                     val.collect_ungrouped_col_refs(out);
                 }
             }
+            Self::OuterCol { .. } | Self::OuterExpr { .. } => out.add_outer(self),
             Self::Agg(_)
-            | Self::OuterCol { .. }
-            | Self::OuterExpr { .. }
             | Self::Lit(_)
             | Self::Subquery(_)
             | Self::Exists(_)
@@ -720,6 +744,10 @@ impl AggSpec {
 }
 
 impl FilterNode {
+    pub fn add_outer_having_groups(&self, groups: &mut Vec<GroupByTerm>) {
+        self.collect_ungrouped_col_refs(&mut OuterGroups(groups));
+    }
+
     pub fn subquery_depth(&self) -> usize {
         match self {
             Self::Exists(subq) | Self::InSubquery { subq, .. } => 1 + subq.subquery_depth(),
@@ -785,14 +813,12 @@ impl FilterNode {
         }
     }
 
-    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+    pub fn collect_ungrouped_col_refs(&self, out: &mut impl GroupingColumns) {
         match self {
             Self::Atom { col_ref, .. }
             | Self::InSubquery { col_ref, .. }
             | Self::CombinatorSubquery { col_ref, .. } => {
-                if !out.contains(col_ref) {
-                    out.push(col_ref.clone());
-                }
+                out.add_local(col_ref);
             }
             Self::ExprCmp { lhs, rhs, .. } => {
                 lhs.collect_ungrouped_col_refs(out);
@@ -1742,6 +1768,39 @@ pub fn combine_joins(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn having_groups_each_outer_reference_once_outside_aggregates() {
+        let quota = ScalarExpr::OuterCol {
+            col_ref: ColRef::base("quota"),
+            depth: 1,
+        };
+        let total = ScalarExpr::Agg(Box::new(AggSpec {
+            alias: "total".into(),
+            func: AggFunc::Sum(ScalarExpr::OuterCol {
+                col_ref: ColRef::base("amount"),
+                depth: 1,
+            }),
+            default_val: None,
+            filter: None,
+        }));
+        let condition = FilterNode::ExprCmp {
+            lhs: total.clone(),
+            op: ExprCmpOp::Lt,
+            rhs: Some(ScalarExpr::BinOp {
+                op: ArithOp::Add,
+                left: Box::new(quota.clone()),
+                right: Box::new(total),
+            }),
+            guard_rhs_null: false,
+            guard_lhs_null: false,
+        };
+        let having = FilterNode::And(Box::new(condition.clone()), Box::new(condition));
+        let id = GroupByTerm::Col(ColRef::base("id"));
+        let mut groups = vec![id.clone()];
+        having.add_outer_having_groups(&mut groups);
+        assert_eq!(groups, vec![id, GroupByTerm::Expr(quota)]);
+    }
 
     #[test]
     fn rename_join_keys_updates_specs_filters_subqueries_and_preserves_inner_cols() {

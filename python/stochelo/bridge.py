@@ -8239,7 +8239,7 @@ def _build_atom_filter(
                 subquery_dbs=subquery_dbs,
                 qualify_refs=qualify_refs,
             )
-            if r_a is None or len(parts) == 1:
+            if r_a is None or r_a == "has_outer_ref" or len(parts) == 1:
                 return wf_a, hf_a, qf_a, r_a
         if not ann.is_agg and ann.scalar is not None and not ann.scalar.contains_window:
             if ann.scalar.json_key is not None and len(parts) >= 2:

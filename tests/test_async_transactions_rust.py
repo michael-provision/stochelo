@@ -380,6 +380,24 @@ def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
     asyncio.run(read())
 
 
+def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
+    from django.db.models import Exists, OuterRef
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, balance in [("low", 4), ("high", 8)]:
+                await accounts.acreate(code=code, balance=balance, created_at=_base_dt(1))
+            totals = accounts.values("pk").annotate(total=Sum("balance"))
+            larger = totals.filter(total__gt=OuterRef("balance"))
+            codes = accounts.filter(Exists(larger)).values_list("code", flat=True)
+            assert [code async for code in codes] == ["low"]
+
+    asyncio.run(read())
+
+
 def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
