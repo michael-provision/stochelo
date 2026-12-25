@@ -386,6 +386,33 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+def test_pg_parameter_status_follows_transaction_scope(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn, conn.cursor() as cur:
+            info = conn.connection.info
+            cur.execute("SET application_name = 'session'")
+            initial = [
+                info.parameter_status(key)
+                for key in ("IntervalStyle", "DateStyle", "server_encoding", "timezone", "unknown")
+            ]
+            cur.execute("BEGIN")
+            cur.execute("SET LOCAL application_name = 'local'")
+            cur.execute("SET LOCAL IntervalStyle = iso_8601")
+            during = info.parameter_status("application_name"), info.parameter_status("IntervalStyle")
+            cur.execute("ROLLBACK")
+            after = info.parameter_status("application_name"), info.parameter_status("IntervalStyle")
+        with pytest.raises(psycopg.OperationalError):
+            info.parameter_status("application_name")
+        return initial, during, after
+
+    expected = read(stock)
+    assert expected[1] == ("local", "iso_8601")
+    assert expected[2] == ("session", expected[0][0])
+    assert read(unified) == expected
+
+
 @pytest.mark.parametrize("params", [None, (), {}])
 @pytest.mark.parametrize("server_binding, threshold", [(True, 0), (True, None), (True, 2), (False, 0)])
 def test_pg_batch_respects_server_preparation_before_writing(pg_pair, params, server_binding, threshold):

@@ -2887,14 +2887,18 @@ impl PgSessionCore {
         isolation_level_sql: Option<String>,
         prepare_threshold: Option<usize>,
         max_prepared_statements: usize,
-    ) -> Result<Self, PgCoreConnectErr> {
+    ) -> Result<(Self, crate::pg_tls::PgParameterReader), PgCoreConnectErr> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
             .map_err(|e| PgCoreConnectErr::Runtime(e.to_string()))?;
+        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|_| None);
         let (client, conn_handle) = runtime
-            .block_on(connect_tokio_postgres(dsn))
+            .block_on(crate::pg_tls::connect_with_parameters(
+                dsn,
+                Some(&mut parameter),
+            ))
             .map_err(|e| match e {
                 PgConnectError::Tls(tls_err) => PgCoreConnectErr::Tls(tls_err.to_string()),
                 PgConnectError::Pg(pg_err) => PgCoreConnectErr::Pg(pg_err),
@@ -2912,7 +2916,7 @@ impl PgSessionCore {
             Some(iso) => format!("BEGIN TRANSACTION ISOLATION LEVEL {iso}"),
             None => "BEGIN".to_string(),
         };
-        Ok(Self {
+        let core = Self {
             owner_pid: std::process::id(),
             runtime: std::mem::ManuallyDrop::new(runtime),
             client: Some(client),
@@ -2932,7 +2936,8 @@ impl PgSessionCore {
             tz_changed_in_tx: false,
             ddl_changed_in_tx: false,
             begin_sql,
-        })
+        };
+        Ok((core, parameter))
     }
 
     #[inline]
@@ -10675,6 +10680,7 @@ mod py_wire_v2 {
         session_id: u64,
         owner_pid: u32,
         inner: Mutex<PgSessionCore>,
+        parameter: crate::pg_tls::PgParameterReader,
         tz_is_utc: AtomicBool,
         ddl_epoch: AtomicU64,
     }
@@ -11109,7 +11115,7 @@ mod py_wire_v2 {
                 parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
             let max_stmts = parse_max_prepared_statements(max_prepared_statements)
                 .map_err(PyValueError::new_err)?;
-            let core = py
+            let (core, parameter) = py
                 .detach(|| PgSessionCore::connect(dsn, isolation_level, prep_thresh, max_stmts))
                 .map_err(|e| match e {
                     PgCoreConnectErr::Runtime(msg) => PyRuntimeError::new_err(msg),
@@ -11121,6 +11127,7 @@ mod py_wire_v2 {
                 session_id: NEXT_PG_SESSION_ID.fetch_add(1, Ordering::Relaxed),
                 owner_pid: std::process::id(),
                 inner: Mutex::new(core),
+                parameter,
                 tz_is_utc,
                 ddl_epoch: AtomicU64::new(0),
             })
@@ -11284,18 +11291,11 @@ mod py_wire_v2 {
             self.tz_is_utc.load(Ordering::Relaxed)
         }
 
-        fn parameter_status(&self, name: &str) -> PyResult<Option<String>> {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-            if name.eq_ignore_ascii_case("TimeZone") {
-                Ok(Some(guard.timezone_name.clone()))
-            } else if name.eq_ignore_ascii_case("client_encoding") {
-                Ok(Some("UTF8".to_string()))
-            } else {
-                Ok(None)
+        fn parameter_status(&self, name: &str) -> Option<String> {
+            if self.owner_pid != std::process::id() {
+                return None;
             }
+            (self.parameter)(name)
         }
 
         fn is_closed(&self) -> PyResult<bool> {

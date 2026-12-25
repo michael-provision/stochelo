@@ -656,23 +656,50 @@ pub fn build_rustls_client_config(tls: &PgTlsOptions) -> Result<ClientConfig, Pg
 pub async fn connect_tokio_postgres(
     dsn: &str,
 ) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>), PgConnectError> {
+    connect_with_parameters(dsn, None).await
+}
+
+pub(crate) type PgParameterReader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn spawn_connection<T>(
+    connection: tokio_postgres::Connection<tokio_postgres::Socket, T>,
+    parameters: Option<&mut PgParameterReader>,
+) -> tokio::task::JoinHandle<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(parameters) = parameters else {
+        return tokio::spawn(async move {
+            let _ = connection.await;
+        });
+    };
+    let connection = Arc::new(std::sync::Mutex::new(connection));
+    let reader = Arc::downgrade(&connection);
+    *parameters = Box::new(move |key| {
+        let connection = reader.upgrade()?;
+        connection.lock().ok()?.parameter(key).map(str::to_owned)
+    });
+    tokio::spawn(std::future::poll_fn(move |cx| {
+        let mut connection = connection.lock().expect("PostgreSQL connection lock");
+        std::pin::Pin::new(&mut *connection).poll(cx).map(|_| ())
+    }))
+}
+
+pub(crate) async fn connect_with_parameters(
+    dsn: &str,
+    parameters: Option<&mut PgParameterReader>,
+) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>), PgConnectError> {
     let spec = parse_pg_dsn(dsn)?;
     if spec.all_unix_hosts || spec.tls.sslmode == PgSslMode::Disable {
         let (client, connection) = spec.pg_config.connect(NoTls).await?;
-        let handle = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        return Ok((client, handle));
+        return Ok((client, spawn_connection(connection, parameters)));
     }
 
     if spec.tls.sslmode == PgSslMode::Allow {
         let mut plain_cfg = spec.pg_config.clone();
         plain_cfg.ssl_mode(SslMode::Disable);
         if let Ok((client, connection)) = plain_cfg.connect(NoTls).await {
-            let handle = tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            return Ok((client, handle));
+            return Ok((client, spawn_connection(connection, parameters)));
         }
         let tls_cfg = build_rustls_client_config(&PgTlsOptions {
             sslmode: PgSslMode::Require,
@@ -681,10 +708,7 @@ pub async fn connect_tokio_postgres(
         let mut tls_pg_cfg = spec.pg_config;
         tls_pg_cfg.ssl_mode(SslMode::Require);
         let (client, connection) = tls_pg_cfg.connect(MakeRustlsConnect::new(tls_cfg)).await?;
-        let handle = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        return Ok((client, handle));
+        return Ok((client, spawn_connection(connection, parameters)));
     }
 
     let tls_cfg = build_rustls_client_config(&spec.tls)?;
@@ -692,10 +716,7 @@ pub async fn connect_tokio_postgres(
         .pg_config
         .connect(MakeRustlsConnect::new(tls_cfg))
         .await?;
-    let handle = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    Ok((client, handle))
+    Ok((client, spawn_connection(connection, parameters)))
 }
 
 pub fn connect_sync_postgres(dsn: &str) -> Result<postgres::Client, PgConnectError> {
