@@ -8,7 +8,7 @@ version = "0.1.25"
 description = "A faster, drop-in Rust engine for the Django ORM."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "build-support/tokio-postgres/LICENSE-*"]
 authors = [
     { name = "Michael Ellis" },
 ]
@@ -42,6 +42,7 @@ Repository = "https://github.com/michael-provision/stochelo"
 Issues = "https://github.com/michael-provision/stochelo/issues"
 
 [tool.maturin]
+include = [{ path = "build-support/tokio-postgres/**/*", format = "sdist" }]
 python-source = "python"
 module-name = "stochelo._native"
 features = ["pyo3/extension-module", "sqlite-extension"]
