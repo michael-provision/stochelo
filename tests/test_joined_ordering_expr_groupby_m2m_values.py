@@ -1376,6 +1376,13 @@ def test_aggregate_ordering_validation_and_grouping(request, fixture):
             stochelo.reset_telemetry()
             named = _invoice_groups(alias).order_by(F("total").desc(), "status")
             assert [row["total"] for row in named] == [3, 3]
+            grouped = (
+                JogInvoice.objects.using(alias)
+                .values("amount")
+                .annotate(total=Count("id"))
+                .order_by(Coalesce("total", "amount").desc())
+            )
+            assert [row["total"] for row in grouped] == [2, 1, 1, 1, 1]
             assert stochelo.get_telemetry().fallback_executions == 0
 
 
