@@ -487,6 +487,67 @@ def test_bulk_update_expression_failure(pg_aliases, engine):
     asyncio.run(write())
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+@pytest.mark.parametrize("field", ["balance", "amount"])
+def test_async_upsert_invalid_defaults(pg_aliases, backend, method, field):
+    from django.core.exceptions import ValidationError
+
+    error = ValueError if field == "balance" else ValidationError
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="existing", created_at=_base_dt())
+            defaults = {field: "bad", "created_at": _base_dt()}
+            with pytest.raises(error):
+                await getattr(rows, method)(code="new", defaults=defaults)
+            assert await rows.acount() == 1
+            if method == "aupdate_or_create":
+                with pytest.raises(error):
+                    await rows.aupdate_or_create(code="existing", defaults=defaults)
+            else:
+                obj, created = await rows.aget_or_create(code="existing", defaults=defaults)
+                assert not created and obj.balance == 0
+            defaults = {"balance": Decimal("7.8"), "created_at": _base_dt()}
+            obj, created = await getattr(rows, method)(code="new", defaults=defaults)
+            assert created and obj.balance == Decimal("7.8")
+            assert (await rows.aget(pk=obj.pk)).balance == 7
+
+    asyncio.run(write())
+    assert rows.count() == 2
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_async_upsert_converts_only_the_selected_defaults(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        conn = connections[alias]
+        conn.force_debug_cursor = True
+        async with stochelo.aatomic(using=alias):
+            obj, created = await rows.aupdate_or_create(
+                code="a", defaults={"balance": "bad"}, create_defaults={"created_at": _base_dt()}
+            )
+            assert created and obj.balance == 0
+            start = len(conn.queries)
+            obj, created = await rows.aupdate_or_create(
+                code="a", defaults={"balance": Decimal("5.25")}, create_defaults={"amount": "bad"}
+            )
+            assert not created and obj.balance == Decimal("5.25")
+            assert sum("FOR UPDATE" in query["sql"] for query in conn.queries[start:]) == 1
+            await rows.acreate(code="b", created_at=_base_dt())
+            with pytest.raises(AsyncTxAccount.MultipleObjectsReturned):
+                await rows.aupdate_or_create(defaults={"balance": "bad"})
+            assert (await rows.aget(code="a")).balance == 5
+
+    asyncio.run(write())
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("parent", [False, True])
 def test_async_upsert_recovers_from_failed_update(pg_aliases, parent):
     alias = pg_aliases["uni"]

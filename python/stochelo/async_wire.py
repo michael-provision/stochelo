@@ -3272,24 +3272,27 @@ async def _target_exec_select_for_update_and_write(
     coercions_b: bytes,
     use_inline: bool,
     returning_coercions: bytes | None,
+    locked_rows: list[Any] | None = None,
 ) -> tuple[list[Any], int, list[Any] | None] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if returning_coercions is not None or not obs.is_plain_fast_path:
+    if locked_rows is not None or returning_coercions is not None or not obs.is_plain_fast_path:
 
         async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int, list[Any] | None] | None:
-            rows = await _target_exec_models(
-                exec_target,
-                select_sql,
-                select_params,
-                model_cls,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-            )
+            rows = locked_rows
             if rows is None:
-                return None
+                rows = await _target_exec_models(
+                    exec_target,
+                    select_sql,
+                    select_params,
+                    model_cls,
+                    db_alias,
+                    attnames,
+                    coercions_b,
+                    use_inline,
+                )
+                if rows is None:
+                    return None
             affected = 0
             returned = None
             if len(rows) == 1 and update_sql is not None and update_params_prefix is not None:
@@ -8660,7 +8663,13 @@ async def _insert_for_upsert(
     qs: QuerySet,
 ) -> tuple[Any, bool]:
     async with _upsert_savepoint(target):
-        ok, instance, reason = await _async_create_on_target(target, db_alias, schema, resolved)
+        ok, instance, reason = await _async_create_on_target(
+            target,
+            db_alias,
+            schema,
+            resolved,
+            prepare_value=None if _can_delegate_upsert(target) else target.prepare_field_value,
+        )
         if not ok:
             raise _UpsertFallback(reason or "async_wire_exec_fallback")
     if HAS_FETCH_MODES and instance is not None:
@@ -8669,7 +8678,7 @@ async def _insert_for_upsert(
     return instance, True
 
 
-def _can_delegate_callable_defaults(target: _AsyncExecTarget) -> bool:
+def _can_delegate_upsert(target: _AsyncExecTarget) -> bool:
     return not target.in_transaction or (
         target.kind == "rust_session" and _get_active_current_thread_executor() is not None
     )
@@ -8798,7 +8807,7 @@ async def patched_aget_or_create_impl(
             _raise_multiple_objects(cls, len(hydrated))
 
         params = self._extract_model_params(defaults, **kwargs)
-        if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+        if _can_delegate_upsert(target) and any(callable(v) for v in params.values()):
             raise _UpsertFallback("callable_defaults")
         resolved = dict(resolve_callables(params))
         if schema.file_fields and kwargs_has_uncommitted_file(schema, resolved):
@@ -8866,6 +8875,8 @@ def _prepare_async_uoc_update(
     write_meta: Any,
     resolved_update_defaults: dict[str, Any],
     conn: Any,
+    *,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[
     bool,
     str | None,
@@ -8927,6 +8938,8 @@ def _prepare_async_uoc_update(
                     fk_cache_updates.append((spec.name, None, False))
                 elif isinstance(raw_val, spec.field.related_model):
                     if not raw_val._is_pk_set():
+                        if prepare_value is None:
+                            return False, None, None, [], []
                         raise ValueError(
                             f"save() prohibited to prevent data loss due to unsaved "
                             f"related object '{spec.name}'."
@@ -8940,6 +8953,8 @@ def _prepare_async_uoc_update(
             return False, None, None, [], []
 
         ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
+        if not ok and prepare_value is not None:
+            ok, db_param = prepare_value(spec, raw_val)
         if not ok:
             return False, None, None, [], []
         upd_params.append(db_param)
@@ -9068,7 +9083,7 @@ async def patched_aupdate_or_create_impl(
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
     has_update_callables = any(callable(v) for v in update_defaults.values())
-    if has_update_callables and _can_delegate_callable_defaults(target):
+    if has_update_callables and _can_delegate_upsert(target):
         return await _fb("callable_defaults")
     conn = target.conn
 
@@ -9099,8 +9114,13 @@ async def patched_aupdate_or_create_impl(
     pk_col_idx = attnames.index(schema.pk_spec.attname)
 
     async def _run_locked_update() -> tuple[str, Any]:
-        resolved_upd = update_defaults
-        if has_update_callables:
+        probe_rows = None
+        prepared = None
+        if not has_update_callables:
+            prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, conn)
+        if prepared is None or not prepared[0]:
+            if _can_delegate_upsert(target):
+                raise _UpsertFallback("async_wire_exec_fallback")
             probe_rows = await _target_exec_models(
                 target, sql_sel_fu, sel_params, cls, db_alias, attnames, coercions_b, use_inline
             )
@@ -9110,10 +9130,13 @@ async def patched_aupdate_or_create_impl(
                 _raise_multiple_objects(cls, len(probe_rows))
             if not probe_rows:
                 return "missing", None
-            resolved_upd = dict(resolve_callables(update_defaults))
-        ok_u, sql_upd, upd_prefix, attr_updates, fk_cache_updates = _prepare_async_uoc_update(
-            schema, write_meta, resolved_upd, conn
-        )
+            resolved_upd = (
+                dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
+            )
+            prepared = _prepare_async_uoc_update(
+                schema, write_meta, resolved_upd, conn, prepare_value=target.prepare_field_value
+            )
+        ok_u, sql_upd, upd_prefix, attr_updates, fk_cache_updates = prepared
         if not ok_u:
             raise _UpsertFallback("async_wire_exec_fallback")
         generated = ()
@@ -9138,6 +9161,7 @@ async def patched_aupdate_or_create_impl(
             coercions_b,
             use_inline,
             ret_meta[0] if ret_meta else None,
+            locked_rows=probe_rows,
         )
         if res is None:
             raise _UpsertFallback("async_wire_exec_fallback")
@@ -9168,7 +9192,7 @@ async def patched_aupdate_or_create_impl(
                 return updated_obj, False
 
         params = self._extract_model_params(effective_create_defaults, **kwargs)
-        if _can_delegate_callable_defaults(target) and any(callable(v) for v in params.values()):
+        if _can_delegate_upsert(target) and any(callable(v) for v in params.values()):
             raise _UpsertFallback("callable_defaults")
         resolved_create = dict(resolve_callables(params))
         try:
