@@ -52,7 +52,16 @@ from django.db.models.fields.tuple_lookups import (
     TupleLessThan,
     TupleLessThanOrEqual,
 )
-from django.db.models.functions import Cast, Concat, JSONObject, Lower
+from django.db.models.functions import (
+    Cast,
+    Coalesce,
+    Concat,
+    Greatest,
+    JSONObject,
+    Least,
+    Lower,
+    NullIf,
+)
 from django.db.models.lookups import Exact, GreaterThan, IExact, In, IStartsWith
 import pytest
 
@@ -1148,6 +1157,53 @@ def test_concat_untyped_null_respects_backend_validation(env, request):
             assert stochelo.get_telemetry().fallback_executions == 0
         row.refresh_from_db()
         assert row.alias == expected
+    finally:
+        row.delete()
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_implicit_expression_field_types_before_update(env, request):
+    stock, unified, _ = request.getfixturevalue(env)
+    row = ErpItem.objects.using(stock).create(name="test", alias="original", score=2)
+
+    def assert_mixed_types_rejected(alias):
+        items = ErpItem.objects.using(alias).filter(pk=row.pk)
+        text = Value("updated", output_field=models.TextField())
+        big = Value(5, output_field=models.BigIntegerField())
+        with pytest.raises(FieldError, match="mixed types"):
+            items.update(alias=Case(When(active=True, then=F("name")), default=text))
+        with pytest.raises(FieldError, match="mixed types"):
+            items.alias(large=big).filter(
+                score=Case(When(active=True, then=F("score")), default=F("large"))
+            ).update(alias="wrong")
+        for expr in (
+            Coalesce(Lower("name"), text),
+            Concat("name", Value(" "), text),
+            Greatest("score", big),
+            Least(F("score") + 1, big),
+            NullIf(F("name")[:2], text),
+        ):
+            with pytest.raises(FieldError, match="mixed types"):
+                list(items.annotate(result=expr).values_list("result", flat=True))
+
+    def valid_values(alias):
+        big = Value(5, output_field=models.BigIntegerField())
+        text = Value("updated", output_field=models.TextField())
+        return ErpItem.objects.using(alias).annotate(
+            maximum=Greatest(big, "score"),
+            label=Coalesce("name", text, output_field=CharField()),
+        ).values_list("maximum", "label").get(pk=row.pk)
+
+    try:
+        assert_mixed_types_rejected(stock)
+        expected = valid_values(stock)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert_mixed_types_rejected(unified)
+            stochelo.reset_telemetry()
+            assert valid_values(unified) == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+        row.refresh_from_db()
+        assert row.alias == "original"
     finally:
         row.delete()
 

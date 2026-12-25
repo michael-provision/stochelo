@@ -1196,6 +1196,11 @@ def _build_ext_aggregate_expr(
     return (
         bridge.ScalarExprMeta(
             native_expr=result_native,
+            output_type=(
+                type(explicit_out)
+                if explicit_out is not None
+                else src_meta.output_type if is_any_value else None
+            ),
             value_kind=target_kind,
             is_col=False,
             nullable=res_nullable,
@@ -1295,6 +1300,7 @@ def build_ext_scalar_expr(
         _record_lowered_raw_sql(raw_sql)
         return (
             bridge.ScalarExprMeta(
+                output_type=type(out_field),
                 native_expr=NativeExpr.generic_func(
                     f"{_RAW_SQL_FUNC_PREFIX}{raw_sql}", param_exprs
                 ),
@@ -1739,6 +1745,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.CharField,
                 native_expr=NativeExpr.repeat(s_meta.native_expr, n_meta.native_expr),
                 value_kind="str",
                 is_col=False,
@@ -1783,6 +1790,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=NativeExpr.reverse(arg_meta.native_expr),
                 value_kind="str",
                 is_col=False,
@@ -1841,6 +1849,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.IntegerField,
                 native_expr=NativeExpr.str_index(s_meta.native_expr, sub_meta.native_expr),
                 value_kind="int",
                 is_col=False,
@@ -1886,6 +1895,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.CharField,
                 native_expr=NativeExpr.chr_func(arg_meta.native_expr),
                 value_kind="str",
                 is_col=False,
@@ -2113,6 +2123,7 @@ def build_ext_scalar_expr(
             native = NativeExpr.cast_numeric(native)
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=native,
                 value_kind=res_kind,
                 is_col=False,
@@ -2278,6 +2289,7 @@ def build_ext_scalar_expr(
             native = NativeExpr.cast_numeric(native)
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else a_meta.output_type,
                 native_expr=native,
                 value_kind=res_kind,
                 is_col=False,
@@ -2351,6 +2363,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.CharField,
                 native_expr=NativeExpr.text_func(
                     fn_kind, [s_meta.native_expr, l_meta.native_expr, f_meta.native_expr]
                 ),
@@ -2401,6 +2414,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.IntegerField,
                 native_expr=NativeExpr.text_func("ord", [arg_meta.native_expr]),
                 value_kind="int",
                 is_col=False,
@@ -2447,6 +2461,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=NativeExpr.text_func(fn_kind, [arg_meta.native_expr]),
                 value_kind="str",
                 is_col=False,
@@ -2494,6 +2509,7 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=NativeExpr.collate(arg_meta.native_expr, collation),
                 value_kind="str",
                 is_col=False,
