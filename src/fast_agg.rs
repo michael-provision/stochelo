@@ -392,20 +392,13 @@ pub mod py_fast_agg {
                 && let Some((mut hops, target_meta, join_key, _)) =
                     ctx.resolve_hop_chain(&[f_name], allow_mv, false)?
             {
-                let Some(pk_field) = target_meta.get().pk_field() else {
+                let Some(value) =
+                    ctx.resolve_relation_value(&mut hops, target_meta.get(), join_key)
+                else {
                     return Ok(None);
                 };
-                let pk_col = pk_field.column.clone();
-                let kind = pk_field.value_kind();
-                let (eff_jk, eff_col) = maybe_trim_m2m_pk_hop(ctx.py, &mut hops, &join_key, &pk_col)?;
                 ctx.commit_hops(hops);
-                return Ok(Some((
-                    ColRef {
-                        join_key: Some(eff_jk),
-                        col: eff_col,
-                    },
-                    kind,
-                )));
+                return Ok(Some(value));
             }
             return Ok(None);
         }
@@ -433,62 +426,14 @@ pub mod py_fast_agg {
             && let Some((mut hops, target_meta, join_key, _)) =
                 ctx.resolve_hop_chain(&parts, allow_mv, false)?
         {
-            let Some(pk_field) = target_meta.get().pk_field() else {
+            let Some(value) = ctx.resolve_relation_value(&mut hops, target_meta.get(), join_key)
+            else {
                 return Ok(None);
             };
-            let pk_col = pk_field.column.clone();
-            let kind = pk_field.value_kind();
-            let (eff_jk, eff_col) = maybe_trim_m2m_pk_hop(ctx.py, &mut hops, &join_key, &pk_col)?;
             ctx.commit_hops(hops);
-            return Ok(Some((
-                ColRef {
-                    join_key: Some(eff_jk),
-                    col: eff_col,
-                },
-                kind,
-            )));
+            return Ok(Some(value));
         }
         Ok(None)
-    }
-
-    fn maybe_trim_m2m_pk_hop(
-        py: Python<'_>,
-        hops: &mut Vec<crate::fast_filter::py_fast_filter::ResolvedHop<'_>>,
-        join_key: &str,
-        target_pk_col: &str,
-    ) -> PyResult<(String, String)> {
-        if hops.len() >= 2 {
-            let last_idx = hops.len() - 1;
-            let prev_idx = hops.len() - 2;
-            let can_trim = {
-                let through_hop = &hops[prev_idx];
-                let target_hop = &hops[last_idx];
-                let expected_through = format!("{}__through", target_hop.join_key);
-                !target_hop.is_mti_parent
-                    && through_hop.is_multi_valued
-                    && through_hop.join_key == expected_through
-                    && target_hop.parent_join_key.as_deref() == Some(through_hop.join_key.as_str())
-                    && target_hop.right_col == target_pk_col
-                    && through_hop
-                        .target_rust_meta
-                        .get()
-                        .get_field_by_col(&target_hop.left_col)
-                        .is_some()
-                    && through_hop
-                        .target_rust_meta
-                        .get()
-                        .model_meta_dict
-                        .bind(py)
-                        .get_item(intern!(py, "auto_created"))?
-                        .is_some_and(|v| v.is_truthy().unwrap_or(false))
-            };
-            if can_trim {
-                let popped = hops.pop().unwrap();
-                let through_jk = hops[prev_idx].join_key.clone();
-                return Ok((through_jk, popped.left_col));
-            }
-        }
-        Ok((join_key.to_owned(), target_pk_col.to_owned()))
     }
 
     struct CompiledAggItem<'py> {
