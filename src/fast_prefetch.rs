@@ -790,6 +790,7 @@ pub mod py_fast_prefetch {
         let key_hints = PyString::intern(py, "_hints");
         let key_instance = PyString::intern(py, "instance");
         let key_known_rel = PyString::intern(py, "_known_related_objects");
+        let key_fetch_mode = PyString::intern(py, "_fetch_mode");
         let key_native_plan = PyString::intern(py, "_native_plan");
         let key_native_ops = PyString::intern(py, "_native_ops");
         let key_filter_op = PyString::intern(py, "filter");
@@ -874,6 +875,10 @@ pub mod py_fast_prefetch {
                 _ => None,
             };
 
+        let inherit_fetch_mode = match &qs_new_pair {
+            Some((_, _, template)) => template.contains(&key_fetch_mode)?,
+            None => false,
+        };
         let mut cached_empty_plan: Option<Py<NativeQueryPlan>> = None;
         let mut cached_empty_ops: Option<Py<PyAny>> = None;
         let base_ops_ptr = base_ops.map_or(py_none_ptr, |o| o.as_ptr());
@@ -934,10 +939,20 @@ pub mod py_fast_prefetch {
             }
 
             if let Some((ref qs_new, ref cls, ref tmpl)) = qs_new_pair {
+                let parent = parents.get_item(idx)?;
+                let fetch_mode = if inherit_fetch_mode {
+                    Some(
+                        parent
+                            .getattr(&key_state)?
+                            .getattr(intern!(py, "fetch_mode"))?,
+                    )
+                } else {
+                    None
+                };
                 let known = PyDict::new(py);
                 if let (Some(field), Some(key)) = (known_related_field, pk_opt) {
                     let by_key = PyDict::new(py);
-                    by_key.set_item(key.bind(py), parents.get_item(idx)?)?;
+                    by_key.set_item(key.bind(py), &parent)?;
                     known.set_item(field, by_key)?;
                 }
                 unsafe {
@@ -952,6 +967,11 @@ pub mod py_fast_prefetch {
                     }
 
                     let mut rc = ffi::PyDict_Update(d_ptr, tmpl.as_ptr());
+                    if rc == 0
+                        && let Some(mode) = fetch_mode
+                    {
+                        rc = ffi::PyDict_SetItem(d_ptr, key_fetch_mode.as_ptr(), mode.as_ptr());
+                    }
                     if rc == 0 {
                         rc = ffi::PyDict_SetItem(
                             d_ptr,
