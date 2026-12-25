@@ -5716,8 +5716,16 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
         }
         FilterNode::ExprInSubquery { lhs, subq, .. } => find_sqlite_compile_error_in_scalar(lhs)
             .or_else(|| find_sqlite_compile_error_in_subquery(subq)),
-        FilterNode::And(l, r) | FilterNode::Or(l, r) => find_sqlite_compile_error_in_filter(l)
-            .or_else(|| find_sqlite_compile_error_in_filter(r)),
+        FilterNode::And(l, r) | FilterNode::Or(l, r) => {
+            find_sqlite_compile_error_in_filter(l).or_else(|| {
+                let error = find_sqlite_compile_error_in_filter(r)?;
+                match (node, l.as_ref().clone().simplify()) {
+                    (FilterNode::And(..), FilterNode::AlwaysFalse)
+                    | (FilterNode::Or(..), FilterNode::AlwaysTrue) => None,
+                    _ => Some(error),
+                }
+            })
+        }
         FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
             find_sqlite_compile_error_in_filter(inner)
         }
@@ -5746,6 +5754,17 @@ pub fn find_sqlite_compile_error_in_subquery(subq: &SubqueryPlan) -> Option<Sqli
     )
 }
 
+pub(crate) fn find_sqlite_compile_error_in_conditions(
+    joins: &[JoinSpec],
+    filter: &FilterNode,
+) -> Option<SqliteCompileError> {
+    find_sqlite_compile_error_in_filter(filter).or_else(|| {
+        joins
+            .iter()
+            .find_map(|j| j.extra_on.as_ref().and_then(find_sqlite_compile_error_in_filter))
+    })
+}
+
 pub fn find_sqlite_compile_error_in_plan(
     select_items: &[SelectItem],
     joins: &[JoinSpec],
@@ -5754,12 +5773,7 @@ pub fn find_sqlite_compile_error_in_plan(
     having: &FilterNode,
     order_by: &[OrderTerm],
 ) -> Option<SqliteCompileError> {
-    find_sqlite_compile_error_in_filter(filter)
-        .or_else(|| {
-            joins
-                .iter()
-                .find_map(|j| j.extra_on.as_ref().and_then(find_sqlite_compile_error_in_filter))
-        })
+    find_sqlite_compile_error_in_conditions(joins, filter)
         .or_else(|| find_sqlite_compile_error_in_select_items(select_items))
         .or_else(|| {
             group_by.iter().find_map(|g| match g {

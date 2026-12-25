@@ -3219,10 +3219,6 @@ def _execute_native_aggregate(
     if rewrite_legacy_u4:
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     elide_empty = all(m.elidable for m in agg_metas)
-    if elide_empty and exec_plan.is_known_empty():
-        record_native_execution(empty_short_circuit=True)
-        return {m.alias: m.empty_default for m in agg_metas}
-
     rust_items: list[tuple[str, Any]] = [
         (
             "agg",
@@ -3238,6 +3234,12 @@ def _execute_native_aggregate(
         )
         for m in agg_metas
     ]
+    if elide_empty and exec_plan.is_known_empty():
+        if conn.vendor == "sqlite":
+            exec_plan.validate_sqlite_aggregate_items(rust_items)
+        record_native_execution(empty_short_circuit=True)
+        return {m.alias: m.empty_default for m in agg_metas}
+
     wire_ok, wire_result = try_execute_wire_plan_aggregate(
         conn, exec_plan, rust_items, agg_metas, elide_empty
     )
@@ -3284,6 +3286,8 @@ def _execute_fast_native_aggregate(
     elide_empty: bool,
 ) -> dict[str, Any]:
     if elide_empty and exec_plan.is_known_empty():
+        if conn.vendor == "sqlite":
+            exec_plan.validate_sqlite_aggregate_items(rust_items)
         record_native_execution(empty_short_circuit=True)
         return dict(zip(aliases, empty_defaults))
 

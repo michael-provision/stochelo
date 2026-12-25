@@ -77,6 +77,7 @@ from django.db.models.functions import (
     TruncYear,
     Upper,
 )
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 import pytest
 
@@ -1346,6 +1347,71 @@ def test_sqlite_window_expression_validation(sqlite_aliases, expression):
             with pytest.raises(ValueError) as actual:
                 rows(alias)
             assert str(actual.value) == str(expected.value)
+
+
+@pytest.mark.parametrize(
+    "total",
+    [
+        models.Sum(ExtractHour("estimated_time"), default=3),
+        Coalesce(models.Sum(Round("factor_int", -1)), Value(5)),
+        Count("id", filter=Q(factor_int__lt=Round("factor_int", -1))),
+    ],
+)
+def test_empty_sqlite_aggregate_expression_validation(sqlite_aliases, total):
+    def totals(alias):
+        schedules = W14Schedule.objects.using(alias)
+        return schedules.none().aggregate(result=total)
+
+    with pytest.raises(ValueError) as expected:
+        totals(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            with CaptureQueriesContext(connections[alias]) as queries:
+                with pytest.raises(ValueError) as actual:
+                    totals(alias)
+                assert str(actual.value) == str(expected.value)
+                empty = W14Schedule.objects.using(alias).filter(pk__in=[])
+                assert empty.aggregate(result=models.Sum("factor_int", default=3)) == {"result": 3}
+            assert len(queries) == 0
+
+
+@pytest.mark.parametrize("empty_lookup", [True, False])
+def test_sqlite_empty_filter_compilation_order(sqlite_aliases, empty_lookup):
+    def empty(qs):
+        return qs.filter(pk__in=[]) if empty_lookup else qs.none()
+
+    def scenario(alias):
+        schedules = W14Schedule.objects.using(alias)
+        rounded = Round("factor_int", -1)
+        invalid = schedules.filter(factor_int__lt=rounded)
+        with pytest.raises(ValueError) as exc:
+            empty(invalid).aggregate(total=models.Sum("factor_int"))
+        skipped = empty(schedules).filter(factor_int__lt=rounded)
+        return (
+            str(exc.value),
+            skipped.count(),
+            skipped.exists(),
+            list(skipped),
+            skipped.aggregate(total=models.Sum("factor_int", default=2)),
+            empty(schedules.order_by(rounded)).aggregate(total=Count("pk")),
+        )
+
+    expected = scenario(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            with CaptureQueriesContext(connections[alias]) as queries:
+                assert scenario(alias) == expected
+            assert len(queries) == 0
+
+
+def test_sqlite_empty_lookup_precedes_later_keyword(sqlite_aliases):
+    def rows(alias):
+        return list(W14Target.objects.using(alias).filter(snapshot__contains={"a": 1}, pk__in=[]))
+
+    assert rows(sqlite_aliases[0]) == []
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            assert rows(alias) == []
 
 
 def test_sqlite_window_filter_validation(sqlite_aliases):

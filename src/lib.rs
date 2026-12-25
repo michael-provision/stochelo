@@ -55,7 +55,8 @@ pub(crate) mod py_bindings {
         CompiledQuery,
     };
     use crate::coverage_ext::{
-        find_sqlite_compile_error_in_agg, find_sqlite_compile_error_in_filter,
+        find_sqlite_compile_error_in_agg, find_sqlite_compile_error_in_conditions,
+        find_sqlite_compile_error_in_filter,
         find_sqlite_compile_error_in_plan, find_sqlite_compile_error_in_scalar,
         find_sqlite_compile_error_in_select_items, is_valid_collation_name,
         is_valid_pg_array_type, is_valid_pg_cast_type, is_valid_sql_func_name,
@@ -3797,7 +3798,7 @@ pub(crate) mod py_bindings {
                 return Ok((cached, opaque_ref));
             }
             if dialect == Dialect::Sqlite
-                && (self.find_sqlite_compile_error().is_some()
+                && (find_sqlite_compile_error_in_conditions(&self.joins, &self.filter).is_some()
                     || find_sqlite_compile_error_in_select_items(&parsed).is_some())
             {
                 let opaque_ref = match owned_opaque {
@@ -4334,6 +4335,9 @@ pub(crate) mod py_bindings {
 
         fn with_empty(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
+            if !next.force_empty {
+                next.add_filter(FilterNode::AlwaysFalse);
+            }
             next.force_empty = true;
             next
         }
@@ -5088,11 +5092,8 @@ pub(crate) mod py_bindings {
                 specs.push(cloned.spec);
             }
             if dialect == Dialect::Sqlite
-                && let Some(err) = self.find_sqlite_compile_error().or_else(|| {
-                    specs
-                        .iter()
-                        .find_map(find_sqlite_compile_error_in_agg)
-                })
+                && let Some(err) = specs.iter().find_map(find_sqlite_compile_error_in_agg)
+                    .or_else(|| find_sqlite_compile_error_in_conditions(&self.joins, &self.filter))
             {
                 return Err(Self::raise_sqlite_compile_error(py, err));
             }
@@ -5107,6 +5108,40 @@ pub(crate) mod py_bindings {
             compiled_to_py(py, compiled, &opaque)
         }
 
+        fn validate_sqlite_aggregate_items<'py>(
+            &self,
+            py: Python<'py>,
+            items: &Bound<'py, PySequence>,
+        ) -> PyResult<()> {
+            let len = items.len()?;
+            for idx in 0..len {
+                let entry = items.get_item(idx)?;
+                let entry_tup = entry.cast::<PyTuple>()?;
+                let kind_obj = entry_tup.get_item(0)?;
+                let kind_str = kind_obj.cast::<PyString>()?.to_str()?;
+                let payload = entry_tup.get_item(1)?;
+                let item_err = match kind_str {
+                    "agg" => {
+                        let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
+                        find_sqlite_compile_error_in_agg(&agg_ref.spec)
+                    }
+                    "expr" => {
+                        let tup = payload.cast::<PyTuple>()?;
+                        let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
+                        find_sqlite_compile_error_in_scalar(&expr_ref.expr)
+                    }
+                    _ => None,
+                };
+                if let Some(err) = item_err {
+                    return Err(Self::raise_sqlite_compile_error(py, err));
+                }
+            }
+            if let Some(err) = find_sqlite_compile_error_in_conditions(&self.joins, &self.filter) {
+                return Err(Self::raise_sqlite_compile_error(py, err));
+            }
+            Ok(())
+        }
+
         #[pyo3(signature = (vendor, items, elide_empty=true))]
         fn compile_aggregate_items<'py>(
             &self,
@@ -5118,32 +5153,7 @@ pub(crate) mod py_bindings {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             if dialect == Dialect::Sqlite {
-                if let Some(err) = self.find_sqlite_compile_error() {
-                    return Err(Self::raise_sqlite_compile_error(py, err));
-                }
-                let len = items.len()?;
-                for idx in 0..len {
-                    let entry = items.get_item(idx)?;
-                    let entry_tup = entry.cast::<PyTuple>()?;
-                    let kind_obj = entry_tup.get_item(0)?;
-                    let kind_str = kind_obj.cast::<PyString>()?.to_str()?;
-                    let payload = entry_tup.get_item(1)?;
-                    let item_err = match kind_str {
-                        "agg" => {
-                            let agg_ref: PyRef<'_, NativeAgg> = payload.extract()?;
-                            find_sqlite_compile_error_in_agg(&agg_ref.spec)
-                        }
-                        "expr" => {
-                            let tup = payload.cast::<PyTuple>()?;
-                            let expr_ref: PyRef<'_, NativeExpr> = tup.get_item(1)?.extract()?;
-                            find_sqlite_compile_error_in_scalar(&expr_ref.expr)
-                        }
-                        _ => None,
-                    };
-                    if let Some(err) = item_err {
-                        return Err(Self::raise_sqlite_compile_error(py, err));
-                    }
-                }
+                self.validate_sqlite_aggregate_items(py, items)?;
             }
             let (compiled, opaque) =
                 self.compile_aggregate_items_compiled(py, dialect, items, elide_empty)?;
