@@ -9783,7 +9783,8 @@ def build_native_filter(
                 if q_sub is not None:
                     qualify_parts.append(q_sub)
 
-    for key, val in kwargs.items():
+    keyword_items = sorted(kwargs.items()) if len(kwargs) > 1 else kwargs.items()
+    for key, val in keyword_items:
         w_atom, h_atom, q_atom, reason = _build_atom_filter(
             schema,
             key,
