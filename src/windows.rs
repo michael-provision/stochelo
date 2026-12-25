@@ -497,7 +497,9 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             merge_flags(filter_window_flags(l), filter_window_flags(r))
         }
-        FilterNode::Not(inner) => filter_window_flags(inner),
+        FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
+            filter_window_flags(inner)
+        }
         FilterNode::CoverageExt(ext) => match ext.as_ref() {
             crate::coverage_ext::CoverageExtFilter::ExprInList { lhs, .. }
             | crate::coverage_ext::CoverageExtFilter::ExprRange { lhs, .. }

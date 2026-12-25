@@ -1564,6 +1564,61 @@ def test_foreign_object_key_columns(request, fixture):
     assert result[4][-1] == "tenant-alpha"
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_foreign_object_key_filters(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        local_key = rows.filter(user__tenant_id=1)
+        return (
+            list(local_key.values_list("id", flat=True)),
+            list(rows.exclude(user__tenant_id__in=[2]).values_list("id", flat=True)),
+            list(local_key.exclude(user__email="other").values_list("id", flat=True)),
+            list(rows.exclude(user__email="other").filter(user__tenant_id=1).values_list("id", flat=True)),
+            list(local_key.values_list("id", "user__email")),
+        )
+
+    result = _assert_read_parity(scenario, stock, native)
+    assert result[0] == result[1] == [1, 2, 3, 5]
+    assert result[2] == result[3] == [1, 2, 3]
+    assert [pk for pk, _ in result[4]] == [1, 2, 3]
+
+    def update(alias):
+        rows = CpiComment.objects.using(alias)
+        with transaction.atomic(using=alias):
+            count = rows.filter(user__tenant_id=1).update(score=-1)
+            changed = list(rows.filter(score=-1).values_list("id", flat=True))
+            transaction.set_rollback(True, using=alias)
+        return count, changed
+
+    assert update(stock) == (4, [1, 2, 3, 5])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert update(native) == (4, [1, 2, 3, 5])
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_foreign_object_key_filters_select_related(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        comments = CpiComment.objects.using(alias).order_by("id")
+        for rows in (
+            comments.filter(user__tenant_id=1).select_related("user"),
+            comments.select_related("user").filter(user__tenant_id=1),
+        ):
+            assert rows.count() == 4
+            assert [row.id for row in rows] == [1, 2, 3]
+            with transaction.atomic(using=alias):
+                assert rows.update(score=-1) == 4
+                assert comments.get(id=5, tenant_id=1).score == -1
+                transaction.set_rollback(True, using=alias)
+
+    scenario(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):
     stock_alias, uni_alias, seed = sqlite_read_env
     _run_composite_pk_read_suite(stock_alias, stock_alias, seed)
