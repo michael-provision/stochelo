@@ -836,7 +836,31 @@ class TestPostAggValuesProjection:
             )
         )
 
-    def test_post_agg_non_grouped_col_and_dropped_order_alias_fallback(self, seeded):
+    def test_grouping_follows_selected_expressions(self, seeded):
+        def grouped():
+            return (
+                SavSnapshot.objects.values("run_id")
+                .annotate(total=Count("id"))
+                .annotate(extra=F("id") + 1)
+            )
+
+        assert_equiv(lambda: grouped().count())
+        assert_equiv(lambda: grouped().values("run_id", "total").count())
+        assert_equiv(lambda: sorted(grouped().values_list("total", flat=True)))
+        assert_equiv(lambda: list(grouped().order_by("extra").values("extra", "total")))
+
+    def test_grouped_count_after_dropping_extra_column(self, seeded):
+        def rows():
+            grouped = SavSnapshot.objects.values("run_id").annotate(total=Count("id"))
+            return grouped.values("total", "code").values("total")
+
+        expected = len(list(rows()))
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
+            assert rows().count() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+    def test_post_agg_new_columns_and_unsupported_projections(self, seeded):
         assert_equiv(
             lambda: sorted(
                 SavSnapshot.objects.values("run_id")
@@ -844,7 +868,6 @@ class TestPostAggValuesProjection:
                 .values("code"),
                 key=lambda r: r["code"] or "",
             ),
-            expect_fallbacks=1,
         )
         assert_equiv(
             lambda: sorted(
@@ -853,7 +876,6 @@ class TestPostAggValuesProjection:
                 .values(),
                 key=lambda r: r["id"],
             ),
-            expect_fallbacks=1,
         )
         assert_equiv(
             lambda: list(
@@ -872,7 +894,6 @@ class TestPostAggValuesProjection:
                 .values("stage"),
                 key=lambda r: r["stage"],
             ),
-            expect_fallbacks=1,
         )
         assert_equiv(
             lambda: list(

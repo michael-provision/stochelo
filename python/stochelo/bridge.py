@@ -2667,7 +2667,7 @@ def can_project_post_agg_values(
     all_base_grouped = all(ref in group_by_col_set for ref in schema.select_refs)
     for kind, payload in select_items:
         if kind == "col":
-            if payload not in group_by_col_set:
+            if payload[0] is not None and payload not in group_by_col_set:
                 return False
         elif kind == "agg":
             continue
@@ -2683,11 +2683,11 @@ def can_project_post_agg_values(
             if (
                 ann is None
                 or scalar_meta.contains_window
-                or not all_base_grouped
                 or (
                     ann.uses_joins
                     and (
-                        NativeQueryPlan(schema.native_schema)
+                        not all_base_grouped
+                        or NativeQueryPlan(schema.native_schema)
                         .with_select_items([("expr", ("_s", scalar_meta.native_expr))])
                         .has_subquery()
                         or not all(
@@ -2708,6 +2708,10 @@ def can_project_post_agg_values(
             }
             if not set(order_by_aliases).issubset(new_selected_aliases):
                 return False
+        group_by_expr_aliases.update(
+            p[0] for k, p in prev_select_items
+            if k == "expr" and not p[1].contains_agg and not p[1].is_literal
+        )
         if group_by_expr_aliases:
             new_expr_aliases = {p[0] for k, p in select_items if k == "expr"}
             if not group_by_expr_aliases.issubset(new_expr_aliases):

@@ -3039,7 +3039,9 @@ def _apply_native_annotate(
                     if packs_list is not None:
                         packs_list.append((alias, new_sql_idx))
 
-        if next_has_agg:
+        if was_agg and added_has_window:
+            return _fallback("has_annotations_or_expressions")
+        if added_has_agg:
             group_terms: list[tuple[str, Any]] = []
             seen_cols: set[tuple[str | None, str]] = set()
             seen_expr_aliases: set[str] = set()
@@ -4231,13 +4233,11 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         cur_gb = self._native_group_by
         grp_col_set = {p for k, p in cur_gb if k == "col"}
         if not all(ref in grp_col_set for ref in self._native_schema.select_refs):
-            selected_expr_aliases = {
+            allowed_grp_exprs = frozenset(
                 p[0]
                 for k, p in self._native_select_items
-                if k == "expr" and not p[1].contains_agg
-            }
-            grp_expr_aliases = {p[0] for k, p in cur_gb if k == "expr"}
-            allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
+                if k == "expr" and not p[1].contains_agg and not p[1].contains_window
+            )
     raw_sql_seq_before = get_raw_sql_seq()
     order_items, required_joins, reason, has_non_col = build_native_order_by(
         self._native_schema,

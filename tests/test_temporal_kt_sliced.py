@@ -1532,6 +1532,37 @@ def test_window_filter_excludes_empty_list(sqlite_aliases):
         labels(native)
 
 
+def test_grouped_values_projection_in_transaction(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def query(alias):
+        grouped = W14Schedule.objects.using(alias).values("factor_int").annotate(n=Count("id"))
+        return grouped.values_list("id", "n")
+
+    stock = query(standard)
+    expected = list(stock.order_by("id"))
+    assert stock.count() == 3
+    assert not stock[2:].exists()
+    assert stock.distinct()[2:].exists()
+    assert stock.values("factor_int", "n").count() == 2
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            projected = query(alias)
+            assert [item async for item in projected.order_by("id")] == expected
+            assert await projected.acount() == 3
+            assert not await projected[2:].aexists()
+            assert await projected.distinct()[2:].aexists()
+            assert await projected.values("factor_int", "n").acount() == 2
+            assert await projected.aaggregate(total=models.Sum("n")) == {"total": 3}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
 def test_replaced_annotation_used_for_ordering(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)
