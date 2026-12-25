@@ -1,5 +1,5 @@
 use crate::compiler::{
-    compile_subquery_for_combinator, push_limit_offset, quote_identifier, CompiledQuery,
+    compile_combinator_leaf, push_limit_offset, quote_identifier, CompiledQuery,
 };
 use crate::ir::{Dialect, SliceSpec, SqlParam, SubqueryPlan};
 
@@ -90,6 +90,17 @@ impl CombinatorPlan {
 
     pub fn has_order_or_slice(&self) -> bool {
         !self.order_by.is_empty() || self.slice.is_sliced()
+    }
+
+    pub(crate) fn keeps_distinct_fields(&self) -> bool {
+        if !self.slice.is_sliced() {
+            return false;
+        }
+        let mut first = self.branches.first();
+        while let Some(CombinatorBranch::Compound(child)) = first {
+            first = child.branches.first();
+        }
+        matches!(first, Some(CombinatorBranch::Leaf(leaf)) if leaf.distinct)
     }
 
     pub(crate) fn clear_branch_ordering(&mut self) {
@@ -208,10 +219,30 @@ struct CompiledPart {
     has_order_or_slice: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Projection {
+    Rows,
+    Exists { has_fields: bool },
+    FieldsAndConstant,
+}
+
+impl Projection {
+    fn for_plan(self, plan: &CombinatorPlan) -> Self {
+        if !matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll) {
+            return Self::Rows;
+        }
+        if matches!(self, Self::Exists { has_fields: true }) && plan.keeps_distinct_fields() {
+            Self::FieldsAndConstant
+        } else {
+            self
+        }
+    }
+}
+
 fn compile_combinator_internal(
     plan: &CombinatorPlan,
     dialect: Dialect,
-    exists_union_mode: bool,
+    projection: Projection,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
     validate_combinator_dialect(plan, dialect)?;
     if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
@@ -227,14 +258,13 @@ fn compile_combinator_internal(
     for (idx, branch) in plan.branches.iter().enumerate() {
         let (compiled, is_compound, has_order_or_slice) = match branch {
             CombinatorBranch::Leaf(subq) => {
-                let c = compile_subquery_for_combinator(subq, dialect, exists_union_mode);
+                let c = compile_combinator_leaf(subq, dialect, projection);
                 let has_os = !subq.order_by.is_empty() || subq.slice.is_sliced();
                 (c, false, has_os)
             }
             CombinatorBranch::Compound(sub_plan) => {
-                let project_constant = exists_union_mode
-                    && matches!(sub_plan.op, CombinatorOp::Union | CombinatorOp::UnionAll);
-                let c = compile_combinator_internal(sub_plan, dialect, project_constant)?;
+                let c =
+                    compile_combinator_internal(sub_plan, dialect, projection.for_plan(sub_plan))?;
                 let has_os = sub_plan.has_order_or_slice();
                 (c, true, has_os)
             }
@@ -329,7 +359,7 @@ fn compile_combinator_internal(
         }
     }
 
-    if !exists_union_mode {
+    if projection == Projection::Rows {
         push_combinator_order_by(&mut sql, &plan.order_by, plan.reversed);
     }
     push_limit_offset(&mut sql, dialect, plan.slice);
@@ -345,7 +375,7 @@ pub fn compile_combinator_select(
     plan: &CombinatorPlan,
     dialect: Dialect,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
-    compile_combinator_internal(plan, dialect, false)
+    compile_combinator_internal(plan, dialect, Projection::Rows)
 }
 
 pub fn compile_combinator_count(
@@ -368,7 +398,7 @@ pub(crate) fn compile_combinator_count_with_ordering(
             inner_plan.clear_branch_ordering();
         }
     }
-    let inner = compile_combinator_internal(&inner_plan, dialect, false)?;
+    let inner = compile_combinator_internal(&inner_plan, dialect, Projection::Rows)?;
     if inner.empty_result_set {
         return Ok(inner);
     }
@@ -406,7 +436,7 @@ pub fn compile_combinator_exists(
 pub(crate) fn compile_combinator_exists_with_projection(
     plan: &CombinatorPlan,
     dialect: Dialect,
-    keep_projection: bool,
+    has_fields: bool,
     clear_branches: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
     let mut exists_plan = plan.clone();
@@ -418,9 +448,8 @@ pub(crate) fn compile_combinator_exists_with_projection(
         start: 0,
         stop: Some(1),
     });
-    let project_constant = !keep_projection
-        && matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll);
-    compile_combinator_internal(&exists_plan, dialect, project_constant)
+    let projection = Projection::Exists { has_fields }.for_plan(plan);
+    compile_combinator_internal(&exists_plan, dialect, projection)
 }
 
 #[cfg(test)]
@@ -760,6 +789,16 @@ mod tests {
             compile_combinator_exists_with_projection(&sliced, Dialect::Postgres, true, false)
                 .unwrap();
         assert!(projected.sql.contains("\"id\" AS \"col1\""));
+        assert_eq!(projected.sql.matches("1 AS \"a\"").count(), 2);
+
+        let mut nested = union_plan.clone();
+        nested.branches[1] = CombinatorBranch::Compound(Box::new(sliced));
+        let exists =
+            compile_combinator_exists_with_projection(&nested, Dialect::Postgres, true, false)
+                .unwrap();
+        assert!(exists.sql.starts_with("(SELECT 1 AS \"a\" FROM "));
+        assert_eq!(exists.sql.matches("\"id\" AS \"col1\"").count(), 2);
+        assert_eq!(exists.sql.matches("1 AS \"a\"").count(), 3);
 
         let inter_plan = CombinatorPlan {
             op: CombinatorOp::Intersection,

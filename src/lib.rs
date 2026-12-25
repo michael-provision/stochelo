@@ -5151,6 +5151,10 @@ pub(crate) mod py_bindings {
             self.plan.slice.is_sliced()
         }
 
+        fn keeps_distinct_fields(&self) -> bool {
+            self.plan.keeps_distinct_fields()
+        }
+
         fn is_empty(&self) -> bool {
             self.plan.force_empty || self.plan.slice.is_empty()
         }

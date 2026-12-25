@@ -1457,6 +1457,60 @@ def test_union_exists_offsets(request, fixture):
             assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_nested_union_exists_selected_fields(request, fixture):
+    alias = request.getfixturevalue(fixture)
+    pg = connections[alias].vendor == "postgresql"
+
+    def scenario():
+        names = JogInvoice.objects.using(alias).order_by().values_list("status", flat=True).distinct()
+        intersection = names.intersection(names).order_by()
+        with pytest.raises(DatabaseError):
+            names.union(intersection)[1:].exists()
+        if pg:
+            inner = names.union(names).order_by()[1:2]
+            with pytest.raises(DatabaseError, match="same number of columns"):
+                names.union(inner).exists()
+            assert names.union(inner)[1:].exists()
+            assert not names.union(inner)[2:].exists()
+            assert names[:1].union(inner).exists()
+        assert names.union(names.union(names).order_by())[1:].exists()
+
+    scenario()
+    with stochelo.patch_django():
+        scenario()
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            scenario()
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+    if pg:
+        def mixed_fields():
+            rows = JogInvoice.objects.using(alias).order_by().distinct()
+            fields = tuple(f.attname for f in JogInvoice._meta.concrete_fields)
+            implicit = rows.values_list()
+            inner = rows.values_list(*fields).union(implicit).order_by()[:2]
+            with pytest.raises(DatabaseError, match="same number of columns"):
+                implicit.union(inner).exists()
+
+        mixed_fields()
+        with stochelo.patch_django(), stochelo.direct_driver():
+            mixed_fields()
+
+
+def test_nested_union_exists_selected_fields_async_pg_wire(pg_db):
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            names = JogInvoice.objects.using(pg_db).order_by().values_list("status", flat=True).distinct()
+            inner = names.union(names).order_by()[1:2]
+            stochelo.reset_async_wire_telemetry()
+            assert await names[:1].union(inner).aexists()
+            assert await names.union(inner)[1:].aexists()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+
+    asyncio.run(scenario())
+
+
 def test_union_exists_async_pg_wire(pg_db):
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
