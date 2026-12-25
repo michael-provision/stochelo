@@ -776,6 +776,45 @@ def _run_prefetch_equivalence_suite(alias: str, *, use_direct_driver: bool) -> d
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup,field", [("authors", "home_pub"), ("coded_authors", "pub_by_code")])
+def test_prefetched_reverse_filters_reuse_parent(request, aliases, lookup, field):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def publishers(alias):
+        return W16Publisher.objects.using(alias).filter(code="NP").prefetch_related(lookup)
+
+    def sync_result(alias):
+        parent = publishers(alias).get()
+        parent.name = "edited"
+        authors = getattr(parent, lookup).filter(name="Ada")
+        author = authors.get()
+        with CaptureQueriesContext(connections[alias]) as queries:
+            assert getattr(author, field) is parent
+        assert len(queries) == 0
+        joined = authors.select_related(field).get()
+        assert getattr(joined, field).name == "NorthPress"
+
+    async def async_result(alias):
+        parent = await publishers(alias).aget()
+        parent.name = "edited"
+        author = await getattr(parent, lookup).filter(name="Ada").aget()
+        assert getattr(author, field) is parent
+        deferred = await getattr(parent, lookup).only("name").aget()
+        key = W16Author._meta.get_field(field).attname
+        if django.VERSION < (6, 1):
+            assert key not in deferred.get_deferred_fields()
+            assert getattr(deferred, field) is parent
+        else:
+            assert key in deferred.get_deferred_fields()
+
+    sync_result(standard)
+    asyncio.run(async_result(standard))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        sync_result(native)
+        asyncio.run(async_result(native))
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("custom", [False, True])
 def test_prefetch_duplicate_parent_backlinks(request, aliases, custom):
     standard, native, _ = request.getfixturevalue(aliases)

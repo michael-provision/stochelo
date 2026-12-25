@@ -760,6 +760,7 @@ pub mod py_fast_prefetch {
         to_attr: Option<&Bound<'py, PyString>>,
         queryset_factory_or_none: Option<&Bound<'py, PyAny>>,
         back_link_name: Option<&Bound<'py, PyString>>,
+        known_related_field: Option<&Bound<'py, PyAny>>,
         qs_cls: Option<&Bound<'py, PyAny>>,
         template_dict: Option<&Bound<'py, PyDict>>,
         base_plan: Option<PyRef<'py, NativeQueryPlan>>,
@@ -933,6 +934,12 @@ pub mod py_fast_prefetch {
             }
 
             if let Some((ref qs_new, ref cls, ref tmpl)) = qs_new_pair {
+                let known = PyDict::new(py);
+                if let (Some(field), Some(key)) = (known_related_field, pk_opt) {
+                    let by_key = PyDict::new(py);
+                    by_key.set_item(key.bind(py), parents.get_item(idx)?)?;
+                    known.set_item(field, by_key)?;
+                }
                 unsafe {
                     let qs_ptr = ffi::PyObject_CallOneArg(qs_new.as_ptr(), cls.as_ptr());
                     if qs_ptr.is_null() {
@@ -974,13 +981,7 @@ pub mod py_fast_prefetch {
                         }
                     }
                     if rc == 0 {
-                        let known = ffi::PyDict_New();
-                        if known.is_null() {
-                            rc = -1;
-                        } else {
-                            rc = ffi::PyDict_SetItem(d_ptr, key_known_rel.as_ptr(), known);
-                            ffi::Py_DECREF(known);
-                        }
+                        rc = ffi::PyDict_SetItem(d_ptr, key_known_rel.as_ptr(), known.as_ptr());
                     }
 
                     if rc == 0 && copy_mutable_dicts {
@@ -1550,6 +1551,7 @@ pub mod py_fast_prefetch {
         queryset_factory_or_none=None,
         *,
         back_link_name=None,
+        known_related_field=None,
         qs_cls=None,
         template_dict=None,
         base_plan=None,
@@ -1571,6 +1573,7 @@ pub mod py_fast_prefetch {
         to_attr: Option<&Bound<'py, PyString>>,
         queryset_factory_or_none: Option<&Bound<'py, PyAny>>,
         back_link_name: Option<&Bound<'py, PyString>>,
+        known_related_field: Option<&Bound<'py, PyAny>>,
         qs_cls: Option<&Bound<'py, PyAny>>,
         template_dict: Option<&Bound<'py, PyDict>>,
         base_plan: Option<PyRef<'py, NativeQueryPlan>>,
@@ -1624,6 +1627,7 @@ pub mod py_fast_prefetch {
             to_attr,
             queryset_factory_or_none,
             back_link_name,
+            known_related_field,
             qs_cls,
             template_dict,
             base_plan,
@@ -1983,6 +1987,7 @@ pub mod py_fast_prefetch {
             buckets,
             cache_name,
             to_attr,
+            None,
             None,
             None,
             qs_cls,
