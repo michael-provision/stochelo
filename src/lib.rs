@@ -45,7 +45,8 @@ pub(crate) mod py_bindings {
         CombinatorPlan,
     };
     use crate::compiler::{
-        compile_aggregate, compile_aggregate_items, compile_count_with_distinct_targets,
+        collect_distinct_extra_select, compile_aggregate, compile_aggregate_items,
+        compile_count_with_distinct_targets,
         compile_delete, compile_exists_with_distinct_targets, compile_insert_sql,
         compile_pg_unnest_insert_sql, compile_qualify_count, compile_qualify_exists,
         compile_qualify_select, compile_select_with_distinct_targets, compile_update_with_joins,
@@ -4525,18 +4526,29 @@ pub(crate) mod py_bindings {
             })
         }
 
-        fn with_ordering_columns_in_group_by(&self, py: Python<'_>) -> Self {
+        #[pyo3(signature = (has_order_by_wrapper=false))]
+        fn with_ordering_columns_in_group_by(
+            &self,
+            py: Python<'_>,
+            has_order_by_wrapper: bool,
+        ) -> Self {
             let mut next = self.clone_with_py(py);
-            for term in self.effective_ordering() {
+            let ordering = self.effective_ordering();
+            let mut retain_ordering = has_order_by_wrapper;
+            for term in ordering {
                 if let OrderTarget::Col(col) = &term.target {
                     let group = GroupByTerm::Col(col.clone());
                     if !next.group_by.contains(&group) {
                         next.group_by.push(group);
-                        if next.distinct && !next.select_items.contains(&SelectItem::Col(col.clone())) {
-                            next.select_items.push(SelectItem::Col(col.clone()));
-                        }
+                        retain_ordering = true;
                     }
+                } else {
+                    retain_ordering = true;
                 }
+            }
+            if next.distinct && retain_ordering && !next.slice.is_sliced() {
+                next.select_items
+                    .extend(collect_distinct_extra_select(&self.select_items, ordering));
             }
             next
         }

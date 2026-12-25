@@ -2402,7 +2402,7 @@ pub fn compile_select_with_options(
     )
 }
 
-fn collect_distinct_extra_select(
+pub(crate) fn collect_distinct_extra_select(
     select_items: &[SelectItem],
     order_by: &[OrderTerm],
 ) -> Vec<SelectItem> {
