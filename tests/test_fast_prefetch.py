@@ -1022,6 +1022,46 @@ def test_m2m_uses_target_field_for_relation_values(request, aliases):
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_filtered_relations_preserve_target_field(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        authors = W16Author.objects.using(alias)
+        publishers = W16Publisher.objects.using(alias)
+        north = publishers.get(code="NP")
+        with transaction.atomic(using=alias):
+            for name, code in (("Ada", "NP"), ("Grace", "SP")):
+                W16Contract.objects.using(alias).create(author=authors.get(name=name), publisher_id=code)
+            rows = authors.annotate(
+                contracted=models.FilteredRelation(
+                    "publishers", condition=models.Q(publishers__name="NorthPress")
+                ),
+                coded=models.FilteredRelation(
+                    "pub_by_code", condition=models.Q(pub_by_code__name="NorthPress")
+                ),
+            )
+            results = (
+                list(rows.values_list("contracted", "coded")),
+                list(rows.annotate(code=models.F("contracted")).values_list("code", flat=True)),
+                rows.filter(contracted=north).count(),
+                rows.filter(coded__in=["NP"]).count(),
+                rows.filter(contracted__pk=north.pk).count(),
+                rows.filter(contracted=north.pk).update(name="changed"),
+                rows.filter(coded=north.pk).update(name="changed"),
+                list(authors.filter(name="changed").values_list("name", flat=True)),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (
+        [("NP", "NP"), (None, None), (None, None)], ["NP", None, None], 1, 1, 1, 0, 0, []
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 def test_m2m_retains_stored_keys_for_missing_targets(request, aliases):
     standard, native, _ = request.getfixturevalue(aliases)
 
