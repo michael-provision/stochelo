@@ -396,6 +396,56 @@ pub enum FilterNode {
 }
 
 impl ScalarExpr {
+    pub fn aggregate_subquery_columns(&self) -> Option<Vec<String>> {
+        use crate::coverage_ext::CoverageExtExpr;
+        use crate::windows::ExtFuncExpr;
+
+        fn collect(expr: &ScalarExpr, out: &mut Vec<String>) -> Option<()> {
+            match expr {
+                ScalarExpr::Lit(_) => {}
+                ScalarExpr::Agg(agg) => out.extend(agg.subquery_columns()?),
+                ScalarExpr::BinOp { left, right, .. }
+                | ScalarExpr::NullIf { a: left, b: right } => {
+                    collect(left, out)?;
+                    collect(right, out)?;
+                }
+                ScalarExpr::UnaryFunc { arg, .. }
+                | ScalarExpr::Neg(arg)
+                | ScalarExpr::CastNumeric(arg) => collect(arg, out)?,
+                ScalarExpr::Coalesce(args) | ScalarExpr::Concat(args) => {
+                    for arg in args {
+                        collect(arg, out)?;
+                    }
+                }
+                ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
+                    CoverageExtExpr::PgTypeCast { expr, .. }
+                    | CoverageExtExpr::PgCastExpr { expr, .. } => collect(expr, out)?,
+                    CoverageExtExpr::TemporalSub { left, right, .. }
+                    | CoverageExtExpr::DurationArith { left, right, .. } => {
+                        collect(left, out)?;
+                        collect(right, out)?;
+                    }
+                    _ => return None,
+                },
+                ScalarExpr::ExtFunc(func) => match func.as_ref() {
+                    ExtFuncExpr::Cast { expr, .. } | ExtFuncExpr::Abs(expr) => collect(expr, out)?,
+                    ExtFuncExpr::Greatest(args) | ExtFuncExpr::Least(args) => {
+                        for arg in args {
+                            collect(arg, out)?;
+                        }
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+            Some(())
+        }
+
+        let mut out = Vec::new();
+        collect(self, &mut out)?;
+        Some(out)
+    }
+
     pub fn subquery_depth(&self) -> usize {
         match self {
             Self::Subquery(subq) | Self::Exists(subq) => 1 + subq.subquery_depth(),
@@ -566,6 +616,30 @@ fn order_terms_contains_json_object(terms: &[OrderTerm]) -> bool {
 }
 
 impl AggSpec {
+    pub fn subquery_columns(&self) -> Option<Vec<String>> {
+        if self.contains_subquery() {
+            return None;
+        }
+        let mut cols = Vec::new();
+        match &self.func {
+            AggFunc::CountStar => {}
+            AggFunc::Count { expr, .. }
+            | AggFunc::Sum(expr)
+            | AggFunc::SumDistinct(expr)
+            | AggFunc::Avg(expr)
+            | AggFunc::AvgDistinct(expr)
+            | AggFunc::Min(expr)
+            | AggFunc::Max(expr) => expr.collect_ungrouped_col_refs(&mut cols),
+            _ => return None,
+        }
+        if let Some(filter) = &self.filter {
+            filter.collect_ungrouped_col_refs(&mut cols);
+        }
+        cols.into_iter()
+            .map(|col| col.join_key.is_none().then_some(col.col))
+            .collect()
+    }
+
     pub fn subquery_depth(&self) -> usize {
         let expr_depth = match &self.func {
             AggFunc::CountStar => 0,

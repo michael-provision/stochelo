@@ -1784,6 +1784,10 @@ pub(crate) mod py_bindings {
             })
         }
 
+        fn subquery_columns(&self) -> Option<Vec<String>> {
+            self.expr.aggregate_subquery_columns()
+        }
+
         #[staticmethod]
         fn from_agg(py: Python<'_>, agg: &NativeAgg) -> Self {
             let cloned = agg.clone_with_py(py);
@@ -1854,27 +1858,7 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeAgg {
         fn subquery_columns(&self) -> Option<Vec<String>> {
-            if self.spec.contains_subquery() {
-                return None;
-            }
-            let mut cols = Vec::new();
-            match &self.spec.func {
-                AggFunc::CountStar => {}
-                AggFunc::Count { expr, .. }
-                | AggFunc::Sum(expr)
-                | AggFunc::SumDistinct(expr)
-                | AggFunc::Avg(expr)
-                | AggFunc::AvgDistinct(expr)
-                | AggFunc::Min(expr)
-                | AggFunc::Max(expr) => expr.collect_ungrouped_col_refs(&mut cols),
-                _ => return None,
-            }
-            if let Some(filter) = &self.spec.filter {
-                filter.collect_ungrouped_col_refs(&mut cols);
-            }
-            cols.into_iter()
-                .map(|col| col.join_key.is_none().then_some(col.col))
-                .collect()
+            self.spec.subquery_columns()
         }
 
         #[staticmethod]
@@ -5337,40 +5321,50 @@ pub(crate) mod py_bindings {
             Ok(())
         }
 
+        #[pyo3(signature = (items, elide_empty=true))]
         fn compile_pg_aggregate_subquery<'py>(
             &self,
             py: Python<'py>,
             items: Vec<(String, Bound<'_, PyAny>)>,
+            elide_empty: bool,
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
-            let inner = self.compile_select_compiled(Dialect::Postgres);
+            let mut inner = self.compile_select_compiled(Dialect::Postgres);
             if inner.empty_result_set {
-                return compiled_to_py(py, inner, &self.opaque_values);
+                if elide_empty {
+                    return compiled_to_py(py, inner, &self.opaque_values);
+                }
+                let (items, groups) = self.select_grouping(false);
+                inner = crate::compiler::compile_select(
+                    &self.schema,
+                    &self.joins,
+                    Dialect::Postgres,
+                    &items,
+                    &FilterNode::AlwaysTrue,
+                    &groups,
+                    &FilterNode::AlwaysTrue,
+                    &[],
+                    false,
+                    false,
+                    SliceSpec::default(),
+                    false,
+                );
+                inner.sql.push_str(" LIMIT 0");
             }
             let outer = self.with_select_items(py, items)?;
-            let mut sql = String::from("SELECT ");
-            let mut params = Vec::new();
-            let mut counter = 0;
-            for (i, item) in outer.select_items.iter().enumerate() {
-                let SelectItem::Agg(agg) = item else {
-                    return Err(PyValueError::new_err("expected an aggregate"));
-                };
-                if i > 0 {
-                    sql.push_str(", ");
-                }
-                crate::compiler::render_agg_expr_ctx(
-                    &mut sql,
-                    &mut params,
-                    Dialect::Postgres,
-                    &self.schema,
-                    "subquery",
-                    &[],
-                    None,
-                    &mut counter,
-                    agg,
-                );
-                sql.push_str(" AS ");
-                crate::compiler::quote_identifier(&mut sql, &agg.alias);
+            if outer.select_items.iter().any(|item| match item {
+                SelectItem::Agg(_) => false,
+                SelectItem::Expr { expr, .. } => !expr.contains_agg(),
+                SelectItem::Col(_) => true,
+            }) {
+                return Err(PyValueError::new_err("expected an aggregate"));
             }
+            let (mut sql, mut params, _) = crate::compiler::aggregate_projection(
+                &self.schema,
+                "subquery",
+                &[],
+                Dialect::Postgres,
+                &outer.select_items,
+            );
             sql.push_str(" FROM (");
             sql.push_str(&inner.sql);
             sql.push_str(") subquery");

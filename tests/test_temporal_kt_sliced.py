@@ -53,6 +53,7 @@ from django.db.models import (
 )
 from django.db.models.fields.json import KT, KeyTextTransform, KeyTransform
 from django.db.models.functions import (
+    Abs,
     Cast,
     Coalesce,
     Concat,
@@ -1351,6 +1352,13 @@ def test_pg_datetime_in_async_transaction(pg_aliases, engine, use_tz, db_zone):
         "replace_group",
         "replace_window",
         "replace_slice",
+        "wrapped_slice",
+        "wrapped_group",
+        "wrapped_duration",
+        "wrapped_auto",
+        "wrapped_window",
+        "wrapped_distinct",
+        "wrapped_empty",
     ],
 )
 def test_async_aggregate_over_subquery(pg_aliases, shape):
@@ -1359,6 +1367,29 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
 
     def query(alias):
         rows = W14Schedule.objects.using(alias).order_by()
+        if shape == "wrapped_slice":
+            selected = rows.filter(factor_int__gte=2).order_by("id")[:2]
+            return selected, {
+                "total": Coalesce(models.Sum(F("factor_int") + 4), 11) + 7,
+                "rows": Count("*"),
+            }
+        if shape == "wrapped_duration":
+            selected = rows.order_by("id")[:2]
+            return selected, {"span": models.Max("start") - models.Min("start")}
+        if shape == "wrapped_auto":
+            grouped = rows.values("factor_int").annotate(item=models.Sum("id"))
+            return grouped, {"magnitude": Abs(models.Sum("item"))}
+        if shape == "wrapped_group":
+            groups = rows.values("factor_int").annotate(item=Count("id")).filter(item__gt=0)
+            return groups, {"spread": models.Max("item") - models.Min("item")}
+        if shape == "wrapped_window":
+            ranked = rows.annotate(item=Window(Lag("factor_int"), order_by="id"))
+            return ranked.filter(item__gt=0), {"last": Coalesce(models.Max("item"), 9)}
+        if shape == "wrapped_distinct":
+            selected = rows.values("factor_int").distinct()
+            return selected, {"total": Count("factor_int") + 2}
+        if shape == "wrapped_empty":
+            return rows.order_by("id")[:0], {"total": Count("*") + 5}
         if shape == "window":
             return rows.annotate(item=Window(Lag("start"), order_by="id")), {"first": models.Min("item")}
         if shape == "filtered":

@@ -3678,6 +3678,60 @@ pub(crate) fn compile_combinator_leaf(
     }
 }
 
+pub(crate) fn aggregate_projection(
+    schema: &TableSchema,
+    qualifier: &str,
+    joins: &[(JoinSpec, JoinKind)],
+    dialect: Dialect,
+    items: &[SelectItem],
+) -> (String, Vec<SqlParam>, usize) {
+    let mut sql = String::with_capacity(192 + items.len() * 48);
+    let mut params = Vec::new();
+    let mut subq_counter = 0usize;
+    sql.push_str("SELECT ");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        match item {
+            SelectItem::Col(col_ref) => {
+                push_col_ref(&mut sql, qualifier, joins, col_ref);
+            }
+            SelectItem::Expr { alias, expr } => {
+                render_scalar_expr_ctx(
+                    &mut sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    qualifier,
+                    joins,
+                    None,
+                    &mut subq_counter,
+                    expr,
+                );
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, alias);
+            }
+            SelectItem::Agg(agg) => {
+                render_agg_expr_ctx(
+                    &mut sql,
+                    &mut params,
+                    dialect,
+                    schema,
+                    qualifier,
+                    joins,
+                    None,
+                    &mut subq_counter,
+                    agg,
+                );
+                sql.push_str(" AS ");
+                quote_identifier(&mut sql, &agg.alias);
+            }
+        }
+    }
+    (sql, params, subq_counter)
+}
+
 pub fn compile_aggregate_items(
     schema: &TableSchema,
     joins: &[JoinSpec],
@@ -3710,48 +3764,8 @@ pub fn compile_aggregate_items(
         &simplified
     };
     let resolved_joins = resolve_joins(joins, join_filter);
-    let mut sql = String::with_capacity(192 + items.len() * 48);
-    let mut params = Vec::new();
-    let mut subq_counter = 0usize;
-    sql.push_str("SELECT ");
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            sql.push_str(", ");
-        }
-        match item {
-            SelectItem::Col(col_ref) => {
-                push_col_ref(&mut sql, &schema.table, &resolved_joins, col_ref);
-            }
-            SelectItem::Expr { alias, expr } => {
-                render_scalar_expr_ctx(
-                    &mut sql,
-                    &mut params,
-                    dialect,
-                    schema,
-                    &schema.table,
-                    &resolved_joins,
-                    None,
-                    &mut subq_counter,
-                    expr,
-                );
-                sql.push_str(" AS ");
-                quote_identifier(&mut sql, alias);
-            }
-            SelectItem::Agg(agg) => {
-                render_agg_expr(
-                    &mut sql,
-                    &mut params,
-                    dialect,
-                    schema,
-                    &resolved_joins,
-                    &mut subq_counter,
-                    agg,
-                );
-                sql.push_str(" AS ");
-                quote_identifier(&mut sql, &agg.alias);
-            }
-        }
-    }
+    let (mut sql, mut params, mut subq_counter) =
+        aggregate_projection(schema, &schema.table, &resolved_joins, dialect, items);
     push_from_and_joins(
         &mut sql,
         &mut params,
@@ -5882,6 +5896,41 @@ mod tests {
         assert!(neg_in.sql.contains(
             "WHERE NOT ((REPLACE(\"items\".\"tag\", %s, %s) IN (SELECT \"u0\".\"name\" FROM \"items\" AS \"u0\") AND REPLACE(\"items\".\"tag\", %s, %s) IS NOT NULL))"
         ));
+    }
+
+    #[test]
+    fn wrapped_aggregate_projection_keeps_filter_columns_and_parameters() {
+        let expr = ScalarExpr::Coalesce(vec![
+            ScalarExpr::Agg(Box::new(AggSpec {
+                alias: "sum".into(),
+                func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("score"))),
+                default_val: None,
+                filter: Some(Box::new(FilterNode::Atom {
+                    col_ref: ColRef::base("id"),
+                    lookup: Lookup::Gt(SqlParam::Int(7)),
+                })),
+            })),
+            ScalarExpr::Lit(SqlParam::Int(11)),
+        ]);
+        assert_eq!(
+            expr.aggregate_subquery_columns().unwrap(),
+            vec!["score", "id"]
+        );
+        let (sql, params, _) = aggregate_projection(
+            &sample_schema(),
+            "subquery",
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Expr {
+                alias: "total".into(),
+                expr,
+            }],
+        );
+        assert_eq!(
+            sql,
+            r#"SELECT COALESCE(SUM("subquery"."score") FILTER (WHERE "subquery"."id" > %s), %s) AS "total""#
+        );
+        assert_eq!(params, vec![SqlParam::Int(7), SqlParam::Int(11)]);
     }
 
     #[test]
