@@ -2064,31 +2064,8 @@ def build_native_filtered_relation(
     last_edge = rel_edges[-1]
     if getattr(last_edge, "extra_on", None) is not None:
         return None, "has_joins_or_relations"
-    is_m2m_final = (
-        len(rel_edges) >= 2
-        and rel_edges[-2].is_multi_valued
-        and rel_edges[-2].cache_name == f"{last_edge.join_key}__through"
-        and last_edge.parent_join_key == rel_edges[-2].join_key
-    )
-    if is_m2m_final:
-        through_edge = rel_edges[-2]
-        unique_through_key = f"{alias}__through"
-        new_through = JoinEdge(
-            join_key=unique_through_key,
-            parent_join_key=through_edge.parent_join_key,
-            left_col=through_edge.left_col,
-            target_schema=through_edge.target_schema,
-            right_col=through_edge.right_col,
-            nullable=True,
-            is_multi_valued=True,
-            cache_name=unique_through_key,
-            reverse_cache_name=None,
-        )
-        prefix_edges = list(rel_edges[:-2]) + [new_through]
-        final_parent_key: str | None = unique_through_key
-    else:
-        prefix_edges = list(rel_edges[:-1])
-        final_parent_key = last_edge.parent_join_key
+    prefix_edges = list(rel_edges[:-1])
+    final_parent_key = last_edge.parent_join_key
 
     placeholder_final = FilteredJoinEdge(
         join_key=alias,

@@ -958,6 +958,41 @@ def test_explicit_through_model_shares_join_with_membership(request, aliases):
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_filtered_membership_uses_one_through_row(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        authors = W16Author.objects.using(alias)
+        tagged = authors.annotate(
+            rust=models.FilteredRelation("tags", condition=models.Q(tags__slug="rust")),
+            sql=models.FilteredRelation("tags", condition=models.Q(tags__slug="sql")),
+        )
+        members = authors.annotate(
+            alpha=models.FilteredRelation("clubs", condition=models.Q(clubs__name="GuildAlpha"))
+        )
+        with transaction.atomic(using=alias):
+            results = (
+                tagged.filter(rust__isnull=False, sql__isnull=False).count(),
+                tagged.filter(rust__isnull=False, tags__slug="sql").count(),
+                tagged.filter(rust__isnull=False).filter(tags__slug="sql").count(),
+                list(
+                    members.filter(alpha__isnull=False)
+                    .order_by("w16membership__role")
+                    .values_list("alpha__name", "w16membership__role")
+                ),
+                members.filter(alpha__isnull=False, clubs__name="GuildBeta").update(name="changed"),
+                authors.filter(name="changed").count(),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (0, 0, 1, [("GuildAlpha", "emeritus"), ("GuildAlpha", "founder")], 0, 0)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 def test_m2m_uses_target_field_for_relation_values(request, aliases):
     standard, native, _ = request.getfixturevalue(aliases)
     publisher = W16Publisher.objects.using(standard).get(code="NP")
