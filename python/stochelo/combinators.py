@@ -682,9 +682,8 @@ def build_combinator_django_query(qs: QuerySet) -> Any:
 
     for op_kind, payload in ops:
         if op_kind == "order_by":
-            primary_query.clear_ordering(force=True, clear_default=True)
-            if payload:
-                primary_query.add_ordering(*payload)
+            primary_query.clear_ordering(force=True, clear_default=False)
+            primary_query.add_ordering(*payload)
         elif op_kind == "reverse":
             primary_query.standard_ordering = not primary_query.standard_ordering
         elif op_kind == "slice":

@@ -1072,9 +1072,8 @@ def _build_django_query_from_native(qs: QuerySet) -> sql.Query:
                 rhs_q = rhs_qs.query
             django_query.combine(rhs_q, connector)
         elif op_kind == "order_by":
-            django_query.clear_ordering(force=True, clear_default=True)
-            if payload:
-                django_query.add_ordering(*payload)
+            django_query.clear_ordering(force=True, clear_default=False)
+            django_query.add_ordering(*payload)
         elif op_kind == "reverse":
             django_query.standard_ordering = not django_query.standard_ordering
         elif op_kind == "distinct":
