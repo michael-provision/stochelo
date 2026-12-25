@@ -18,7 +18,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import DatabaseError, connections, models, transaction
+from django.db import DatabaseError, NotSupportedError, connections, models, transaction
 from django.db.models import F, Q, Value, sql
 from django.db.models.query import EmptyQuerySet
 from django.db.models.sql.where import NothingNode
@@ -997,6 +997,28 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
     ]
     for case in combinator_in_cases:
         _assert_parity_zero_fallback(case)
+
+    def _combined_filter_errors():
+        items = W14Item.objects.using(db).defer("score")
+        left = items.filter(name="alpha")
+        right = items.filter(name="beta")
+        errors = []
+        for combined in (left.union(right), left.intersection(right), left.difference(right)):
+            projected = combined.values("name")
+            for operation in (
+                lambda: combined.filter(name="gamma"),
+                lambda: combined.exclude(name="alpha"),
+                lambda: combined.in_bulk([1]),
+                lambda: projected.only("name"),
+                lambda: projected.defer("name"),
+                lambda: projected.select_related("owner"),
+            ):
+                with pytest.raises(NotSupportedError) as exc:
+                    operation()
+                errors.append(str(exc.value))
+        return errors
+
+    _assert_parity_fallback_allowed(_combined_filter_errors)
 
     # Branch-level ORDER BY in compound subquery: valid on PG 18, raises DatabaseError on SQLite
     def _branch_ordered_union_in():
