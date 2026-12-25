@@ -986,9 +986,8 @@ def _has_custom_placeholder(field: models.Field) -> bool:
     return False
 
 
-def _int_field_safe_bounds(target: models.Field) -> tuple[int | None, int | None]:
-    ft = type(target)
-    if ft is models.PositiveSmallIntegerField:
+def _int_field_safe_bounds(ft: type[models.Field] | None) -> tuple[int | None, int | None]:
+    if ft is None or ft is models.PositiveSmallIntegerField:
         return 0, 32767
     if ft is models.SmallIntegerField or ft is models.SmallAutoField:
         return -32768, 32767
@@ -1035,7 +1034,7 @@ def _normalize_const_pg_array(base_field: models.Field, value: Any) -> tuple[boo
                 return False, None
         return True, out
     if isinstance(base_field, PG_ARRAY_INT_FIELD_TYPES):
-        lo, hi = _int_field_safe_bounds(base_field)
+        lo, hi = _int_field_safe_bounds(type(base_field))
         for el in value:
             if el is None:
                 out.append(None)
@@ -1388,7 +1387,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         and type(field).pre_save is models.Field.pre_save
         and (not is_fk or type(target).pre_save is models.Field.pre_save)
     )
-    int_min, int_max = _int_field_safe_bounds(target) if is_fast_int else (None, None)
+    int_min, int_max = _int_field_safe_bounds(type(target)) if is_fast_int else (None, None)
     auto_now = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now", False))
     auto_now_add = (not is_fk) and (is_date or is_datetime or is_time) and bool(getattr(field, "auto_now_add", False))
     has_const_db_default, const_db_default, const_db_default_mutable = _extract_const_db_default(field)

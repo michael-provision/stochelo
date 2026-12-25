@@ -147,6 +147,7 @@ from stochelo.schema import (
     JoinEdge,
     ModelNativeSchema,
     MultiColJoinEdge,
+    _int_field_safe_bounds,
     build_mti_target_parent_edges,
     can_join_mti_target,
     compute_auto_now_value,
@@ -7515,6 +7516,21 @@ def _build_reverse_rel_in_subquery(
     return NativeFilter.in_subquery(pk_spec.column, sub_plan, join_key), None
 
 
+def _prep_annotation_value(
+    meta: ScalarExprMeta | AggMeta, value: Any, lookup_name: str
+) -> tuple[bool, Any]:
+    if meta.value_kind != "int":
+        return _prep_kind_value(meta.value_kind, value)
+    if type(value) is float and math.isfinite(value):
+        value = math.ceil(value) if lookup_name in ("gte", "lt") else int(value)
+    ok, prepared = _prep_kind_value("int", value)
+    if ok and lookup_name in EXPR_CMP_LOOKUPS:
+        lo, hi = _int_field_safe_bounds(meta.output_type)
+        if (lo is not None and prepared < lo) or (hi is not None and prepared > hi):
+            return False, None
+    return ok, prepared
+
+
 def _build_annotation_filter(
     schema: ModelNativeSchema,
     ann: AnnotationMeta,
@@ -7566,7 +7582,7 @@ def _build_annotation_filter(
                     None,
                     None,
                 )
-            ok, prepped = _prep_kind_value(ann.agg.value_kind, value)
+            ok, prepped = _prep_annotation_value(ann.agg, value, lookup_name)
             if not ok:
                 return None, None, None, "has_annotations_or_expressions"
             return None, NativeFilter.agg_cmp(ann.agg.native_agg, lookup_name, prepped), None, None
@@ -7742,7 +7758,7 @@ def _build_annotation_filter(
                 if item is None:
                     prepped_items.append(None)
                     continue
-                ok, prepped = _prep_kind_value(scalar_meta.value_kind, item)
+                ok, prepped = _prep_annotation_value(scalar_meta, item, lookup_name)
                 if not ok:
                     return None, None, None, "has_annotations_or_expressions"
                 prepped_items.append(prepped)
@@ -7795,7 +7811,7 @@ def _build_annotation_filter(
                             return None, None, None, b_reason or "has_annotations_or_expressions"
                         bound_exprs.append(b_meta.native_expr)
                     else:
-                        ok_b, prepped_b = _prep_kind_value(scalar_meta.value_kind, raw_b)
+                        ok_b, prepped_b = _prep_annotation_value(scalar_meta, raw_b, lookup_name)
                         if not ok_b:
                             return None, None, None, "has_annotations_or_expressions"
                         b_expr = NativeExpr.lit(prepped_b)
@@ -7810,8 +7826,8 @@ def _build_annotation_filter(
                         guard_lhs_null=False,
                     )
                 )
-            ok_lo, lo = _prep_kind_value(scalar_meta.value_kind, lo_raw)
-            ok_hi, hi = _prep_kind_value(scalar_meta.value_kind, hi_raw)
+            ok_lo, lo = _prep_annotation_value(scalar_meta, lo_raw, lookup_name)
+            ok_hi, hi = _prep_annotation_value(scalar_meta, hi_raw, lookup_name)
             if not (ok_lo and ok_hi):
                 return None, None, None, "has_annotations_or_expressions"
             return _route(
@@ -7927,7 +7943,7 @@ def _build_annotation_filter(
             )
         if value is None:
             return None, None, None, "has_annotations_or_expressions"
-        ok, prepped = _prep_kind_value(scalar_meta.value_kind, value)
+        ok, prepped = _prep_annotation_value(scalar_meta, value, lookup_name)
         if not ok:
             return None, None, None, "has_annotations_or_expressions"
         if text_key is not None:
