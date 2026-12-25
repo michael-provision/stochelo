@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import os
 import uuid
@@ -322,7 +323,6 @@ def _assert_parity(
     *,
     stock_alias: str | None = None,
     use_direct_driver: bool = False,
-    allow_fallback: bool = False,
 ):
     stochelo.uninstall()
     stock_res = fn(stock_alias or alias)
@@ -341,11 +341,10 @@ def _assert_parity(
         stochelo.uninstall()
 
     assert native_res == stock_res, f"Parity mismatch:\n  stock:  {stock_res!r}\n  native: {native_res!r}"
-    if not allow_fallback:
-        assert snap.fallback_executions == 0, (
-            f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
-        )
-        assert snap.native_executions >= 1
+    assert snap.fallback_executions == 0, (
+        f"Expected 0 fallbacks, got {snap.fallback_executions}: {snap.fallback_reasons}"
+    )
+    assert snap.native_executions >= 1
     return native_res
 
 
@@ -419,14 +418,6 @@ def _run_post_slice_annotate_suite(
                 fr_name=F("top_grp__name"),
             )
         ],
-    ]
-    for fn in native_cases:
-        _assert_parity(
-            alias, fn, stock_alias=stock_alias, use_direct_driver=use_direct_driver
-        )
-
-    # Aggregate, window, and multi-valued joins after slicing stay cleanly matched via fallback.
-    fallback_cases = [
         lambda db: [
             (o.id, o.c)
             for o in W9Item.objects.using(db).all()[:3].annotate(c=Count("children"))
@@ -442,13 +433,9 @@ def _run_post_slice_annotate_suite(
             for o in W9Item.objects.using(db).all()[:4].annotate(clabel=F("children__label"))
         ],
     ]
-    for fn in fallback_cases:
+    for fn in native_cases:
         _assert_parity(
-            alias,
-            fn,
-            stock_alias=stock_alias,
-            use_direct_driver=use_direct_driver,
-            allow_fallback=True,
+            alias, fn, stock_alias=stock_alias, use_direct_driver=use_direct_driver
         )
 
     # Shadowing a model field without values() raises ValueError identically to stock Django.
@@ -1017,6 +1004,44 @@ def _run_case_order_by_nulls_and_iterator_suite(
     ]
     for fn in cases:
         _assert_parity(alias, fn, stock_alias=stock_alias, use_direct_driver=use_direct_driver)
+
+
+@pytest.mark.parametrize("shape", ["aggregate", "window", "related", "grouped", "alias"])
+def test_async_post_slice_annotations(pg_unified_db, shape):
+    native, stock = pg_unified_db
+
+    def project(alias):
+        rows = W9Item.objects.using(alias)
+        if shape == "related":
+            page = rows.order_by("id", "children__id")[1:5]
+            return page.annotate(x=F("children__label")).values_list("id", "x")
+        if shape == "grouped":
+            return rows.order_by("priority")[1:3].values("priority").annotate(x=Count("children"))
+        page = rows.order_by("id")[1:5]
+        if shape == "window":
+            page = page.annotate(x=Window(RowNumber(), order_by=["id"]))
+        elif shape == "alias":
+            page = page.alias(n=Count("children")).annotate(x=F("n") + 1)
+        else:
+            page = page.annotate(x=Count("children"))
+        return page.values_list("id", "x")
+
+    expected = list(project(stock))
+    assert expected
+    if shape == "window":
+        assert expected[0][1] == 2
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert await project(alias).acount() == len(expected)
+            assert await project(alias).afirst() == expected[0]
+            assert [r async for r in project(alias).aiterator(chunk_size=2)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
 def test_w9p29_post_slice_annotate_sqlite(sqlite_db):
