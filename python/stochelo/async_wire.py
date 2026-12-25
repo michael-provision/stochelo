@@ -7245,9 +7245,12 @@ async def patched_aaggregate_impl(
         record_external_wire_execution()
         return dict(zip(aliases, empty_defaults))
 
-    is_empty, sql_str, params = exec_plan.compile_aggregate_items(
-        "postgresql", rust_items, elide_empty
-    )
+    if kind == "subquery":
+        is_empty, sql_str, params = exec_plan.compile_pg_aggregate_subquery(rust_items)
+    else:
+        is_empty, sql_str, params = exec_plan.compile_aggregate_items(
+            "postgresql", rust_items, elide_empty
+        )
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()

@@ -33,7 +33,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import NotSupportedError, connections, models, transaction
+from django.db import NotSupportedError, ProgrammingError, connections, models, transaction
 from django.db.models import (
     CharField,
     Count,
@@ -1334,6 +1334,100 @@ def test_pg_datetime_in_async_transaction(pg_aliases, engine, use_tz, db_zone):
         connections[alias].close()
         del connections[alias]
         connections.databases.pop(alias, None)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "window",
+        "filtered",
+        "subquery",
+        "group",
+        "slice",
+        "distinct",
+        "distinct_group",
+        "group_alias",
+        "distinct_alias",
+    ],
+)
+def test_async_aggregate_over_subquery(pg_aliases, shape):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def query(alias):
+        rows = W14Schedule.objects.using(alias).order_by()
+        if shape == "window":
+            return rows.annotate(item=Window(Lag("start"), order_by="id")), {"first": models.Min("item")}
+        if shape == "filtered":
+            ranked = rows.annotate(item=Window(Lag("factor_int"), order_by="id"))
+            return ranked.filter(item__gte=2), {"total": models.Sum(F("item") + 1)}
+        if shape == "subquery":
+            previous = rows.filter(pk__lt=OuterRef("pk")).order_by("-pk").values("start")[:1]
+            return rows.annotate(item=Subquery(previous)), {"last": models.Max("item")}
+        if shape == "group":
+            grouped = rows.values("factor_int").annotate(item=Count("start")).filter(item__gt=0)
+            return grouped, {"total": models.Sum("item", filter=Q(factor_int__gt=1), default=9)}
+        if shape == "slice":
+            return rows.order_by("id")[1:3], {"total": models.Sum("factor_dec", default=Decimal("3.50"))}
+        if shape == "group_alias":
+            grouped = rows.values("factor_int").annotate(item=Count("id"))
+            return grouped, {"total": models.Sum("item"), "factor_int": models.Max("factor_int")}
+        if shape == "distinct_alias":
+            grouped = rows.annotate(item=Window(Count("id"))).values("factor_int", "item")
+            return grouped.distinct(), {"factor_int": Count("*")}
+        if shape == "distinct_group":
+            grouped = rows.annotate(item=Count("id")).values("item").order_by("id").distinct()
+            return grouped, {"rows": Count("*")}
+        return rows.values("factor_int").distinct(), {"rows": Count("*"), "total": models.Sum("factor_int")}
+
+    stock, metrics = query(standard)
+    expected = stock.aggregate(**metrics)
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows, expressions = query(alias)
+            stochelo.reset_async_wire_telemetry()
+            _assert_equal(await rows.aaggregate(**expressions), expected)
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
+            if shape == "slice":
+                await W14Schedule.objects.using(alias).filter(label="s2").aupdate(factor_dec=Decimal("9.25"))
+                _assert_equal(await rows.aaggregate(**expressions), {"total": Decimal("9.25")})
+            raise RuntimeError("rollback")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            with pytest.raises(RuntimeError) as exc:
+                asyncio.run(read(alias))
+            assert str(exc.value) == "rollback"
+    _assert_equal(stock.aggregate(**metrics), expected)
+
+
+def test_async_aggregate_preserves_masked_projection_error(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def masked(alias):
+        rows = W14Schedule.objects.using(alias).order_by()
+        return rows.values("factor_int").annotate(item=Count("id")).values("item")
+
+    with pytest.raises(ProgrammingError) as stock:
+        masked(standard).aggregate(total=models.Sum("factor_int"))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ProgrammingError) as patched:
+            asyncio.run(masked(native).aaggregate(total=models.Sum("factor_int")))
+    assert str(patched.value).splitlines()[0] == str(stock.value).splitlines()[0]
+
+
+def test_sliced_async_aggregate_preserves_field_errors(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+    metrics = {"factor_int": models.Max("id"), "total": models.Sum("factor_int")}
+    with pytest.raises(FieldError) as stock:
+        W14Schedule.objects.using(standard).all()[:2].aggregate(**metrics)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(FieldError) as patched:
+            asyncio.run(W14Schedule.objects.using(native).all()[:2].aaggregate(**metrics))
+    assert str(patched.value) == str(stock.value)
 
 
 def test_truncated_date_in_async_aggregates(pg_aliases):

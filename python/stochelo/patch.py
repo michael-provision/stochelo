@@ -95,6 +95,7 @@ from stochelo.bridge import (
     AggMeta,
     AggregateItemMeta,
     AnnotationMeta,
+    ScalarExprMeta,
     _SYNTH_DECIMAL_FIELD,
     _field_name_exists_on_related,
     _get_explicit_output_field,
@@ -3738,6 +3739,83 @@ def _patched_aggregate_impl(
     return res
 
 
+def _aggregate_subquery_plan(
+    qs: QuerySet,
+    plan: NativeQueryPlan,
+    aggregates: list[AggregateItemMeta],
+) -> NativeQueryPlan | None:
+    schema = qs._native_schema
+    if plan.has_distinct_on() or schema.is_mti or schema.is_composite_pk:
+        return None
+    if qs._fields is None:
+        items = [("col", ref) for ref in schema.select_refs]
+        for name, ann in qs._native_annotations.items():
+            if ann.selected:
+                if ann.agg is not None:
+                    items.append(("agg", ann.agg))
+                else:
+                    items.append(("expr", (name, ann.scalar)))
+    else:
+        if len(qs._native_select_keys) != len(qs._native_select_items):
+            return None
+        aliases = {meta.alias for meta in aggregates}
+        items = [
+            item for key, item in zip(qs._native_select_keys, qs._native_select_items)
+            if key not in aliases
+        ]
+
+    names = set()
+    for kind, payload in items:
+        if kind == "col":
+            if payload[0] is not None:
+                return None
+            name = payload[1]
+        else:
+            name = payload.alias if kind == "agg" else payload[0]
+        if name in names:
+            return None
+        names.add(name)
+
+    groups = list(qs._native_group_by)
+    shadowed = set()
+    referenced = set()
+    for meta in aggregates:
+        columns = meta.native_agg.subquery_columns()
+        if columns is None or not shadowed.isdisjoint(columns):
+            return None
+        referenced.update(columns)
+        field = schema.fields_by_lookup_name.get(meta.alias)
+        if field is not None:
+            shadowed.add(field.column)
+
+    if qs._fields and referenced and not plan.is_known_empty():
+        if not names:
+            return None
+        if (
+            (plan.is_sliced() or plan.has_group_by() or qs._native_has_agg_annotations)
+            and not (plan.is_distinct() or plan.has_qualify())
+            and names.issubset(qs._native_annotations)
+            and names.isdisjoint(referenced)
+        ):
+            query = _build_django_query_from_native(qs)
+            if not any(expr.get_group_by_cols() for expr in query.annotation_select.values()):
+                return None
+
+    for column in sorted(referenced - names):
+        if column not in schema.fields_by_column:
+            return None
+        item = ("col", (None, column))
+        items.append(item)
+        if groups and item not in groups:
+            groups.append(item)
+    if len(groups) != len(qs._native_group_by):
+        plan = plan.with_group_by_items(_group_by_items_to_rust(groups))
+
+    plan = plan.with_select_items(_to_rust_select_items(tuple(items)))
+    plan = prepare_count_plan(qs, plan)
+    return plan if plan.is_sliced() else plan.with_order_by([])
+
+
 def prepare_aggregate_for_async(
     qs: QuerySet,
     args: tuple[Any, ...],
@@ -3767,7 +3845,7 @@ def prepare_aggregate_for_async(
     schema: ModelNativeSchema = qs._native_schema
     all_annotations: dict[str, AnnotationMeta] = qs._native_annotations
 
-    if (
+    over_select = (
         plan.is_sliced()
         or plan.is_distinct()
         or plan.has_group_by()
@@ -3780,14 +3858,13 @@ def prepare_aggregate_for_async(
                 for ann in all_annotations.values()
             )
         )
-    ):
-        return None
+    )
 
     if not args and not kwargs:
         return ("empty", plan, [], (), (), (), True, 0)
 
     filtered_relations = qs._native_filtered_relations
-    if not all_annotations and not filtered_relations:
+    if not over_select and not all_annotations and not filtered_relations:
         rust_meta = schema.__dict__.get("_rust_schema_meta")
         if rust_meta is None:
             rust_meta = get_rust_schema_meta(schema)
@@ -3865,9 +3942,30 @@ def prepare_aggregate_for_async(
                 return False
 
             if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
-                return None
+                over_select = True
     else:
         annotations = _EMPTY_DICT
+
+    if over_select:
+        if any(alias in all_annotations for alias in agg_kwargs):
+            return None
+        projected = {}
+        for name, ann in annotations.items():
+            value = ann.agg if ann.agg is not None else ann.scalar
+            if value is None:
+                return None
+            projected[name] = AnnotationMeta(
+                alias=name,
+                is_agg=False,
+                scalar=ScalarExprMeta(
+                    native_expr=NativeExpr.col(name, None),
+                    value_kind=value.value_kind,
+                    is_col=True,
+                    nullable=value.nullable,
+                    output_type=value.output_type,
+                ),
+            )
+        annotations = all_annotations = projected
 
     required_joins: dict[str, JoinEdge] = {}
     agg_subquery_dbs: set[str] = set()
@@ -3968,6 +4066,12 @@ def prepare_aggregate_for_async(
 
     if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
         return None
+    if over_select:
+        if required_joins or any(m.native_agg is None for m in agg_metas):
+            return None
+        plan = _aggregate_subquery_plan(qs, plan, agg_metas)
+        if plan is None:
+            return None
 
     exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
     function_flags = exec_plan.function_flags()
@@ -3985,7 +4089,7 @@ def prepare_aggregate_for_async(
     coerce_value_pairs = tuple((m.coerce_kind, m.value_kind) for m in agg_metas)
     empty_defaults = tuple(m.empty_default for m in agg_metas)
     return (
-        "exec",
+        "subquery" if over_select else "exec",
         exec_plan,
         rust_items,
         aliases,
