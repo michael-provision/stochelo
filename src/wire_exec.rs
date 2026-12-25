@@ -2099,13 +2099,8 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                     other => {
                         let bound_el = match bind_pg_param_one(other, elem_ty) {
                             Err(WireError::UnsupportedParam)
-                                if matches!(*elem_ty, Type::INT2 | Type::INT4)
-                                    && matches!(
-                                        other,
-                                        WireParam::Int(_)
-                                            | WireParam::PgInt4(_)
-                                            | WireParam::PgInt8(_)
-                                    ) =>
+                                if matches!(*elem_ty, Type::INT2 | Type::INT4 | Type::INT8)
+                                    && other.is_integer_value() =>
                             {
                                 let text = format_pg_array_text_literal_wire(items)?;
                                 return Ok(PgBoundParam::TextFmt(text));
@@ -2512,6 +2507,17 @@ pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
 }
 
 impl WireParam {
+    fn is_integer_value(&self) -> bool {
+        match self {
+            Self::Int(_) | Self::PgInt4(_) | Self::PgInt8(_) => true,
+            Self::Decimal(text) => {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn array_text_for_binding(&self, elem_ty: &Type) -> Result<Option<String>, WireError> {
         fn needs_text(value: &WireParam, elem_ty: &Type) -> bool {
             match value {
@@ -7127,6 +7133,22 @@ mod tests {
         }
         assert_eq!(
             bind_pg_params(&[WireParam::Int(100_000)], &[Type::INT2]),
+            Err(WireError::UnsupportedParam)
+        );
+    }
+
+    #[test]
+    fn pg_integer_arrays_preserve_values_beyond_i64() {
+        for n in ["9223372036854775808", "-9223372036854775809"] {
+            let params = [WireParam::Array(vec![WireParam::Decimal(n.into())])];
+            assert_eq!(
+                bind_pg_params(&params, &[Type::INT8_ARRAY]).unwrap(),
+                vec![PgBoundParam::TextFmt(format!("{{{n}}}"))]
+            );
+        }
+        let fractional = [WireParam::Array(vec![WireParam::Decimal("1.5".into())])];
+        assert_eq!(
+            bind_pg_params(&fractional, &[Type::INT8_ARRAY]),
             Err(WireError::UnsupportedParam)
         );
     }
