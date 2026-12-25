@@ -1842,6 +1842,30 @@ pub(crate) mod py_bindings {
 
     #[pymethods]
     impl NativeAgg {
+        fn subquery_columns(&self) -> Option<Vec<String>> {
+            if self.spec.contains_subquery() {
+                return None;
+            }
+            let mut cols = Vec::new();
+            match &self.spec.func {
+                AggFunc::CountStar => {}
+                AggFunc::Count { expr, .. }
+                | AggFunc::Sum(expr)
+                | AggFunc::SumDistinct(expr)
+                | AggFunc::Avg(expr)
+                | AggFunc::AvgDistinct(expr)
+                | AggFunc::Min(expr)
+                | AggFunc::Max(expr) => expr.collect_ungrouped_col_refs(&mut cols),
+                _ => return None,
+            }
+            if let Some(filter) = &self.spec.filter {
+                filter.collect_ungrouped_col_refs(&mut cols);
+            }
+            cols.into_iter()
+                .map(|col| col.join_key.is_none().then_some(col.col))
+                .collect()
+        }
+
         #[staticmethod]
         #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None, delimiter=None, order_by=None, default_pg_cast=None, default_elems=None, *, sqlite_decimal_default_as_real=None))]
         #[allow(clippy::too_many_arguments)]
@@ -5166,6 +5190,67 @@ pub(crate) mod py_bindings {
                 return Err(Self::raise_sqlite_compile_error(py, err));
             }
             Ok(())
+        }
+
+        fn compile_pg_aggregate_subquery<'py>(
+            &self,
+            py: Python<'py>,
+            items: Vec<(String, Bound<'_, PyAny>)>,
+        ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
+            let inner = self.compile_select_compiled(Dialect::Postgres);
+            if inner.empty_result_set {
+                return compiled_to_py(py, inner, &self.opaque_values);
+            }
+            let outer = self.with_select_items(py, items)?;
+            let mut sql = String::from("SELECT ");
+            let mut params = Vec::new();
+            let mut counter = 0;
+            for (i, item) in outer.select_items.iter().enumerate() {
+                let SelectItem::Agg(agg) = item else {
+                    return Err(PyValueError::new_err("expected an aggregate"));
+                };
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                crate::compiler::render_agg_expr_ctx(
+                    &mut sql,
+                    &mut params,
+                    Dialect::Postgres,
+                    &self.schema,
+                    "subquery",
+                    &[],
+                    None,
+                    &mut counter,
+                    agg,
+                );
+                sql.push_str(" AS ");
+                crate::compiler::quote_identifier(&mut sql, &agg.alias);
+            }
+            sql.push_str(" FROM (");
+            sql.push_str(&inner.sql);
+            sql.push_str(") subquery");
+            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                sql.push('(');
+                for (i, item) in self.select_items.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    let name = match item {
+                        SelectItem::Col(col) => &col.col,
+                        SelectItem::Expr { alias, .. } => alias,
+                        SelectItem::Agg(agg) => &agg.alias,
+                    };
+                    crate::compiler::quote_identifier(&mut sql, name);
+                }
+                sql.push(')');
+            }
+            params.extend(inner.params);
+            let compiled = CompiledQuery {
+                empty_result_set: false,
+                sql,
+                params,
+            };
+            compiled_to_py(py, compiled, &outer.opaque_values)
         }
 
         #[pyo3(signature = (vendor, items, elide_empty=true))]
