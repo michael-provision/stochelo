@@ -432,6 +432,38 @@ def test_pg_prepared_literals_respect_transaction_scope(pg_pair, server_binding,
     assert read(unified) == expected
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_pg_text_results_execute_the_prepared_statement_once(pg_pair, bound):
+    stock, unified, _ = pg_pair
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=True, prepare_threshold=0
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE text_returning (v int)")
+                statement = (
+                    "INSERT INTO text_returning VALUES "
+                    + ("(%s::int)" if bound else "(1)")
+                    + " RETURNING v, pg_typeof(v), date '03/09/2025'"
+                )
+                cur.execute("SET DateStyle TO 'ISO, DMY'")
+                cur.execute(statement, [1] if bound else None)
+                first = cur.fetchone()
+                cur.execute("SET DateStyle TO 'ISO, MDY'")
+                cur.execute(statement, [2] if bound else None)
+                second = cur.fetchone()
+                cur.execute("SELECT v FROM text_returning ORDER BY v")
+                return first, second, cur.fetchall()
+
+    expected = write(stock)
+    assert expected[0] == (1, "integer", datetime.date(2025, 9, 3))
+    assert expected[1] == (2 if bound else 1, "integer", expected[0][2])
+    assert expected[2] == [(1,), (2 if bound else 1,)]
+    assert write(unified) == expected
+
+
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):
     stock, unified, _ = pg_pair
 

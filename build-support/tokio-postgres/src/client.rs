@@ -664,6 +664,18 @@ impl Client {
         self.simple_query_raw(query).await?.try_collect().await
     }
 
+    /// Executes a prepared statement with bound parameters and text results.
+    pub async fn query_text(
+        &self,
+        statement: &Statement,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<SimpleQueryMessage>, Error> {
+        query::query_text(&self.inner, statement, slice_iter(params))
+            .await?
+            .try_collect()
+            .await
+    }
+
     /// Executes a sequence of SQL statements using the simple query protocol, returning the resulting rows as a stream.
     ///
     /// Statements should be separated by semicolons. If an error occurs, execution of the sequence will stop at that
