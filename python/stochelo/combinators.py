@@ -96,6 +96,10 @@ def resolve_m2m_hop_edges(
         through_key = m2m.through_query_name
         if cur_key is not None:
             through_key = f"{cur_key}__{through_key}"
+    through_fk = through_schema.fields_by_column.get(m2m.through_to_col)
+    if through_fk is None:
+        return None, None, None, "has_joins_or_relations"
+    next_key = f"{through_key}__{through_fk.name}"
     edge_parent_key = resolve_mti_join_key(cur_key, m2m.source_join_key)
     edge_through = JoinEdge(
         join_key=through_key,
@@ -114,9 +118,9 @@ def resolve_m2m_hop_edges(
         left_col=m2m.through_to_col,
         target_schema=target_schema,
         right_col=m2m.target_pk_col,
-        nullable=True,
+        nullable=through_fk.nullable,
         is_multi_valued=False,
-        cache_name=m2m.cache_name,
+        cache_name=through_fk.name,
         reverse_cache_name=None,
     )
     out_edges: list[JoinEdge] = [edge_through, edge_target]

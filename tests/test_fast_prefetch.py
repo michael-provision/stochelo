@@ -80,6 +80,9 @@ class W16Author(models.Model):
         null=True,
         related_name="coded_authors",
     )
+    publishers = models.ManyToManyField(
+        W16Publisher, through="W16Contract", related_name="writers"
+    )
     tags = models.ManyToManyField(W16Tag, related_name="authors")
     clubs = models.ManyToManyField(
         W16Club, through="W16Membership", related_name="members"
@@ -93,6 +96,17 @@ class W16Author(models.Model):
         app_label = "contenttypes"
         db_table = "stochelo_w16_author"
         ordering = ["id"]
+
+
+class W16Contract(models.Model):
+    author = models.ForeignKey(W16Author, db_constraint=False, on_delete=models.CASCADE)
+    publisher = models.ForeignKey(
+        W16Publisher, to_field="code", db_constraint=False, on_delete=models.CASCADE
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w16_contract"
 
 
 class W16Membership(models.Model):
@@ -200,6 +214,7 @@ W16_MODELS = [
     W16Club,
     W16Author,
     W16Membership,
+    W16Contract,
     W16Profile,
     W16Book,
     W16Review,
@@ -214,6 +229,7 @@ W16_TABLES_DROP_ORDER = [
     "stochelo_w16_award",
     "stochelo_w16_book",
     "stochelo_w16_profile",
+    "stochelo_w16_contract",
     "stochelo_w16_membership",
     "stochelo_w16_author_tags",
     "stochelo_w16_author",
@@ -936,6 +952,70 @@ def test_explicit_through_model_shares_join_with_membership(request, aliases):
     expected = scenario(standard)
     assert expected == (
         [], [], ["Ada", "Ada"], ["emeritus", "founder"], ["GuildBeta"], {"total": 2}, 0, 0
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_m2m_uses_target_field_for_relation_values(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+    publisher = W16Publisher.objects.using(standard).get(code="NP")
+
+    def scenario(alias):
+        rows = W16Author.objects.using(alias)
+        with transaction.atomic(using=alias):
+            W16Contract.objects.using(alias).create(author=rows.get(name="Ada"), publisher=publisher)
+            results = (
+                list(rows.values_list("publishers", flat=True)),
+                list(rows.annotate(code=models.F("publishers")).values_list("code", flat=True)),
+                rows.filter(publishers=publisher).count(),
+                rows.filter(publishers="NP").count(),
+                rows.filter(publishers__pk=publisher.pk).count(),
+                rows.filter(publishers__in=[publisher.pk]).count(),
+                rows.filter(publishers=publisher.pk).update(name="changed"),
+                rows.filter(name="changed").count(),
+                rows.filter(publishers__in=["NP"]).update(name="changed"),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (["NP", None, None], ["NP", None, None], 1, 1, 1, 0, 0, 0, 1)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_m2m_retains_stored_keys_for_missing_targets(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        with transaction.atomic(using=alias):
+            authors = W16Author.objects.using(alias)
+            publishers = W16Publisher.objects.using(alias)
+            contracts = W16Contract.objects.using(alias)
+            contracts.create(author=authors.get(name="Grace"), publisher_id="legacy")
+            contracts.create(author_id=12345, publisher_id="NP")
+            legacy = authors.filter(publishers="legacy")
+            combined = legacy | authors.filter(w16contract__publisher_id="legacy")
+            results = (
+                list(authors.values_list("publishers__code", flat=True)),
+                list(publishers.filter(code="NP").values_list("writers", "writers__pk")),
+                publishers.filter(writers__isnull=False).count(),
+                publishers.aggregate(total=Count("writers")),
+                list(combined.values_list("publishers__pk", flat=True)),
+                legacy.filter(publishers__pk__isnull=True).update(name="matched"),
+                authors.filter(publishers__code="legacy").update(name="changed"),
+                publishers.filter(writers=12345).update(name="changed"),
+                list(publishers.filter(name="changed").values_list("code", flat=True)),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (
+        [None, "legacy", None], [(12345, 12345)], 1, {"total": 1}, [], 1, 1, 1, ["NP"]
     )
     with stochelo.patch_django(), stochelo.direct_driver():
         assert scenario(native) == expected

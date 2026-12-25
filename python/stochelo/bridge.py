@@ -1912,28 +1912,28 @@ def _trim_foreign_object_column(
     return edges, join_key, target
 
 
-def _trim_m2m_pk_hop(
+def _m2m_reference_field(
     edges: list[JoinEdge] | tuple[JoinEdge, ...],
-    target_schema: ModelNativeSchema,
-    target_join_key: str | None = None,
-) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, str]:
-    """When projecting or counting the PK of an auto-created M2M target, trim the redundant
-    second join to the target table and reference `through.to_col` directly."""
+) -> FieldSpec | None:
     if (
         len(edges) >= 2
-        and not edges[-1].is_mti_parent
-        and not isinstance(edges[-1], FilteredJoinEdge)
-        and getattr(edges[-1], "extra_on", None) is None
+        and type(edges[-1]) is JoinEdge
         and edges[-2].is_multi_valued
-        and edges[-2].join_key == f"{edges[-1].join_key}__through"
-        and edges[-2].target_schema.model._meta.auto_created
+        and edges[-2].cache_name == f"{edges[-1].join_key}__through"
         and edges[-1].parent_join_key == edges[-2].join_key
-        and edges[-1].right_col == target_schema.pk_column
-        and edges[-1].left_col in edges[-2].target_schema.fields_by_column
     ):
-        return edges[:-1], edges[-2].join_key, edges[-1].left_col
-    eff_jk = target_join_key if target_join_key is not None else edges[-1].join_key
-    return edges, eff_jk, target_schema.pk_column
+        return edges[-2].target_schema.fields_by_column.get(edges[-1].left_col)
+    return None
+
+
+def _relation_value_column(
+    edges: list[JoinEdge] | tuple[JoinEdge, ...],
+    target_schema: ModelNativeSchema,
+    target_join_key: str,
+) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, FieldSpec]:
+    if reference := _m2m_reference_field(edges):
+        return edges[:-1], edges[-2].join_key, reference
+    return edges, target_join_key, target_schema.pk_spec
 
 
 def _rewrite_filtered_rel_expr(
@@ -4015,11 +4015,11 @@ def build_native_scalar_expr(
                 and allow_other_col
                 and (not target_schema_full.is_composite_pk or allow_composite_pk_rel)
             ):
-                pk_spec = target_schema_full.pk_spec
-                kind = _field_value_kind(pk_spec)
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                trimmed_edges, eff_jk, value_spec = _relation_value_column(
                     edges_full, target_schema_full, join_key_full
                 )
+                eff_col = value_spec.column
+                kind = _field_value_kind(value_spec)
                 _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
@@ -4167,9 +4167,11 @@ def build_native_scalar_expr(
                 and join_key is not None
                 and (not target_schema.is_composite_pk or allow_composite_pk_rel)
             ):
-                pk_spec = target_schema.pk_spec
-                kind = _field_value_kind(pk_spec)
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(edges, target_schema, join_key)
+                trimmed_edges, eff_jk, value_spec = _relation_value_column(
+                    edges, target_schema, join_key
+                )
+                eff_col = value_spec.column
+                kind = _field_value_kind(value_spec)
                 _record_edges(required_joins, trimmed_edges)
                 return (
                     ScalarExprMeta(
@@ -8384,6 +8386,29 @@ def _build_atom_filter(
         _record_edges(required_joins, edges)
         return wf, None, None, None
 
+    def _build_m2m_reference(
+        edges: list[JoinEdge] | tuple[JoinEdge, ...],
+        reference: FieldSpec,
+        lookup: str,
+    ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None]:
+        if lookup not in ("exact", "in", "lt", "lte", "gt", "gte", "isnull"):
+            return None, None, None, "has_unsupported_lookup"
+        return _finalize_joined_atom(
+            edges[:-1],
+            edges[-2].join_key,
+            True,
+            lookup,
+            lambda jk: _build_field_filter(
+                reference,
+                reference.name,
+                lookup,
+                jk,
+                in_cur_neg=False if not for_join_on and under_negation else eff_cur_neg,
+                path_nullable=True,
+            ),
+            original_key=edges[-1].join_key,
+        )
+
     if len(parts) == 1:
         if schema.is_composite_pk and parts[0] == "pk":
             wf, reason = _build_composite_pk_filter_ext(
@@ -8420,6 +8445,8 @@ def _build_atom_filter(
                 and target_schema is not None
                 and join_key is not None
             ):
+                if reference := _m2m_reference_field(edges):
+                    return _build_m2m_reference(edges, reference, "exact")
                 if is_expr_rhs:
                     if target_schema.is_composite_pk:
                         return None, None, None, "has_annotations_or_expressions"
@@ -8777,6 +8804,8 @@ def _build_atom_filter(
             and parts[-1] not in get_m2m_foreign_objects_by_query_name(target_schema1)
             and parts[-1] not in target_schema1.forward_foreign_objects_by_name
         ):
+            if reference := _m2m_reference_field(edges1):
+                return _build_m2m_reference(edges1, reference, parts[-1])
             if parts[-1] == "in" and is_subq_rhs:
                 sub_under_neg = (
                     False if (not for_join_on and has_mv1 and under_negation) else under_negation
@@ -9037,6 +9066,8 @@ def _build_atom_filter(
             and target_schema3 is not None
             and join_key3 is not None
         ):
+            if reference := _m2m_reference_field(edges3):
+                return _build_m2m_reference(edges3, reference, "exact")
             if is_expr_rhs:
                 return _finalize_joined_atom(
                     edges3,
@@ -10380,9 +10411,10 @@ def build_native_select_fields(
                 and not target_schema_rel.is_composite_pk
                 and not isinstance(edges_rel[-1], MultiColJoinEdge)
             ):
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                trimmed_edges, eff_jk, value_spec = _relation_value_column(
                     edges_rel, target_schema_rel, join_key_rel
                 )
+                eff_col = value_spec.column
                 _record_edges(required_joins, trimmed_edges)
                 out_keys.append(item)
                 out_items.append(("col", (eff_jk, eff_col)))
@@ -10449,9 +10481,10 @@ def build_native_select_fields(
                 and not target_schema_rev.is_composite_pk
                 and not isinstance(edges_rev[-1], MultiColJoinEdge)
             ):
-                trimmed_edges, eff_jk, eff_col = _trim_m2m_pk_hop(
+                trimmed_edges, eff_jk, value_spec = _relation_value_column(
                     edges_rev, target_schema_rev, join_key_rev
                 )
+                eff_col = value_spec.column
                 _record_edges(required_joins, trimmed_edges)
                 out_keys.append(item)
                 out_items.append(("col", (eff_jk, eff_col)))

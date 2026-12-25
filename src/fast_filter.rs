@@ -1747,6 +1747,50 @@ pub mod py_fast_filter {
             }
         }
 
+        fn take_m2m_reference(
+            &self,
+            hops: &mut Vec<ResolvedHop<'py>>,
+            key: &str,
+        ) -> Option<(Py<RustSchemaMeta>, ColRef)> {
+            let [.., through, target] = hops.as_slice() else {
+                return None;
+            };
+            if !through.is_multi_valued
+                || target.join_key != key
+                || target.parent_join_key.as_ref() != Some(&through.join_key)
+                || !through
+                    .target_rust_meta
+                    .get()
+                    .forward_fks
+                    .contains_key(&target.cache_name)
+            {
+                return None;
+            }
+            let owner = through.target_rust_meta.clone_ref(self.py);
+            let target = hops.pop()?;
+            Some((
+                owner,
+                ColRef {
+                    join_key: target.parent_join_key,
+                    col: target.left_col,
+                },
+            ))
+        }
+
+        pub(crate) fn resolve_relation_value(
+            &self,
+            hops: &mut Vec<ResolvedHop<'py>>,
+            target: &RustSchemaMeta,
+            key: String,
+        ) -> Option<(ColRef, u8)> {
+            if let Some((through, column)) = self.take_m2m_reference(hops, &key) {
+                let field = through.get().get_field_by_col(&column.col)?;
+                return Some((column, field.value_kind()));
+            }
+            let pk = target.pk_field()?;
+            Some((ColRef::joined(key, pk.column.clone()), pk.value_kind()))
+        }
+
         pub(crate) fn resolve_joined_column(
             &self,
             hops: &mut Vec<ResolvedHop<'py>>,
@@ -2096,6 +2140,15 @@ pub mod py_fast_filter {
                     if through_rust_meta.get().is_mti {
                         return Ok(None);
                     }
+                    let Some(through_fk) = through_rust_meta
+                        .get()
+                        .get_field_by_col(&m2m.through_target_col)
+                    else {
+                        return Ok(None);
+                    };
+                    let through_fk_name = through_fk.field_name.clone();
+                    let through_fk_nullable = through_fk.nullable;
+                    let next_key = format!("{through_key}__{through_fk_name}");
                     let through_table = through_rust_meta.get().table.clone();
                     let sig = MvJoinSig {
                         join_key: through_key.clone(),
@@ -2145,10 +2198,10 @@ pub mod py_fast_filter {
                         left_col: m2m.through_target_col.clone(),
                         target_table,
                         right_col: m2m.target_pk_col.clone(),
-                        nullable: true,
+                        nullable: through_fk_nullable,
                         is_multi_valued: false,
                         is_mti_parent: false,
-                        cache_name: m2m.cache_name.clone(),
+                        cache_name: through_fk_name,
                         reverse_cache_name: None,
                         target_schema,
                         target_rust_meta: target_rust_meta.clone_ref(self.py),
@@ -3050,10 +3103,32 @@ pub mod py_fast_filter {
             target_meta: &RustSchemaMeta,
             lookup_name: &str,
             join_key: String,
-            hops: Vec<ResolvedHop<'py>>,
+            mut hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
             current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
+            if let Some((through, column)) = self.take_m2m_reference(&mut hops, &join_key) {
+                let Some(lookup) = StdLookup::from_name(lookup_name) else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                let Some(field) = through.get().get_field_by_col(&column.col) else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                if !self.validate_field_lookup(through.get(), field, lookup)? {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let result = self.build_column_atom(
+                    field,
+                    &field.field_name,
+                    lookup,
+                    column,
+                    field.nullable,
+                    hops,
+                    val,
+                    current_negated,
+                )?;
+                return Self::mark_trimmed_join(result, Some(join_key), lookup, val);
+            }
             let Some(pk_field) = target_meta.pk_field() else {
                 return Ok(AtomCompileResult::Fallback);
             };
@@ -3253,6 +3328,15 @@ pub mod py_fast_filter {
                 val,
                 current_negated,
             )?;
+            Self::mark_trimmed_join(result, trimmed, lookup, val)
+        }
+
+        fn mark_trimmed_join(
+            result: AtomCompileResult<'py>,
+            trimmed: Option<String>,
+            lookup: StdLookup,
+            val: &Bound<'py, PyAny>,
+        ) -> PyResult<AtomCompileResult<'py>> {
             match (trimmed, result) {
                 (Some(key), AtomCompileResult::Node(inner, snapshot)) => {
                     let is_null = (lookup == StdLookup::IsNull && val.is_truthy()?)
