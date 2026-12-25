@@ -1561,6 +1561,54 @@ def test_grouped_first_last(pg_read_env, method, shape):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("shape", ["key", "flat", "expression", "window"])
+def test_sliced_composite_annotations(pg_read_env, shape):
+    stock, native, _ = pg_read_env
+
+    def project(alias):
+        rows = CpiUser.objects.using(alias)
+        if shape == "window":
+            return rows.order_by("pk")[1:].values("pk").annotate(
+                n=models.Window(models.functions.RowNumber(), order_by=["tenant_id", "id"])
+            )
+        order = F("id").desc() if shape == "expression" else "-id"
+        page = rows.order_by("tenant_id", order)[1:]
+        if shape == "flat":
+            return page.values_list("pk", flat=True).annotate(n=Count("id"))
+        return page.values("pk").annotate(n=Count("id"))
+
+    expected = list(project(stock))
+    assert len(expected) == project(stock).count() == 3
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert await project(alias).acount() == len(expected)
+            assert await project(alias).afirst() == expected[0]
+            assert [value async for value in project(alias)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_sliced_composite_annotation_count_by_pk(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def count(alias):
+        page = CpiUser.objects.using(alias).order_by("pk")[1:]
+        try:
+            return page.values("pk").annotate(n=Count("id")).count()
+        except ProgrammingError as exc:
+            return type(exc), exc.__cause__.sqlstate
+
+    expected = count(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert count(native) == expected
+
+
 def test_combined_composite_projections_async(pg_read_env):
     stock, native, _ = pg_read_env
     expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))
