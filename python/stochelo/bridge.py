@@ -50,6 +50,7 @@ from django.db.models.expressions import (
     Col,
     Combinable,
     CombinedExpression,
+    _resolve_combined_type,
     DatabaseDefault,
     Exists,
     ExpressionWrapper,
@@ -627,6 +628,7 @@ class ScalarExprMeta:
     col_target_nullable: bool = False
     json_key: tuple[FieldSpec, tuple[str | None, str], tuple[str, ...], bool] | None = None
     needs_output_field: bool = False
+    output_type: type[models.Field] | None = None
     year_lookup_explicit_tz: bool = False
     pg_search_config: Any = None
     is_raw_sql: bool = False
@@ -745,6 +747,33 @@ def _get_explicit_output_field(expr: Any) -> Any:
     return None
 
 
+def _column_output_type(spec: FieldSpec) -> type[models.Field]:
+    field = spec.field
+    while isinstance(field, models.ForeignKey):
+        field = field.target_field
+    return type(field)
+
+
+def _infer_output_type(
+    metas: Iterable[ScalarExprMeta], explicit: models.Field | None, *, concat: bool = False
+) -> tuple[type[models.Field] | None, bool]:
+    if explicit is not None:
+        return type(explicit), True
+    first = previous = None
+    for meta in metas:
+        if meta.needs_output_field:
+            return None, False
+        current = meta.output_type
+        if current is None:
+            continue
+        if first is None:
+            first = current
+        elif not issubclass(previous if concat else first, current):
+            return None, False
+        previous = current
+    return first, True
+
+
 def _flatten_concat_args(node: Any) -> list[Any] | None:
     if type(node) is ConcatPair:
         if getattr(node, "extra", None) or node.template != ConcatPair.template:
@@ -771,6 +800,7 @@ class AggMeta:
     requires_distinct_multi_arg: bool = False
     bit_agg_name: str | None = None
     bit_agg_has_default: bool = False
+    output_type: type[models.Field] | None = None
 
 
 @dataclass(frozen=True)
@@ -856,6 +886,7 @@ def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
     return ScalarExprMeta(
         native_expr=agg_expr,
         value_kind=agg_meta.value_kind,
+        output_type=agg_meta.output_type,
         is_col=False,
         nullable=agg_meta.nullable,
         coerce_kind=agg_coerce,
@@ -2125,6 +2156,7 @@ def _rename_scalar_meta(
         col_target_nullable=sm.col_target_nullable,
         json_key=new_json_key,
         needs_output_field=sm.needs_output_field,
+        output_type=sm.output_type,
         year_lookup_explicit_tz=sm.year_lookup_explicit_tz,
         pg_search_config=sm.pg_search_config,
     )
@@ -2141,6 +2173,7 @@ def _rename_agg_meta(
         empty_default=am.empty_default,
         nullable=am.nullable,
         value_kind=am.value_kind,
+        output_type=am.output_type,
         pg_only=am.pg_only,
         requires_distinct_multi_arg=am.requires_distinct_multi_arg,
     )
@@ -3697,6 +3730,7 @@ def build_native_scalar_expr(
                     col_ref=(spec.parent_join_key, spec.column),
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
+                    output_type=_column_output_type(spec),
                 ),
                 None,
             )
@@ -3874,6 +3908,7 @@ def build_native_scalar_expr(
                             is_col=True,
                             nullable=eff_nullable,
                             col_ref=(eff_jk, target_spec.column),
+                            output_type=_column_output_type(target_spec),
                             ungrouped_col_refs=((eff_jk, target_spec.column),),
                             col_target_nullable=col_target_nullable,
                         ),
@@ -4025,6 +4060,7 @@ def build_native_scalar_expr(
                     col_ref=(spec.parent_join_key, spec.column),
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
+                    output_type=_column_output_type(spec),
                 ),
                 None,
             )
@@ -4083,6 +4119,7 @@ def build_native_scalar_expr(
             explicit_kind = _output_field_value_kind(explicit_out)
             if explicit_kind is None:
                 return None, "has_annotations_or_expressions"
+        literal_type = type(explicit_out) if explicit_out is not None else None
         val = expr.value
         if val is None:
             if explicit_kind is not None:
@@ -4113,6 +4150,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=null_expr,
                         value_kind=explicit_kind,
+                        output_type=literal_type,
                         is_col=False,
                         nullable=True,
                         coerce_kind=explicit_kind,
@@ -4136,6 +4174,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(val), "boolean"),
                         value_kind="bool",
+                        output_type=literal_type or models.BooleanField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="bool",
@@ -4148,6 +4187,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=_pg_int_lit(int(val), explicit_out),
                         value_kind="int",
+                        output_type=literal_type or models.IntegerField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="int",
@@ -4160,6 +4200,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.lit(str(val)),
                         value_kind="str",
+                        output_type=literal_type or models.CharField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="str",
@@ -4183,6 +4224,7 @@ def build_native_scalar_expr(
                             )
                         ),
                         value_kind="decimal",
+                        output_type=literal_type or models.DecimalField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="decimal",
@@ -4195,6 +4237,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=_pg_float_lit(float(iv)),
                         value_kind="float",
+                        output_type=literal_type or models.FloatField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="float",
@@ -4207,6 +4250,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.lit(str(iv)),
                         value_kind="str",
+                        output_type=literal_type or models.CharField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="str",
@@ -4219,6 +4263,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.pg_type_cast(NativeExpr.lit(bool(iv)), "boolean"),
                         value_kind="bool",
+                        output_type=literal_type or models.BooleanField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="bool",
@@ -4232,6 +4277,7 @@ def build_native_scalar_expr(
                 ScalarExprMeta(
                     native_expr=_pg_int_lit(iv, explicit_out),
                     value_kind="int",
+                    output_type=literal_type or models.IntegerField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="int",
@@ -4249,6 +4295,7 @@ def build_native_scalar_expr(
                             )
                         ),
                         value_kind="decimal",
+                        output_type=literal_type or models.DecimalField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="decimal",
@@ -4261,6 +4308,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.lit(str(val)),
                         value_kind="str",
+                        output_type=literal_type or models.CharField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="str",
@@ -4274,6 +4322,7 @@ def build_native_scalar_expr(
                 ScalarExprMeta(
                     native_expr=_pg_float_lit(val),
                     value_kind="float",
+                    output_type=literal_type or models.FloatField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="float",
@@ -4288,6 +4337,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.lit(sv),
                         value_kind="str",
+                        output_type=literal_type or models.CharField,
                         is_col=False,
                         nullable=False,
                         is_literal=True,
@@ -4305,6 +4355,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=_pg_int_lit(iv_s, explicit_out),
                         value_kind="int",
+                        output_type=literal_type or models.IntegerField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="int",
@@ -4323,6 +4374,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=_pg_float_lit(fv_s),
                         value_kind="float",
+                        output_type=literal_type or models.FloatField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="float",
@@ -4345,6 +4397,7 @@ def build_native_scalar_expr(
                             )
                         ),
                         value_kind="decimal",
+                        output_type=literal_type or models.DecimalField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="decimal",
@@ -4366,6 +4419,7 @@ def build_native_scalar_expr(
                             "uuid",
                         ),
                         value_kind="uuid",
+                        output_type=literal_type or models.UUIDField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="uuid",
@@ -4383,6 +4437,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=_pg_float_lit(fv_d),
                         value_kind="float",
+                        output_type=literal_type or models.FloatField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="float",
@@ -4395,6 +4450,7 @@ def build_native_scalar_expr(
                     ScalarExprMeta(
                         native_expr=NativeExpr.lit(str(val)),
                         value_kind="str",
+                        output_type=literal_type or models.CharField,
                         is_col=False,
                         nullable=False,
                         coerce_kind="str",
@@ -4413,6 +4469,7 @@ def build_native_scalar_expr(
                         else NativeExpr.cast_numeric(literal)
                     ),
                     value_kind="decimal",
+                    output_type=literal_type or models.DecimalField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="decimal",
@@ -4432,6 +4489,7 @@ def build_native_scalar_expr(
                         "date",
                     ),
                     value_kind="date",
+                    output_type=literal_type or models.DateField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="date",
@@ -4452,6 +4510,7 @@ def build_native_scalar_expr(
                         dt_pg_type,
                     ),
                     value_kind="datetime",
+                    output_type=literal_type or models.DateTimeField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="datetime",
@@ -4471,6 +4530,7 @@ def build_native_scalar_expr(
                         "time",
                     ),
                     value_kind="time",
+                    output_type=literal_type or models.TimeField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="time",
@@ -4490,6 +4550,7 @@ def build_native_scalar_expr(
                         "uuid",
                     ),
                     value_kind="uuid",
+                    output_type=literal_type or models.UUIDField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="uuid",
@@ -4509,6 +4570,7 @@ def build_native_scalar_expr(
                         "interval",
                     ),
                     value_kind="duration",
+                    output_type=literal_type or models.DurationField,
                     is_col=False,
                     nullable=False,
                     coerce_kind="duration",
@@ -4567,6 +4629,7 @@ def build_native_scalar_expr(
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.substr(inner_meta.native_expr, pos_expr, len_expr),
+                output_type=models.CharField,
                 value_kind="str",
                 is_col=False,
                 nullable=inner_meta.nullable,
@@ -4692,10 +4755,16 @@ def build_native_scalar_expr(
             res_kind = explicit_kind
             out_coerce = explicit_kind
             needs_out = False
+        output_type = type(explicit_out) if explicit_out is not None else None
+        if output_type is None and left_meta.output_type and right_meta.output_type:
+            output_type = _resolve_combined_type(
+                expr.connector, left_meta.output_type, right_meta.output_type
+            )
         res_nullable = (op in ("/", "%%", "^")) or left_meta.nullable or right_meta.nullable
         return (
             ScalarExprMeta(
                 native_expr=comb_expr,
+                output_type=output_type,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
@@ -4786,9 +4855,13 @@ def build_native_scalar_expr(
         coal_expr = NativeExpr.coalesce([p.native_expr for p in parsed])
         if res_kind == "decimal":
             coal_expr = NativeExpr.cast_numeric(coal_expr)
+        output_type, compatible = _infer_output_type(parsed, explicit_out)
+        if not compatible:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=coal_expr,
+                output_type=output_type,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
@@ -4840,6 +4913,11 @@ def build_native_scalar_expr(
             ScalarExprMeta(
                 native_expr=NativeExpr.func(func_name, arg_meta.native_expr),
                 value_kind=expected_out,
+                output_type=(
+                    type(explicit_out)
+                    if explicit_out is not None
+                    else models.IntegerField if expr_type is Length else arg_meta.output_type
+                ),
                 is_col=False,
                 nullable=arg_meta.nullable,
                 contains_window=hw,
@@ -4929,9 +5007,13 @@ def build_native_scalar_expr(
         ni_expr = NativeExpr.null_if(a_meta.native_expr, b_meta.native_expr)
         if a_meta.value_kind == "decimal":
             ni_expr = NativeExpr.cast_numeric(ni_expr)
+        output_type, compatible = _infer_output_type((a_meta, b_meta), explicit_out)
+        if not compatible:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=ni_expr,
+                output_type=output_type,
                 value_kind=a_meta.value_kind,
                 is_col=False,
                 nullable=True,
@@ -4991,9 +5073,15 @@ def build_native_scalar_expr(
         hw, he, hb = _merge_win_flags(*parsed_concat)
         if hw and has_agg:
             return None, "has_annotations_or_expressions"
+        output_type, compatible = _infer_output_type(
+            parsed_concat, explicit_out, concat=True
+        )
+        if not compatible and not allow_mixed_concat:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.concat(concat_exprs),
+                output_type=output_type,
                 value_kind="str",
                 is_col=False,
                 nullable=False,
@@ -5138,9 +5226,13 @@ def build_native_scalar_expr(
             for r in m.ungrouped_col_refs:
                 if r not in merged_ungrouped:
                     merged_ungrouped.append(r)
+        output_type, compatible = _infer_output_type(all_metas, explicit_out)
+        if not compatible:
+            return None, "has_annotations_or_expressions"
         return (
             ScalarExprMeta(
                 native_expr=case_expr,
+                output_type=output_type,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
@@ -5202,6 +5294,7 @@ def build_native_scalar_expr(
         return (
             ScalarExprMeta(
                 native_expr=wrapped_expr,
+                output_type=type(out_field),
                 value_kind=out_kind,
                 is_col=False,
                 nullable=inner_meta.nullable,
@@ -5777,6 +5870,7 @@ def build_native_agg(
                 empty_default=cnt_empty,
                 nullable=False,
                 value_kind=cnt_vk,
+                output_type=type(explicit_out) if explicit_out is not None else models.IntegerField,
             ),
             None,
         )
@@ -6169,6 +6263,7 @@ def build_native_agg(
                 empty_default=empty_def,
                 nullable=(not has_default) or (def_val is None),
                 value_kind=val_kind,
+                output_type=type(explicit_out) if explicit_out is not None else src_meta.output_type,
             ),
             None,
         )
@@ -6231,6 +6326,11 @@ def build_native_agg(
                 empty_default=empty_def,
                 nullable=(not has_default) or (def_val is None),
                 value_kind=target_kind,
+                output_type=(
+                    type(explicit_out)
+                    if explicit_out is not None
+                    else models.FloatField if target_kind == "float" else src_meta.output_type
+                ),
             ),
             None,
         )
@@ -6294,6 +6394,7 @@ def build_native_agg(
                 empty_default=empty_def,
                 nullable=(not has_default) or (empty_def is None),
                 value_kind=out_kind,
+                output_type=type(explicit_out) if explicit_out is not None else src_meta.output_type,
             ),
             None,
         )

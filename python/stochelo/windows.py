@@ -486,6 +486,7 @@ def build_window_or_func_scalar_expr(
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.cast(inner_meta.native_expr, sqlite_type, pg_type),
+                output_type=type(out_field),
                 value_kind=vk,
                 is_col=False,
                 nullable=inner_meta.nullable or (sqlite_type in ("date", "datetime", "time")),
@@ -563,9 +564,13 @@ def build_window_or_func_scalar_expr(
                 else (res_kind if (has_agg and res_kind in bridge.NUMERIC_KINDS) else None)
             )
         )
+        output_type, compatible = bridge._infer_output_type(parsed, explicit_out)
+        if not compatible:
+            return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
                 native_expr=ctor([p.native_expr for p in parsed]),
+                output_type=output_type,
                 value_kind=res_kind,
                 is_col=False,
                 nullable=res_nullable,
@@ -628,6 +633,7 @@ def build_window_or_func_scalar_expr(
             abs_expr = NativeExpr.cast_numeric(abs_expr)
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=abs_expr,
                 value_kind=res_kind,
                 is_col=False,
@@ -674,6 +680,7 @@ def build_window_or_func_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else arg_meta.output_type,
                 native_expr=NativeExpr.ext_unary(fn_name, arg_meta.native_expr),
                 value_kind="str",
                 is_col=False,
@@ -732,6 +739,7 @@ def build_window_or_func_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.CharField,
                 native_expr=NativeExpr.left_right(
                     expr_type is Right, s_meta.native_expr, l_meta.native_expr
                 ),
@@ -811,6 +819,7 @@ def build_window_or_func_scalar_expr(
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=type(explicit_out) if explicit_out is not None else models.CharField,
                 native_expr=NativeExpr.substr(
                     s_meta.native_expr,
                     p_meta.native_expr,
@@ -891,12 +900,17 @@ def build_window_or_func_scalar_expr(
             and r_meta.value_kind == "null"
         ):
             return None, "has_annotations_or_expressions"
+        output_type, compatible = bridge._infer_output_type(
+            (e_meta, t_meta, r_meta), explicit_out
+        )
         has_agg = e_meta.contains_agg or t_meta.contains_agg or r_meta.contains_agg
         hw, he, hb = _merge_win_flags(e_meta, t_meta, r_meta)
         if hw and has_agg:
             return None, "has_annotations_or_expressions"
         return (
             bridge.ScalarExprMeta(
+                output_type=output_type,
+                needs_output_field=not compatible,
                 native_expr=NativeExpr.replace(
                     e_meta.native_expr, t_meta.native_expr, r_meta.native_expr
                 ),
