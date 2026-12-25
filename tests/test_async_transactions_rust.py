@@ -366,6 +366,27 @@ def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("engine", ["stock", "uni"])
+def test_bulk_update_expression_failure(pg_aliases, engine):
+    rows = AsyncTxAccount.objects.using(pg_aliases[engine])
+    a = rows.create(code="a", balance=10, created_at=_base_dt(1))
+    b = rows.create(code="b", balance=20, created_at=_base_dt(2))
+    a.balance = F("balance") + 1
+    b.balance = F("balance") + 2_147_483_647
+
+    async def write():
+        with pytest.raises(DataError):
+            await rows.abulk_update([a, b], ["balance"], batch_size=1)
+        assert [row.balance async for row in rows.order_by("code")] == [10, 20]
+        b.balance = F("balance") - 1
+        async with stochelo.aatomic(using=pg_aliases[engine]):
+            assert await rows.abulk_update([a, b], ["balance"], batch_size=1) == 2
+        assert [row.balance async for row in rows.order_by("code")] == [11, 19]
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+    asyncio.run(write())
+
+
 @pytest.mark.parametrize("parent", [False, True])
 def test_async_upsert_recovers_from_failed_update(pg_aliases, parent):
     alias = pg_aliases["uni"]

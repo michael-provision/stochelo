@@ -22,16 +22,18 @@ import django
 from django.conf import settings
 from django.core.exceptions import FieldError
 from django.db import DEFAULT_DB_ALIAS, IntegrityError, NotSupportedError, connections, models, router
-from django.db.models import Model, sql
+from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.deletion import CASCADE, get_candidate_relations_to_delete
+from django.db.models.expressions import BaseExpression, Combinable
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ManyToManyDescriptor,
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
+from django.db.models.functions import Cast
 from django.db.models.query import (
     MAX_GET_RESULTS,
     FlatValuesListIterable,
@@ -174,6 +176,7 @@ from stochelo.schema import (
 )
 from stochelo.telemetry import record_native_execution
 from stochelo.upserts import (
+    _PG_MAX_BIND_PARAMS,
     _apply_known_related_objects,
     _build_exact_lookup_plan,
     _build_upsert_lookup_plan,
@@ -8135,6 +8138,58 @@ async def patched_abulk_create_impl(
     return objs_list
 
 
+def _bulk_update_expression_statements(
+    qs: QuerySet,
+    schema: ModelNativeSchema,
+    objs: list[Any],
+    specs: list[FieldSpec],
+    size: int,
+    conn: Any,
+) -> list[tuple[str, tuple[Any, ...], None]] | None:
+    if size < 1 or not any(
+        isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
+        for spec in specs for obj in objs
+    ):
+        return None
+
+    statements = []
+    for start in range(0, len(objs), size):
+        batch = objs[start : start + size]
+        query = qs.filter(pk__in=[obj.pk for obj in batch])
+        plan = getattr(query, "_native_plan", None)
+        if plan is None or plan.has_joins():
+            return None
+        updates = {}
+        for spec in specs:
+            field = spec.field
+            branches = []
+            for obj in batch:
+                if spec.attname not in obj.__dict__:
+                    return None
+                value = obj.__dict__[spec.attname]
+                if not isinstance(value, (BaseExpression, Combinable)):
+                    value = Value(value, output_field=field)
+                branches.append(When(pk=obj.pk, then=value))
+            updates[spec.attname] = Cast(Case(*branches, output_field=field), output_field=field)
+
+        dbs: set[str] = set()
+        assignments, reason = prepare_update_assignments(schema, updates, subquery_dbs=dbs)
+        if reason or assignments is None or any(db != conn.alias for db in dbs):
+            return None
+        if any(type(val) is NativeExpr and val.function_flags() for _, val in assignments):
+            return None
+        empty, sql_str, params = plan.compile_update("postgresql", assignments)
+        if empty:
+            continue
+        if len(params) > _PG_MAX_BIND_PARAMS:
+            return None
+        resolved = _resolve_wire_params(params, conn)
+        if resolved is None:
+            return None
+        statements.append((sql_str, resolved, None))
+    return statements
+
+
 async def patched_abulk_update_impl(
     self: QuerySet,
     orig_abulk_update: Any,
@@ -8262,10 +8317,18 @@ async def patched_abulk_update_impl(
         async_wire=True,
         async_tx=target.tx_state,
     )
+    statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
-        return await _fb("unsupported_filter_or_value")
+        size = min(batch_size, max_batch_size) if batch_size else max_batch_size
+        expr_statements = _bulk_update_expression_statements(
+            self, schema, objs_list, field_specs, size, conn
+        )
+        if expr_statements is None:
+            return await _fb("unsupported_filter_or_value")
+        statements.extend(expr_statements)
+        batches_params = []
 
-    if where_is_empty:
+    if where_is_empty or (not statements and not batches_params):
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
@@ -8279,7 +8342,6 @@ async def patched_abulk_update_impl(
         return await _fb("unsupported_filter_or_value")
 
     sql_by_chunk_len: dict[int, str] = {}
-    statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     for batch_params in batches_params:
         chunk_len = len(batch_params) // row_width
         sql_str = sql_by_chunk_len.get(chunk_len)
