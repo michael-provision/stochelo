@@ -400,3 +400,53 @@ def test_per_model_strangler_manager_opt_in():
     snap = stochelo.get_telemetry()
     assert snap.native_executions == 2
     assert snap.fallback_executions == 0
+
+
+def test_hydration_rejects_short_database_rows():
+    from collections import namedtuple
+    from django.db.models.base import ModelState
+
+    native = stochelo._native
+    keys = ("id", "published")
+    model = Article, ModelState, "default", keys
+    rows = [(1, True), (2,)]
+    mask = [False, True]
+    row_type = namedtuple("Row", keys)
+    with pytest.raises(IndexError):
+        native.hydrate_models(*model, mask, rows)
+    with pytest.raises(IndexError):
+        native.hydrate_single_model(*model, rows[-1], None)
+    with pytest.raises(IndexError):
+        native.hydrate_values(keys, mask, rows)
+    with pytest.raises(IndexError):
+        native.hydrate_values_list(mask, True, [()])
+    for flags in (mask, [False, False]):
+        with pytest.raises(IndexError):
+            native.hydrate_values_list(flags, False, rows)
+        with pytest.raises(IndexError):
+            native.hydrate_named_values_list(row_type, flags, rows)
+    with pytest.raises(IndexError):
+        native.hydrate_in_bulk(*model, mask, 0, rows)
+    with pytest.raises(IndexError):
+        native.hydrate_and_group_by_key(*model, mask, 2, None, None, rows[:1])
+    relation = ("publisher", Publisher, ("id", "name"), [False, False], 2, 2, None)
+    with pytest.raises(IndexError):
+        native.hydrate_models_with_relations(*model, mask, [relation], [(1, True, 3)])
+    item = Article()
+    with pytest.raises(IndexError):
+        native.finalize_bulk_insert_objs([item], "id", "default", [()])
+    assert item.pk is None and item._state.adding
+
+
+def test_hydration_accepts_extra_ordering_columns():
+    from collections import namedtuple
+
+    native = stochelo._native
+    rows = [(1, 0, "extra")]
+    keys = ("id", "published")
+    mask = [False, True]
+    row_type = namedtuple("Row", keys)
+    assert native.hydrate_values(keys, mask, rows) == [{"id": 1, "published": False}]
+    assert native.hydrate_values_list(mask, True, rows) == [1]
+    assert native.hydrate_values_list(mask, False, rows) == [(1, False)]
+    assert native.hydrate_named_values_list(row_type, mask, rows) == [row_type(1, False)]
