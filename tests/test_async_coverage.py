@@ -659,6 +659,21 @@ def test_async_only_and_defer_with_select_related_postgres(pg_setup):
             k: (v.title, sorted(v.get_deferred_fields())) for k, v in bulk_slug.items()
         }
 
+        if django.VERSION >= (6, 1):
+            from django.core.exceptions import FieldFetchBlocked
+            from django.db.models.fetch_modes import FETCH_RAISE
+
+            books = W17Book.objects.using(alias).fetch_mode(FETCH_RAISE).only("title")
+            profiles = W17Profile.objects.using(alias).fetch_mode(FETCH_RAISE)
+            with pytest.raises(FieldFetchBlocked):
+                await books.ain_bulk(["engines"], field_name="slug")
+            with pytest.raises(FieldFetchBlocked):
+                await profiles.ain_bulk(field_name="author")
+            assert await books.ain_bulk(["unknown"], field_name="slug") == {}
+            assert await books.ain_bulk([], field_name="pages") == {}
+            loaded = await profiles.select_related("author").ain_bulk(field_name="author")
+            out["profile_keys"] = sorted(author.pk for author in loaded)
+
         earliest = await W17Book.objects.using(alias).only("slug").aearliest("pages")
         latest = await W17Book.objects.using(alias).only("slug").alatest("pages")
         out["aearliest"] = (earliest.slug, sorted(earliest.get_deferred_fields()))
