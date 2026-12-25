@@ -50,6 +50,7 @@ _CAST_TYPE_MAP: dict[type[models.Field], tuple[str, str, str, str]] = {
     models.DateField: ("date", "date", "date", "date"),
     models.DateTimeField: ("datetime", "timestamp with time zone", "datetime", "datetime"),
     models.TimeField: ("time", "time", "time", "time"),
+    models.DurationField: ("bigint", "interval", "duration", "duration"),
 }
 
 _WINDOW_AGG_TYPES = (Count, Sum, Avg, Min, Max)

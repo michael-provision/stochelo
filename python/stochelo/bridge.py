@@ -6379,7 +6379,7 @@ def build_native_agg(
     if reason is not None or src_meta is None or src_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
 
-    if agg_type in (Sum, Avg):
+    if agg_type in (Sum, Avg) and src_meta.value_kind != "duration":
         if src_meta.value_kind not in ("int", "float", "decimal"):
             return None, "has_annotations_or_expressions"
         target_kind = explicit_kind or src_meta.value_kind
@@ -6459,7 +6459,9 @@ def build_native_agg(
             None,
         )
 
-    if agg_type in (Min, Max):
+    if agg_type in (Min, Max) or (
+        agg_type in (Sum, Avg) and src_meta.value_kind == "duration"
+    ):
         if src_meta.value_kind not in (
             "int",
             "float",
@@ -6469,6 +6471,7 @@ def build_native_agg(
             "date",
             "datetime",
             "time",
+            "duration",
         ):
             return None, "has_annotations_or_expressions"
         out_kind = src_meta.value_kind
@@ -6491,7 +6494,7 @@ def build_native_agg(
                 def_val = DeferredFloat(prepped_def)
             else:
                 def_val = prepped_def
-        func_name = "min" if agg_type is Min else "max"
+        func_name = agg_type.function.lower()
         output_type = type(explicit_out) if explicit_out is not None else src_meta.output_type
         if output_type in _AUTO_OUTPUT_FIELD_TYPES:
             coerce_kind = "none"
@@ -6509,7 +6512,7 @@ def build_native_agg(
             alias,
             func_name,
             src_meta.native_expr,
-            False,
+            is_distinct,
             def_val if has_default else None,
             native_agg_filter,
             sqlite_decimal_default_as_real=(

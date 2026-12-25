@@ -1004,6 +1004,73 @@ def test_sqlite_fractional_cast_stays_in_original_second(sqlite_aliases):
         }
 
 
+@pytest.mark.parametrize("engine", [0, 1])
+def test_postgres_async_duration_aggregates(pg_aliases, engine):
+    standard = pg_aliases[0]
+    alias = pg_aliases[engine]
+    _seed_schedule_data(standard)
+    fallback = datetime.timedelta(microseconds=-3)
+    metrics = {
+        "first": models.Min("span"),
+        "last": models.Max("estimated_time", default=fallback),
+        "total": models.Sum("estimated_time", distinct=True),
+        "mean": models.Avg("span", filter=Q(factor_int__gte=2), default=fallback),
+        "typed": models.Sum(Cast("estimated_time", DurationField())),
+    }
+
+    def rows(db):
+        return W14Schedule.objects.using(db).annotate(span=F("end") - F("start")).order_by("id")
+
+    def windows(db):
+        return rows(db).annotate(
+            rolling=Window(models.Avg("estimated_time"), order_by="id")
+        ).values_list("rolling", flat=True)
+
+    baseline = rows(standard)
+    expected = [
+        baseline.aggregate(**metrics),
+        baseline[1:].aggregate(**metrics),
+        baseline.filter(start=None).aggregate(**metrics),
+        baseline.none().aggregate(**metrics),
+    ]
+    rolling = list(windows(standard))
+
+    async def fetch():
+        async with stochelo.aatomic(using=alias):
+            query = rows(alias)
+            for selected, result in zip(
+                [query, query[1:], query.filter(start=None), query.none()], expected
+            ):
+                assert await selected.aaggregate(**metrics) == result
+            assert [value async for value in windows(alias)] == rolling
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        asyncio.run(fetch())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_sqlite_duration_aggregates(sqlite_aliases):
+    standard = sqlite_aliases[0]
+    _seed_schedule_data(standard)
+
+    def grouped(alias):
+        rows = W14Schedule.objects.using(alias).values("factor_int").annotate(
+            total=models.Sum("estimated_time", default=datetime.timedelta(microseconds=-3)),
+            mean=models.Avg(Cast("bonus_time", DurationField())),
+            shortest=models.Min(F("end") - F("start")),
+            longest=models.Max("estimated_time"),
+        )
+        return list(rows.order_by("factor_int"))
+
+    expected = grouped(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            stochelo.reset_telemetry()
+            assert grouped(alias) == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_temporal_and_duration_arithmetic_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_temporal_duration_suite(stock_alias, stock_alias, is_unified=False)
