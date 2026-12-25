@@ -799,6 +799,7 @@ def combine_querysets(
     all: bool,
     orig_fn: Any,
     materialize_fn: Callable[[QuerySet, str], Any],
+    recover_fn: Callable[[Any], Any],
 ) -> QuerySet:
     if combinator == "union":
         if _is_force_empty_qs(primary):
@@ -809,7 +810,7 @@ def combine_querysets(
                 if len(non_empty) == 1:
                     return non_empty[0]
                 return combine_querysets(
-                    non_empty[0], "union", tuple(non_empty[1:]), all, orig_fn, materialize_fn
+                    non_empty[0], "union", tuple(non_empty[1:]), all, orig_fn, materialize_fn, recover_fn
                 )
         elif not other_qs:
             return primary
@@ -823,6 +824,8 @@ def combine_querysets(
         if _is_force_empty_qs(primary):
             return primary
 
+    primary = recover_fn(primary)
+    other_qs = tuple(recover_fn(q) for q in other_qs)
     branches = None
     shared_projection = (
         primary._native_combinator_plan is not None

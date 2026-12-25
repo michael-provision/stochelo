@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import os
 from typing import Any
@@ -21,6 +22,7 @@ if not settings.configured:
 from django.db import connection, connections, models, transaction
 from django.db.models import Count, FilteredRelation, Prefetch, Q, sql
 from django.db.models.query import QuerySet
+from django.test.utils import CaptureQueriesContext
 import pytest
 
 import stochelo
@@ -417,6 +419,71 @@ def sqlite_data():
         "articles": (art1, art2),
         "hop": hop1,
     }
+
+
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_prebuilt_combinator_construction_is_lazy(sqlite_data, operation):
+    left = W9Org.objects.filter(name="Org-Alpha")
+    right = W9Org.objects.filter(name="Org-Beta")
+    empty = W9Org.objects.filter(name="missing")
+
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as captured:
+        combined = getattr(left, operation)(right, empty)
+        assert combined._result_cache is None
+        assert left._result_cache is right._result_cache is empty._result_cache is None
+    assert len(captured) == 0
+
+
+@pytest.mark.parametrize("alias_idx", [0, 1])
+def test_async_prebuilt_combinators_see_pending_writes(pg_w9_pair, alias_idx):
+    alias = pg_w9_pair[alias_idx]
+    first = pg_w9_pair[-2]
+    rows = W9AuditRecord.objects.using(alias)
+    pending = rows.filter(summary="pending")
+    active = rows.filter(pk=first.pk)
+    cached = pending.all()
+    assert list(cached) == []
+    empty = rows.none()
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                current = W9AuditRecord.objects.using(alias)
+                assert empty.union(cached) is cached
+                assert pending.union() is pending
+                combined = pending.union(active)
+                overlap = current.intersection(cached)
+                remainder = active.difference(pending)
+                await current.filter(pk=first.pk).aupdate(summary="pending")
+                assert await combined.acount() == 1
+                assert await overlap.acount() == 1
+                assert not await remainder.aexists()
+                assert await cached.acount() == 0
+                assert pending._result_cache is active._result_cache is None
+                raise Rollback
+
+    with stochelo.patch_django(), direct_driver():
+        asyncio.run(read())
+    assert rows.get(pk=first.pk).summary == first.summary
+
+
+def test_prebuilt_combinator_keeps_custom_operand_filter(pg_w9_pair):
+    alias = pg_w9_pair[0]
+    first = pg_w9_pair[-2]
+
+    class CustomClone(QuerySet):
+        def _clone(self):
+            return self.model.objects.using(self.db)
+
+    left = W9AuditRecord.objects.using(alias).filter(pk=first.pk)
+    right = CustomClone(W9AuditRecord, using=alias)
+    right.query.add_q(Q(pk=first.pk))
+    assert left.union(right).count() == 1
+    with stochelo.patch_django():
+        assert left.union(right).count() == 1
 
 
 def test_import_time_clean_queryset_recovery_full_matrix(sqlite_data):
