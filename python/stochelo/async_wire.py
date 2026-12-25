@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 import contextvars
 from dataclasses import dataclass, field
+from datetime import date, datetime, time as datetime_time
+from decimal import Decimal
 import functools
 import itertools
 import math
@@ -92,6 +94,9 @@ from stochelo._native import (
     reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
+    I64_MAX,
+    I64_MIN,
+    PrepareWriteValue,
     _group_by_items_to_rust,
     _prep_write_scalar,
     apply_row_converters,
@@ -108,6 +113,7 @@ from stochelo.bridge import (
     prepare_update_assignments,
     validate_bit_agg_features,
     validate_function_features,
+    validate_pg_integer_bindings,
     validate_update_fields,
 )
 from stochelo.cascade import (
@@ -1491,6 +1497,32 @@ class _AsyncExecTarget:
     had_wrapper_fallback: bool = False
     write_lock: asyncio.Lock | None = None
     writing: bool = False
+
+    def prepare_write_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+        if (
+            type(value) not in (
+                str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, list, tuple, dict
+            )
+            or spec.is_custom_presave_ok
+            or not (_field_is_supported_scalar(spec) or spec.is_boolean or spec.is_fast_float)
+        ):
+            return False, None
+        try:
+            prepared = spec.field.get_db_prep_save(value, connection=self.conn)
+        except Exception as exc:
+            self.mark_for_rollback(exc)
+            raise
+        if spec.is_fast_int and prepared is not None:
+            prepared = int(prepared)
+            if not I64_MIN <= prepared <= I64_MAX:
+                return False, None
+        return True, prepared
+
+    def prepare_insert_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+        ok, prepared = self.prepare_write_value(spec, value)
+        if ok and spec.is_fast_int and self.conn.settings_dict["OPTIONS"].get("server_side_binding"):
+            validate_pg_integer_bindings(self.conn, spec, (prepared,), async_tx=self.tx_state)
+        return ok, prepared
 
     def mark_for_rollback(self, exc: Exception) -> None:
         if self.conn.in_atomic_block:
@@ -7095,6 +7127,8 @@ async def _async_create_on_target(
     db_alias: str,
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
+    *,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[bool, Any, str | None]:
     conn = target.conn
     cls = schema.model
@@ -7146,7 +7180,7 @@ async def _async_create_on_target(
         include_pk,
         omitted_entries,
         payload_reason,
-    ) = prepare_create_payload(schema, kwargs)
+    ) = prepare_create_payload(schema, kwargs, prepare_value=prepare_value)
     if not ok_payload or db_params is None or all_values is None:
         return False, None, payload_reason or "unsupported_filter_or_value"
 
@@ -7362,7 +7396,9 @@ async def patched_acreate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_acreate(self, **kwargs)
 
-    ok, instance, err_reason = await _async_create_on_target(target, db_alias, schema, kwargs)
+    ok, instance, err_reason = await _async_create_on_target(
+        target, db_alias, schema, kwargs, prepare_value=target.prepare_insert_value
+    )
     if not ok:
         _ASYNC_WIRE_TELEMETRY.record_fallback(err_reason or "async_wire_exec_fallback")
         return await orig_acreate(self, **kwargs)
@@ -7428,25 +7464,30 @@ async def patched_aupdate_impl(
         record_external_wire_execution()
         return 0
 
+    self._for_write = True
+    db_alias = self.db
+    target, reason = await _resolve_async_pg_target_for_db(
+        db_alias, getattr(self, "_native_subquery_dbs", ())
+    )
+    if reason is not None or target is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+        return await orig_aupdate(self, **kwargs)
+    conn = target.conn
+
     assign_subquery_dbs: set[str] = set()
     assignments, assign_reason = prepare_update_assignments(
         schema,
         kwargs,
         subquery_dbs=assign_subquery_dbs,
         annotations=update_annotations,
+        prepare_value=target.prepare_write_value,
     )
     if assign_reason is not None or assignments is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(assign_reason or "unsupported_filter_or_value")
         return await orig_aupdate(self, **kwargs)
-
-    self._for_write = True
-    db_alias = self.db
-    all_sub_dbs = getattr(self, "_native_subquery_dbs", frozenset()) | assign_subquery_dbs
-    target, reason = await _resolve_async_pg_target_for_db(db_alias, all_sub_dbs)
-    if reason is not None or target is None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
+    if assign_subquery_dbs and any(db != db_alias for db in assign_subquery_dbs):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("cross_db_subquery")
         return await orig_aupdate(self, **kwargs)
-    conn = target.conn
 
     function_flags = plan.function_flags()
     for _col, val in assignments:
@@ -9306,6 +9347,7 @@ async def patched_model_asave_impl(
             all_fast=upd_all_fast,
             load_deferred=True,
             pending_defaults=pending_upd_defaults,
+            prepare_value=target.prepare_write_value,
         )
         pk_count = len(schema.pk_specs)
         if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
@@ -9381,7 +9423,9 @@ async def patched_model_asave_impl(
             return await _fb("deferred_fields")
         pending_ins_defaults: list[tuple[str, Any]] = []
         if schema.allowed_db_returning_field_objs:
-            prepared = prepare_save_insert(self, insert_specs, conn, pending_ins_defaults)
+            prepared = prepare_save_insert(
+                self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_insert_value
+            )
             if prepared is None:
                 return await _fb("unsupported_filter_or_value")
             returned = await _async_insert_returning(target, schema, *prepared)
@@ -9416,6 +9460,7 @@ async def patched_model_asave_impl(
             all_fast=ins_all_fast,
             load_deferred=True,
             pending_defaults=pending_ins_defaults,
+            prepare_value=target.prepare_insert_value,
         )
         if ins_params is None:
             return await _fb("unsupported_filter_or_value")

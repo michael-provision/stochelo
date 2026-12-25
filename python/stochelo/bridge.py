@@ -1,4 +1,4 @@
-from collections.abc import Iterable, KeysView, ValuesView
+from collections.abc import Callable, Iterable, KeysView, ValuesView
 from dataclasses import dataclass, replace
 import datetime
 from decimal import Context as DecimalContext, Decimal, InvalidOperation
@@ -10846,6 +10846,9 @@ def commit_uncommitted_file_fields(
             spec.field.pre_save(instance, add)
 
 
+PrepareWriteValue = Callable[[FieldSpec, Any], tuple[bool, Any]]
+
+
 def _prep_write_scalar(
     spec: FieldSpec,
     value: Any,
@@ -11291,6 +11294,8 @@ def _build_create_fast_meta(schema: ModelNativeSchema) -> _CreateFastMeta:
 def prepare_create_payload(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
+    *,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[
     bool,
     tuple[Any, ...] | None,
@@ -11470,7 +11475,10 @@ def prepare_create_payload(
 
         ok, db_p, py_v = _prep_write_scalar(spec, val)
         if not ok:
-            return False, None, None, None, False, (), "unsupported_filter_or_value"
+            if prepare_value is None or already_from_fo or isinstance(val, (BaseExpression, Combinable, QuerySet)):
+                return False, None, None, None, False, (), "unsupported_filter_or_value"
+            provided_py_by_attname[spec.attname] = val
+            continue
         if already_from_fo:
             if provided_py_by_attname[spec.attname] != py_v:
                 return False, None, None, None, False, (), "unsupported_filter_or_value"
@@ -11528,7 +11536,12 @@ def prepare_create_payload(
             continue
         elif spec.attname in provided_py_by_attname:
             py_val = provided_py_by_attname[spec.attname]
-            db_val = provided_db_by_attname[spec.attname]
+            if prepare_value is not None and spec.attname not in provided_db_by_attname:
+                ok, db_val = prepare_value(spec, py_val)
+                if not ok:
+                    return False, None, None, None, False, (), "unsupported_filter_or_value"
+            else:
+                db_val = provided_db_by_attname[spec.attname]
         elif spec.attname == pk_attname and not include_pk:
             py_val = None
             db_val = None
@@ -11647,7 +11660,7 @@ def prepare_pg_update_binding(
         if save_fields is not None and name not in save_fields and spec.name not in save_fields:
             continue
         if server_binding:
-            if spec.is_fast_int and type(value) in (int, str):
+            if spec.is_fast_int and type(value) in (int, str, float, Decimal, bytes):
                 validate_pg_integer_bindings(conn, spec, (int(value),), async_tx=async_tx)
             continue
         if type(value) is Value:
@@ -11695,6 +11708,8 @@ def prepare_update_assignments(
     kwargs: dict[str, Any],
     subquery_dbs: set[str] | None = None,
     annotations: dict[str, AnnotationMeta] | None = None,
+    *,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[list[tuple[str, Any]] | None, str | None]:
     assignments: list[tuple[str, Any]] = []
     seen_columns: set[str] = set()
@@ -11789,6 +11804,8 @@ def prepare_update_assignments(
             continue
 
         ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
+        if not ok and prepare_value is not None:
+            ok, prepped = prepare_value(spec, val)
         if not ok:
             return None, "unsupported_filter_or_value"
         assignments.append((spec.column, prepped))

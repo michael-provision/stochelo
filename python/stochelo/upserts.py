@@ -46,6 +46,7 @@ from stochelo.oplog import _OPS_EMPTY, _has_op_not_in, _has_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.bridge import (
     DeferredDbPrep,
+    PrepareWriteValue,
     _is_valid_json_value,
     _lookup_class_is_standard,
     _prep_scalar_value,
@@ -787,6 +788,7 @@ def _extract_instance_params_any(
     all_fast: bool,
     load_deferred: bool = False,
     pending_defaults: list[tuple[str, Any]] | None = None,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[Any, ...] | None:
     if all_fast:
         fast_params = extract_instance_field_params(instance, attnames, tags)
@@ -817,6 +819,8 @@ def _extract_instance_params_any(
         if spec.is_json and is_json_null(raw_val) and pending_defaults is not None:
             pending_defaults.append((spec.attname, None))
         ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
+        if not ok and prepare_value is not None:
+            ok, db_param = prepare_value(spec, raw_val)
         if not ok:
             return None
         out.append(db_param)
@@ -955,6 +959,8 @@ def prepare_save_insert(
     insert_specs: tuple[FieldSpec, ...],
     conn: Any,
     pending_defaults: list[tuple[str, Any]],
+    *,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[tuple[FieldSpec, ...], tuple[Any, ...]] | None:
     active_specs = tuple(
         spec for spec in insert_specs
@@ -975,6 +981,7 @@ def prepare_save_insert(
         all_fast=all(t != 0 for t in tags),
         load_deferred=True,
         pending_defaults=pending_defaults,
+        prepare_value=prepare_value,
     )
     if params is None:
         return None

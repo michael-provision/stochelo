@@ -703,6 +703,95 @@ def test_async_delete_allows_plain_distinct(pg_aliases):
     asyncio.run(write())
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("operation", ["save", "insert", "create", "update", "empty"])
+@pytest.mark.parametrize("field", ["balance", "amount", "created_at"])
+def test_invalid_async_write_value(pg_aliases, backend, operation, field):
+    from django.core.exceptions import ValidationError
+
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    error = ValueError if field == "balance" else ValidationError
+    value = "2026-02-30" if field == "created_at" else "invalid"
+    data = {"code": "invalid", "created_at": _base_dt(), field: value}
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="outer", created_at=_base_dt())
+            async with stochelo.aatomic(using=alias):
+                row = await accounts.acreate(code="inner", created_at=_base_dt())
+                with pytest.raises(error):
+                    if operation == "save":
+                        setattr(row, field, value)
+                        await row.asave(using=alias, update_fields=[field])
+                    elif operation == "insert":
+                        await AsyncTxAccount(**data).asave(using=alias, force_insert=True)
+                    elif operation == "create":
+                        await accounts.acreate(**data)
+                    else:
+                        target = accounts.none() if operation == "empty" else accounts.filter(pk=row.pk)
+                        await target.aupdate(**{field: value})
+                with pytest.raises(TransactionManagementError):
+                    await accounts.acount()
+            assert (await accounts.aget()).code == "outer"
+
+    asyncio.run(write())
+    assert accounts.get().code == "outer"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_invalid_async_create_uses_field_order(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def create():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(ValueError, match="balance"):
+                await accounts.acreate(created_at="invalid", amount="invalid", balance="invalid")
+            with pytest.raises(TransactionManagementError):
+                await accounts.acount()
+
+    asyncio.run(create())
+
+
+def test_invalid_async_primary_key(pg_aliases):
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+
+    async def save():
+        async with stochelo.aatomic(using=alias):
+            await categories.acreate(slug="before", title="discard")
+            with pytest.raises(ValueError, match="expected a number"):
+                await AsyncTxCategory(pk="bad").asave(using=alias)
+            with pytest.raises(TransactionManagementError):
+                await categories.acount()
+
+    asyncio.run(save())
+    assert not categories.exists()
+
+
+def test_converted_async_write_value(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row = await accounts.acreate(code=True, balance=4.9, created_at=_base_dt())
+            assert row.code is True
+            assert row.balance == 4.9
+            saved = await accounts.aget(pk=row.pk)
+            assert (saved.code, saved.balance) == ("True", 4)
+            assert await accounts.aupdate(balance=Decimal("-2.5")) == 1
+            assert (await accounts.aget()).balance == -2
+            row.balance = b"92"
+            await row.asave(using=alias, update_fields=["balance"])
+            assert row.balance == b"92"
+
+    asyncio.run(write())
+    assert accounts.get().balance == 92
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
