@@ -1276,6 +1276,10 @@ pub(crate) mod py_bindings {
             crate::coverage_ext::uuid_flags(self.function_flags())
         }
 
+        fn has_sqlite_compile_error(&self) -> bool {
+            find_sqlite_compile_error_in_scalar(&self.expr).is_some()
+        }
+
         fn function_flags(&self) -> u8 {
             crate::coverage_ext::function_flags_in_scalar(&self.expr)
         }
@@ -2059,6 +2063,10 @@ pub(crate) mod py_bindings {
 
         fn uuid_feature_flags(&self) -> (bool, bool, bool) {
             crate::coverage_ext::uuid_flags(self.function_flags())
+        }
+
+        fn has_sqlite_compile_error(&self) -> bool {
+            find_sqlite_compile_error_in_agg(&self.spec).is_some()
         }
 
         fn function_flags(&self) -> u8 {
@@ -3386,14 +3394,18 @@ pub(crate) mod py_bindings {
             !self.joins.is_empty()
         }
 
-        fn find_sqlite_compile_error(&self) -> Option<SqliteCompileError> {
+        fn find_sqlite_projection_error(
+            &self,
+            include_select: bool,
+            include_ordering: bool,
+        ) -> Option<SqliteCompileError> {
             find_sqlite_compile_error_in_plan(
-                &self.select_items,
+                if include_select { &self.select_items } else { &[] },
                 &self.joins,
                 &self.filter,
                 &self.group_by,
                 &self.having,
-                self.effective_ordering(),
+                if include_ordering { self.effective_ordering() } else { &[] },
             )
             .or_else(|| find_sqlite_compile_error_in_filter(&self.qualify))
             .or_else(|| {
@@ -3401,6 +3413,19 @@ pub(crate) mod py_bindings {
                     .iter()
                     .find_map(|(_, e)| find_sqlite_compile_error_in_scalar(e))
             })
+        }
+
+        fn find_sqlite_compile_error(&self) -> Option<SqliteCompileError> {
+            self.find_sqlite_projection_error(true, true)
+        }
+
+        fn find_sqlite_count_error(&self) -> Option<SqliteCompileError> {
+            let sliced = self.slice.is_sliced();
+            self.find_sqlite_projection_error(sliced || self.distinct, sliced)
+        }
+
+        fn find_sqlite_exists_error(&self) -> Option<SqliteCompileError> {
+            self.find_sqlite_projection_error(self.slice.is_sliced() && self.distinct, false)
         }
 
         fn sqlite_sentinel_compiled() -> CompiledQuery {
@@ -3617,7 +3642,7 @@ pub(crate) mod py_bindings {
             {
                 return cached;
             }
-            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+            if dialect == Dialect::Sqlite && self.find_sqlite_count_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
@@ -3676,7 +3701,7 @@ pub(crate) mod py_bindings {
             {
                 return cached;
             }
-            if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
+            if dialect == Dialect::Sqlite && self.find_sqlite_exists_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
@@ -5168,7 +5193,7 @@ pub(crate) mod py_bindings {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             if dialect == Dialect::Sqlite
-                && let Some(err) = self.find_sqlite_compile_error()
+                && let Some(err) = self.find_sqlite_count_error()
             {
                 return Err(Self::raise_sqlite_compile_error(py, err));
             }
@@ -5184,7 +5209,7 @@ pub(crate) mod py_bindings {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             if dialect == Dialect::Sqlite
-                && let Some(err) = self.find_sqlite_compile_error()
+                && let Some(err) = self.find_sqlite_exists_error()
             {
                 return Err(Self::raise_sqlite_compile_error(py, err));
             }

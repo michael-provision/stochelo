@@ -6214,6 +6214,21 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
     )
 
 
+def _needs_sqlite_annotation_fallback(
+    qs: QuerySet, plan: NativeQueryPlan, conn: Any, *, count: bool
+) -> bool:
+    if conn.vendor != "sqlite" or not (plan.has_group_by() or (count and plan.is_sliced())):
+        return False
+    for ann in qs._native_annotations.values():
+        if not ann.selected:
+            continue
+        if ann.scalar is not None and ann.scalar.native_expr.has_sqlite_compile_error():
+            return True
+        if ann.agg is not None and ann.agg.native_agg.has_sqlite_compile_error():
+            return True
+    return False
+
+
 def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
     plan = _prepare_function_plan(plan, conn)
     wire_ok, wire_count = try_execute_wire_plan_count(conn, plan)
@@ -6419,6 +6434,11 @@ def _patched_count_impl(self: QuerySet) -> int:
                             full_group_cnt.append(p_g)
                     exec_plan = exec_plan.with_group_by(full_group_cnt)
     exec_plan = prepare_count_plan(self, exec_plan)
+    if self._native_annotations and _needs_sqlite_annotation_fallback(
+        self, exec_plan, conn, count=True
+    ):
+        record_fallback_execution("has_annotations_or_expressions")
+        return _ORIG_METHODS["count"](self)
 
     if _shadow._SHADOW_ENABLED:
         action = _shadow.decide_shadow_action()
@@ -6658,6 +6678,11 @@ def _patched_exists_impl(self: QuerySet) -> bool:
                     if k_g == "col" and p_g[0] not in mti_keys_ex and p_g not in full_group_ex:
                         full_group_ex.append(p_g)
                 exec_plan = exec_plan.with_group_by(full_group_ex)
+    if self._native_annotations and _needs_sqlite_annotation_fallback(
+        self, exec_plan, conn, count=False
+    ):
+        record_fallback_execution("has_annotations_or_expressions")
+        return _ORIG_METHODS["exists"](self)
     order_joins_ex = self._native_order_joins if plan.has_distinct_on() else None
     if (
         (plan.is_sliced() or plan.has_distinct_on())
