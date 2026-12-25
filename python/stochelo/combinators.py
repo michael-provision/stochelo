@@ -1454,6 +1454,21 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     return int(row[0]) if row else 0
 
 
+def _union_exists_projection(qs: QuerySet, plan: NativeCombinatorPlan) -> bool | None:
+    if qs._native_combinator_op != "union" or not qs._fields or not plan.is_sliced():
+        return False
+    first = qs._native_combinator_branches[0]
+    while first._native_combinator_op is not None:
+        first = first._native_combinator_branches[0]
+    if not first._native_plan.is_distinct():
+        return False
+    if any(kind != "col" for kind, _ in qs._native_select_items):
+        return None
+    if any(branch._fields != qs._fields for branch in qs._native_combinator_branches):
+        return None
+    return True
+
+
 def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     if (
@@ -1474,7 +1489,12 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         record_fallback_execution("unsupported_vendor")
         return orig_exists(qs)
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists(conn.vendor)
+    keep_projection = _union_exists_projection(qs, comb_plan)
+    if keep_projection is None:
+        materialize_combinator_query(qs, "has_annotations_or_expressions")
+        record_fallback_execution("has_annotations_or_expressions")
+        return orig_exists(qs)
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists(conn.vendor, keep_projection)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 

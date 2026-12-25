@@ -1422,6 +1422,54 @@ def test_combined_query_replays_default_ordering(request, fixture):
             assert scenario() == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_union_exists_offsets(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        base = JogInvoice.objects.using(alias).order_by()
+        statuses = base.values_list("status", flat=True)
+        ordered = statuses.order_by("-id")
+        distinct = statuses.distinct()
+        union = statuses.union(ordered)
+        return (
+            union.exists(),
+            union[1:].exists(),
+            statuses.union(ordered, all=True)[1:].exists(),
+            statuses.union(statuses.union(ordered))[1:].exists(),
+            statuses.union(statuses, ordered)[2:].exists(),
+            distinct.union(distinct)[1:].exists(),
+            distinct.union(distinct)[2:].exists(),
+            statuses.union(distinct, all=True)[7:].exists(),
+            base.distinct().union(base.distinct())[1:].exists(),
+            statuses.union(statuses.none())[1:].exists(),
+            statuses.union(statuses.none()).order_by()[:5].count(),
+            statuses.union(statuses).order_by().count(),
+        )
+
+    expected = scenario()
+    assert expected == (True, False, True, False, False, True, False, False, False, False, 2, 2)
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_union_exists_async_pg_wire(pg_db):
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = JogInvoice.objects.using(pg_db).order_by().values_list("id", flat=True)
+            stochelo.reset_async_wire_telemetry()
+            assert await rows.union(rows).aexists()
+            assert not await rows.union(rows)[1:].aexists()
+            assert await rows.union(rows, all=True)[1:].aexists()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 3
+
+    asyncio.run(scenario())
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 

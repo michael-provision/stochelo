@@ -112,6 +112,7 @@ from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
+    _union_exists_projection,
     check_not_supported_on_combinator,
 )
 from stochelo.coverage_ext import make_initial_plan
@@ -5924,7 +5925,11 @@ async def _try_async_wire_combinator_exists(
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql")
+    keep_projection = _union_exists_projection(qs, comb_plan)
+    if keep_projection is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
+        return False, False
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql", keep_projection)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
