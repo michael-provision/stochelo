@@ -3854,6 +3854,14 @@ def _inspect_sync_connection_detail(db_alias: str) -> tuple[str | None, Any | No
     return _inspect_conn_for_async_route(sync_conn)
 
 
+def _active_sync_worker(worker: Any) -> Any | None:
+    if isinstance(worker, ThreadPoolExecutor):
+        threads = worker._threads
+        if threading.current_thread() in threads or not any(t.is_alive() for t in threads):
+            return None
+    return worker
+
+
 def _get_active_current_thread_executor() -> Any | None:
     cur_exec = getattr(AsyncToSync.executors, "current", None)
     if cur_exec is None:
@@ -3864,10 +3872,7 @@ def _get_active_current_thread_executor() -> Any | None:
                     "ThreadSensitiveContext has exited. Tasks created inside a context "
                     "with an executor must finish before it exits."
                 )
-            worker = SyncToAsync.context_to_thread_executor.get(context)
-            if threading.current_thread() in getattr(worker, "_threads", ()):
-                return None
-            return worker
+            return _active_sync_worker(SyncToAsync.context_to_thread_executor.get(context))
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -3876,11 +3881,7 @@ def _get_active_current_thread_executor() -> Any | None:
     if cur_exec is None:
         if SyncToAsync.deadlock_context.get(False):
             return None
-        worker = SyncToAsync.single_thread_executor
-        threads = getattr(worker, "_threads", None)
-        if not threads or threading.current_thread() in threads:
-            return None
-        return worker
+        return _active_sync_worker(SyncToAsync.single_thread_executor)
     if getattr(cur_exec, "_work_thread", None) is threading.current_thread():
         return None
     if getattr(cur_exec, "_broken", False) and getattr(cur_exec, "_old_executor", None) is None:
