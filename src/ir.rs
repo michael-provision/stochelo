@@ -199,6 +199,7 @@ pub enum ScalarExpr {
         col_ref: ColRef,
         depth: usize,
     },
+    Unaliased(Box<ScalarExpr>),
     OuterExpr {
         expr: Box<ScalarExpr>,
         depth: usize,
@@ -413,7 +414,7 @@ impl ScalarExpr {
             Self::ExtFunc(f) => f.subquery_depth(),
             Self::CoverageExt(c) => c.subquery_depth(),
             Self::Agg(agg) => agg.subquery_depth(),
-            Self::Neg(inner) => inner.subquery_depth(),
+            Self::Neg(inner) | Self::Unaliased(inner) => inner.subquery_depth(),
             Self::OuterExpr { expr, .. } => expr.subquery_depth(),
             Self::JsonObject(pairs) => pairs
                 .iter()
@@ -431,9 +432,10 @@ impl ScalarExpr {
     pub fn contains_agg(&self) -> bool {
         match self {
             Self::Agg(_) => true,
-            Self::Neg(inner) | Self::UnaryFunc { arg: inner, .. } | Self::CastNumeric(inner) => {
-                inner.contains_agg()
-            }
+            Self::Neg(inner)
+            | Self::Unaliased(inner)
+            | Self::UnaryFunc { arg: inner, .. }
+            | Self::CastNumeric(inner) => inner.contains_agg(),
             Self::BinOp { left, right, .. } => left.contains_agg() || right.contains_agg(),
             Self::Coalesce(args) | Self::Concat(args) => args.iter().any(Self::contains_agg),
             Self::NullIf { a, b } => a.contains_agg() || b.contains_agg(),
@@ -473,7 +475,10 @@ impl ScalarExpr {
                     arg.collect_ungrouped_col_refs(out);
                 }
             }
-            Self::UnaryFunc { arg, .. } | Self::CastNumeric(arg) | Self::Neg(arg) => {
+            Self::UnaryFunc { arg, .. }
+            | Self::CastNumeric(arg)
+            | Self::Neg(arg)
+            | Self::Unaliased(arg) => {
                 arg.collect_ungrouped_col_refs(out);
             }
             Self::NullIf { a, b } => {
@@ -516,6 +521,7 @@ impl ScalarExpr {
             Self::UnaryFunc { arg, .. }
             | Self::CastNumeric(arg)
             | Self::Neg(arg)
+            | Self::Unaliased(arg)
             | Self::OuterExpr { expr: arg, .. } => arg.contains_json_object(),
             Self::NullIf { a, b } => a.contains_json_object() || b.contains_json_object(),
             Self::Case { branches, default } => {
@@ -1170,7 +1176,8 @@ pub fn rename_join_keys_in_scalar(
         }
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
-        | ScalarExpr::Neg(arg) => {
+        | ScalarExpr::Neg(arg)
+        | ScalarExpr::Unaliased(arg) => {
             rename_join_keys_in_scalar(arg, remap, subq_depth);
         }
         ScalarExpr::NullIf { a, b } => {

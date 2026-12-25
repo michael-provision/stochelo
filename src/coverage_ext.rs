@@ -5511,6 +5511,7 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
         | ScalarExpr::Neg(arg)
+        | ScalarExpr::Unaliased(arg)
         | ScalarExpr::OuterExpr { expr: arg, .. } => find_sqlite_compile_error_in_scalar(arg),
         ScalarExpr::NullIf { a, b } => find_sqlite_compile_error_in_scalar(a)
             .or_else(|| find_sqlite_compile_error_in_scalar(b)),
@@ -5936,6 +5937,7 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
         | ScalarExpr::Neg(arg)
+        | ScalarExpr::Unaliased(arg)
         | ScalarExpr::OuterExpr { expr: arg, .. } => {
             acc |= function_flags_in_scalar(arg);
         }
@@ -6174,6 +6176,7 @@ pub fn rewrite_uuid4_pg_legacy_in_scalar(expr: &mut ScalarExpr) {
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
         | ScalarExpr::Neg(arg)
+        | ScalarExpr::Unaliased(arg)
         | ScalarExpr::OuterExpr { expr: arg, .. } => rewrite_uuid4_pg_legacy_in_scalar(arg),
         ScalarExpr::NullIf { a, b } => {
             rewrite_uuid4_pg_legacy_in_scalar(a);

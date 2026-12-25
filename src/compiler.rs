@@ -227,7 +227,9 @@ pub fn scalar_expr_can_be_null(
                 );
             !is_non_null
         }
-        ScalarExpr::Neg(inner) => scalar_expr_can_be_null(schema, joins, inner),
+        ScalarExpr::Neg(inner) | ScalarExpr::Unaliased(inner) => {
+            scalar_expr_can_be_null(schema, joins, inner)
+        }
         ScalarExpr::JsonExtract { .. } => true,
         ScalarExpr::JsonObject(_) => false,
     }
@@ -696,6 +698,17 @@ pub(crate) fn render_scalar_expr_ctx(
                 None => push_col_ref(out, base_qualifier, joins, col_ref),
             }
         }
+        ScalarExpr::Unaliased(inner) => render_scalar_expr_ctx(
+            out,
+            params,
+            dialect,
+            schema,
+            &schema.table,
+            joins,
+            outer_ctx,
+            subq_counter,
+            inner,
+        ),
         ScalarExpr::OuterExpr { expr: inner, depth } => {
             let mut cur = outer_ctx;
             let hops = depth.saturating_sub(1);
@@ -5169,6 +5182,27 @@ mod tests {
         assert!(res_excl
             .sql
             .ends_with("WHERE NOT ((\"j2\".\"name\" = %s AND \"j2\".\"name\" IS NOT NULL))"));
+    }
+
+    #[test]
+    fn tuple_expressions_keep_the_original_table_when_the_inner_query_is_aliased() {
+        let schema = sample_schema();
+        let expr = ScalarExpr::Unaliased(Box::new(ScalarExpr::Col(ColRef::base("score"))));
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        render_scalar_expr_ctx(
+            &mut sql,
+            &mut params,
+            Dialect::Postgres,
+            &schema,
+            "u0",
+            &[],
+            None,
+            &mut 0,
+            &expr,
+        );
+        assert_eq!(sql, "\"items\".\"score\"");
+        assert!(params.is_empty());
     }
 
     #[test]

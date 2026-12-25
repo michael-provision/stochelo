@@ -58,6 +58,7 @@ from django.db.models.expressions import (
     OrderBy,
     OuterRef,
     RawSQL,
+    ResolvedOuterRef,
     Sliced,
     Star,
     Subquery,
@@ -580,6 +581,7 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
             or tp is DeferredTzParam
             or tp is DeferredIExact
             or tp is DeferredYearBound
+            or tp is ResolvedOuterRef
         ):
             has_deferred = True
             break
@@ -607,6 +609,8 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                 out.append(p.field.get_db_prep_save(p.value, connection=conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
+        elif tp is ResolvedOuterRef:
+            p.as_sql(None, conn)
         elif tp is DeferredFloat:
             out.append(Decimal(str(p.value)) if conn.vendor == "postgresql" else p.value)
         elif tp is DeferredIExact:
@@ -6866,6 +6870,35 @@ def _build_composite_pk_filter_ext(
     arity = len(pk_specs)
     cols = [(resolve_mti_join_key(join_key, s.parent_join_key), s.column) for s in pk_specs]
 
+    def tuple_element(expr: Any, kind: str) -> tuple[NativeExpr | None, str | None]:
+        nodes = expr.flatten() if isinstance(expr, BaseExpression) else (expr,)
+        for node in nodes:
+            if isinstance(node, OuterRef):
+                ref = node.resolve_expression()
+                if not isinstance(ref, ResolvedOuterRef):
+                    return None, "has_annotations_or_expressions"
+                return NativeExpr.lit(ref), None
+        meta, reason = build_native_scalar_expr(
+            outer_schema,
+            expr,
+            annotations,
+            required_joins,
+            allow_multi_valued=False,
+            outer_ctx=outer_ctx,
+            subquery_dbs=subquery_dbs,
+        )
+        if (
+            reason is not None
+            or meta is None
+            or meta.contains_window
+            or meta.value_kind == "null"
+            or not _kinds_comparable(kind, meta.value_kind)
+        ):
+            return None, reason or "has_annotations_or_expressions"
+        if meta.is_literal:
+            return meta.native_expr, None
+        return NativeExpr.unaliased(meta.native_expr), None
+
     if lookup_name in ("exact", "gt", "gte", "lt", "lte"):
         if type(value) is OuterRef:
             if outer_ctx is None:
@@ -6909,26 +6942,10 @@ def _build_composite_pk_filter_ext(
                 if l_k == "other":
                     return None, "has_annotations_or_expressions"
                 if isinstance(raw_el, (BaseExpression, Combinable)):
-                    if type(raw_el) is OuterRef and outer_ctx is None:
-                        return None, "has_outer_ref"
-                    el_meta, el_reason = build_native_scalar_expr(
-                        outer_schema,
-                        raw_el,
-                        annotations,
-                        required_joins,
-                        allow_multi_valued=False,
-                        outer_ctx=outer_ctx,
-                        subquery_dbs=subquery_dbs,
-                    )
-                    if (
-                        el_reason is not None
-                        or el_meta is None
-                        or el_meta.contains_window
-                        or el_meta.value_kind == "null"
-                        or not _kinds_comparable(l_k, el_meta.value_kind)
-                    ):
-                        return None, el_reason or "has_annotations_or_expressions"
-                    rhs_exprs.append(el_meta.native_expr)
+                    element, reason = tuple_element(raw_el, l_k)
+                    if element is None:
+                        return None, reason
+                    rhs_exprs.append(element)
                 else:
                     if raw_el is None:
                         return None, "has_unsupported_lookup"
@@ -6976,26 +6993,10 @@ def _build_composite_pk_filter_ext(
                             row_has_none = True
                             break
                         if isinstance(raw_el, (BaseExpression, Combinable)):
-                            if type(raw_el) is OuterRef and outer_ctx is None:
-                                return None, "has_outer_ref"
-                            el_meta, el_reason = build_native_scalar_expr(
-                                outer_schema,
-                                raw_el,
-                                annotations,
-                                required_joins,
-                                allow_multi_valued=False,
-                                outer_ctx=outer_ctx,
-                                subquery_dbs=subquery_dbs,
-                            )
-                            if (
-                                el_reason is not None
-                                or el_meta is None
-                                or el_meta.contains_window
-                                or el_meta.value_kind == "null"
-                                or not _kinds_comparable(l_k, el_meta.value_kind)
-                            ):
-                                return None, el_reason or "has_annotations_or_expressions"
-                            r_exprs.append(el_meta.native_expr)
+                            element, reason = tuple_element(raw_el, l_k)
+                            if element is None:
+                                return None, reason
+                            r_exprs.append(element)
                         else:
                             ok_v, pv = _prep_scalar_value(sp, raw_el, "in")
                             if not ok_v:

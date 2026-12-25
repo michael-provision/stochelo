@@ -1513,6 +1513,63 @@ def test_composite_in_subquery_nullable_relation(request, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_subquery_tuple_expressions(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scores(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        key = (F("tenant_id"), F("id"))
+        direct = rows.filter(pk=key).values("score")[:1]
+        listed = rows.filter(pk__in=[key]).values("score")[:1]
+        return list(
+            rows.annotate(a=Subquery(direct), b=Subquery(listed)).values_list("score", "a", "b")
+        )
+
+    result = _assert_read_parity(scores, stock, native)
+    assert result == [(score, score, score) for score in (10, 20, 30, 40, 50)]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_subquery_unresolved_tuple_reference(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def selected(alias):
+        rows = CpiComment.objects.using(alias)
+        nested = rows.filter(pk=(OuterRef("tenant_id"), OuterRef("id") + 1))
+        return rows.annotate(next_score=Subquery(nested.values("score")[:1]))
+
+    assert selected(stock).count() == 5
+    with pytest.raises(ValueError) as expected:
+        list(selected(stock))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert selected(native).count() == 5
+        with pytest.raises(ValueError) as actual:
+            list(selected(native))
+        assert str(actual.value) == str(expected.value)
+
+
+def test_composite_subquery_tuple_transaction(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = CpiComment.objects.using(alias).order_by("id")
+            inner = rows.filter(pk=(F("tenant_id"), F("id")))
+            scores = rows.annotate(item=Subquery(inner.values("score")[:1]))
+            assert [row.item async for row in scores] == [10, 20, 30, 40, 50]
+            unresolved = rows.filter(pk=(OuterRef("tenant_id"), OuterRef("id")))
+            projected = rows.annotate(item=Subquery(unresolved.values("score")[:1]))
+            assert await projected.acount() == 5
+            with pytest.raises(ValueError):
+                [row async for row in projected]
+            assert await rows.acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_composite_expression_exclusion(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
 
