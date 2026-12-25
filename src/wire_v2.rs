@@ -1400,9 +1400,15 @@ pub(crate) fn sqlite_auth_action_to_parts<'a>(
     }
 }
 
+#[cfg(feature = "python")]
+mod sqlite_cursor;
+
 #[cfg(any(feature = "python", test))]
 struct SqliteSessionCore {
     owner_pid: u32,
+    #[cfg(feature = "python")]
+    conn: Option<sqlite_cursor::SessionDb>,
+    #[cfg(not(feature = "python"))]
     conn: Option<SqliteConnection>,
     sql_cache: std::cell::RefCell<HashMap<String, (String, usize)>>,
     #[cfg(feature = "python")]
@@ -1447,6 +1453,9 @@ impl SqliteSessionCore {
         conn.set_prepared_statement_cache_capacity(MAX_CACHED_STMTS);
         Ok(Self {
             owner_pid: std::process::id(),
+            #[cfg(feature = "python")]
+            conn: Some(conn.into()),
+            #[cfg(not(feature = "python"))]
             conn: Some(conn),
             sql_cache: Default::default(),
             #[cfg(feature = "python")]
@@ -1457,9 +1466,14 @@ impl SqliteSessionCore {
 
     #[cfg(test)]
     fn conn_mut(&mut self) -> Result<&mut SqliteConnection, WireError> {
-        self.conn
+        let conn = self
+            .conn
             .as_mut()
-            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))
+            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
+        #[cfg(feature = "python")]
+        return conn.exclusive().ok_or(WireError::CoercionFailed);
+        #[cfg(not(feature = "python"))]
+        Ok(conn)
     }
 
     #[cfg(feature = "python")]
@@ -4654,6 +4668,7 @@ mod py_wire_v2 {
     use rusqlite::functions::{Aggregate, Context as SqliteFuncContext, FunctionFlags};
     use rusqlite::types::{Value as SqliteValue, ValueRef as SqliteValueRef};
     use rusqlite::{ErrorCode as SqliteErrorCode, Row as SqliteRow};
+    use std::ops::{Deref, DerefMut};
 
     use super::{
         PgKeyColumns,
@@ -6156,24 +6171,78 @@ mod py_wire_v2 {
         }
     }
 
+    type SqliteColumns = Vec<(String, Option<String>)>;
+    type SqliteExecution<'py> = (
+        Bound<'py, PyList>,
+        Option<SqliteColumns>,
+        i64,
+        Option<i64>,
+    );
+
+    struct SqliteChunk<'py> {
+        rows: Bound<'py, PyList>,
+        columns: Option<SqliteColumns>,
+        more: bool,
+    }
+
     struct SqliteSessionState {
         core: std::cell::RefCell<SqliteSessionCore>,
         in_hook: Arc<AtomicBool>,
+        deferred_closes: std::cell::RefCell<Vec<u64>>,
+    }
+
+    struct SqliteAccess<'a, G: Deref<Target = SqliteSessionCore>> {
+        core: G,
+        deferred_closes: &'a std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl<G: Deref<Target = SqliteSessionCore>> Deref for SqliteAccess<'_, G> {
+        type Target = SqliteSessionCore;
+
+        fn deref(&self) -> &Self::Target {
+            &self.core
+        }
+    }
+
+    impl<G: DerefMut<Target = SqliteSessionCore>> DerefMut for SqliteAccess<'_, G> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.core
+        }
+    }
+
+    impl<G: Deref<Target = SqliteSessionCore>> Drop for SqliteAccess<'_, G> {
+        fn drop(&mut self) {
+            if !self.deferred_closes.borrow().is_empty() {
+                let keys = self.deferred_closes.take();
+                if let Some(db) = &self.core.conn {
+                    for key in keys {
+                        db.discard(key);
+                    }
+                }
+            }
+        }
     }
 
     impl SqliteSessionState {
-        fn read(&self, py: Python<'_>) -> PyResult<std::cell::Ref<'_, SqliteSessionCore>> {
+        fn access<G: Deref<Target = SqliteSessionCore>>(&self, core: G) -> SqliteAccess<'_, G> {
+            SqliteAccess {
+                core,
+                deferred_closes: &self.deferred_closes,
+            }
+        }
+
+        fn read(&self, py: Python<'_>) -> PyResult<impl Deref<Target = SqliteSessionCore> + '_> {
             if self.in_hook.load(Ordering::Relaxed) {
                 return Err(sqlite_programming_err_to_py(
                     py,
                     "Cannot reenter a SQLite authorizer or progress handler.".to_owned(),
                 ));
             }
-            self.core.try_borrow().map_err(|_| Self::busy(py))
+            Ok(self.access(self.core.try_borrow().map_err(|_| Self::busy(py))?))
         }
 
-        fn write(&self, py: Python<'_>) -> PyResult<std::cell::RefMut<'_, SqliteSessionCore>> {
-            self.core.try_borrow_mut().map_err(|_| Self::busy(py))
+        fn write(&self, py: Python<'_>) -> PyResult<impl DerefMut<Target = SqliteSessionCore> + '_> {
+            Ok(self.access(self.core.try_borrow_mut().map_err(|_| Self::busy(py))?))
         }
 
         fn busy(py: Python<'_>) -> PyErr {
@@ -6191,7 +6260,7 @@ mod py_wire_v2 {
         fn dbapi_connection<'a>(
             py: Python<'_>,
             guard: &'a SqliteSessionCore,
-        ) -> PyResult<&'a SqliteConnection> {
+        ) -> PyResult<&'a super::sqlite_cursor::SessionDb> {
             guard.conn.as_ref().ok_or_else(|| {
                 sqlite_programming_err_to_py(py, "Cannot operate on a closed database.".to_owned())
             })
@@ -6232,6 +6301,79 @@ mod py_wire_v2 {
             (1..=stmt.parameter_count())
                 .map(|i| stmt.parameter_name(i).map(str::to_owned))
                 .collect()
+        }
+
+        fn dbapi_columns(stmt: &rusqlite::Statement<'_>) -> SqliteColumns {
+            stmt.columns()
+                .into_iter()
+                .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        }
+
+        fn read_dbapi_rows<'py>(
+            py: Python<'py>,
+            rows: &mut rusqlite::Rows<'_>,
+            invalid_text: Option<&Bound<'py, PyDict>>,
+            limit: Option<usize>,
+        ) -> PyResult<SqliteChunk<'py>> {
+            let mut col_meta = None;
+            let out_rows = PyList::empty(py);
+            let mut more = false;
+            while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+                let col_meta = col_meta.get_or_insert_with(|| Self::dbapi_columns(row.as_ref()));
+                let tup_ptr = unsafe { ffi::PyTuple_New(col_meta.len() as isize) };
+                if tup_ptr.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+                for (idx, (name, _)) in col_meta.iter().enumerate() {
+                    let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
+                    let py_val = sqlite_value_ref_to_py(py, vref, || {
+                        if let Some(cells) = invalid_text {
+                            let row_idx = if limit.is_some() {
+                                more = true;
+                                0
+                            } else {
+                                out_rows.len()
+                            };
+                            cells.set_item((row_idx, idx), name)?;
+                        }
+                        Ok(())
+                    })?;
+                    unsafe {
+                        ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
+                    }
+                }
+                unsafe {
+                    if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
+                        return Err(PyErr::fetch(py));
+                    }
+                }
+                if more || limit == Some(out_rows.len()) {
+                    more = true;
+                    break;
+                }
+            }
+            Ok(SqliteChunk {
+                rows: out_rows,
+                columns: col_meta,
+                more,
+            })
+        }
+
+        fn next_write_rows<'py>(
+            py: Python<'py>,
+            db: &super::sqlite_cursor::SessionDb,
+            key: u64,
+            invalid_text: Option<&Bound<'py, PyDict>>,
+            limit: usize,
+        ) -> PyResult<SqliteChunk<'py>> {
+            db.advance(key, |rows| {
+                let chunk = Self::read_dbapi_rows(py, rows, invalid_text, Some(limit))?;
+                let more = chunk.more;
+                Ok((chunk, more))
+            })
+            .ok_or_else(|| sqlite_programming_err_to_py(py, "Cursor has no active write.".to_owned()))?
         }
 
         fn execute_batch_row(
@@ -6293,6 +6435,7 @@ mod py_wire_v2 {
                 inner: parking_lot::ReentrantMutex::new(SqliteSessionState {
                     core: std::cell::RefCell::new(core),
                     in_hook: Arc::default(),
+                    deferred_closes: Default::default(),
                 }),
             })
         }
@@ -6640,6 +6783,7 @@ mod py_wire_v2 {
                 .conn
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("SQLite session is closed"))?;
+            let dst = dst.exclusive().ok_or_else(|| SqliteSessionState::busy(py))?;
             run_sqlite_backup(py, src, dst, pages, name, sleep_ms, progress.as_ref())
         }
 
@@ -6665,11 +6809,15 @@ mod py_wire_v2 {
             }
             let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
                 let state = self.inner.lock();
-                let mut guard = state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?;
+                let mut guard = state.access(
+                    state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?,
+                );
                 let dst_conn = guard
                     .conn
                     .as_mut()
-                    .ok_or(Err("SQLite session is closed"))?;
+                    .ok_or(Err("SQLite session is closed"))?
+                    .exclusive()
+                    .ok_or(Err("SQLite connection is busy"))?;
 
                 let len = data.len();
                 let raw_ptr = unsafe { rusqlite::ffi::sqlite3_malloc64(len as u64) }.cast::<u8>();
@@ -6711,7 +6859,9 @@ mod py_wire_v2 {
             }
             let res: Result<(), Result<rusqlite::Error, &'static str>> = py.detach(|| {
                 let state = self.inner.lock();
-                let mut guard = state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?;
+                let mut guard = state.access(
+                    state.core.try_borrow_mut().map_err(|_| Err("SQLite connection is busy"))?,
+                );
                 let conn = guard
                     .conn
                     .as_mut()
@@ -6776,19 +6926,46 @@ mod py_wire_v2 {
             }
         }
 
-        #[pyo3(signature = (sql, params=None, *, invalid_text=None))]
+        fn dbapi_fetch_write<'py>(
+            &self,
+            py: Python<'py>,
+            key: u64,
+            invalid_text: &Bound<'py, PyDict>,
+            size: usize,
+        ) -> PyResult<(Bound<'py, PyList>, Option<i64>)> {
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
+            let conn = Self::dbapi_connection(py, &guard)?;
+            let chunk = Self::next_write_rows(py, conn, key, Some(invalid_text), size)?;
+            let changes = (!chunk.more).then(|| conn.changes() as i64);
+            Ok((chunk.rows, changes))
+        }
+
+        fn dbapi_close_write(&self, py: Python<'_>, key: u64) -> PyResult<()> {
+            if !self.discard_if_forked() {
+                let state = self.dbapi_guard(py)?;
+                if !state.in_hook.load(Ordering::Relaxed)
+                    && let Ok(guard) = state.core.try_borrow()
+                {
+                    if let Some(conn) = guard.conn.as_ref() {
+                        conn.discard(key);
+                    }
+                } else {
+                    state.deferred_closes.borrow_mut().push(key);
+                }
+            }
+            Ok(())
+        }
+
+        #[pyo3(signature = (sql, params=None, *, invalid_text=None, cursor=None))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
             sql: &str,
             params: Option<&Bound<'py, PyAny>>,
             invalid_text: Option<&Bound<'py, PyDict>>,
-        ) -> PyResult<(
-            Bound<'py, PyList>,
-            Option<Vec<(String, Option<String>)>>,
-            i64,
-            Option<i64>,
-        )> {
+            cursor: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<SqliteExecution<'py>> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
             let adapted = match params {
@@ -6811,19 +6988,16 @@ mod py_wire_v2 {
             let conn = Self::dbapi_connection(py, &guard)?;
 
             let kw = first_sql_keyword(sql);
-            let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<(
-                Bound<'py, PyList>,
-                Option<Vec<(String, Option<String>)>>,
-                i64,
-                Option<i64>,
-            )> {
+            let bind = |stmt: &mut rusqlite::Statement<'_>| {
                 if adapted.is_none() {
                     SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
                         .map_err(|e| sqlite_err_to_py(py, e))?;
                 }
                 stmt.clear_bindings();
-                bind_sqlite_params(py, stmt, adapted.as_ref().map(|row| row.as_any()).or(params))?;
-
+                bind_sqlite_params(py, stmt, adapted.as_ref().map(|row| row.as_any()).or(params))
+            };
+            let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<SqliteExecution<'py>> {
+                bind(stmt)?;
                 if stmt.column_count() == 0 {
                     if kw.is_empty() && super::skip_empty_sql_statements(sql).is_empty() {
                         return Ok((PyList::empty(py), None, -1, None));
@@ -6837,55 +7011,44 @@ mod py_wire_v2 {
                     return Ok((PyList::empty(py), None, rowcount, Some(conn.last_insert_rowid())));
                 }
 
-                let columns = |stmt: &rusqlite::Statement<'_>| {
-                    stmt.columns()
-                        .into_iter()
-                        .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
-                        .collect::<Vec<_>>()
-                };
-                let mut col_meta = None;
-                let out_rows = PyList::empty(py);
                 let mut rows = stmt.raw_query();
-                while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                    let col_meta = col_meta.get_or_insert_with(|| columns(row.as_ref()));
-                    let tup_ptr = unsafe { ffi::PyTuple_New(col_meta.len() as isize) };
-                    if tup_ptr.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                    for (idx, (name, _)) in col_meta.iter().enumerate() {
-                        let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
-                        let py_val = sqlite_value_ref_to_py(py, vref, || {
-                            if let Some(cells) = invalid_text {
-                                cells.set_item((out_rows.len(), idx), name)?;
-                            }
-                            Ok(())
-                        })?;
-                        unsafe {
-                            ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
-                        }
-                    }
-                    unsafe {
-                        if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                            return Err(PyErr::fetch(py));
-                        }
-                    }
-                }
+                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None)?;
                 drop(rows);
-                let col_meta = col_meta.unwrap_or_else(|| columns(stmt));
+                let col_meta = chunk.columns.unwrap_or_else(|| Self::dbapi_columns(stmt));
                 let rowcount = if is_dml_keyword(kw) {
                     conn.changes() as i64
                 } else {
                     -1
                 };
-                Ok((out_rows, Some(col_meta), rowcount, Some(conn.last_insert_rowid())))
+                Ok((chunk.rows, Some(col_meta), rowcount, Some(conn.last_insert_rowid())))
             };
 
             let res = if is_cacheable_sqlite_dbapi_keyword(kw) {
                 let mut stmt = conn
                     .prepare_cached(sql)
                     .map_err(|e| sqlite_err_to_py(py, e))?;
-                run_stmt(&mut stmt)
+                if let Some(cursor) = cursor
+                    && stmt.column_count() != 0
+                    && !stmt.readonly()
+                {
+                    drop(stmt);
+                    let key = conn.open_rows(sql, |e| sqlite_err_to_py(py, e), bind)?;
+                    let chunk = Self::next_write_rows(py, conn, key, invalid_text, 1)?;
+                    let (columns, count) = if let Some(meta) = chunk.columns {
+                        if let Err(err) = cursor.call_method1("_start_write", (key,)) {
+                            conn.discard(key);
+                            return Err(err);
+                        }
+                        (meta, 0)
+                    } else {
+                        let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+                        (Self::dbapi_columns(&stmt), conn.changes() as i64)
+                    };
+                    let affected = if is_dml_keyword(kw) { count } else { -1 };
+                    Ok((chunk.rows, Some(columns), affected, Some(conn.last_insert_rowid())))
+                } else {
+                    run_stmt(&mut stmt)
+                }
             } else {
                 let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
                 run_stmt(&mut stmt)

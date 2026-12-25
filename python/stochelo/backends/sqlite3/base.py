@@ -122,6 +122,7 @@ def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
 
 class _RustSqliteDbapiCursor:
     _arraysize = 1
+    _write_key: int | None = None
 
     def __init__(self, conn: "_RustSqliteDbapiConnection") -> None:
         self.connection = conn
@@ -150,8 +151,6 @@ class _RustSqliteDbapiCursor:
 
     @property
     def rowcount(self) -> int:
-        if self._rowcount > 0 and self._idx < len(self._rows):
-            return 0
         return self._rowcount
 
     def _check_open(self, *, closing: bool = False) -> None:
@@ -161,7 +160,46 @@ class _RustSqliteDbapiCursor:
         if self._executing:
             raise Database.ProgrammingError("Recursive use of cursors not allowed.")
 
+    def _start_write(self, key: int) -> None:
+        self._write_key = key
+
+    def _finish_write(self) -> None:
+        if self._write_key is not None:
+            self._session.dbapi_close_write(self._write_key)
+            self._write_key = None
+
+    def __del__(self) -> None:
+        if self._write_key is not None:
+            self._finish_write()
+
+    def _fetch_write(self, size: int) -> list[tuple[Any, ...]]:
+        result = self._rows
+        self._executing = True
+        try:
+            self._invalid_text.clear()
+            rows, changes = self._session.dbapi_fetch_write(
+                self._write_key, self._invalid_text, size
+            )
+            if changes is None:
+                self._rows = [rows.pop()]
+            else:
+                self._rows = []
+                self._write_key = None
+                if self._rowcount >= 0:
+                    self._rowcount = changes
+        except BaseException:
+            self._rows = []
+            self._finish_write()
+            raise
+        finally:
+            self._executing = False
+        result.extend(rows)
+        if self._invalid_text and len(result) != size:
+            result.extend(islice(self, size - len(result)) if size else self)
+        return result
+
     def _clear_result(self) -> None:
+        self._finish_write()
         self.description = None
         self._converters.clear()
         self._invalid_text.clear()
@@ -195,7 +233,7 @@ class _RustSqliteDbapiCursor:
 
     def _execute(self, query: str, params: Any) -> "_RustSqliteDbapiCursor":
         rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(
-            query, params, invalid_text=self._invalid_text
+            query, params, invalid_text=self._invalid_text, cursor=self
         )
         self._rowcount = rowcount
         if lastrowid is not None:
@@ -265,7 +303,10 @@ class _RustSqliteDbapiCursor:
                 row = tuple(values)
             finally:
                 self._executing = False
-        self._idx += 1
+        if self._write_key is None:
+            self._idx += 1
+        else:
+            self._fetch_write(1)
         return row
 
     def _convert_text(self, values: list[Any], start: int, end: int) -> None:
@@ -292,9 +333,11 @@ class _RustSqliteDbapiCursor:
             return self.fetchall() if _LEGACY_FETCH_SIZE else []
         if self._idx >= len(self._rows):
             return []
-        end = min(self._idx + n, len(self._rows))
         if self._converters or self._invalid_text or self.connection.text_factory is not str:
-            return list(islice(self, end - self._idx))
+            return list(islice(self, n))
+        if self._write_key is not None:
+            return self._fetch_write(n)
+        end = min(self._idx + n, len(self._rows))
         out = self._rows[self._idx : end]
         self._idx = end
         return out
@@ -305,6 +348,8 @@ class _RustSqliteDbapiCursor:
             return []
         if self._converters or self._invalid_text or self.connection.text_factory is not str:
             return list(self)
+        if self._write_key is not None:
+            return self._fetch_write(0)
         out = self._rows[self._idx :]
         self._idx = len(self._rows)
         return out
@@ -312,7 +357,7 @@ class _RustSqliteDbapiCursor:
     def close(self) -> None:
         self._check_open(closing=True)
         self._closed = True
-        self._rowcount = self.rowcount
+        self._finish_write()
         self._converters.clear()
         self._invalid_text.clear()
         self._rows = []

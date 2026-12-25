@@ -1007,6 +1007,136 @@ def test_sqlite_fetch_size_preserves_remaining_rows(size, default):
         assert read(native) == read(stock)
 
 
+@pytest.mark.parametrize("finish", ["fetchone", "fetchall", "close", "execute", "discard"])
+def test_sqlite_autocommit_waits_for_unread_returning_rows(tmp_path, finish):
+    path = str(tmp_path / "autocommit.sqlite3")
+    with (
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as conn,
+        closing(sqlite3.connect(path)) as reader,
+    ):
+        conn.isolation_level = None
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        cur = conn.execute("INSERT INTO t VALUES (1), (2) RETURNING id")
+        assert cur.fetchone() == (1,)
+        assert not conn.in_transaction
+        assert conn.execute("SELECT count(*) FROM t").fetchone() == (2,)
+        assert reader.execute("SELECT count(*) FROM t").fetchone() == (0,)
+        if finish == "fetchone":
+            assert cur.fetchone() == (2,)
+            assert cur.rowcount == 2
+        elif finish == "fetchall":
+            assert cur.fetchall() == [(2,)]
+        elif finish == "close":
+            cur.close()
+        elif finish == "execute":
+            assert cur.execute("SELECT 1").fetchone() == (1,)
+        else:
+            del cur
+            gc.collect()
+        assert reader.execute("SELECT count(*) FROM t").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("command", ["commit", "COMMIT", "RELEASE s", "SAVEPOINT nested"])
+def test_sqlite_transaction_control_with_two_open_returning_cursors(command):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("SAVEPOINT s")
+        sql = "INSERT INTO t VALUES (?) RETURNING x"
+        first = conn.execute(sql, (1,))
+        second = conn.execute(sql, (2,))
+        assert first.fetchall() == [(1,)]
+        with pytest.raises(sqlite3.OperationalError, match="statements in progress"):
+            if command == "commit":
+                conn.commit()
+            else:
+                conn.execute(command)
+        assert conn.in_transaction
+        assert second.fetchone() == (2,)
+        conn.rollback()
+        assert conn.execute("SELECT x FROM t").fetchall() == []
+
+
+@pytest.mark.parametrize("fetch", ["fetchall", "fetchmany"])
+def test_sqlite_open_returning_retry_after_decode_error(fetch):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x TEXT)")
+        cur = conn.execute(
+            "INSERT INTO t VALUES ('one'), ('two'), (CAST(x'ff' AS TEXT)), ('four') RETURNING x"
+        )
+        assert cur.fetchmany(1) == [("one",)]
+        with pytest.raises(sqlite3.OperationalError, match="Could not decode"):
+            cur.fetchall() if fetch == "fetchall" else cur.fetchmany(2)
+        with pytest.raises(sqlite3.OperationalError, match="statements in progress"):
+            conn.commit()
+        conn.text_factory = bytes
+        assert cur.fetchall() == [(b"\xff",), (b"four",)]
+        assert cur.rowcount == 4
+        conn.commit()
+
+
+def test_sqlite_open_returning_rolls_back_atomic_block_on_commit_error(tmp_path):
+    from django.db import OperationalError
+
+    alias = "w20_unread_returning"
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": str(tmp_path / "rows.db")})
+    conn = connections[alias]
+    try:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE t (x INTEGER)")
+            with pytest.raises(OperationalError, match="statements in progress"):
+                with transaction.atomic(using=alias):
+                    cur.execute("INSERT INTO t VALUES (%(x)s) RETURNING x", {"x": 1})
+            assert cur.fetchall() == [(1,)]
+            cur.execute("SELECT x FROM t")
+            assert cur.fetchall() == []
+    finally:
+        _unregister_alias(alias)
+
+
+def test_sqlite_open_returning_preserves_count_on_failed_autocommit(tmp_path):
+    path = str(tmp_path / "locked.sqlite3")
+    with (
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path, timeout_ms=0))) as writer,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path, timeout_ms=0))) as reader,
+    ):
+        writer.isolation_level = None
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT x FROM t").fetchall() == []
+        cur = writer.execute("INSERT INTO t VALUES (1), (2) RETURNING x")
+        assert cur.fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            cur.fetchall()
+        assert cur.rowcount == 0
+        reader.rollback()
+        assert cur.fetchall() == []
+        assert reader.execute("SELECT x FROM t").fetchall() == []
+
+
+@pytest.mark.parametrize("hook", ["authorizer", "progress"])
+def test_sqlite_open_returning_released_inside_hook(tmp_path, hook):
+    path = str(tmp_path / "cursor_release.db")
+    with (
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as conn,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as reader,
+    ):
+        conn.isolation_level = None
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        held = [conn.execute("INSERT INTO t VALUES (1) RETURNING x")]
+
+        def release(*args):
+            held.clear()
+            return sqlite3.SQLITE_OK
+
+        if hook == "progress":
+            conn.set_progress_handler(release, 1)
+        else:
+            conn.set_authorizer(release)
+        assert conn.execute("SELECT 1").fetchall() == [(1,)]
+        assert not held
+        assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+
+
 @pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall", "__next__"])
 def test_sqlite_returning_metadata_follows_fetch_progress(fetch):
     def read(conn):

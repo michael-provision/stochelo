@@ -17,6 +17,7 @@ parking_lot = { version = "0.12", optional = true }
 pyo3 = { version = "0.29", optional = true, features = ["lock_api"] }
 rusqlite = { version = "0.34", features = ["bundled", "limits", "functions", "column_decltype", "backup", "hooks", "serialize"] }
 postgres = "0.19"
+self_cell = { version = "1.3", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
@@ -27,7 +28,7 @@ webpki-roots = "1"
 
 [features]
 default = ["python"]
-python = ["dep:pyo3", "dep:parking_lot"]
+python = ["dep:pyo3", "dep:parking_lot", "dep:self_cell"]
 
 [profile.release]
 lto = true
