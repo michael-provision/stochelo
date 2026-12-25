@@ -2953,8 +2953,10 @@ def _replay_inner_ops_with_outer(
                     if kind_i == "agg" or (kind_i == "expr" and payload_i[1].contains_agg)
                 )
                 if has_values
-                else frozenset(a for a, m in annotations.items() if m.is_agg)
+                else frozenset(a for a, m in annotations.items() if m.is_agg and m.selected)
             )
+            if selected_agg_aliases and inner_qs._fields is not None:
+                selected_agg_aliases = selected_agg_aliases.intersection(inner_qs._fields)
             allowed_grp_exprs: frozenset[str] | None = None
             grp_col_set = None
             if plan.has_group_by():
@@ -3025,6 +3027,7 @@ def _replay_inner_ops_with_outer(
                 has_values,
                 select_items,
                 has_expr_order,
+                order_by_aliases=plan.order_by_aliases(),
             ):
                 return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)

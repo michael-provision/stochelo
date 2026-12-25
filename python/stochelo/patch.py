@@ -4400,7 +4400,9 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
                     clone._native_has_expr_order = False
                 return clone
 
-    if self._fields is None:
+    if self._native_has_outer_ref:
+        selected_agg_aliases = frozenset()
+    elif self._fields is None:
         selected_agg_aliases = frozenset(
             alias for alias, ann in annotations.items() if ann.is_agg and ann.selected
         )
