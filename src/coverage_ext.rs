@@ -951,6 +951,10 @@ pub enum JsonLookupOp {
         sqlite_param: SqlParam,
         pg_param: SqlParam,
     },
+    TextValues {
+        values: Vec<String>,
+        sqlite_json5: bool,
+    },
     InList {
         sqlite_items: Vec<(String, bool)>,
         pg_params: Vec<SqlParam>,
@@ -4458,6 +4462,31 @@ pub(crate) fn render_coverage_ext_sql_expr(
                     out.push_str("%s");
                     params.push(sqlite_param.clone());
                 }
+                JsonLookupOp::TextValues {
+                    values,
+                    sqlite_json5,
+                } => {
+                    let jpath = format_sqlite_json_path(path, false);
+                    push_sqlite_json_extract_lhs(out, params, base_qualifier, joins, col_ref, &jpath);
+                    out.push_str(" IN (SELECT CASE WHEN value IN ('false','null','true') OR ");
+                    out.push_str(if *sqlite_json5 {
+                        "JSON_ERROR_POSITION(value) != 0"
+                    } else {
+                        "NOT JSON_VALID(value)"
+                    });
+                    out.push_str(
+                        " THEN value ELSE JSON_EXTRACT(value, '$') END FROM JSON_EACH(%s))",
+                    );
+                    let mut array = String::from("[");
+                    for (i, value) in values.iter().enumerate() {
+                        if i > 0 {
+                            array.push(',');
+                        }
+                        push_json_quoted_str(&mut array, value);
+                    }
+                    array.push(']');
+                    params.push(SqlParam::Str(array));
+                }
                 JsonLookupOp::InList { sqlite_items, .. } => {
                     let jpath = format_sqlite_json_path(path, false);
                     push_sqlite_json_extract_lhs(out, params, base_qualifier, joins, col_ref, &jpath);
@@ -4694,6 +4723,31 @@ pub(crate) fn render_coverage_ext_sql_expr(
                     push_cmp_op(out, *cmp_op);
                     out.push_str("%s");
                     params.push(pg_param.clone());
+                }
+                JsonLookupOp::TextValues { values, .. } => {
+                    render_json_extract_expr(
+                        out,
+                        params,
+                        dialect,
+                        base_qualifier,
+                        joins,
+                        col_ref,
+                        path,
+                        true,
+                    );
+                    if values.len() == 1 {
+                        out.push_str(" = %s");
+                    } else {
+                        out.push_str(" IN (");
+                        for idx in 0..values.len() {
+                            if idx > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str("%s");
+                        }
+                        out.push(')');
+                    }
+                    params.extend(values.iter().cloned().map(SqlParam::Str));
                 }
                 JsonLookupOp::InList { pg_params, .. } => {
                     push_pg_json_path_lhs(out, params, base_qualifier, joins, col_ref, path);
@@ -5315,6 +5369,7 @@ pub fn visit_coverage_ext_filter_mut(
                 }
             }
             JsonLookupOp::IsNull(_)
+            | JsonLookupOp::TextValues { .. }
             | JsonLookupOp::HasKey { .. }
             | JsonLookupOp::HasKeys { .. }
             | JsonLookupOp::HasAnyKeys { .. }
