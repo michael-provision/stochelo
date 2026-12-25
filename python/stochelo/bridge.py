@@ -103,7 +103,11 @@ from stochelo._native import (
     NativeQueryPlan,
     is_valid_json_value as _native_is_valid_json_value,
 )
-from stochelo.combinators import build_antijoin_exists_filter, resolve_m2m_hop_edges
+from stochelo.combinators import (
+    _can_use_combined_in_ordering,
+    build_antijoin_exists_filter,
+    resolve_m2m_hop_edges,
+)
 from stochelo.coverage_ext import (
     _TUPLE_CMP_LOOKUP_MAP,
     _TupleIn,
@@ -547,6 +551,7 @@ _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     Decimal,
     _bridge_flush_deferred_filter,
     _DJANGO_61,
+    _can_use_combined_in_ordering,
 )
 
 
@@ -7206,7 +7211,7 @@ def _build_combinator_in_subquery_filter(
         return None, "has_annotations_or_expressions"
     if getattr(value, "_result_cache", None) is not None:
         return None, "has_annotations_or_expressions"
-    if value._fields is None or getattr(value, "_native_combinator_visible_cols", None) is not None:
+    if value._fields is None or not _can_use_combined_in_ordering(value):
         return None, "has_annotations_or_expressions"
     select_items = getattr(value, "_native_select_items", ())
     if len(select_items) != 1:

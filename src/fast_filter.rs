@@ -372,6 +372,7 @@ pub mod py_fast_filter {
         pub date_cls: Py<PyAny>,
         pub decimal_cls: Py<PyAny>,
         pub flush_deferred_filter_fn: Option<Py<PyAny>>,
+        pub can_use_combined_in_ordering: Option<Py<PyAny>>,
         pub exists_default_template: String,
         pub in_none_excludes_null: bool,
         pub int_type_addr: usize,
@@ -400,7 +401,7 @@ pub mod py_fast_filter {
     impl FastFilterTypes {
         #[new]
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false))]
+        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false, can_use_combined_in_ordering=None))]
         fn new(
             py: Python<'_>,
             deferred_db_prep_cls: Bound<'_, PyAny>,
@@ -417,6 +418,7 @@ pub mod py_fast_filter {
             decimal_cls: Bound<'_, PyAny>,
             flush_deferred_filter_fn: Option<Bound<'_, PyAny>>,
             in_none_excludes_null: bool,
+            can_use_combined_in_ordering: Option<Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let exists_default_template: String = exists_cls
                 .getattr(intern!(py, "template"))?
@@ -462,6 +464,7 @@ pub mod py_fast_filter {
                 date_cls: date_cls.unbind(),
                 decimal_cls: decimal_cls.unbind(),
                 flush_deferred_filter_fn: flush_deferred_filter_fn.map(Bound::unbind),
+                can_use_combined_in_ordering: can_use_combined_in_ordering.map(Bound::unbind),
                 exists_default_template,
                 in_none_excludes_null,
             })
@@ -2793,6 +2796,18 @@ pub mod py_fast_filter {
             let (mut subplan, sub_opaque) = comb_bound.borrow().to_combinator_subquery(self.py);
             if subplan.subquery_depth() > MAX_SUBQUERY_DEPTH {
                 return Ok(AtomCompileResult::Fallback);
+            }
+            if subplan.slice.is_sliced()
+                || subplan.branches.iter().any(|branch| {
+                    matches!(branch, crate::combinators::CombinatorBranch::Compound(_))
+                })
+            {
+                let Some(can_use_ordering) = &self.types.can_use_combined_in_ordering else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                if !can_use_ordering.bind(self.py).call1((inner_qs,))?.is_truthy()? {
+                    return Ok(AtomCompileResult::Fallback);
+                }
             }
             if self.types.in_none_excludes_null {
                 crate::clear_combinator_ordering_recursive(&mut subplan);

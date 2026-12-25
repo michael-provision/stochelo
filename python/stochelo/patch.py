@@ -150,6 +150,7 @@ from stochelo.coverage_ext import (
 )
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
+    _can_use_combined_in_ordering,
     apply_combinator_getitem,
     apply_combinator_none,
     apply_combinator_order_by,
@@ -351,6 +352,7 @@ _FAST_FILTER_TYPES = FastFilterTypes(
     _DECIMAL_CLS,
     _flush_deferred_filter_for_rust,
     django.VERSION >= (6, 1),
+    _can_use_combined_in_ordering,
 )
 _FAST_AGG_TYPES = FastAggTypes(
     Count,

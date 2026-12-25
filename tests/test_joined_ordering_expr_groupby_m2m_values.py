@@ -21,7 +21,7 @@ if not settings.configured:
 from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import FieldError
-from django.db import DatabaseError, NotSupportedError, connections, models
+from django.db import DatabaseError, NotSupportedError, connections, models, transaction
 from django.db.models import (
     Case,
     CharField,
@@ -1781,6 +1781,81 @@ def test_combined_first_last_ordering_async_pg_wire(pg_db):
             assert await cleared[:1].afirst() == "open"
             assert await cleared.alast() == "open"
             assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_sliced_combined_in_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        rows = JogInvoice.objects.using(alias).order_by()
+        original = list(rows.order_by("id").values_list("status", flat=True))
+        keys = rows.values("id")
+        combined = keys.union(keys)
+        with pytest.raises(DatabaseError):
+            with transaction.atomic(using=alias):
+                rows.filter(id__in=combined.order_by("-pk")[:1]).update(status="changed")
+                transaction.set_rollback(True, using=alias)
+        assert list(rows.order_by("id").values_list("status", flat=True)) == original
+        with pytest.raises(DatabaseError):
+            list(rows.filter(Q(id__in=combined.order_by(F("pk").desc())[:1]) | Q(pk=0)))
+        with pytest.raises(DatabaseError):
+            list(rows.exclude(pk__in=rows.union(rows).values_list("pk").order_by("id")[1:3]))
+        if django.VERSION >= (6, 1):
+            statuses = rows.values("status")
+            with pytest.raises(DatabaseError):
+                rows.filter(status__in=statuses.union(statuses)[:1]).count()
+
+    scenario()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario()
+        rows = JogInvoice.objects.using(alias).order_by()
+        keys = rows.values("id")
+        combined = keys.union(keys)
+        stochelo.reset_telemetry()
+        assert rows.filter(id__in=combined.order_by("-id")[:2]).count() == 2
+        assert rows.filter(id__in=combined.order_by("pk")).count() == 6
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["pg_db", "pg_unified_db"])
+def test_sliced_combined_in_ordering_nested(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        rows = JogInvoice.objects.using(alias).order_by()
+        leaf = rows.values("id")
+        invalid = leaf.union(leaf).order_by("pk")[1:3]
+        with pytest.raises(DatabaseError):
+            list(rows.filter(id__in=leaf.union(invalid)))
+        projected = rows.union(rows).values("id").order_by("pk")[1:3]
+        repeated = projected.intersection(projected).order_by("id")
+        with transaction.atomic(using=alias):
+            with pytest.raises(IndexError):
+                list(rows.filter(id__in=repeated))
+            assert rows.count() == 6
+        statuses = rows.union(rows).values("status").union(rows.values("status"))
+        assert rows.filter(status__in=statuses).count() == 6
+
+    scenario()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario()
+
+
+def test_sliced_combined_in_ordering_async_pg_wire(pg_db):
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = JogInvoice.objects.using(pg_db).order_by()
+            keys = rows.values("id")
+            invalid = keys.union(keys).order_by("pk")[:1]
+            with pytest.raises(DatabaseError):
+                await rows.filter(id__in=invalid).aupdate(status=F("status"))
+            stochelo.reset_async_wire_telemetry()
+            valid = keys.union(keys).order_by("id")[:1]
+            assert await rows.filter(id__in=valid).acount() == 1
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
 
     asyncio.run(scenario())
 
