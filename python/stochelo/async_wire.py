@@ -8968,7 +8968,6 @@ async def patched_aget_or_create_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
-        or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
@@ -9284,7 +9283,6 @@ async def patched_aupdate_or_create_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
-        or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
