@@ -2054,12 +2054,12 @@ pub fn compile_coverage_ext_filter(
                 op: *op,
                 rhs_vals: rhs_vals.clone(),
             }));
-            if under_negation && *guard_null {
-                for c in lhs_cols {
-                    if col_ref_effective_nullable(schema, joins, c) {
-                        acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(c.clone())));
-                    }
-                }
+            if under_negation
+                && *guard_null
+                && let Some(first) = lhs_cols.first()
+                && col_ref_effective_nullable(schema, joins, first)
+            {
+                acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(first.clone())));
             }
             acc
         }
@@ -2080,12 +2080,12 @@ pub fn compile_coverage_ext_filter(
                 lhs_cols: lhs_cols.clone(),
                 rows: valid_rows,
             }));
-            if under_negation && *guard_null {
-                for c in lhs_cols {
-                    if col_ref_effective_nullable(schema, joins, c) {
-                        acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(c.clone())));
-                    }
-                }
+            if under_negation
+                && *guard_null
+                && let Some(first) = lhs_cols.first()
+                && col_ref_effective_nullable(schema, joins, first)
+            {
+                acc = SqlExpr::And(Box::new(acc), Box::new(SqlExpr::IsNotNull(first.clone())));
             }
             acc
         }
