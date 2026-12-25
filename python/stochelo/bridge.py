@@ -560,6 +560,9 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     for p in params:
         tp = type(p)
         if tp is DeferredDbPrep:
+            if p.lookup_name == "json_text_number" and conn.vendor == "sqlite":
+                out.append(json.loads(p.value))
+                continue
             if p.lookup_name == "json_exact_none":
                 from django.utils.deprecation import RemovedInDjango2028Warning, django_file_prefixes
 
@@ -3452,6 +3455,16 @@ def _json_in_items(value: Iterable[Any]) -> Iterable[Any]:
         return dict.fromkeys(items)
     except TypeError:
         return items
+
+
+def _json_text_values(column, path, values, join_key):
+    try:
+        from sqlite3 import sqlite_version_info
+    except ImportError:
+        sqlite_version_info = ()
+    return NativeFilter.json_text_values(
+        column, list(path), values, sqlite_version_info >= (3, 42), join_key
+    )
 
 
 def _build_json_key_annotation_filter(
@@ -7443,6 +7456,20 @@ def _build_annotation_filter(
             )
             return wf_j, None, None, r_j
 
+        text_key = scalar_meta.json_key
+        if text_key is not None and lookup_name in EXPR_CMP_LOOKUPS:
+            if lookup_name == "exact" and value is None:
+                value = "null"
+            elif lookup_name == "exact" or not _DJANGO_61:
+                if (
+                    type(value) is Value
+                    and type(value.value) is str
+                    and type(value.output_field) in (models.CharField, models.TextField)
+                ):
+                    value = value.value
+                elif isinstance(value, (BaseExpression, Combinable, QuerySet)) and type(value) is not F:
+                    return None, None, None, "has_annotations_or_expressions"
+
         if (
             scalar_meta.year_lookup_explicit_tz
             and lookup_name in ("exact", "gt", "gte", "lt", "lte")
@@ -7513,6 +7540,10 @@ def _build_annotation_filter(
                 if not ok:
                     return None, None, None, "has_annotations_or_expressions"
                 prepped_items.append(prepped)
+            if text_key is not None:
+                _, (join_key, column), path, _ = text_key
+                texts = [item for item in prepped_items if item is not None]
+                return _route(_json_text_values(column, path, texts, join_key))
             return _route(
                 NativeFilter.expr_in_list(
                     lhs_expr,
@@ -7677,6 +7708,8 @@ def _build_annotation_filter(
                 return None, None, None, reason or "has_annotations_or_expressions"
             if not _kinds_comparable(scalar_meta.value_kind, rhs_meta.value_kind):
                 return None, None, None, "has_annotations_or_expressions"
+            if text_key is not None and not rhs_meta.is_col and (lookup_name == "exact" or not _DJANGO_61):
+                return None, None, None, "has_annotations_or_expressions"
             return _route(
                 NativeFilter.expr_cmp(
                     lhs_expr,
@@ -7691,6 +7724,11 @@ def _build_annotation_filter(
         ok, prepped = _prep_kind_value(scalar_meta.value_kind, value)
         if not ok:
             return None, None, None, "has_annotations_or_expressions"
+        if text_key is not None:
+            if lookup_name == "exact":
+                _, (join_key, column), path, _ = text_key
+                return _route(_json_text_values(column, path, [prepped], join_key))
+            prepped = DeferredDbPrep(KeyTextTransform.output_field, prepped, "json_text_number")
         rhs_lit = NativeExpr.lit(prepped)
         if scalar_meta.value_kind == "decimal":
             rhs_lit = NativeExpr.cast_numeric(rhs_lit)

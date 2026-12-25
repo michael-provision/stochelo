@@ -12,6 +12,7 @@ Runs across four backend modes:
 import datetime
 from decimal import Decimal
 import os
+import sqlite3
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -642,6 +643,54 @@ def test_json_annotation_in_deduplicates_before_encoding(env, request):
         expected = labels(stock, values)
         with stochelo.patch_django(), stochelo.direct_driver():
             assert labels(unified, values) == expected
+
+
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        {"key": "1"},
+        pytest.param(
+            {"key__in": ["0x1", "+2"]},
+            marks=pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 42), reason="SQLite JSON5"),
+        ),
+        {"key": None},
+        {"key__in": ["1", "2"]},
+        {"key__gt": "1"},
+        {"key__gt": Value("1")},
+    ],
+)
+def test_key_text_lookup_preparation_before_update(env, lookup, request):
+    stock, unified = request.getfixturevalue(env)
+    _clear_tables(stock)
+    parent = W14Parent.objects.using(stock).create(name="parent")
+    rows = W14Target.objects.using(stock)
+    for item in (1, "1", 2, "2", "0x1", "+2", "abc", "null", None):
+        rows.create(parent=parent, snapshot={"value": item})
+    rows.create(parent=parent, snapshot={})
+
+    def matches(alias):
+        return W14Target.objects.using(alias).alias(key=KT("snapshot__value")).filter(**lookup)
+
+    expected = list(matches(stock).values_list("pk", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert matches(unified).update(weight=1) == len(expected)
+        assert list(matches(unified).values_list("pk", flat=True)) == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+    assert list(rows.filter(weight=1).values_list("pk", flat=True)) == expected
+
+
+@pytest.mark.parametrize("text", ["abc", '東京 "quoted" \\ \n🚲'])
+def test_key_text_plain_string_remains_usable_on_sqlite(sqlite_aliases, text):
+    stock, unified = sqlite_aliases
+    _clear_tables(stock)
+    parent = W14Parent.objects.using(stock).create(name="parent")
+    target = W14Target.objects.using(stock).create(parent=parent, snapshot={"value": text})
+    with stochelo.patch_django(), stochelo.direct_driver():
+        qs = W14Target.objects.using(unified).annotate(key=KT("snapshot__value"))
+        assert qs.get(key=text).pk == target.pk
+        assert list(qs.filter(key__in=[text, "1"]).values_list("pk", flat=True)) == [target.pk]
 
 
 def test_subquery_kt_and_lookups_sqlite(sqlite_aliases):

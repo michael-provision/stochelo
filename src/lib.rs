@@ -2436,6 +2436,31 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        fn json_text_values(
+            col: String,
+            path: Vec<String>,
+            values: Vec<String>,
+            sqlite_json5: bool,
+            join_key: Option<String>,
+        ) -> Self {
+            if values.is_empty() {
+                return Self::always_false();
+            }
+            Self {
+                node: FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef { join_key, col },
+                    path,
+                    op: JsonLookupOp::TextValues {
+                        values,
+                        sqlite_json5,
+                    },
+                    guard_col_null: false,
+                })),
+                opaque_values: Vec::new(),
+            }
+        }
+
+        #[staticmethod]
         #[pyo3(signature = (col, path, sqlite_items, pg_vals, join_key=None, guard_col_null=true))]
         fn json_in_list(
             col: String,
