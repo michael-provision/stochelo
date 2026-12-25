@@ -2423,6 +2423,14 @@ def _field_wire_coercion(
     return None
 
 
+def _convert_pg_datetime(value: Any, _expr: Any, conn: Any) -> Any:
+    if not isinstance(value, datetime.datetime) or value.tzinfo is None:
+        return value
+    if settings.USE_TZ:
+        return value.astimezone(conn.timezone)
+    return value.astimezone(timezone.get_default_timezone()).replace(tzinfo=None)
+
+
 def _field_hybrid_wire_coercion(
     spec: FieldSpec,
     table: str,
@@ -2449,6 +2457,8 @@ def _field_hybrid_wire_coercion(
     ops_convs = conn.ops.get_db_converters(col_expr)
 
     if _is_standard_field(field) and _is_standard_field(target):
+        if conn.vendor == "postgresql" and spec.is_datetime and not col_convs and not ops_convs:
+            return COERCE_DATETIME_UTC, (col_expr, [_convert_pg_datetime])
         if is_sqlite and isinstance(target, models.DecimalField):
             dp = getattr(target, "decimal_places", None)
             md = getattr(target, "max_digits", None)
@@ -2967,7 +2977,10 @@ def _resolve_wire_items_coercions_hybrid(
                         scalar_meta.coerce_kind, scalar_meta.value_kind, conn, eff_tz
                     )
                     if tag is None:
-                        return None
+                        if conn.vendor != "postgresql" or scalar_meta.coerce_kind != "datetime":
+                            return None
+                        tag = COERCE_DATETIME_UTC
+                        converters.append((idx, None, [_convert_pg_datetime]))
                     coercions.append(tag)
         elif kind == "agg":
             agg_meta = payload
@@ -2975,7 +2988,10 @@ def _resolve_wire_items_coercions_hybrid(
                 eff_tz = _wire_tz_cache_key(conn)
             tag = _map_agg_coercion(agg_meta.coerce_kind, agg_meta.value_kind, conn, eff_tz)
             if tag is None:
-                return None
+                if conn.vendor != "postgresql" or agg_meta.coerce_kind != "datetime":
+                    return None
+                tag = COERCE_DATETIME_UTC
+                converters.append((idx, None, [_convert_pg_datetime]))
             coercions.append(tag)
         else:
             return None

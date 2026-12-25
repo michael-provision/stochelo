@@ -77,7 +77,7 @@ from django.db.models.functions import (
     TruncYear,
     Upper,
 )
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, override_settings
 from django.utils import timezone
 import pytest
 
@@ -1295,6 +1295,45 @@ def test_direct_queries_use_each_database_timezone(pg_aliases, engine, mode):
         connections[local].close()
         del connections[local]
         connections.databases.pop(local, None)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("use_tz, db_zone", [(True, "America/Los_Angeles"), (True, None), (False, None)])
+def test_pg_datetime_in_async_transaction(pg_aliases, engine, use_tz, db_zone):
+    standard, _ = pg_aliases
+    _seed_tz_data(standard)
+    instant = datetime.datetime(2025, 11, 2, 9, 30, tzinfo=datetime.timezone.utc)
+    event = W14Schedule.objects.using(standard).create(label="fold", start=instant)
+    alias = "w14_pg_datetime"
+    _register_alias(alias, {**_pg_cfg(engine), "TIME_ZONE": db_zone})
+    metrics = {"first": models.Min("start"), "last": models.Max("midnight"), "rows": Count("pk")}
+
+    def rows():
+        return W14Schedule.objects.using(alias).annotate(midnight=Cast("day_start", DateTimeField()))
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            query = rows()
+            await query.filter(pk=event.pk).aupdate(label="pending")
+            current = await query.aget(label="pending")
+            _assert_equal(current.start, expected[-1][0])
+            values = [row async for row in query.values_list("start", "midnight")]
+            _assert_equal(values, expected)
+            _assert_equal(await query.aaggregate(**metrics), expected_metrics)
+            raise RuntimeError("rollback")
+
+    try:
+        with override_settings(USE_TZ=use_tz, TIME_ZONE="America/Los_Angeles"), timezone.override("Asia/Tokyo"):
+            expected = list(rows().values_list("start", "midnight"))
+            expected_metrics = rows().aggregate(**metrics)
+            with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError) as exc:
+                asyncio.run(read())
+            assert str(exc.value) == "rollback"
+            assert rows().get(pk=event.pk).label == "fold"
+    finally:
+        connections[alias].close()
+        del connections[alias]
+        connections.databases.pop(alias, None)
 
 
 def test_truncated_date_in_async_aggregates(pg_aliases):

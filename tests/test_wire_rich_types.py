@@ -749,7 +749,7 @@ def test_use_tz_naive_utc_non_utc_fallback_and_cache_invalidation(tmp_path):
         _unregister_alias(sq_alias)
 
 
-def test_pg_use_tz_utc_and_non_utc_fallback():
+def test_pg_use_tz_utc_and_non_utc_direct_reads():
     pg_alias = "wrt_tz_pg"
     try:
         _register_alias(pg_alias, _pg_settings("stochelo.backends.postgresql"))
@@ -783,10 +783,10 @@ def test_pg_use_tz_utc_and_non_utc_fallback():
                     got_tokyo = WrtUtcEvent.objects.using(pg_alias).get(label="pg_utc")
                     wsnap_tokyo = stochelo.get_wire_telemetry()
                     assert got_tokyo.happened_at == aware_dt
-                    assert wsnap_tokyo.direct_wire_executions == 0
-                    assert wsnap_tokyo.fallback_reasons.get("non_primitive_or_converter") == 1
+                    assert got_tokyo.happened_at.tzinfo == datetime.timezone.utc
+                    assert wsnap_tokyo.direct_wire_executions == 1
+                    assert wsnap_tokyo.direct_wire_fallbacks == 0
 
-        # USE_TZ=False with non-UTC TIME_ZONE on PostgreSQL must fall back cleanly
         with override_settings(USE_TZ=False, TIME_ZONE="America/New_York"):
             conn.close()
             stock_ny = WrtUtcEvent.objects.using(pg_alias).get(label="pg_utc").happened_at
@@ -796,8 +796,9 @@ def test_pg_use_tz_utc_and_non_utc_fallback():
                 wsnap_ny = stochelo.get_wire_telemetry()
                 assert wire_ny == stock_ny
                 assert timezone.is_naive(wire_ny)
-                assert wsnap_ny.direct_wire_executions == 0
-                assert wsnap_ny.fallback_reasons.get("non_primitive_or_converter") == 1
+                assert wire_ny.hour == 14
+                assert wsnap_ny.direct_wire_executions == 1
+                assert wsnap_ny.direct_wire_fallbacks == 0
     except Exception as exc:
         if "connection" in str(exc).lower() or "could not connect" in str(exc).lower():
             pytest.skip(f"PostgreSQL unavailable: {exc}")
