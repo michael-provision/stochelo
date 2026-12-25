@@ -647,6 +647,7 @@ def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
 @dataclass(frozen=True)
 class FilteredJoinEdge(JoinEdge):
     extra_on: Any = None
+    reference_field: FieldSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1912,9 +1913,11 @@ def _trim_foreign_object_column(
     return edges, join_key, target
 
 
-def _m2m_reference_field(
+def _relation_reference(
     edges: list[JoinEdge] | tuple[JoinEdge, ...],
-) -> FieldSpec | None:
+) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, FieldSpec] | None:
+    if edges and isinstance(edges[-1], FilteredJoinEdge) and edges[-1].reference_field is not None:
+        return edges, edges[-1].join_key, edges[-1].reference_field
     if (
         len(edges) >= 2
         and type(edges[-1]) is JoinEdge
@@ -1922,7 +1925,9 @@ def _m2m_reference_field(
         and edges[-2].cache_name == f"{edges[-1].join_key}__through"
         and edges[-1].parent_join_key == edges[-2].join_key
     ):
-        return edges[-2].target_schema.fields_by_column.get(edges[-1].left_col)
+        field = edges[-2].target_schema.fields_by_column.get(edges[-1].left_col)
+        if field is not None:
+            return edges[:-1], edges[-2].join_key, field
     return None
 
 
@@ -1931,9 +1936,7 @@ def _relation_value_column(
     target_schema: ModelNativeSchema,
     target_join_key: str,
 ) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, FieldSpec]:
-    if reference := _m2m_reference_field(edges):
-        return edges[:-1], edges[-2].join_key, reference
-    return edges, target_join_key, target_schema.pk_spec
+    return _relation_reference(edges) or (edges, target_join_key, target_schema.pk_spec)
 
 
 def _rewrite_filtered_rel_expr(
@@ -2066,6 +2069,15 @@ def build_native_filtered_relation(
         return None, "has_joins_or_relations"
     prefix_edges = list(rel_edges[:-1])
     final_parent_key = last_edge.parent_join_key
+    source = prefix_edges[-1].target_schema if prefix_edges else schema
+    reference = None
+    if (
+        last_edge.right_col != target_schema.pk_column
+        and last_edge.cache_name in source.forward_fks_by_name
+    ):
+        field = source.fields_by_column.get(last_edge.left_col)
+        if field is not None and field.is_foreign_key:
+            reference = replace(field, column=last_edge.right_col)
 
     placeholder_final = FilteredJoinEdge(
         join_key=alias,
@@ -2078,6 +2090,7 @@ def build_native_filtered_relation(
         cache_name=alias,
         reverse_cache_name=None,
         extra_on=None,
+        reference_field=reference,
     )
     placeholder_edges = tuple(prefix_edges + [placeholder_final])
     extra_on_filter: NativeFilter | None = None
@@ -2115,18 +2128,7 @@ def build_native_filtered_relation(
         if not flt_empty:
             extra_on_filter = wf
 
-    final_edge = FilteredJoinEdge(
-        join_key=alias,
-        parent_join_key=final_parent_key,
-        left_col=last_edge.left_col,
-        target_schema=target_schema,
-        right_col=last_edge.right_col,
-        nullable=last_edge.nullable,
-        is_multi_valued=last_edge.is_multi_valued,
-        cache_name=alias,
-        reverse_cache_name=None,
-        extra_on=extra_on_filter,
-    )
+    final_edge = replace(placeholder_final, extra_on=extra_on_filter)
     return (
         FilteredRelationMeta(
             alias=alias,
@@ -8363,27 +8365,29 @@ def _build_atom_filter(
         _record_edges(required_joins, edges)
         return wf, None, None, None
 
-    def _build_m2m_reference(
-        edges: list[JoinEdge] | tuple[JoinEdge, ...],
-        reference: FieldSpec,
+    def _build_relation_reference(
+        reference: tuple[list[JoinEdge] | tuple[JoinEdge, ...], str, FieldSpec],
+        original_key: str,
+        has_mv: bool,
         lookup: str,
     ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None]:
         if lookup not in ("exact", "in", "lt", "lte", "gt", "gte", "isnull"):
             return None, None, None, "has_unsupported_lookup"
+        edges, key, field = reference
         return _finalize_joined_atom(
-            edges[:-1],
-            edges[-2].join_key,
-            True,
+            edges,
+            key,
+            has_mv,
             lookup,
             lambda jk: _build_field_filter(
-                reference,
-                reference.name,
+                field,
+                field.name,
                 lookup,
                 jk,
-                in_cur_neg=False if not for_join_on and under_negation else eff_cur_neg,
+                in_cur_neg=False if has_mv and not for_join_on and under_negation else eff_cur_neg,
                 path_nullable=True,
             ),
-            original_key=edges[-1].join_key,
+            original_key=original_key,
         )
 
     if len(parts) == 1:
@@ -8422,8 +8426,8 @@ def _build_atom_filter(
                 and target_schema is not None
                 and join_key is not None
             ):
-                if reference := _m2m_reference_field(edges):
-                    return _build_m2m_reference(edges, reference, "exact")
+                if reference := _relation_reference(edges):
+                    return _build_relation_reference(reference, join_key, has_mv, "exact")
                 if is_expr_rhs:
                     if target_schema.is_composite_pk:
                         return None, None, None, "has_annotations_or_expressions"
@@ -8781,8 +8785,8 @@ def _build_atom_filter(
             and parts[-1] not in get_m2m_foreign_objects_by_query_name(target_schema1)
             and parts[-1] not in target_schema1.forward_foreign_objects_by_name
         ):
-            if reference := _m2m_reference_field(edges1):
-                return _build_m2m_reference(edges1, reference, parts[-1])
+            if reference := _relation_reference(edges1):
+                return _build_relation_reference(reference, join_key1, has_mv1, parts[-1])
             if parts[-1] == "in" and is_subq_rhs:
                 sub_under_neg = (
                     False if (not for_join_on and has_mv1 and under_negation) else under_negation
@@ -9043,8 +9047,8 @@ def _build_atom_filter(
             and target_schema3 is not None
             and join_key3 is not None
         ):
-            if reference := _m2m_reference_field(edges3):
-                return _build_m2m_reference(edges3, reference, "exact")
+            if reference := _relation_reference(edges3):
+                return _build_relation_reference(reference, join_key3, has_mv3, "exact")
             if is_expr_rhs:
                 return _finalize_joined_atom(
                     edges3,
