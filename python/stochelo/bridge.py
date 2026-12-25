@@ -655,6 +655,7 @@ class ScalarExprMeta:
     json_key: tuple[FieldSpec, tuple[str | None, str], tuple[str, ...], bool] | None = None
     needs_output_field: bool = False
     output_type: type[models.Field] | None = None
+    is_year_lookup: bool = False
     year_lookup_explicit_tz: bool = False
     pg_search_config: Any = None
     is_raw_sql: bool = False
@@ -2216,6 +2217,7 @@ def _rename_scalar_meta(
         json_key=new_json_key,
         needs_output_field=sm.needs_output_field,
         output_type=sm.output_type,
+        is_year_lookup=sm.is_year_lookup,
         year_lookup_explicit_tz=sm.year_lookup_explicit_tz,
         pg_search_config=sm.pg_search_config,
     )
@@ -7693,12 +7695,21 @@ def _build_annotation_filter(
                     return None, None, None, "has_annotations_or_expressions"
 
         if (
-            scalar_meta.year_lookup_explicit_tz
+            scalar_meta.is_year_lookup
             and lookup_name in ("exact", "gt", "gte", "lt", "lte")
             and value is not None
             and not isinstance(value, (BaseExpression, Combinable, QuerySet))
         ):
-            return None, None, None, "has_annotations_or_expressions"
+            if type(value) is float and math.isfinite(value):
+                value = int(value)
+            ok_year, year = _prep_kind_value("int", value)
+            if (
+                scalar_meta.year_lookup_explicit_tz
+                or not ok_year
+                or not datetime.MINYEAR < year < datetime.MAXYEAR
+            ):
+                return None, None, None, "has_annotations_or_expressions"
+            value = year
         if lookup_name == "isnull":
             if type(value) is not bool:
                 return None, None, None, "has_unsupported_lookup"

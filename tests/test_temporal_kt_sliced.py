@@ -1203,6 +1203,28 @@ def test_year_bounds_follow_execution_timezone(env, lookup, request):
         scenario(native)
 
 
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("extract", [ExtractYear, ExtractIsoYear])
+def test_year_annotation_validates_bounds_before_update(env, extract, request):
+    standard, native = request.getfixturevalue(env)
+
+    def scenario(alias):
+        _seed_tz_data(alias)
+        rows = W14Schedule.objects.using(alias)
+        years = rows.alias(yr=extract("start"))
+        with pytest.raises(ValueError):
+            years.filter(yr__gt=0).update(factor_int=1)
+        assert not rows.filter(factor_int=1).exists()
+        with pytest.raises(ValueError):
+            rows.annotate(yr=extract("day_start")).filter(yr="10000").count()
+        assert years.filter(yr__gte=2025.5).count() == years.filter(yr__gte=2025).count()
+        assert years.filter(yr__lt=2025.5).count() == years.filter(yr__lt=2025).count()
+
+    scenario(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
 def test_trunc_extract_tzinfo_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_tzinfo_trunc_extract_suite(stock_alias, stock_alias, is_unified=False)
