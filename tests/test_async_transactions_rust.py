@@ -568,6 +568,58 @@ def test_async_upsert_locked_key_types(pg_aliases, backend, field, value):
             editor.delete_model(Item)
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [True, False])
+@isolate_apps()
+def test_async_duration_writes(pg_aliases, monkeypatch, backend, server_binding):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Item(models.Model):
+        elapsed = models.DurationField(null=True)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_duration"
+
+    async def write():
+        items = Item.objects.using(alias)
+        values = [datetime.timedelta(microseconds=-1), None, datetime.timedelta(days=2, microseconds=123)]
+        async with stochelo.aatomic(using=alias):
+            saved = await items.abulk_create([Item(elapsed=value) for value in values])
+            assert [v async for v in items.order_by("pk").values_list("elapsed", flat=True)] == values
+            row = await items.acreate(elapsed="2 hours")
+            assert row.elapsed == "2 hours"
+            assert (await items.aget(pk=row.pk)).elapsed == datetime.timedelta(hours=2)
+            await items.filter(pk=row.pk).aupdate(elapsed="P1DT2H")
+            assert (await items.aget(pk=row.pk)).elapsed == datetime.timedelta(days=1, hours=2)
+            saved[1].elapsed = "10 minutes"
+            await items.abulk_update(saved, ["elapsed"])
+            assert (await items.aget(pk=saved[1].pk)).elapsed == datetime.timedelta(minutes=10)
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await items.abulk_create([Item(elapsed=values[0]), Item(elapsed="2 hours")])
+            assert await items.acount() == 4
+            await items.abulk_create([Item(elapsed=values[0]), Item(elapsed="2 hours")], batch_size=1)
+            assert await items.acount() == 6
+            await items.abulk_create([Item(elapsed="2 minutes"), Item(elapsed="3 minutes")])
+            assert (await items.alast()).elapsed == datetime.timedelta(minutes=3)
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await items.acreate(elapsed="invalid duration")
+            assert await items.acount() == 8
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Item)
+    try:
+        reset_async_wire_telemetry()
+        asyncio.run(write())
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Item)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 def test_async_upsert_converts_only_the_selected_defaults(pg_aliases, backend):
     alias = pg_aliases[backend]
