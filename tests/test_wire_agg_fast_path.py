@@ -445,6 +445,48 @@ def test_fractional_average_filter_in_update(request, env, default):
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        {"qty": Max("score"), "mean": Avg("qty")},
+        {"category": Max("score"), "total": Count("category__slug")},
+        {"qty": Max("score"), "total": Sum("score", filter=Q(qty__gt=0))},
+        {"qty": Max("score"), "total": Sum("score", filter=Q(score__gt=models.F("qty")))},
+        {"notes": Max("score"), "total": Count("notes__body")},
+    ],
+)
+def test_aggregate_alias_hides_earlier_input(request, env, metrics):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    with pytest.raises(FieldError) as stock:
+        W12LedgerEntry.objects.using(alias).aggregate(**metrics)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(FieldError) as native:
+            W12LedgerEntry.objects.using(alias).aggregate(**metrics)
+        assert str(native.value) == str(stock.value)
+        if connections[alias].vendor == "postgresql":
+            with pytest.raises(FieldError) as asynchronous:
+                asyncio.run(W12LedgerEntry.objects.using(alias).aaggregate(**metrics))
+            assert str(asynchronous.value) == str(stock.value)
+        stochelo.reset_telemetry()
+        ordinary = W12LedgerEntry.objects.using(alias).aggregate(qty=Sum("qty"), other=Max("score"))
+        assert stochelo.get_telemetry().fallback_executions == 0
+    assert ordinary == W12LedgerEntry.objects.using(alias).aggregate(qty=Sum("qty"), other=Max("score"))
+
+
+def test_aggregate_alias_reuses_annotation(sqlite_unified_alias):
+    alias = sqlite_unified_alias
+    _reset_and_seed(alias)
+
+    def total():
+        return W12LedgerEntry.objects.using(alias).annotate(k=Value(2)).aggregate(k=Sum("k"))
+
+    expected = total()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert total() == expected
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
 def test_auto_field_result_types(request, env):
     alias = request.getfixturevalue(env)
     _reset_and_seed(alias)

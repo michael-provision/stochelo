@@ -970,6 +970,7 @@ pub mod py_fast_filter {
                 has_window: false,
                 types,
                 annotations: eff_ann,
+                aggregate_aliases: HashSet::new(),
                 allow_mv: allow_multi_valued,
                 for_join_on: allow_multi_valued,
                 allow_outer_ref: false,
@@ -1130,6 +1131,7 @@ pub mod py_fast_filter {
         pub(crate) has_window: bool,
         pub(crate) types: &'a FastFilterTypes,
         pub(crate) annotations: Option<&'a Bound<'py, PyDict>>,
+        pub(crate) aggregate_aliases: HashSet<String>,
         pub(crate) allow_mv: bool,
         pub(crate) for_join_on: bool,
         pub(crate) allow_outer_ref: bool,
@@ -1407,6 +1409,7 @@ pub mod py_fast_filter {
                 has_window: false,
                 types,
                 annotations: None,
+                aggregate_aliases: HashSet::new(),
                 allow_mv: true,
                 for_join_on: true,
                 allow_outer_ref: false,
@@ -1427,6 +1430,14 @@ pub mod py_fast_filter {
                 return Ok(true);
             }
             val.is_instance(self.types.queryset_cls.bind(self.py))
+        }
+
+        pub(crate) fn references_aggregate(&self, name: &str) -> bool {
+            !self.aggregate_aliases.is_empty()
+                && (self.aggregate_aliases.contains(name)
+                    || name
+                        .match_indices("__")
+                        .any(|(idx, _)| self.aggregate_aliases.contains(&name[..idx])))
         }
 
         #[inline]
@@ -2331,7 +2342,7 @@ pub mod py_fast_filter {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 let f_name = name_any.cast::<PyString>()?.to_str()?;
-                if f_name.is_empty() {
+                if f_name.is_empty() || self.references_aggregate(f_name) {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 if !f_name.contains("__") {
@@ -3048,7 +3059,10 @@ pub mod py_fast_filter {
                 }
                 let mut mapping: HashMap<String, ColRef> = HashMap::with_capacity(unbound.len());
                 for (ref_name, lhs_kind) in unbound {
-                    if ref_name.contains("__") || self.is_annotated_name(ref_name)? {
+                    if ref_name.contains("__")
+                        || self.is_annotated_name(ref_name)?
+                        || self.references_aggregate(ref_name)
+                    {
                         return Ok(None);
                     }
                     let Some(outer_field) = self.base_schema.get_field(ref_name) else {
@@ -3598,7 +3612,7 @@ pub mod py_fast_filter {
             under_negation: bool,
             current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
-            if key.is_empty() || is_prohibited_filter_kwarg(key) {
+            if key.is_empty() || is_prohibited_filter_kwarg(key) || self.references_aggregate(key) {
                 return Ok(AtomCompileResult::Fallback);
             }
 
@@ -4087,6 +4101,7 @@ pub mod py_fast_filter {
             has_window: false,
             types,
             annotations: eff_ann,
+            aggregate_aliases: HashSet::new(),
             allow_mv: true,
             for_join_on: false,
             allow_outer_ref: true,

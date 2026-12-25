@@ -379,7 +379,7 @@ pub mod py_fast_agg {
         allow_other_col: bool,
         allow_mv: bool,
     ) -> PyResult<Option<(ColRef, u8, Option<usize>)>> {
-        if f_name.is_empty() {
+        if f_name.is_empty() || ctx.references_aggregate(f_name) {
             return Ok(None);
         }
         if !f_name.contains("__") {
@@ -1167,6 +1167,9 @@ pub mod py_fast_agg {
                 empty_defaults_vec.push(empty_default);
             } else {
                 return Ok(None);
+            }
+            if aliases_vec.len() < total {
+                ctx.aggregate_aliases.insert(alias);
             }
         }
 
