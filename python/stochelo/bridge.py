@@ -299,42 +299,72 @@ def materialize_q_in_iterables(q_obj: Any) -> tuple[Any, bool]:
     return Q.create(new_children, connector=q_obj.connector, negated=q_obj.negated), True
 
 
-def _snapshot_filter_value(value: Any, lookup: str = "") -> Any:
-    if type(value) is Q:
+_SNAPSHOT_EXPRESSIONS = _SUPPORTED_AGG_TYPE_SET | {
+    Value, CombinedExpression, Case, When, AggregateFilter, AggregateOrderBy
+}
+
+
+def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
+    cls = type(value)
+    if value is None:
+        return None
+    if cls is F:
+        return F(value.name)
+    if cls is Q:
         children = []
         for child in value.children:
             if isinstance(child, tuple):
                 key, rhs = child
-                child = (key, _snapshot_filter_value(rhs, key))
+                child = (key, _snapshot_query_value(rhs, key))
             else:
-                child = _snapshot_filter_value(child)
+                child = _snapshot_query_value(child)
             children.append(child)
         return Q.create(children, connector=value.connector, negated=value.negated)
-    if isinstance(value, QuerySet):
+    if cls is FilteredRelation:
+        snapshot = value.clone()
+        snapshot.condition = _snapshot_query_value(value.condition)
+        return snapshot
+    if cls in _SNAPSHOT_EXPRESSIONS:
+        snapshot = object.__new__(cls)
+        state = value.__getstate__()
+        if "extra" in state:
+            state["extra"] = state["extra"].copy()
+        if cls in _SUPPORTED_AGG_TYPE_SET and state.get("default") is not None:
+            state["default"] = _snapshot_query_value(state["default"])
+        snapshot.__dict__ = state
+        if cls is Value:
+            return snapshot
+    elif isinstance(value, QuerySet):
         return QuerySet._clone(value)
-    if isinstance(value, models.Model):
-        snapshot = object.__new__(type(value))
+    elif isinstance(value, models.Model):
+        snapshot = object.__new__(cls)
         snapshot.__dict__ = value.__dict__.copy()
         return snapshot
-    if isinstance(value, (F, Subquery)):
+    elif isinstance(value, (F, Subquery)):
         return value.copy()
-    if isinstance(value, BaseExpression):
+    elif isinstance(value, BaseExpression):
         snapshot = value.copy()
-        sources = value.get_source_expressions()
-        if sources:
-            snapshot.set_source_expressions([_snapshot_filter_value(item) for item in sources])
-        return snapshot
-    if lookup.endswith(("__in", "__range")) and is_supported_in_iterable(value):
-        return tuple(_snapshot_filter_value(item) for item in value)
-    return value
+    elif lookup.endswith(("__in", "__range")) and is_supported_in_iterable(value):
+        return tuple(_snapshot_query_value(item) for item in value)
+    else:
+        return value
+    sources = value.get_source_expressions()
+    if sources:
+        snapshot.set_source_expressions([_snapshot_query_value(item) for item in sources])
+    return snapshot
+
+
+def snapshot_query_args(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    saved_args = tuple(_snapshot_query_value(arg) for arg in args) if args else args
+    return saved_args, {key: _snapshot_query_value(value, key) for key, value in kwargs.items()}
 
 
 def snapshot_filter_payload(
     negate: bool, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[bool, tuple[Any, ...], dict[str, Any]]:
-    return negate, tuple(_snapshot_filter_value(arg) for arg in args), {
-        key: _snapshot_filter_value(value, key) for key, value in kwargs.items()
-    }
+    return negate, *snapshot_query_args(args, kwargs)
 
 
 def materialize_filter_args_kwargs(

@@ -806,6 +806,76 @@ def test_negated_exists_filter_replay_copies_the_inner_query():
     assert W11Book.objects.get(pk=data["books"][0].pk).title == data["books"][0].title
 
 
+@pytest.mark.parametrize("method", ["annotate", "alias"])
+@pytest.mark.parametrize("kind", ["field", "value", "when", "exists", "condition"])
+def test_annotation_replay_uses_the_initial_expression_for_writes(method, kind):
+    from django.test.utils import CaptureQueriesContext
+
+    data = _seed_dataset()
+    field = F("score")
+    amount = Value(5)
+    condition = Q(score=10)
+    scores = [10]
+    first = data["books"][0]
+    with stochelo.patch_django():
+        with CaptureQueriesContext(connection) as queries:
+            if kind == "field":
+                expression, expected = field, 10
+            elif kind == "value":
+                expression, expected = field + amount, 15
+            elif kind == "when":
+                expression = models.Case(models.When(condition, then=1), default=Value(0))
+                expected = 1
+            elif kind == "exists":
+                expression = Exists(
+                    W11Author.objects.filter(pk=first.author_id).filter(pk=OuterRef("author_id"))
+                )
+                expected = True
+            else:
+                expression, expected = Q(score__in=scores), True
+            grouped = W11Book.objects.annotate(total=models.Count("tags"))
+            books = getattr(grouped, method)(target=expression).filter(target=expected)
+            assert books._query is None
+            if kind == "exists":
+                expression.query.clear_where()
+            if kind == "field":
+                field.name = "small_rank"
+            amount.value = 15
+            condition.negate()
+            scores.clear()
+        assert len(queries) == 0
+        assert books.update(title="changed") == 1
+    assert list(W11Book.objects.filter(title="changed").values_list("pk", flat=True)) == [first.pk]
+
+
+@pytest.mark.parametrize("kind", ["count", "default", "join"])
+def test_annotation_replay_keeps_join_filters_and_aggregate_defaults(kind):
+    data = _seed_dataset()
+    default = Value(0)
+    condition = Q(tags__name=data["tags"][0].name)
+    with stochelo.patch_django():
+        if kind == "join":
+            books = W11Book.objects.alias(
+                matching=FilteredRelation("tags", condition=condition)
+            ).filter(matching__isnull=False)
+        elif kind == "default":
+            books = W11Book.objects.annotate(total=models.Sum("score", default=default)).filter(
+                total=0
+            )
+        else:
+            books = W11Book.objects.annotate(
+                total=models.Count("tags", filter=condition)
+            ).filter(total__gt=0)
+        assert books._query is None
+        default.value = 20
+        condition.negate()
+        restored = books.extra(where=["1=1"])
+        expected = data["books"][3:] if kind == "default" else data["books"][:2]
+        assert list(restored.order_by("pk").values_list("pk", flat=True)) == [
+            book.pk for book in expected
+        ]
+
+
 def test_rust_filter_parity_sqlite():
     data = _seed_dataset("default")
     for fn in _build_all_native_parity_cases(data):
