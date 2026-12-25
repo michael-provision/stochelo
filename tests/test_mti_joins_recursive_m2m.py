@@ -33,7 +33,7 @@ if not settings.configured:
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.contenttypes.prefetch import GenericPrefetch
-from django.db import connections, models
+from django.db import NotSupportedError, connections, models
 from django.db.models import Count, F, Max, Prefetch, Q
 from django.db.models.expressions import RawSQL
 from django.db.models.sql import Query as DjangoSQLQuery
@@ -671,6 +671,29 @@ def test_recursive_m2m_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_recursive_m2m_suite(stock_alias, stock_alias)
     _run_recursive_m2m_suite(stock_alias, uni_alias)
+
+
+def test_async_recursive_m2m_writes(pg_aliases):
+    async def write(alias):
+        people = W14Person.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            person = await people.acreate(name="first")
+            other = await people.acreate(name="second")
+            await person.friends.aadd(person, other)
+            assert await person.friends.acount() == 2
+            assert [obj async for obj in other.friends.all()] == [person]
+            await other.friends.aremove(person)
+            assert [obj async for obj in person.friends.all()] == [person]
+            await person.idols.aadd(other)
+            assert not await other.idols.aexists()
+            assert [obj async for obj in other.stalkers.all()] == [person]
+            with pytest.raises(NotSupportedError, match="aatomic"):
+                await person.colleagues.aadd(other)
+            assert not await W14Colleague.objects.using(alias).filter(first=person).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in pg_aliases:
+            asyncio.run(write(alias))
 
 
 def test_recursive_m2m_postgres(pg_aliases):

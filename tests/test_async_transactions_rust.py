@@ -35,7 +35,7 @@ from django.db import (
     transaction,
 )
 from django.db.models import Count, F, Sum
-from django.db.models.signals import pre_save
+from django.db.models.signals import m2m_changed, pre_save
 from django.db.transaction import TransactionManagementError
 from django.test.utils import isolate_apps
 import psycopg
@@ -1439,6 +1439,92 @@ def test_aatomic_requires_patched_orm(pg_aliases):
         stochelo.install()
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_aatomic_many_to_many_writes(pg_aliases, backend, reverse):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    tags = AsyncTxTag.objects.using(alias)
+    account = accounts.create(code="a", created_at=_base_dt())
+    tag = tags.create(code="a", label="a")
+    account.tags.add(tag)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            if reverse:
+                owner = await tags.prefetch_related("accounts").aget(pk=tag.pk)
+                manager = owner.accounts
+                defaults = {"created_at": _base_dt(), "note": "new"}
+                other = await accounts.acreate(code="b", **defaults)
+                current = account
+            else:
+                owner = await accounts.prefetch_related("tags").aget(pk=account.pk)
+                manager = owner.tags
+                defaults = {"label": "new"}
+                other = await tags.acreate(code="b", **defaults)
+                current = tag
+            with pytest.raises(IntegrityError):
+                await manager.aupdate_or_create(code="b", defaults=defaults)
+            assert await manager.acount() == 1
+            await manager.aadd(current, other.pk, other)
+            assert await manager.acount() == 2
+            assert await manager.aget_or_create(code="b", defaults=defaults) == (other, False)
+            await manager.aremove(current.pk)
+            assert [obj async for obj in manager.all()] == [other]
+            new = await manager.acreate(code="c", **defaults)
+            obj, created = await manager.aupdate_or_create(code="d", defaults=defaults)
+            assert created and await manager.acount() == 3
+            await manager.aset([current, new.pk, new])
+            assert [item async for item in manager.order_by("code")] == [current, new]
+            await manager.aset(manager.filter(code="c"), clear=True)
+            assert [item async for item in manager.all()] == [new]
+            await manager.aclear()
+            assert not await manager.aexists()
+            await manager.aadd(obj)
+
+    asyncio.run(write())
+    related = tag.accounts if reverse else account.tags
+    assert list(related.values_list("code", flat=True)) == ["d"]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_aatomic_concurrent_many_to_many_writes(pg_aliases):
+    alias = pg_aliases["uni"]
+    account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
+    tags = AsyncTxTag.objects.using(alias).bulk_create(
+        [AsyncTxTag(code=str(i), label="tag") for i in range(10)]
+    )
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await asyncio.gather(*(account.tags.aadd(tag) for tag in tags))
+            assert await account.tags.acount() == len(tags)
+            await asyncio.gather(*(account.tags.aremove(tag) for tag in tags[::2]))
+
+    asyncio.run(write())
+    assert list(account.tags.order_by("pk")) == tags[1::2]
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_aatomic_failed_many_to_many_set_rolls_back_removals(pg_aliases, clear):
+    alias = pg_aliases["uni"]
+    account = AsyncTxAccount.objects.using(alias).create(code="keep", created_at=_base_dt())
+    tag = AsyncTxTag.objects.using(alias).create(code="keep", label="keep")
+    account.tags.add(tag)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(ValueError):
+                    await account.tags.aset([AsyncTxTag()], clear=clear)
+                with pytest.raises(TransactionManagementError):
+                    await account.tags.acount()
+            assert await account.tags.acount() == 1
+
+    asyncio.run(write())
+    assert list(account.tags.all()) == [tag]
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("relation", ["forward", "reverse", "foreign_key"])
 def test_related_manager_writes_cannot_escape_aatomic(pg_aliases, backend, relation):
@@ -1477,7 +1563,15 @@ def test_related_manager_writes_cannot_escape_aatomic(pg_aliases, backend, relat
                 await manager.aupdate_or_create(code="e", defaults=defaults)
             assert await manager.acount() == 1
 
-    asyncio.run(write())
+    def reject_change(**kwargs):
+        pytest.fail("unexpected relationship signal")
+
+    through = AsyncTxAccount.tags.through
+    m2m_changed.connect(reject_change, sender=through)
+    try:
+        asyncio.run(write())
+    finally:
+        m2m_changed.disconnect(reject_change, sender=through)
     assert list(manager.all()) == [current]
     assert accounts.count() == tags.count() == 2
 
