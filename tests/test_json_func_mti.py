@@ -748,6 +748,28 @@ def test_db_functions_sqlite(sqlite_aliases):
     _run_db_functions_suite(stock_alias, uni_alias, is_postgres=False)
 
 
+def test_sqlite_math_in_filters_and_updates(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _seed_metrics(stock_alias)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        metrics = W13Metric.objects.using(uni_alias)
+        half = Ceil("f1") / 2
+        selected = metrics.annotate(rounded=half).filter(rounded__gt=0.25)
+        assert selected.count() == 3
+        assert selected.update(f2=half) == 3
+
+    values = W13Metric.objects.using(stock_alias).exclude(f1=None).values_list("f2", flat=True)
+    assert list(values) == [0.5, 0.5, 0.5]
+
+
+def test_sqlite_math_domain_errors_return_null(sqlite_aliases):
+    stock_alias, uni_alias = sqlite_aliases
+    _seed_metrics(stock_alias)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        metrics = W13Metric.objects.using(uni_alias).annotate(root=Sqrt("i1"))
+        assert metrics.get(i1=-9).root is None
+
+
 def test_db_functions_postgres(pg_aliases):
     stock_alias, uni_alias = pg_aliases
     _run_db_functions_suite(stock_alias, stock_alias, is_postgres=True)
