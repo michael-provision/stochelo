@@ -1616,7 +1616,9 @@ def test_foreign_object_key_filters_select_related(request, fixture):
 
     scenario(stock)
     with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
         scenario(native)
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):

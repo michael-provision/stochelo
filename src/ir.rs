@@ -841,17 +841,6 @@ impl FilterNode {
         }
     }
 
-    pub fn has_trimmed_join(&self, name: &str) -> bool {
-        match self {
-            Self::TrimmedJoin { key, .. } => key == name,
-            Self::Not(inner) => inner.has_trimmed_join(name),
-            Self::And(left, right) | Self::Or(left, right) => {
-                left.has_trimmed_join(name) || right.has_trimmed_join(name)
-            }
-            _ => false,
-        }
-    }
-
     fn negated_join_strict(&self, fk_name: &str) -> bool {
         match self {
             Self::TrimmedJoin { key, is_null, .. } => key == fk_name && *is_null,
@@ -1701,7 +1690,6 @@ mod tests {
         let other = predicate(false);
         let either = FilterNode::Or(Box::new(filter.clone()), Box::new(other.clone()));
         assert!(!either.join_strict("user#1"));
-        assert!(either.has_trimmed_join("user#1"));
         let both = FilterNode::And(Box::new(filter), Box::new(other));
         assert!(both.join_strict("user#1"));
     }

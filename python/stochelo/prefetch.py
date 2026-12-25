@@ -47,6 +47,7 @@ from stochelo.bridge import (
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
+    attach_select_related_joins,
     resolve_db_params,
 )
 from stochelo.coverage_ext import make_initial_plan
@@ -271,6 +272,8 @@ def _is_compatible_custom_qs(
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
     is_deferred_active = bool(deferred[0])
     joins_by_key = getattr(qs, "_native_joins", {})
+    if select_related_keys:
+        joins_by_key = joins_by_key | qs._native_related_joins
     from stochelo.patch import _resolve_deferred_projection
 
     if is_deferred_active:
@@ -1805,6 +1808,8 @@ def _prefetch_m2m(
         if source_qs is not None
         else dict(base_joins)
     )
+    if select_related_keys:
+        joined_plan, joins_by_key = attach_select_related_joins(source_qs, joined_plan, joins_by_key)
     if source_qs is not None:
         if any(
             edge.target_schema.table == m2m.through_table

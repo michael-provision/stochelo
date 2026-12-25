@@ -29,7 +29,7 @@ import psycopg
 import pytest
 
 import stochelo
-from stochelo.bridge import DeferredDbPrep
+from stochelo.bridge import DeferredDbPrep, attach_select_related_joins
 from stochelo.patch import (
     _MASK_HAS_WINDOW,
     _attach_joins_to_plan,
@@ -362,8 +362,9 @@ def _assert_qs_parity(build_qs, alias: str = "default", *, require_native: bool 
 def test_attach_joins_zero_alloc_noop_and_fused_rust_idempotence():
     with stochelo.patch_django():
         qs = W10Book.objects.select_related("publisher")
-        plan = qs._native_plan
-        existing_joins = qs._native_joins
+        assert not qs._native_plan.has_joins()
+        assert "publisher" in qs._native_related_joins
+        plan, existing_joins = attach_select_related_joins(qs, qs._native_plan, qs._native_joins)
         existing_mv = qs._native_multi_valued_joins
         assert "publisher" in existing_joins
 

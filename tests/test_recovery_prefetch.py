@@ -372,7 +372,11 @@ def test_native_queryset_deepcopy_preserves_plan_independence_and_subclasses(sql
         assert qs._query is None and qs._native_plan is not None
         assert copied._query is None and copied._native_plan is not None
         assert copied._result_cache is None and copied._prefetch_done is False
-        assert copied._native_joins is not qs._native_joins
+        assert "org" in copied._native_related_joins
+        assert copied._native_related_joins is not qs._native_related_joins
+        joined = qs.filter(org__name__startswith="Org-")
+        assert "org" in joined._native_joins
+        assert copy.deepcopy(joined)._native_joins is not joined._native_joins
 
         # Independence: mutating copied never alters qs
         narrowed = copied.filter(name="Alpha")

@@ -91,6 +91,7 @@ from stochelo.bridge import (
     _prep_write_scalar,
     apply_row_converters,
     attach_default_ordering_joins,
+    attach_select_related_joins,
     prepare_count_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
@@ -4710,6 +4711,8 @@ async def _prepare_async_prefetch_model_task(
             annotations = getattr(source_qs, "_native_annotations", None) or {}
             selected_annotations = {k: v for k, v in annotations.items() if v.selected}
             sr_keys = getattr(source_qs, "_native_select_related", ())
+            if sr_keys:
+                exec_plan, base_joins = attach_select_related_joins(source_qs, exec_plan, base_joins)
             gb_items = getattr(source_qs, "_native_group_by", ())
             ord_joins = None if clear_ordering else getattr(source_qs, "_native_order_joins", None)
             sr_restricted = bool(getattr(source_qs, "_native_select_related_restricted", True))
@@ -4884,6 +4887,8 @@ async def _prepare_async_prefetch_m2m_task(
     select_related_keys = (
         getattr(source_qs, "_native_select_related", ()) if source_qs is not None else ()
     )
+    if select_related_keys:
+        joined_plan, joins_by_key = attach_select_related_joins(source_qs, joined_plan, joins_by_key)
     for jk in select_related_keys:
         edge = joins_by_key.get(jk)
         if edge is None:
@@ -6013,6 +6018,8 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
 
     joins_by_key: dict[str, JoinEdge] = getattr(qs, "_native_joins", {})
     select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
+    if select_related_keys:
+        plan, joins_by_key = attach_select_related_joins(qs, plan, joins_by_key)
     annotations = getattr(qs, "_native_annotations", {})
     selected_annotations = {k: v for k, v in annotations.items() if v.selected}
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
@@ -6712,7 +6719,7 @@ async def patched_ain_bulk_impl(
             schema,
             deferred,
             getattr(self, "_native_select_related", ()),
-            getattr(self, "_native_joins", {}),
+            getattr(self, "_native_joins", {}) | getattr(self, "_native_related_joins", {}),
             select_related_restricted=bool(
                 getattr(self, "_native_select_related_restricted", True)
             ),

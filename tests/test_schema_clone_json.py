@@ -21,7 +21,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import connections, models
+from django.db import connections, models, transaction
 from django.db.models import Avg, Case, Count, F, Max, Min, Q, Sum, Value, When
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault, Star
 from django.db.models.query import QuerySet
@@ -85,6 +85,9 @@ class W12Category(models.Model):
 
 
 class W12LegacyNode(models.Model):
+    owner = models.ForeignKey(
+        "self", default=1, db_constraint=False, on_delete=models.DO_NOTHING, related_name="+"
+    )
     slug = models.CharField(max_length=32, unique=True)
     parent = models.ForeignKey(
         "self", null=True, db_constraint=False, on_delete=models.DO_NOTHING, related_name="+"
@@ -801,9 +804,39 @@ def legacy_nodes(request):
     rows.bulk_create([
         W12LegacyNode(id=1, slug="root"),
         W12LegacyNode(id=2, slug="linked", parent_id=1, reference_id="root"),
-        W12LegacyNode(id=3, slug="missing", parent_id=99, reference_id="unknown"),
+        W12LegacyNode(id=3, slug="missing", parent_id=99, owner_id=99, reference_id="unknown"),
     ])
     return rows.order_by("id")
+
+
+def test_select_related_only_joins_when_fetching_models(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes.select_related("owner")
+        with transaction.atomic(using=rows.db):
+            result = (
+                [(row.pk, row.owner.slug) for row in rows.all()],
+                [row.pk for row in rows.iterator(chunk_size=1)],
+                rows.count(),
+                rows.filter(id=3).exists(),
+                list(rows.values_list("owner__pk", flat=True)),
+                list(rows.filter(owner__slug="root").values_list("id", flat=True)),
+                list(rows.select_related(None).values_list("id", flat=True)),
+                rows.aggregate(total=Count("id")),
+                rows.filter(id=3).update(slug="changed"),
+                legacy_nodes.get(id=3).slug,
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return result
+
+    expected = scenario()
+    assert expected == (
+        [(1, "root"), (2, "root")], [1, 2], 3, True, [1, 1, 99], [1, 2], [1, 2, 3],
+        {"total": 3}, 1, "changed",
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_foreign_key_target_columns(legacy_nodes):
