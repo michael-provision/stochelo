@@ -20,7 +20,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import DataError, IntegrityError, connections, models, transaction
+from django.db import DataError, IntegrityError, NotSupportedError, connections, models, transaction
 from django.db.models import (
     Avg,
     Case,
@@ -35,6 +35,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce, Concat, Length, Lower, MD5, Repeat, Reverse, Upper
+from django.db.models.signals import pre_delete
 from django.db.transaction import TransactionManagementError
 from django.test.utils import CaptureQueriesContext
 import pytest
@@ -822,6 +823,84 @@ def test_async_postgres_float_zero_sign(pg_unified, batch_size):
             assert [(await members.aget(pk=obj.pk)).ratio.hex() for obj in rows] == [0.0.hex()] * 3
             single = await members.acreate(name="single", ratio="-0.0")
             assert (await members.aget(pk=single.pk)).ratio.hex() == 0.0.hex()
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+
+
+@pytest.mark.parametrize("shape", ["instance", "queryset", "join", "prefetch"])
+def test_async_leaf_cascade(pg_unified, shape):
+    alias, _ = pg_unified
+    members = S13Member.objects.using(alias)
+    items = S13Item.objects.using(alias)
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            obj = await members.acreate(name="leaf-cascade")
+            pk = obj.pk
+            other = await members.acreate(name="keep-leaf")
+            await items.acreate(member=obj, title="delete-1")
+            await items.acreate(member=obj, title="delete-2")
+            await items.acreate(member=other, title="keep")
+            orphan = await items.acreate(title="orphan")
+            rows = members.filter(pk=pk)
+            if shape == "instance":
+                result = await obj.adelete(using=alias)
+                assert obj.pk is None
+            elif shape == "join":
+                result = await rows.filter(s13item__title__startswith="delete-").adelete()
+            elif shape == "prefetch":
+                result = await rows.prefetch_related("s13item_set").adelete()
+            else:
+                result = await rows.adelete()
+            assert result == (3, {S13Item._meta.label: 2, S13Member._meta.label: 1})
+            assert not await rows.aexists()
+            assert not await items.filter(member_id=pk).aexists()
+            assert await items.filter(member=other).acount() == 1
+            assert await items.filter(pk=orphan.pk).aexists()
+            assert await rows.adelete() == (0, {})
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+    assert not members.filter(name="keep-leaf").exists()
+
+
+@pytest.mark.parametrize("sender", [S13Member, S13Item])
+def test_async_leaf_cascade_respects_new_signals(pg_unified, sender):
+    alias, _ = pg_unified
+
+    class Rollback(Exception):
+        pass
+
+    def reject_delete(**kwargs):
+        pytest.fail("unexpected delete")
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            members = S13Member.objects.using(alias)
+            items = S13Item.objects.using(alias)
+            obj = await members.acreate(name="leaf-signals")
+            await items.acreate(member=obj, title="keep")
+            assert await members.filter(pk=-1).adelete() == (0, {})
+            pre_delete.connect(reject_delete, sender=sender)
+            try:
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await members.filter(pk=obj.pk).adelete()
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await obj.adelete(using=alias)
+                assert await items.filter(member=obj).acount() == 1
+            finally:
+                pre_delete.disconnect(reject_delete, sender=sender)
+            assert (await obj.adelete(using=alias))[0] == 2
             raise Rollback
 
     with stochelo.patch_django(), stochelo.direct_driver():
