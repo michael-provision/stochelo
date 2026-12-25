@@ -1337,6 +1337,42 @@ def test_sqlite_column_converters_follow_django_options(monkeypatch, tmp_path, d
     assert read("stochelo.backends.sqlite3") == read("django.db.backends.sqlite3")
 
 
+@pytest.mark.parametrize(
+    "query, change, columns, rows",
+    [
+        ("SELECT * FROM t", "ADD COLUMN label TEXT DEFAULT 'new'", ("x", "y", "label"), [(1, 2, "new")]),
+        ("SELECT * FROM t", "DROP COLUMN y", ("x",), [(1,)]),
+        ("SELECT * FROM t WHERE 0", "RENAME COLUMN y TO z", ("x", "z"), []),
+        ("UPDATE t SET x = x + 1 RETURNING *", "ADD COLUMN z INT", ("x", "y", "z"), [(3, 2, None)]),
+    ],
+)
+def test_sqlite_cached_query_after_external_schema_change(tmp_path, query, change, columns, rows):
+    path = str(tmp_path / "schema.sqlite3")
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("CREATE TABLE t (x INT, y INT)")
+        other.execute("INSERT INTO t VALUES (1, 2)")
+        with closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as conn:
+            conn.execute(query).fetchall()
+            conn.commit()
+            other.execute(f"ALTER TABLE t {change}")
+            cur = conn.execute(query)
+            assert tuple(col[0] for col in cur.description) == columns
+            assert cur.fetchall() == rows
+
+
+def test_sqlite_declared_type_after_external_schema_change(tmp_path, monkeypatch):
+    monkeypatch.setitem(sqlite3.converters, "CUSTOM", bytes.upper)
+    path = str(tmp_path / "type.sqlite3")
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("CREATE TABLE t (x TEXT)")
+        with closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as conn:
+            assert conn.execute("SELECT x FROM t").fetchall() == []
+            other.execute("DROP TABLE t")
+            other.execute("CREATE TABLE t (x CUSTOM)")
+            other.execute("INSERT INTO t VALUES ('new')")
+            assert conn.execute("SELECT x FROM t").fetchall() == [(b"NEW",)]
+
+
 def test_sqlite_column_converters_run_on_fetch_and_allow_retry(monkeypatch):
     seen = []
 
