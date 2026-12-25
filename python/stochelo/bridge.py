@@ -2604,18 +2604,27 @@ def _select_items_to_rust(items: tuple[tuple[str, Any], ...]) -> list[tuple[str,
     return rust_items
 
 
+@dataclass(frozen=True, slots=True)
+class _SubqueryColumn:
+    value_kind: str
+    nullable: bool
+    output_type: type[models.Field] | None
+
+
 def _single_select_item_meta(
     inner_schema: ModelNativeSchema,
     item: tuple[str, Any],
     inner_joins: dict[str, JoinEdge],
-) -> tuple[str, bool] | None:
+) -> _SubqueryColumn | None:
     kind, payload = item
     if kind == "col":
         jk, col = payload
         if jk is None:
             spec = inner_schema.local_fields_by_column[col]
             vk = _field_value_kind(spec)
-            return (vk, spec.nullable) if vk != "other" else None
+            if vk == "other":
+                return None
+            return _SubqueryColumn(vk, spec.nullable, _column_output_type(spec))
         edge = inner_joins[jk]
         spec = edge.target_schema.local_fields_by_column[col]
         vk = _field_value_kind(spec)
@@ -2627,17 +2636,17 @@ def _single_select_item_meta(
             p_edge = inner_joins[cur_parent]
             eff_null = eff_null or p_edge.nullable
             cur_parent = p_edge.parent_join_key
-        return (vk, eff_null)
+        return _SubqueryColumn(vk, eff_null, _column_output_type(spec))
     if kind == "expr":
         _, scalar_meta = payload
         if scalar_meta.value_kind in ("other", "null"):
             return None
-        return (scalar_meta.value_kind, scalar_meta.nullable)
+        return _SubqueryColumn(scalar_meta.value_kind, scalar_meta.nullable, scalar_meta.output_type)
     if kind == "agg":
         agg_meta: AggMeta = payload
         if agg_meta.value_kind == "other":
             return None
-        return (agg_meta.value_kind, agg_meta.nullable)
+        return _SubqueryColumn(agg_meta.value_kind, agg_meta.nullable, agg_meta.output_type)
     return None
 
 
@@ -3172,26 +3181,26 @@ def build_native_subquery_plan(
     outer_ctx: OuterRefContext | None = None,
     in_target_column: str | None = None,
     subquery_dbs: set[str] | None = None,
-) -> tuple[NativeQueryPlan | None, str | None, bool, str | None]:
+) -> tuple[NativeQueryPlan | None, _SubqueryColumn | None, str | None]:
     explicit_out: Any = None
     if isinstance(subq_or_qs, Subquery):
         if type(subq_or_qs) not in (Subquery, Exists):
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if getattr(subq_or_qs, "extra", None):
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if subq_or_qs.template != type(subq_or_qs).template:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if "query" in subq_or_qs.__dict__:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         inner_qs = subq_or_qs.__dict__.get("_native_subquery_qs")
         if inner_qs is None:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if type(subq_or_qs) is Subquery:
             explicit_out = _get_explicit_output_field(subq_or_qs)
     elif isinstance(subq_or_qs, QuerySet):
         inner_qs = subq_or_qs
     else:
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
 
     if (
         getattr(inner_qs, "_deferred_filter", None) is not None
@@ -3210,14 +3219,14 @@ def build_native_subquery_plan(
             if getattr(recovered_inner, "_native_plan", None) is not None:
                 inner_qs = recovered_inner
             else:
-                return None, None, True, "direct_query_access"
+                return None, None, "direct_query_access"
         else:
-            return None, None, True, "direct_query_access"
+            return None, None, "direct_query_access"
 
     inner_plan: NativeQueryPlan | None = getattr(inner_qs, "_native_plan", None)
     inner_schema: ModelNativeSchema | None = getattr(inner_qs, "_native_schema", None)
     if inner_plan is None or inner_schema is None:
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
 
     local_sub_dbs: set[str] = set()
     inner_db = getattr(inner_qs, "_db", None)
@@ -3249,7 +3258,7 @@ def build_native_subquery_plan(
             inner_qs, inner_schema, next_outer_ctx, subquery_dbs=local_sub_dbs
         )
         if reason is not None or inner_plan is None or inner_select_items is None:
-            return None, None, True, reason or "has_annotations_or_expressions"
+            return None, None, reason or "has_annotations_or_expressions"
         _record_edges(outer_required_joins, list(local_outer_joins.values()))
     else:
         inner_plan = inner_plan.clone_plan()
@@ -3261,15 +3270,15 @@ def build_native_subquery_plan(
         has_expr_order = bool(getattr(inner_qs, "_native_has_expr_order", False))
 
     if local_sub_dbs and subquery_dbs is None:
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
 
     if inner_plan.subquery_depth() > sys.getrecursionlimit() // 16:
         raise RecursionError("Maximum recursion depth exceeded: too many subqueries.")
 
     if inner_plan.has_distinct_on():
-        return None, None, True, "distinct_on_fields"
+        return None, None, "distinct_on_fields"
     if inner_plan.has_qualify():
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
     if (getattr(inner_qs, "_native_state_mask", 0) & 64) or (
         getattr(inner_qs, "_native_has_outer_ref", False)
         and inner_plan.window_feature_flags()[0]
@@ -3282,20 +3291,20 @@ def build_native_subquery_plan(
         and not order_explicit
         and (not inner_plan.has_group_by() or inner_plan.is_distinct())
     ):
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
 
     if for_exists:
         if inner_plan.is_distinct() and inner_plan.is_sliced():
-            return None, None, True, "distinct_on_fields"
+            return None, None, "distinct_on_fields"
         if inner_plan.is_sliced() and has_expr_order:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if inner_plan.is_sliced():
             inner_plan, inner_joins = attach_default_ordering_joins(
                 inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
             )
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
-        return inner_plan, "bool", False, None
+        return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None
 
     if for_in:
         if not inner_plan.is_sliced():
@@ -3309,32 +3318,35 @@ def build_native_subquery_plan(
             )
         if not has_values:
             if inner_plan.is_sliced() and has_expr_order:
-                return None, None, True, "has_annotations_or_expressions"
+                return None, None, "has_annotations_or_expressions"
             if in_target_column is not None:
                 target_spec = inner_schema.fields_by_column.get(in_target_column)
                 if target_spec is None:
-                    return None, None, True, "has_annotations_or_expressions"
+                    return None, None, "has_annotations_or_expressions"
             else:
                 target_spec = inner_schema.pk_spec
             target_ref = (target_spec.parent_join_key, target_spec.column)
             inner_plan = inner_plan.with_select_columns([target_ref])
             target_kind = _field_value_kind(target_spec)
             if target_kind == "other":
-                return None, None, True, "has_annotations_or_expressions"
+                return None, None, "has_annotations_or_expressions"
             if inner_plan.is_distinct():
                 selected_refs = {target_ref}
                 if has_expr_order or any(
                     ref not in selected_refs for ref in inner_plan.effective_order_refs()
                 ):
-                    return None, None, True, "distinct_on_fields"
+                    return None, None, "distinct_on_fields"
             if local_sub_dbs and subquery_dbs is not None:
                 subquery_dbs.update(local_sub_dbs)
-            return inner_plan, target_kind, target_spec.nullable, None
+            column = _SubqueryColumn(
+                target_kind, target_spec.nullable, _column_output_type(target_spec)
+            )
+            return inner_plan, column, None
         if len(inner_select_items) != 1:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         meta = _single_select_item_meta(inner_schema, inner_select_items[0], inner_joins)
         if meta is None:
-            return None, None, True, "has_annotations_or_expressions"
+            return None, None, "has_annotations_or_expressions"
         if inner_plan.is_distinct():
             selected_refs = {
                 payload for kind, payload in inner_select_items if kind == "col"
@@ -3342,21 +3354,20 @@ def build_native_subquery_plan(
             if has_expr_order or any(
                 ref not in selected_refs for ref in inner_plan.effective_order_refs()
             ):
-                return None, None, True, "distinct_on_fields"
-        vk, col_nullable = meta
+                return None, None, "distinct_on_fields"
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
-        return inner_plan, vk, col_nullable, None
+        return inner_plan, meta, None
 
     # Scalar Subquery(qs)
     if not has_values or len(inner_select_items) != 1:
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
     if (
         inner_schema.has_unsupported_default_ordering
         and not order_explicit
         and (not inner_plan.has_group_by() or inner_plan.is_distinct())
     ):
-        return None, None, True, "has_annotations_or_expressions"
+        return None, None, "has_annotations_or_expressions"
     inner_plan, inner_joins = attach_default_ordering_joins(
         inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
     )
@@ -3365,19 +3376,18 @@ def build_native_subquery_plan(
         if has_expr_order or any(
             ref not in selected_refs for ref in inner_plan.effective_order_refs()
         ):
-            return None, None, True, "distinct_on_fields"
+            return None, None, "distinct_on_fields"
     meta = _single_select_item_meta(inner_schema, inner_select_items[0], inner_joins)
     if meta is None:
-        return None, None, True, "has_annotations_or_expressions"
-    vk, _ = meta
+        return None, None, "has_annotations_or_expressions"
     if explicit_out is not None:
         out_kind = _output_field_value_kind(explicit_out)
         if out_kind is None:
-            return None, None, True, "has_annotations_or_expressions"
-        vk = out_kind
+            return None, None, "has_annotations_or_expressions"
+        meta = _SubqueryColumn(out_kind, meta.nullable, type(explicit_out))
     if local_sub_dbs and subquery_dbs is not None:
         subquery_dbs.update(local_sub_dbs)
-    return inner_plan, vk, True, None
+    return inner_plan, meta, None
 
 
 _SQLITE_JSON_DATATYPE_STRINGS = frozenset({"null", "false", "true"})
@@ -5419,7 +5429,7 @@ def build_native_scalar_expr(
         )
 
     if expr_type is Subquery or isinstance(expr, QuerySet):
-        sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+        sub_plan, column, reason = build_native_subquery_plan(
             expr,
             schema,
             annotations,
@@ -5429,8 +5439,9 @@ def build_native_scalar_expr(
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
         )
-        if reason is not None or sub_plan is None or sub_kind is None:
+        if reason is not None or sub_plan is None or column is None:
             return None, reason or "has_annotations_or_expressions"
+        sub_kind = column.value_kind
         explicit_out = _get_explicit_output_field(expr) if expr_type is Subquery else None
         coerce_kind = (
             _output_field_value_kind(explicit_out)
@@ -5448,6 +5459,7 @@ def build_native_scalar_expr(
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.subquery(sub_plan),
+                output_type=column.output_type,
                 value_kind=sub_kind,
                 is_col=False,
                 nullable=True,
@@ -5457,7 +5469,7 @@ def build_native_scalar_expr(
         )
 
     if expr_type is Exists:
-        sub_plan, _, _, reason = build_native_subquery_plan(
+        sub_plan, _, reason = build_native_subquery_plan(
             expr,
             schema,
             annotations,
@@ -5481,7 +5493,7 @@ def build_native_scalar_expr(
 
     if expr_type is NegatedExpression:
         if type(expr.expression) is Exists:
-            sub_plan, _, _, reason = build_native_subquery_plan(
+            sub_plan, _, reason = build_native_subquery_plan(
                 expr.expression,
                 schema,
                 annotations,
@@ -7417,7 +7429,7 @@ def _build_col_in_subquery_filter(
         and issubclass(value.model, spec.field.related_model)
     ):
         in_target_column = spec.field.target_field.column
-    sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
+    sub_plan, column, reason = build_native_subquery_plan(
         value,
         schema,
         annotations,
@@ -7428,9 +7440,9 @@ def _build_col_in_subquery_filter(
         in_target_column=in_target_column,
         subquery_dbs=subquery_dbs,
     )
-    if reason is not None or sub_plan is None or sub_kind is None:
+    if reason is not None or sub_plan is None or column is None:
         return None, reason or "has_annotations_or_expressions"
-    if not _kinds_comparable(lhs_kind, sub_kind):
+    if not _kinds_comparable(lhs_kind, column.value_kind):
         return None, "has_annotations_or_expressions"
     return NativeFilter.in_subquery(spec.column, sub_plan, join_key), None
 
@@ -7473,7 +7485,7 @@ def _build_reverse_rel_in_subquery(
         return _build_combinator_in_subquery_filter(
             pk_spec.column, lhs_kind, value, join_key, subquery_dbs
         )
-    sub_plan, sub_kind, sub_nullable, reason = build_native_subquery_plan(
+    sub_plan, column, reason = build_native_subquery_plan(
         value,
         schema,
         annotations,
@@ -7483,9 +7495,9 @@ def _build_reverse_rel_in_subquery(
         outer_ctx=outer_ctx,
         subquery_dbs=subquery_dbs,
     )
-    if reason is not None or sub_plan is None or sub_kind is None:
+    if reason is not None or sub_plan is None or column is None:
         return None, reason or "has_annotations_or_expressions"
-    if not _kinds_comparable(lhs_kind, sub_kind):
+    if not _kinds_comparable(lhs_kind, column.value_kind):
         return None, "has_annotations_or_expressions"
     return NativeFilter.in_subquery(pk_spec.column, sub_plan, join_key), None
 
@@ -7714,7 +7726,7 @@ def _build_annotation_filter(
                     value, "_native_has_outer_ref", False
                 ):
                     return None, None, None, "has_annotations_or_expressions"
-                sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+                sub_plan, column, reason = build_native_subquery_plan(
                     value,
                     schema,
                     annotations,
@@ -7724,9 +7736,9 @@ def _build_annotation_filter(
                     outer_ctx=outer_ctx,
                     subquery_dbs=subquery_dbs,
                 )
-                if reason is not None or sub_plan is None or sub_kind is None:
+                if reason is not None or sub_plan is None or column is None:
                     return None, None, None, reason or "has_annotations_or_expressions"
-                if not _kinds_comparable(scalar_meta.value_kind, sub_kind):
+                if not _kinds_comparable(scalar_meta.value_kind, column.value_kind):
                     return None, None, None, "has_annotations_or_expressions"
                 return _route(
                     NativeFilter.expr_in_subquery(
@@ -9188,7 +9200,7 @@ def _build_q_filter(
                 if q_sub is not None:
                     qualify_children.append(q_sub)
         elif type(child) is Exists:
-            sub_plan, _, _, reason = build_native_subquery_plan(
+            sub_plan, _, reason = build_native_subquery_plan(
                 child,
                 schema,
                 annotations,
@@ -9203,7 +9215,7 @@ def _build_q_filter(
             where_children.append(NativeFilter.exists(sub_plan))
             local_subquery_seen[0] = True
         elif type(child) is NegatedExpression and type(child.expression) is Exists:
-            sub_plan, _, _, reason = build_native_subquery_plan(
+            sub_plan, _, reason = build_native_subquery_plan(
                 child.expression,
                 schema,
                 annotations,
@@ -9218,7 +9230,7 @@ def _build_q_filter(
             where_children.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
             local_subquery_seen[0] = True
         elif type(child) is Subquery:
-            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+            sub_plan, column, reason = build_native_subquery_plan(
                 child,
                 schema,
                 annotations,
@@ -9228,7 +9240,7 @@ def _build_q_filter(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
-            if reason is not None or sub_plan is None or sub_kind != "bool":
+            if reason is not None or sub_plan is None or column is None or column.value_kind != "bool":
                 return None, None, None, reason or "has_annotations_or_expressions", False
             where_children.append(
                 NativeFilter.expr_cmp(
@@ -9241,7 +9253,7 @@ def _build_q_filter(
             )
             local_subquery_seen[0] = True
         elif type(child) is NegatedExpression and type(child.expression) is Subquery:
-            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+            sub_plan, column, reason = build_native_subquery_plan(
                 child.expression,
                 schema,
                 annotations,
@@ -9251,7 +9263,7 @@ def _build_q_filter(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
-            if reason is not None or sub_plan is None or sub_kind != "bool":
+            if reason is not None or sub_plan is None or column is None or column.value_kind != "bool":
                 return None, None, None, reason or "has_annotations_or_expressions", False
             where_children.append(
                 NativeFilter.negate(
@@ -9660,7 +9672,7 @@ def build_native_filter(
                 if q_sub is not None:
                     qualify_parts.append(q_sub)
         elif type(arg) is Exists:
-            sub_plan, _, _, reason = build_native_subquery_plan(
+            sub_plan, _, reason = build_native_subquery_plan(
                 arg,
                 schema,
                 ann_map,
@@ -9675,7 +9687,7 @@ def build_native_filter(
             where_parts.append(NativeFilter.exists(sub_plan))
             local_subquery_seen[0] = True
         elif type(arg) is NegatedExpression and type(arg.expression) is Exists:
-            sub_plan, _, _, reason = build_native_subquery_plan(
+            sub_plan, _, reason = build_native_subquery_plan(
                 arg.expression,
                 schema,
                 ann_map,
@@ -9690,7 +9702,7 @@ def build_native_filter(
             where_parts.append(NativeFilter.negate(NativeFilter.exists(sub_plan)))
             local_subquery_seen[0] = True
         elif type(arg) is Subquery:
-            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+            sub_plan, column, reason = build_native_subquery_plan(
                 arg,
                 schema,
                 ann_map,
@@ -9700,7 +9712,7 @@ def build_native_filter(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
-            if reason is not None or sub_plan is None or sub_kind != "bool":
+            if reason is not None or sub_plan is None or column is None or column.value_kind != "bool":
                 return None, None, {}, reason or "has_annotations_or_expressions", False
             where_parts.append(
                 NativeFilter.expr_cmp(
@@ -9713,7 +9725,7 @@ def build_native_filter(
             )
             local_subquery_seen[0] = True
         elif type(arg) is NegatedExpression and type(arg.expression) is Subquery:
-            sub_plan, sub_kind, _, reason = build_native_subquery_plan(
+            sub_plan, column, reason = build_native_subquery_plan(
                 arg.expression,
                 schema,
                 ann_map,
@@ -9723,7 +9735,7 @@ def build_native_filter(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
             )
-            if reason is not None or sub_plan is None or sub_kind != "bool":
+            if reason is not None or sub_plan is None or column is None or column.value_kind != "bool":
                 return None, None, {}, reason or "has_annotations_or_expressions", False
             where_parts.append(
                 NativeFilter.negate(

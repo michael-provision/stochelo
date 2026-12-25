@@ -3720,7 +3720,7 @@ def build_transform_chain_filter(
         )
 
     if terminal_lookup == "in" and isinstance(value, (QuerySet, Subquery)):
-        sub_plan, sub_kind, sub_nullable, reason = bridge.build_native_subquery_plan(
+        sub_plan, column, reason = bridge.build_native_subquery_plan(
             value,
             schema,
             annotations,
@@ -3730,11 +3730,11 @@ def build_transform_chain_filter(
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
         )
-        if reason is not None or sub_plan is None or sub_kind is None:
+        if reason is not None or sub_plan is None or column is None:
             return None, reason or "has_annotations_or_expressions"
-        if not bridge._kinds_comparable(cur_kind, sub_kind):
+        if not bridge._kinds_comparable(cur_kind, column.value_kind):
             return None, "has_annotations_or_expressions"
-        if under_negation and sub_nullable:
+        if under_negation and column.nullable:
             return None, "has_annotations_or_expressions"
         return (
             NativeFilter.expr_in_subquery(cur_expr, sub_plan, guard_lhs_null=guard_lhs_null),
