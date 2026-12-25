@@ -25,6 +25,7 @@ from django.db.backends.sqlite3.operations import (
 from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
+from stochelo import _SHARED_SQLITE
 from stochelo._native import RustSqliteSession
 from stochelo.backends._signals import send_parent_connection_created
 from stochelo.wire import register_fork_handler
@@ -577,6 +578,46 @@ def _has_custom_sqlite_factory(options: Mapping[str, Any] | None) -> bool:
     return options.get("factory") is not None
 
 
+def _sqlite_file(name):
+    from urllib.parse import unquote, urlsplit
+
+    path = os.fsdecode(name)
+    if path.startswith("file:"):
+        path = unquote(urlsplit(path).path)
+    return os.path.realpath(path)
+
+
+def _same_database(first, second):
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _needs_stdlib(settings_dict):
+    if _has_custom_sqlite_factory(settings_dict.get("OPTIONS")):
+        return True
+    name = settings_dict.get("NAME")
+    if _SHARED_SQLITE or not name or os.fsdecode(name) == ":memory:":
+        return False
+
+    from django.db import connections
+
+    path = _sqlite_file(name)
+    for config in connections.databases.values():
+        engine = config.get("ENGINE")
+        if engine == "django.db.backends.sqlite3" or (
+            engine == "stochelo.backends.sqlite3"
+            and _has_custom_sqlite_factory(config.get("OPTIONS"))
+        ):
+            other = config.get("NAME")
+            if other and os.fsdecode(other) != ":memory:" and _same_database(path, _sqlite_file(other)):
+                return True
+    return False
+
+
 class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
     Database = Database
     ops_class = RustSqliteOperations
@@ -592,13 +633,13 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         send_parent_connection_created(self, DjangoSQLiteDatabaseWrapper)
 
     def get_database_version(self):
-        if _has_custom_sqlite_factory(self.settings_dict.get("OPTIONS")):
+        if _needs_stdlib(self.settings_dict):
             return super().get_database_version()
         return RustSqliteSession.sqlite_version_info()
 
     @async_unsafe
     def get_new_connection(self, conn_params):
-        if conn_params.get("factory") is not None:
+        if conn_params.get("factory") is not None or _needs_stdlib(self.settings_dict):
             self._stochelo_rust_session = None
             return super().get_new_connection(conn_params)
         detect_types = index(conn_params.get("detect_types", _DEFAULT_DETECT_TYPES))

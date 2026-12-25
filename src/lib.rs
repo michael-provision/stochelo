@@ -16,6 +16,8 @@ pub mod pg_tls;
 pub mod plan_cache;
 pub mod plan_exec;
 pub mod router;
+#[cfg(feature = "sqlite-extension")]
+mod sqlite_runtime;
 pub mod windows;
 pub mod wire_exec;
 pub mod wire_v2;
@@ -5918,6 +5920,8 @@ pub(crate) mod py_bindings {
 
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        #[cfg(feature = "sqlite-extension")]
+        crate::sqlite_runtime::register(m)?;
         m.add("FUNCTION_UUID4", crate::coverage_ext::FUNCTION_UUID4)?;
         m.add("FUNCTION_UUID7", crate::coverage_ext::FUNCTION_UUID7)?;
         m.add(

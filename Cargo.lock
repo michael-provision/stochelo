@@ -357,6 +357,9 @@ checksum = "fbb8270bb4060bd76c6e96f20c52d80620f1d82a3470885694e41e0f81ef6fe7"
 dependencies = [
  "cc",
  "pkg-config",
+ "prettyplease",
+ "quote",
+ "syn 2.0.119",
  "vcpkg",
 ]
 
@@ -539,6 +542,16 @@ dependencies = [
  "bytes",
  "fallible-iterator 0.2.0",
  "postgres-protocol",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -867,6 +880,7 @@ dependencies = [
 name = "stochelo"
 version = "0.1.25"
 dependencies = [
+ "cc",
  "futures-util",
  "parking_lot",
  "postgres",
@@ -876,10 +890,18 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile",
  "self_cell",
+ "stochelo-sqlite-source",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "stochelo-sqlite-source"
+version = "0.0.0"
+dependencies = [
+ "libsqlite3-sys",
 ]
 
 [[package]]

@@ -171,6 +171,8 @@ pub(crate) fn has_multiple_sql_statements(sql: &str) -> bool {
     if !sql.contains(';') {
         return false;
     }
+    #[cfg(feature = "sqlite-extension")]
+    crate::sqlite_runtime::initialize();
     let sql = skip_empty_sql_statements(sql);
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -1443,11 +1445,7 @@ impl SqliteSessionCore {
         if uri {
             flags |= OpenFlags::SQLITE_OPEN_URI;
         }
-        let conn = if path == ":memory:" {
-            SqliteConnection::open_in_memory_with_flags(flags)?
-        } else {
-            SqliteConnection::open_with_flags(path, flags)?
-        };
+        let conn = crate::wire_exec::open_sqlite(path, flags)?;
         conn.busy_timeout(Duration::from_millis(timeout_ms))?;
         crate::wire_exec::register_native_sqlite_dj61_functions(&conn)?;
         conn.set_prepared_statement_cache_capacity(MAX_CACHED_STMTS);
@@ -1637,9 +1635,7 @@ impl SqliteSessionCore {
             .prepare_cached(sqlite_sql)
             .map_err(map_sqlite_wire_err)?;
         drop(cache);
-        if params.is_empty() {
-            stmt.clear_bindings();
-        } else {
+        if !params.is_empty() {
             crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
         }
         let mut rows = stmt.raw_query();
@@ -1670,9 +1666,7 @@ impl SqliteSessionCore {
         let mut stmt = conn
             .prepare_cached(sqlite_sql)
             .map_err(map_sqlite_wire_err)?;
-        if sql_params.is_empty() {
-            stmt.clear_bindings();
-        } else {
+        if !sql_params.is_empty() {
             crate::plan_exec::py_plan_exec::bind_sqlite_sql_params(
                 py,
                 &mut stmt,
@@ -1719,18 +1713,14 @@ impl SqliteSessionCore {
             .prepare_cached(scratch_sql.as_str())
             .map_err(map_sqlite_wire_err)?;
         drop(scratch_sql);
-        stmt.clear_bindings();
         if !pk_is_null {
-            if let Err(err) = crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
+            crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
                 py,
                 &mut stmt,
                 1,
                 pk_val,
                 sqlite_tz_is_utc,
-            ) {
-                stmt.clear_bindings();
-                return Err(err);
-            }
+            )?;
         }
         let mut rows = stmt.raw_query();
         f(&mut rows)
@@ -6401,7 +6391,6 @@ mod py_wire_v2 {
             stmt: &mut rusqlite::Statement<'_>,
             row: &Bound<'_, PyAny>,
         ) -> PyResult<i64> {
-            stmt.clear_bindings();
             bind_sqlite_params(py, stmt, Some(row))?;
             stmt.raw_execute()
                 .map(|n| n as i64)
@@ -7013,7 +7002,6 @@ mod py_wire_v2 {
                     SqliteSessionCore::maybe_begin_implicit_tx(conn, guard.isolation_level.as_deref(), sql)
                         .map_err(|e| sqlite_err_to_py(py, e))?;
                 }
-                stmt.clear_bindings();
                 bind_sqlite_params(py, stmt, adapted.as_ref().map(|row| row.as_any()).or(params))
             };
             let run_stmt = |stmt: &mut rusqlite::Statement<'_>| -> PyResult<SqliteExecution<'py>> {
@@ -7156,10 +7144,7 @@ mod py_wire_v2 {
                                 sql,
                                 true,
                                 |err| sqlite_err_to_py(py, err),
-                                |stmt| {
-                                    stmt.clear_bindings();
-                                    bind_sqlite_params(py, stmt, Some(row.as_any()))
-                                },
+                                |stmt| bind_sqlite_params(py, stmt, Some(row.as_any())),
                             )?,
                         };
                         let invalid = PyDict::new(py);
@@ -7642,10 +7627,7 @@ mod py_wire_v2 {
             }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
-            if params.is_empty() {
-                stmt.clear_bindings();
-            } else if bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
-                stmt.clear_bindings();
+            if !params.is_empty() && bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
                 return Ok(None);
             }
             if returning_single {
@@ -7713,10 +7695,7 @@ mod py_wire_v2 {
             drop(rewrites);
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
-            if params.is_empty() {
-                stmt.clear_bindings();
-            } else if bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
-                stmt.clear_bindings();
+            if !params.is_empty() && bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
                 return Ok(None);
             }
             let result = PyList::empty(py);
@@ -22031,7 +22010,7 @@ mod tests {
         use rusqlite::DatabaseName;
         use std::ptr::NonNull;
 
-        let src_seed = SqliteConnection::open_in_memory().unwrap();
+        let src_seed = crate::wire_exec::open_sqlite(":memory:", OpenFlags::default()).unwrap();
         src_seed
             .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
             .unwrap();
@@ -22277,7 +22256,7 @@ mod tests {
             (999, Some("a"), Some("b"))
         );
 
-        let conn = SqliteConnection::open_in_memory().unwrap();
+        let conn = crate::wire_exec::open_sqlite(":memory:", OpenFlags::default()).unwrap();
         conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
             .unwrap();
         {

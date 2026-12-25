@@ -44,4 +44,4 @@ Issues = "https://github.com/michael-provision/stochelo/issues"
 [tool.maturin]
 python-source = "python"
 module-name = "stochelo._native"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "sqlite-extension"]

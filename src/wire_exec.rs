@@ -2819,6 +2819,15 @@ pub(crate) fn register_native_sqlite_dj61_functions(
     Ok(())
 }
 
+pub(crate) fn open_sqlite(
+    path: impl AsRef<std::path::Path>,
+    flags: OpenFlags,
+) -> rusqlite::Result<SqliteConnection> {
+    #[cfg(feature = "sqlite-extension")]
+    crate::sqlite_runtime::initialize();
+    SqliteConnection::open_with_flags(path, flags)
+}
+
 struct SqliteConnEntry {
     conn: SqliteConnection,
     sql_cache: HashMap<String, (String, usize)>,
@@ -2827,12 +2836,12 @@ struct SqliteConnEntry {
 impl SqliteConnEntry {
     fn open(path: &str) -> Result<Self, WireError> {
         let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = match SqliteConnection::open_with_flags(path, rw_flags) {
+        let conn = match open_sqlite(path, rw_flags) {
             Ok(c) => c,
             Err(_) => {
                 let ro_flags =
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                SqliteConnection::open_with_flags(path, ro_flags)
+                open_sqlite(path, ro_flags)
                     .map_err(|e| WireError::ConnectionFailed(e.to_string()))?
             }
         };
@@ -5381,7 +5390,6 @@ pub mod py_wire {
     ) -> Result<(), WireError> {
         let py = params.py();
         let len = params.len();
-        stmt.clear_bindings();
         for idx in 0..len {
             let item = params
                 .get_item(idx)
@@ -6545,7 +6553,7 @@ mod tests {
         let path_str = db_path.to_str().unwrap().to_owned();
 
         {
-            let writer = SqliteConnection::open(&db_path).unwrap();
+            let writer = open_sqlite(&db_path, OpenFlags::default()).unwrap();
             writer
                 .execute_batch(
                     "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER, ratio REAL, active INTEGER);
@@ -7443,7 +7451,7 @@ mod tests {
 
     #[test]
     fn native_sqlite_dj61_uuid_and_bit_agg_functions() {
-        let conn = SqliteConnection::open_in_memory().unwrap();
+        let conn = open_sqlite(":memory:", OpenFlags::default()).unwrap();
         register_native_sqlite_dj61_functions(&conn).unwrap();
 
         let u4: String = conn.query_row("SELECT UUIDV4()", [], |r| r.get(0)).unwrap();

@@ -942,6 +942,75 @@ def test_sqlite_failed_execution_clears_previous_results(operation, sql, params,
         assert cur.fetchall() == [(3,)]
 
 
+@pytest.mark.parametrize("stock_reader", [True, False])
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("fallback", [True, False])
+def test_mixed_sqlite_aliases_respect_read_locks(tmp_path, monkeypatch, stock_reader, explicit, fallback):
+    from django.db import OperationalError
+
+    if fallback:
+        monkeypatch.setattr("stochelo.backends.sqlite3.base._SHARED_SQLITE", False)
+        monkeypatch.setattr("stochelo.wire._SHARED_SQLITE", False)
+
+    path = tmp_path / "two aliases.sqlite3"
+    stock, unified = "w20_lock_std", "w20_lock_uni"
+    reader, writer = (stock, unified) if stock_reader else (unified, stock)
+    for alias, engine, name in (
+        (stock, "django.db.backends.sqlite3", path.as_uri() if explicit else str(path)),
+        (unified, "stochelo.backends.sqlite3", path),
+    ):
+        _register_alias(alias, {"ENGINE": engine, "NAME": name, "OPTIONS": {"timeout": 0.01}})
+    try:
+        with connections[writer].schema_editor() as editor:
+            editor.create_model(W20Item)
+        rows = W20Item.objects.using(writer)
+        rows.bulk_create([W20Item(label="one"), W20Item(label="two")])
+        with connections[reader].cursor() as cursor:
+            if explicit:
+                cursor.execute("BEGIN")
+            cursor.execute("SELECT label FROM stochelo_w20_item ORDER BY id")
+            if explicit:
+                cursor.fetchall()
+            try:
+                with stochelo.patch_django(), stochelo.direct_driver():
+                    with pytest.raises(OperationalError, match="database is locked"):
+                        rows.update(label="blocked")
+            finally:
+                if explicit:
+                    cursor.execute("ROLLBACK")
+        if fallback or not stochelo._SHARED_SQLITE:
+            assert isinstance(connections[unified].connection, sqlite3.Connection)
+        else:
+            assert isinstance(connections[unified].connection, _RustSqliteDbapiConnection)
+        assert list(rows.values_list("label", flat=True)) == ["one", "two"]
+        assert rows.update(label="after") == 2
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(reader)
+        _unregister_alias(writer)
+
+
+def test_sqlite_session_with_extension_loading_disabled():
+    script = """
+import sqlite3
+import sys
+from contextlib import closing
+
+def reject_extension(event, args):
+    if event == "sqlite3.load_extension":
+        raise PermissionError("extensions disabled")
+
+sys.addaudithook(reject_extension)
+import stochelo
+from stochelo._native import RustSqliteSession
+
+assert not stochelo._SHARED_SQLITE
+with closing(RustSqliteSession(":memory:")) as session:
+    assert session.dbapi_execute("SELECT 6 * 7", ())[0] == [(42,)]
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 def test_sqlite_empty_statement_resets_results_without_updating_lastrowid():
     with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")

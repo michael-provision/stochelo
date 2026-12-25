@@ -723,7 +723,6 @@ pub(crate) mod py_plan_exec {
         opaque_values: &[Py<PyAny>],
         sqlite_tz_is_utc: bool,
     ) -> Result<(), WireError> {
-        stmt.clear_bindings();
         for (idx, param) in sql_params.iter().enumerate() {
             let bind_idx = idx + 1;
             let res = match param {
@@ -763,10 +762,7 @@ pub(crate) mod py_plan_exec {
                     None => Err(WireError::UnsupportedParam),
                 },
             };
-            if let Err(err) = res {
-                stmt.clear_bindings();
-                return Err(err);
-            }
+            res?;
         }
         Ok(())
     }
