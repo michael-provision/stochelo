@@ -6185,11 +6185,11 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
-    if qs._prefetch_related_lookups:
+    iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
+    if iterable_cls is ModelIterable and qs._prefetch_related_lookups:
         _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
         return False, None
 
-    iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
     if iterable_cls not in (
         ModelIterable,
         ValuesIterable,
@@ -6518,11 +6518,8 @@ async def try_async_wire_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_iterable")
         return False, None
 
-    prefetch_lookups = tuple(qs._prefetch_related_lookups) if qs._prefetch_related_lookups else ()
+    prefetch_lookups = tuple(qs._prefetch_related_lookups) if iterable_cls is ModelIterable else ()
     if prefetch_lookups:
-        if iterable_cls is not ModelIterable:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_non_model_iterable")
-            return False, None
         ok_pre, pre_reason = _preflight_async_prefetch_lookups(qs.model, schema, prefetch_lookups)
         if not ok_pre:
             _ASYNC_WIRE_TELEMETRY.record_fallback(pre_reason or "prefetch_related")
@@ -7202,7 +7199,9 @@ async def patched_aiterator_impl(
                             "Cannot restart a locking iterator on another connection."
                         )
                     break
-                lookups = self._prefetch_related_lookups
+                lookups = (
+                    self._prefetch_related_lookups if self._iterable_class is ModelIterable else ()
+                )
                 if len(rows) > chunk_size:
                     break
                 if cursor is not None and len(rows) < chunk_size:

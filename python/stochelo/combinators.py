@@ -324,7 +324,7 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
         return False
     if getattr(qs, "_native_has_outer_ref", False):
         return False
-    if getattr(qs, "_prefetch_related_lookups", ()):
+    if getattr(qs, "_prefetch_related_lookups", ()) and qs._iterable_class is ModelIterable:
         return False
     if getattr(qs, "_deferred_filter", None) is not None or getattr(qs, "_defer_next_filter", False):
         return False
@@ -565,7 +565,7 @@ def _init_combinator_queryset(
     qs._result_cache = None
     qs._sticky_filter = False
     qs._for_write = primary._for_write
-    qs._prefetch_related_lookups = ()
+    qs._prefetch_related_lookups = primary._prefetch_related_lookups
     qs._prefetch_done = False
     qs._known_related_objects = primary._known_related_objects
     qs._iterable_class = primary._iterable_class
