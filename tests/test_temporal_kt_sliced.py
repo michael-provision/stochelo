@@ -982,6 +982,28 @@ def _run_temporal_duration_suite(stock_alias: str, test_alias: str, *, is_unifie
     assert snap.fallback_executions == 0, f"unexpected fallback on updates on {test_alias}: {snap}"
 
 
+def test_sqlite_fractional_cast_stays_in_original_second(sqlite_aliases):
+    stock, unified = sqlite_aliases
+    _clear_tables(stock)
+    start = datetime.datetime(2025, 11, 2, 8, 59, 57, 999998, tzinfo=datetime.timezone.utc)
+    W14Schedule.objects.using(stock).create(
+        label="boundary", start=start, estimated_time=datetime.timedelta(microseconds=-2000001)
+    )
+    expected = start.replace(second=55, microsecond=999000)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        shifted = F("start") + F("estimated_time")
+        rows = W14Schedule.objects.using(unified).annotate(
+            stamp=Cast(shifted, models.DateTimeField()),
+            clock=Cast(shifted, models.TimeField()),
+        )
+        assert rows.values_list("stamp", "clock").get() == (expected, expected.time())
+        assert rows.aggregate(first=models.Min("stamp"), last=models.Max("clock")) == {
+            "first": expected,
+            "last": expected.time(),
+        }
+
+
 def test_temporal_and_duration_arithmetic_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_temporal_duration_suite(stock_alias, stock_alias, is_unified=False)
