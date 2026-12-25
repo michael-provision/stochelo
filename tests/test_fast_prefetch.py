@@ -776,6 +776,43 @@ def _run_prefetch_equivalence_suite(alias: str, *, use_direct_driver: bool) -> d
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_queries_preserve_first_parent(request, aliases, operation):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        publishers = W16Publisher.objects.using(alias)
+        north = publishers.get(code="NP")
+        south = publishers.get(code="SP")
+        north.name = "edited"
+        left = north.coded_authors.order_by()
+        right = south.coded_authors.order_by()
+        if operation == "intersection":
+            right = W16Author.objects.using(alias).filter(name__in=["Ada", "Ken"]).order_by()
+        combined = getattr(left, operation)(right).order_by("name")
+        expected = ["Ada", "Grace"] if operation == "union" else ["Ada"]
+
+        def read(authors):
+            assert [author.name for author in authors] == expected
+            assert authors[0].pub_by_code is north
+            if len(authors) == 2:
+                assert not W16Author._meta.get_field("pub_by_code").is_cached(authors[1])
+
+        async def async_read():
+            read([author async for author in combined.all()])
+
+        authors = list(combined)
+        with CaptureQueriesContext(connections[alias]) as queries:
+            read(authors)
+        assert len(queries) == 0
+        asyncio.run(async_read())
+
+    scenario(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("lookup,field", [("authors", "home_pub"), ("coded_authors", "pub_by_code")])
 def test_prefetched_reverse_filters_reuse_parent(request, aliases, lookup, field):
     standard, native, _ = request.getfixturevalue(aliases)

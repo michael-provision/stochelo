@@ -5827,6 +5827,8 @@ async def _try_async_wire_combinator_select(
             _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
         if result and HAS_FETCH_MODES and not defer_peers:
             apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
+        if result and qs._known_related_objects:
+            _apply_known_related_objects(qs, result)
     else:
         exec_items = qs._native_select_items
         visible_cols = qs._native_combinator_visible_cols
