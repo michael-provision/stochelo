@@ -913,6 +913,66 @@ def test_exact_subquery_requires_a_single_row_slice_before_sql(kind):
         assert len(queries) == 0
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda books: books.filter(missing=1),
+        lambda books: books.exclude(author__missing=1),
+        lambda books: books.filter(score__gt=None),
+        lambda books: books.filter(pk=Subquery(W11Book.objects.values("pk"))),
+        lambda books: books.order_by("missing"),
+        lambda books: books.values("missing"),
+        lambda books: books.values_list("missing", flat=True),
+        lambda books: books.alias(more=F("missing")),
+        lambda books: books.annotate(total=models.Sum("missing")),
+        lambda books: books.alias(joined=FilteredRelation("missing")),
+    ],
+)
+def test_deferred_outer_references_validate_before_sql(operation):
+    from django.core.exceptions import FieldError
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        with pytest.raises((FieldError, ValueError)) as expected:
+            operation(W11Book.objects.annotate(ref=OuterRef("pk")))
+        with stochelo.patch_django():
+            books = W11Book.objects.annotate(ref=OuterRef("pk"))
+            with pytest.raises(type(expected.value)) as actual:
+                operation(books)
+            assert actual.value.args == expected.value.args
+            assert books._query is None
+    assert len(queries) == 0
+    assert not stochelo.is_installed()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda books: books.filter(Q(pk=OuterRef("pk")) & Q(missing=1)),
+        lambda books: books.annotate(ref=OuterRef("pk"), second=F("missing")),
+        lambda books: books.order_by(OuterRef("pk"), "missing"),
+    ],
+)
+def test_mixed_outer_reference_checks_local_fields(operation):
+    from django.core.exceptions import FieldError
+
+    with stochelo.patch_django():
+        with pytest.raises(FieldError, match="missing"):
+            operation(W11Book.objects.all())
+
+
+def test_valid_deferred_outer_reference_stays_native():
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        inner = W11Book.objects.annotate(ref=OuterRef("pk")).order_by("pk").values("ref")[:1]
+        assert inner._query is None
+        authors = W11Author.objects.annotate(book_ref=Subquery(inner))
+        assert authors._query is None
+        assert list(authors.order_by("pk").values_list("book_ref", flat=True)) == [
+            author.pk for author in data["authors"]
+        ]
+
+
 def test_exact_subquery_allows_offset_and_wrapped_results():
     data = _seed_dataset()
     first, second = data["books"][:2]
