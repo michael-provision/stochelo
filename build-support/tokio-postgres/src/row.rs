@@ -341,14 +341,14 @@ mod test {
         // a server advertising two columns but sending a DataRow with a single
         // field would make column accessors index out of bounds and panic.
         let body = data_row(1, &[b""]);
-        let statement = Statement::unnamed(vec![], vec![column("a"), column("b")]);
+        let statement = Statement::unnamed(vec![], Some(vec![column("a"), column("b")]));
         assert!(Row::new(statement, body).is_err());
     }
 
     #[test]
     fn matching_data_row_field_count_is_accepted() {
         let body = data_row(2, &[b"x", b"y"]);
-        let statement = Statement::unnamed(vec![], vec![column("a"), column("b")]);
+        let statement = Statement::unnamed(vec![], Some(vec![column("a"), column("b")]));
         assert!(Row::new(statement, body).is_ok());
     }
 }

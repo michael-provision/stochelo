@@ -9,7 +9,7 @@ struct StatementInner {
     client: Weak<InnerClient>,
     name: String,
     params: Vec<Type>,
-    columns: Vec<Column>,
+    columns: Option<Vec<Column>>,
 }
 
 impl Drop for StatementInner {
@@ -40,7 +40,7 @@ impl Statement {
         inner: &Arc<InnerClient>,
         name: String,
         params: Vec<Type>,
-        columns: Vec<Column>,
+        columns: Option<Vec<Column>>,
     ) -> Statement {
         Statement(Arc::new(StatementInner {
             client: Arc::downgrade(inner),
@@ -50,7 +50,7 @@ impl Statement {
         }))
     }
 
-    pub(crate) fn unnamed(params: Vec<Type>, columns: Vec<Column>) -> Statement {
+    pub(crate) fn unnamed(params: Vec<Type>, columns: Option<Vec<Column>>) -> Statement {
         Statement(Arc::new(StatementInner {
             client: Weak::new(),
             name: String::new(),
@@ -70,7 +70,12 @@ impl Statement {
 
     /// Returns information about the columns returned when the statement is queried.
     pub fn columns(&self) -> &[Column] {
-        &self.0.columns
+        self.0.columns.as_deref().unwrap_or_default()
+    }
+
+    /// Returns the RowDescription, including an empty slice for a zero-column result.
+    pub fn row_description(&self) -> Option<&[Column]> {
+        self.0.columns.as_deref()
     }
 }
 

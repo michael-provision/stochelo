@@ -90,7 +90,7 @@ where
             Message::ParseComplete | Message::BindComplete | Message::ParameterDescription(_) => {}
             Message::NoData => {
                 return Ok(RowStream {
-                    statement: Statement::unnamed(vec![], vec![]),
+                    statement: Statement::unnamed(vec![], None),
                     responses,
                     rows_affected: None,
                 });
@@ -110,7 +110,7 @@ where
                     columns.push(column);
                 }
                 return Ok(RowStream {
-                    statement: Statement::unnamed(vec![], columns),
+                    statement: Statement::unnamed(vec![], Some(columns)),
                     responses,
                     rows_affected: None,
                 });
@@ -363,6 +363,11 @@ impl Stream for RowStream {
 }
 
 impl RowStream {
+    /// Returns the result columns, or None when the server reported NoData.
+    pub fn row_description(&self) -> Option<&[Column]> {
+        self.statement.row_description()
+    }
+
     /// Returns the number of rows affected by the query.
     ///
     /// This function will return `None` until the stream has been exhausted.

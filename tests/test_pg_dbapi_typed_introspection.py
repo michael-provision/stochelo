@@ -386,6 +386,69 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+@pytest.mark.parametrize("threshold", [0, None, 2])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_row_description_does_not_depend_on_result_size(pg_pair, threshold, server_binding):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE result_rows (n int)")
+                cur.execute("INSERT INTO result_rows VALUES (1), (2)")
+                results = []
+                for sql, params in [
+                    ("SELECT FROM result_rows", None),
+                    ("SELECT FROM result_rows WHERE n > %s", (2,)),
+                    ("SELECT n AS label, n::numeric(8, 2) AS amount FROM result_rows WHERE FALSE", None),
+                    ("UPDATE result_rows SET n=n WHERE n > %s RETURNING n", (2,)),
+                    ("WITH items AS (SELECT 1) UPDATE result_rows SET n=n WHERE false", None),
+                    ("UPDATE result_rows SET n=n WHERE n > %s /* RETURNING n */", (2,)),
+                ]:
+                    for _ in range(3):
+                        cur.execute(sql, params)
+                        if cur.description is None:
+                            with pytest.raises(ProgrammingError):
+                                cur.fetchall()
+                            results.append((cur.rowcount, None, None))
+                        else:
+                            results.append((cur.rowcount, list(map(tuple, cur.description)), cur.fetchall()))
+                cur.execute(
+                    "WITH added AS (INSERT INTO result_rows VALUES (3) RETURNING n) "
+                    "SELECT n FROM added WHERE false"
+                )
+                assert cur.description[0].name == "n"
+                assert cur.fetchall() == []
+                cur.execute("SELECT count(*) FROM result_rows")
+                assert cur.fetchone() == (3,)
+                return results
+
+    expected = read(stock)
+    assert expected[0] == (2, [], [(), ()])
+    assert read(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("projection", ["", "n::numeric(6, 2) AS amount"])
+def test_pg_empty_named_cursor_metadata(pg_pair, threshold, projection):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.ensure_connection()
+            with conn.connection.cursor(name="empty_results", withhold=True) as cur:
+                cur.execute(f"SELECT {projection} FROM generate_series(1, 0) t(n)")
+                before = None if cur.description is None else list(map(tuple, cur.description))
+                assert cur.fetchall() == []
+                return before, list(map(tuple, cur.description))
+
+    assert read(unified) == read(stock)
+
+
 @pytest.mark.parametrize("threshold", [0, None])
 def test_pg_decimal_exponent_limits(pg_pair, threshold):
     from django.db import DataError

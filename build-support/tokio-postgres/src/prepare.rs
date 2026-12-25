@@ -90,8 +90,8 @@ pub async fn prepare(
         parameters.push(type_);
     }
 
-    let mut columns = vec![];
-    if let Some(row_description) = row_description {
+    let columns = if let Some(row_description) = row_description {
+        let mut columns = vec![];
         let mut it = row_description.fields();
         while let Some(field) = it.next().map_err(Error::parse)? {
             let type_ = get_type(client, field.type_oid()).await?;
@@ -104,7 +104,10 @@ pub async fn prepare(
             };
             columns.push(column);
         }
-    }
+        Some(columns)
+    } else {
+        None
+    };
 
     Ok(Statement::new(client, name, parameters, columns))
 }

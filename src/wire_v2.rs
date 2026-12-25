@@ -10136,22 +10136,21 @@ mod py_wire_v2 {
         PyValueError::new_err(msg)
     }
 
-    fn sql_returns_rows(kw: &str, sql: &str) -> bool {
-        kw.eq_ignore_ascii_case("SELECT")
-            || kw.eq_ignore_ascii_case("WITH")
-            || kw.eq_ignore_ascii_case("VALUES")
-            || kw.eq_ignore_ascii_case("TABLE")
-            || kw.eq_ignore_ascii_case("SHOW")
-            || kw.eq_ignore_ascii_case("EXPLAIN")
-            || kw.eq_ignore_ascii_case("FETCH")
-            || contains_ascii_ignore_case(sql, "RETURNING")
+    enum DbapiOutcome {
+        NonQuery(u64),
+        Rows(Arc<Vec<PgColDesc>>, Vec<PgRow>),
+        TextRows(
+            Arc<Vec<PgColDesc>>,
+            Arc<Vec<PgType>>,
+            Vec<SimpleQueryMessage>,
+        ),
     }
 
     async fn run_dbapi_query_typed(
         client: &super::AsyncPgClient,
         pg_sql: &str,
         params: &[(PgUnnamedParam, PgType)],
-    ) -> Result<(Vec<PgRow>, Option<u64>), postgres::Error> {
+    ) -> Result<DbapiOutcome, postgres::Error> {
         let stream = client
             .query_typed_raw(
                 pg_sql,
@@ -10165,8 +10164,13 @@ mod py_wire_v2 {
         while let Some(row) = stream.try_next().await? {
             rows.push(row);
         }
-        let affected = stream.rows_affected();
-        Ok((rows, affected))
+        match stream.row_description() {
+            Some(cols) => Ok(DbapiOutcome::Rows(
+                Arc::new(super::extract_pg_col_desc(cols)),
+                rows,
+            )),
+            None => Ok(DbapiOutcome::NonQuery(stream.rows_affected().unwrap_or(0))),
+        }
     }
 
     fn bind_pg_dbapi_param_unnamed(
@@ -12274,11 +12278,6 @@ mod py_wire_v2 {
                 return Ok((out_rows, col_meta, rowcount));
             }
 
-            enum DbapiOutcome {
-                NonQuery(u64),
-                Rows(Arc<Vec<PgColDesc>>, Vec<PgRow>),
-                TextRows(Arc<Vec<PgColDesc>>, Arc<Vec<PgType>>, Vec<SimpleQueryMessage>),
-            }
 
             if no_params {
                 let outcome = py
@@ -12370,7 +12369,7 @@ mod py_wire_v2 {
                                 runtime.block_on(run_dbapi_query_typed(client, sql, &[]))
                             };
                             return match res {
-                                Ok((pg_rows, affected)) => {
+                                Ok(outcome) => {
                                     if is_set_tz {
                                         if *in_tx {
                                             *tz_changed_in_tx = true;
@@ -12383,18 +12382,7 @@ mod py_wire_v2 {
                                         );
                                     }
                                     guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
-                                    if !pg_rows.is_empty() {
-                                        let col_meta = Arc::new(super::extract_pg_col_desc(
-                                            pg_rows[0].columns(),
-                                        ));
-                                        Ok(DbapiOutcome::Rows(col_meta, pg_rows))
-                                    } else if affected.unwrap_or(0) > 0 {
-                                        Ok(DbapiOutcome::NonQuery(affected.unwrap()))
-                                    } else if sql_returns_rows(kw, sql) {
-                                        Ok(DbapiOutcome::Rows(Arc::new(Vec::new()), Vec::new()))
-                                    } else {
-                                        Ok(DbapiOutcome::NonQuery(affected.unwrap_or(0)))
-                                    }
+                                    Ok(outcome)
                                 }
                                 Err(e) if !*in_tx && is_pg_no_binary_output_err(&e) => {
                                     let (col_meta, col_types) =
@@ -12551,7 +12539,7 @@ mod py_wire_v2 {
                                     }
                                 }
                             }
-                            if col_meta.is_empty() {
+                            if stmt.row_description().is_none() {
                                 let exec_res = if let Some(ctrl_sql) = exec_ctrl {
                                     let (b_res, e_res) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
@@ -12763,7 +12751,7 @@ mod py_wire_v2 {
                         runtime.block_on(run_dbapi_query_typed(client, &pg_sql, &unnamed_params))
                     };
                     match res {
-                        Ok((pg_rows, affected)) => {
+                        Ok(outcome) => {
                             if is_set_tz {
                                 if *in_tx {
                                     *tz_changed_in_tx = true;
@@ -12776,17 +12764,7 @@ mod py_wire_v2 {
                                 );
                             }
                             guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
-                            if !pg_rows.is_empty() {
-                                let col_meta =
-                                    Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
-                                Ok(DbapiOutcome::Rows(col_meta, pg_rows))
-                            } else if affected.unwrap_or(0) > 0 {
-                                Ok(DbapiOutcome::NonQuery(affected.unwrap()))
-                            } else if sql_returns_rows(kw, sql) {
-                                Ok(DbapiOutcome::Rows(Arc::new(Vec::new()), Vec::new()))
-                            } else {
-                                Ok(DbapiOutcome::NonQuery(affected.unwrap_or(0)))
-                            }
+                            Ok(outcome)
                         }
                         Err(e) if !*in_tx && is_pg_no_binary_output_err(&e) => {
                             Err(UnnamedRetry::NoBinaryOutput(e))
@@ -13087,7 +13065,7 @@ mod py_wire_v2 {
                         let ctrl =
                             build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
                         pending_savepoint_ops.clear();
-                        if cur_col_meta.is_empty() {
+                        if cur_stmt.row_description().is_none() {
                             let exec_res = if let Some(ctrl_sql) = ctrl {
                                 let (b_res, e_res) = runtime.block_on(pipeline_ordered(
                                     client.batch_execute(&ctrl_sql),
@@ -16617,29 +16595,11 @@ mod py_wire_v2 {
                                 }
                             }
                         } else {
-                            match runtime.block_on(client.simple_query(&fetch_sql)) {
-                                Ok(msgs) => {
-                                    let mut meta: Option<Vec<PgColDesc>> = None;
-                                    for m in msgs {
-                                        if let SimpleQueryMessage::RowDescription(cols) = m {
-                                            meta = Some(
-                                                cols.iter()
-                                                    .map(|c| {
-                                                        (
-                                                            c.name().to_owned(),
-                                                            25u32,
-                                                            None,
-                                                            None,
-                                                            None,
-                                                            None,
-                                                        )
-                                                    })
-                                                    .collect(),
-                                            );
-                                        }
-                                    }
-                                    Ok(meta)
+                            match runtime.block_on(run_dbapi_query_typed(client, &fetch_sql, &[])) {
+                                Ok(DbapiOutcome::Rows(meta, _)) if !meta.is_empty() => {
+                                    Ok(Some(Arc::unwrap_or_clone(meta)))
                                 }
+                                Ok(_) => Ok(None),
                                 Err(e) => {
                                     Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored))
                                 }
