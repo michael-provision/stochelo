@@ -1509,7 +1509,7 @@ pub fn combine_joins(
                     continue;
                 }
 
-                let target_key = if existing_keys.contains(&rj.fk_name) || parent_split {
+                let target_key = if existing_keys.contains(&rj.fk_name) {
                     let fresh = alloc_fresh_key(&rj.fk_name, &mut existing_keys, &mut split_counter);
                     rhs_remap.insert(rj.fk_name.clone(), fresh.clone());
                     remapped_or_split_parents.insert(rj.fk_name.clone());
@@ -1558,7 +1558,7 @@ pub fn combine_joins(
                     .parent_join_key
                     .as_ref()
                     .map(|p| rhs_remap.get(p).cloned().unwrap_or_else(|| p.clone()));
-                let reuse_match = combined.iter().find(|lj| {
+                let reuse_match = combined.iter().rev().find(|lj| {
                     reusable_lhs.contains(&lj.fk_name)
                         && joins_match_edge(lj, rj, eff_parent.as_deref())
                 });

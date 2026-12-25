@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 import copy
 import datetime
@@ -10211,20 +10212,49 @@ def _combine_native_querysets(
     ):
         return orig_fn(lhs, rhs)
 
-    lhs_mv_keys = {jk for jk, e in lhs._native_joins.items() if e.is_multi_valued}
+    did_split = False
+    lhs_joins = lhs._native_joins
+    if lhs._native_multi_valued_joins and rhs._native_multi_valued_joins and (
+        op_symbol == "&" or len(rhs._native_multi_valued_joins) > 1
+    ):
+        overlapping = {
+            jk: edge for jk, edge in rhs._native_joins.items()
+            if edge.is_multi_valued and jk in lhs_joins
+        }
+        if op_symbol == "|":
+            lhs_paths = Counter(entry[1:] for entry in lhs._native_multi_valued_joins)
+            rhs_paths = Counter(entry[1:] for entry in rhs._native_multi_valued_joins)
+            extra = rhs_paths - lhs_paths
+            overlapping = {k: e for k, e in overlapping.items() if _mv_edge_entry(e)[1:] in extra}
+        retired = retire_overlapping_mv_joins(
+            lhs_plan, lhs_joins, lhs._native_multi_valued_joins, overlapping, {}
+        )
+        if retired is None:
+            return orig_fn(lhs, rhs)
+        did_split, lhs_plan, lhs_joins, *_ = retired
+    lhs_mv_keys = {jk for jk, e in lhs_joins.items() if e.is_multi_valued}
     rhs_mv_keys = {jk for jk, e in rhs._native_joins.items() if e.is_multi_valued}
     next_plan, rhs_remap, promoted_keys = lhs_plan.combine_plan(
         rhs_plan, op_symbol, lhs_mv_keys, rhs_mv_keys
     )
+    select_refs = None
+    if rhs._fields is not None and (did_split or rhs_remap):
+        if len(rhs._native_select_refs) != len(rhs._native_select_items):
+            return orig_fn(lhs, rhs)
+        select_refs = tuple((rhs_remap.get(jk, jk), col) for jk, col in rhs._native_select_refs)
+        next_plan = next_plan.with_select_columns(list(select_refs))
     rhs_snapshot = rhs._clone()
     next_ops = _push_op(lhs._native_ops, "combine", (django_connector, rhs_snapshot))
     combined = _clone_native_queryset(lhs, next_plan, next_ops)
     combined._merge_known_related_objects(rhs)
+    if select_refs is not None:
+        combined._native_select_refs = select_refs
+        combined._native_select_items = tuple(("col", ref) for ref in select_refs)
 
-    if lhs._native_joins or rhs._native_joins:
+    if lhs_joins or rhs._native_joins:
         promoted_set = set(promoted_keys)
         merged_joins: dict[str, JoinEdge] = {}
-        for jk, edge in lhs._native_joins.items():
+        for jk, edge in lhs_joins.items():
             if jk in promoted_set and not edge.nullable:
                 merged_joins[jk] = JoinEdge(
                     join_key=edge.join_key,

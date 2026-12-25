@@ -581,6 +581,45 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
             .order_by("id")
             .values_list("name", flat=True)
         ),
+        lambda: list(
+            (
+                W14Owner.objects.using(db).filter(items__name="alpha")
+                & W14Owner.objects.using(db).filter(items__name="beta")
+            ).values_list("label", "items__name")
+        ),
+        lambda: list(
+            (
+                W14Item.objects.using(db).filter(tags__name="red")
+                & W14Item.objects.using(db).filter(tags__name="blue")
+            ).values_list("name", "tags__name")
+        ),
+        lambda: list(
+            (
+                W14Item.objects.using(db).filter(tags__name="blue")
+                & W14Item.objects.using(db).filter(tags__name="red")
+            ).values_list("name", "tags__name")
+        ),
+        lambda: list(
+            W14Item.objects.using(db).filter(tags__name="red").values_list("name", "tags__name")
+            & W14Item.objects.using(db).filter(tags__name="blue").values_list("name", "tags__name")
+        ),
+        lambda: sorted(
+            (
+                W14Item.objects.using(db).filter(tags__name="red")
+                | W14Item.objects.using(db).filter(tags__name="red").filter(tags__name="blue")
+            ).values_list("name", "tags__name")
+        ),
+        lambda: sorted(
+            W14Owner.objects.using(db)
+            .filter(items__name="alpha")
+            .filter(items__name="beta")
+            .filter(items__name="alpha")
+            .values_list("label", "items__name")
+            | W14Owner.objects.using(db)
+            .filter(items__name="alpha")
+            .filter(items__name="beta")
+            .values_list("label", "items__name")
+        ),
         # Combined (q1 & q2) | q3 with MV + M2M joins
         lambda: list(
             (
