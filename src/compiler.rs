@@ -3400,10 +3400,11 @@ pub fn compile_subquery_for_combinator(
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
 
-    if exists_mode {
-        sql.push_str("SELECT 1 AS \"a\"");
+    let constant_only = exists_mode && !(subq.distinct && subq.slice.is_sliced());
+    sql.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
+    if constant_only {
+        sql.push_str("1 AS \"a\"");
     } else {
-        sql.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
         for (index, item) in subq.select_items.iter().enumerate() {
             if index > 0 {
                 sql.push_str(", ");
@@ -3447,6 +3448,10 @@ pub fn compile_subquery_for_combinator(
         }
     }
 
+    if exists_mode && !constant_only {
+        sql.push_str(", 1 AS \"a\"");
+    }
+
     push_from_and_joins(
         &mut sql,
         &mut params,
@@ -3481,7 +3486,7 @@ pub fn compile_subquery_for_combinator(
         &resolved_joins,
         None,
         &mut subq_counter,
-        if exists_mode {
+        if constant_only {
             None
         } else {
             Some(&subq.select_items)
@@ -3548,7 +3553,7 @@ pub fn compile_subquery_for_combinator(
             None,
             &mut subq_counter,
             &remapped,
-            if exists_mode {
+            if constant_only {
                 None
             } else {
                 Some(&subq.select_items)

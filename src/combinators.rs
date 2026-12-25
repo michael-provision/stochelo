@@ -208,7 +208,9 @@ fn compile_combinator_internal(
                 (c, false, has_os)
             }
             CombinatorBranch::Compound(sub_plan) => {
-                let c = compile_combinator_internal(sub_plan, dialect, false)?;
+                let project_constant = exists_union_mode
+                    && matches!(sub_plan.op, CombinatorOp::Union | CombinatorOp::UnionAll);
+                let c = compile_combinator_internal(sub_plan, dialect, project_constant)?;
                 let has_os = sub_plan.has_order_or_slice();
                 (c, true, has_os)
             }
@@ -260,8 +262,15 @@ fn compile_combinator_internal(
         let part = parts.into_iter().next().unwrap();
         let needs_subquery_wrap =
             (part.has_order_or_slice || part.is_compound) && plan.has_order_or_slice();
-        if needs_subquery_wrap {
-            sql.push_str("SELECT * FROM (");
+        let deduplicate = plan.op == CombinatorOp::Union
+            && plan.slice.is_sliced()
+            && plan.branches.len() > 1;
+        if needs_subquery_wrap || deduplicate {
+            if deduplicate {
+                sql.push_str("SELECT DISTINCT * FROM (");
+            } else {
+                sql.push_str("SELECT * FROM (");
+            }
             sql.push_str(&part.sql);
             sql.push_str(") subquery");
         } else {
@@ -343,9 +352,33 @@ pub fn compile_combinator_count(
     })
 }
 
+fn clear_union_ordering(plan: &mut CombinatorPlan) {
+    plan.order_by.clear();
+    plan.reversed = false;
+    if matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll) {
+        for branch in &mut plan.branches {
+            match branch {
+                CombinatorBranch::Leaf(subq) => {
+                    subq.order_by.clear();
+                    subq.reversed = false;
+                }
+                CombinatorBranch::Compound(child) => clear_union_ordering(child),
+            }
+        }
+    }
+}
+
 pub fn compile_combinator_exists(
     plan: &CombinatorPlan,
     dialect: Dialect,
+) -> Result<CompiledQuery, CombinatorCompileError> {
+    compile_combinator_exists_with_projection(plan, dialect, false)
+}
+
+pub(crate) fn compile_combinator_exists_with_projection(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+    keep_projection: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
     if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
         return Ok(CompiledQuery {
@@ -355,40 +388,15 @@ pub fn compile_combinator_exists(
         });
     }
 
-    let all_leaves = plan
-        .branches
-        .iter()
-        .all(|b| matches!(b, CombinatorBranch::Leaf(_)));
-
-    if matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll)
-        && !plan.slice.is_sliced()
-        && all_leaves
-    {
-        let mut exists_plan = plan.clone();
-        exists_plan.order_by.clear();
-        exists_plan.reversed = false;
-        exists_plan.slice = SliceSpec {
-            start: 0,
-            stop: Some(1),
-        };
-        return compile_combinator_internal(&exists_plan, dialect, true);
-    }
-
     let mut exists_plan = plan.clone();
-    if exists_plan.slice.is_sliced() {
-        exists_plan.slice = exists_plan.slice.compose(SliceSpec {
-            start: 0,
-            stop: Some(1),
-        });
-    } else {
-        exists_plan.order_by.clear();
-        exists_plan.reversed = false;
-        exists_plan.slice = SliceSpec {
-            start: 0,
-            stop: Some(1),
-        };
-    }
-    compile_combinator_internal(&exists_plan, dialect, false)
+    clear_union_ordering(&mut exists_plan);
+    exists_plan.slice = plan.slice.compose(SliceSpec {
+        start: 0,
+        stop: Some(1),
+    });
+    let project_constant = !keep_projection
+        && matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll);
+    compile_combinator_internal(&exists_plan, dialect, project_constant)
 }
 
 #[cfg(test)]
@@ -675,6 +683,25 @@ mod tests {
         assert!(!ex_union.sql.contains("\"id\""));
         assert_eq!(ex_union.sql.matches("LIMIT 1").count(), 1);
         assert!(ex_union.sql.starts_with("SELECT 1 AS \"a\" FROM "));
+
+        let mut sliced = union_plan.clone();
+        sliced.slice.start = 2;
+        if let CombinatorBranch::Leaf(subq) = &mut sliced.branches[0] {
+            subq.distinct = true;
+            subq.order_by.push(OrderTerm {
+                target: OrderTarget::Col(ColRef::base("id")),
+                descending: false,
+                nulls_first: None,
+            });
+        }
+        let exists = compile_combinator_exists(&sliced, Dialect::Sqlite).unwrap();
+        assert!(exists.sql.starts_with("SELECT DISTINCT 1 AS \"a\" FROM "));
+        assert!(!exists.sql.contains("ORDER BY"));
+        assert!(exists.sql.ends_with(" LIMIT 1 OFFSET 2"));
+        assert_eq!(sliced.order_by.len(), 1);
+        let projected =
+            compile_combinator_exists_with_projection(&sliced, Dialect::Postgres, true).unwrap();
+        assert!(projected.sql.contains("\"id\" AS \"col1\""));
 
         let inter_plan = CombinatorPlan {
             op: CombinatorOp::Intersection,

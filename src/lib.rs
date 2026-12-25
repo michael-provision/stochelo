@@ -41,7 +41,7 @@ pub(crate) mod py_bindings {
     };
 
     use crate::combinators::{
-        compile_combinator_count, compile_combinator_exists, compile_combinator_select,
+        compile_combinator_count, compile_combinator_exists_with_projection, compile_combinator_select,
         CombinatorBranch, CombinatorCompileError, CombinatorOp, CombinatorOrderTerm,
         CombinatorPlan,
     };
@@ -5228,16 +5228,18 @@ pub(crate) mod py_bindings {
             )
         }
 
+        #[pyo3(signature = (vendor, keep_projection=false))]
         fn compile_exists<'py>(
             &self,
             py: Python<'py>,
             vendor: &str,
+            keep_projection: bool,
         ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             Self::compile_result_to_py(
                 py,
-                compile_combinator_exists(&self.plan, dialect),
+                compile_combinator_exists_with_projection(&self.plan, dialect, keep_projection),
                 &self.opaque_values,
             )
         }
