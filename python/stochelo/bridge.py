@@ -2067,7 +2067,7 @@ def build_native_filtered_relation(
     is_m2m_final = (
         len(rel_edges) >= 2
         and rel_edges[-2].is_multi_valued
-        and rel_edges[-2].join_key == f"{last_edge.join_key}__through"
+        and rel_edges[-2].cache_name == f"{last_edge.join_key}__through"
         and last_edge.parent_join_key == rel_edges[-2].join_key
     )
     if is_m2m_final:

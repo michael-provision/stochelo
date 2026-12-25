@@ -574,6 +574,7 @@ pub mod py_fast_filter {
         pub local_col: String,
         pub source_join_key: Option<String>,
         pub through_table: String,
+        pub through_query_name: Option<String>,
         pub through_local_col: String,
         pub through_target_col: String,
         pub through_model: Py<PyAny>,
@@ -823,6 +824,7 @@ pub mod py_fast_filter {
                 let local_col: String = tup.get_item(2)?.extract()?;
                 let source_join_key: Option<String> = tup.get_item(3)?.extract()?;
                 let through_table: String = tup.get_item(4)?.extract()?;
+                let through_query_name: Option<String> = tup.get_item(16)?.extract()?;
                 let through_local_col: String = tup.get_item(5)?.extract()?;
                 let through_target_col: String = tup.get_item(6)?.extract()?;
                 let through_model = tup.get_item(7)?.unbind();
@@ -842,6 +844,7 @@ pub mod py_fast_filter {
                         local_col,
                         source_join_key,
                         through_table,
+                        through_query_name,
                         through_local_col,
                         through_target_col,
                         through_model,
@@ -2072,7 +2075,11 @@ pub mod py_fast_filter {
                             s
                         }
                     };
-                    let through_key = m2m_through_join_key(&next_key);
+                    let through_key = match (&cur_join_key, &m2m.through_query_name) {
+                        (_, None) => m2m_through_join_key(&next_key),
+                        (None, Some(name)) => name.clone(),
+                        (Some(parent), Some(name)) => format!("{parent}__{name}"),
+                    };
                     let edge_parent_key =
                         resolve_mti_join_key(cur_join_key.as_deref(), m2m.source_join_key.as_deref());
                     let Some((through_schema, through_rust_meta)) = resolve_model_target(
