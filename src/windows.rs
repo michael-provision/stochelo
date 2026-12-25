@@ -494,6 +494,10 @@ pub fn filter_window_flags(node: &FilterNode) -> (bool, bool, bool) {
         FilterNode::ExprInSubquery { lhs, subq, .. } => {
             merge_flags(scalar_window_flags(lhs), subquery_window_flags(subq))
         }
+        FilterNode::Xor(nodes) => nodes
+            .iter()
+            .map(filter_window_flags)
+            .fold((false, false, false), merge_flags),
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             merge_flags(filter_window_flags(l), filter_window_flags(r))
         }

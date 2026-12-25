@@ -60,6 +60,7 @@ pub enum SqlExpr {
     CoverageExt(Box<crate::coverage_ext::CoverageExtSqlExpr>),
     And(Box<SqlExpr>, Box<SqlExpr>),
     Or(Box<SqlExpr>, Box<SqlExpr>),
+    Xor(Vec<SqlExpr>),
     Not(Box<SqlExpr>),
     ConstTrue,
     ConstFalse,
@@ -385,6 +386,12 @@ pub fn compile_filter(
         FilterNode::CoverageExt(ext) => {
             crate::coverage_ext::compile_coverage_ext_filter(schema, joins, under_negation, ext)
         }
+        FilterNode::Xor(nodes) => SqlExpr::Xor(
+            nodes
+                .iter()
+                .map(|n| compile_filter(schema, joins, under_negation, n))
+                .collect(),
+        ),
         FilterNode::And(left, right) => SqlExpr::And(
             Box::new(compile_filter(schema, joins, under_negation, left)),
             Box::new(compile_filter(schema, joins, under_negation, right)),
@@ -396,9 +403,12 @@ pub fn compile_filter(
         FilterNode::TrimmedJoin { inner, .. } => {
             compile_filter(schema, joins, under_negation, inner)
         }
-        FilterNode::Not(inner) => {
-            SqlExpr::Not(Box::new(compile_filter(schema, joins, true, inner)))
-        }
+        FilterNode::Not(inner) => SqlExpr::Not(Box::new(compile_filter(
+            schema,
+            joins,
+            !under_negation,
+            inner,
+        ))),
         FilterNode::AlwaysTrue => SqlExpr::ConstTrue,
         FilterNode::AlwaysFalse => SqlExpr::ConstFalse,
     }
@@ -1992,6 +2002,61 @@ pub(crate) fn render_expr_ctx(
                 ext,
             );
         }
+        SqlExpr::Xor(terms) => {
+            if terms.is_empty() {
+                out.push_str("1 = 0");
+                return;
+            }
+            let mut render = |out: &mut String, term: &SqlExpr| {
+                render_expr_ctx(
+                    out,
+                    params,
+                    dialect,
+                    schema,
+                    base_qualifier,
+                    joins,
+                    outer_ctx,
+                    subq_counter,
+                    term,
+                );
+            };
+            out.push('(');
+            if terms.len() > 1
+                && !terms.iter().any(|term| {
+                    matches!(
+                        term,
+                        SqlExpr::And(..)
+                            | SqlExpr::Or(..)
+                            | SqlExpr::Not(_)
+                            | SqlExpr::Xor(_)
+                            | SqlExpr::ConstTrue
+                    )
+                })
+            {
+                out.push('(');
+                for (i, term) in terms.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" OR ");
+                    }
+                    render(out, term);
+                }
+                out.push_str(") AND ");
+            }
+            out.push('(');
+            for (i, term) in terms.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" + ");
+                }
+                out.push_str("CASE WHEN ");
+                render(out, term);
+                out.push_str(" THEN 1 ELSE 0 END");
+            }
+            out.push(')');
+            if terms.len() > 2 {
+                out.push_str(" %% 2");
+            }
+            out.push_str(" = 1)");
+        }
         SqlExpr::And(left, right) => {
             out.push('(');
             render_expr_ctx(
@@ -2973,6 +3038,12 @@ fn rewrite_qualify_filter(
         FilterNode::And(l, r) => FilterNode::And(
             Box::new(rewrite_qualify_filter(l, alias_map)),
             Box::new(rewrite_qualify_filter(r, alias_map)),
+        ),
+        FilterNode::Xor(nodes) => FilterNode::Xor(
+            nodes
+                .iter()
+                .map(|n| rewrite_qualify_filter(n, alias_map))
+                .collect(),
         ),
         FilterNode::Or(l, r) => FilterNode::Or(
             Box::new(rewrite_qualify_filter(l, alias_map)),
@@ -4760,6 +4831,27 @@ mod tests {
                 "{}",
                 result.sql
             );
+        }
+    }
+
+    #[test]
+    fn xor_keeps_index_predicates_and_counts_each_term_once() {
+        let schema = sample_schema();
+        let terms = (1..=3)
+            .map(|v| FilterNode::Atom {
+                col_ref: ColRef::base("id"),
+                lookup: Lookup::Exact(SqlParam::Int(v)),
+            })
+            .collect();
+        let compiled = compile_filter(&schema, &[], false, &FilterNode::Xor(terms));
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let mut sql = String::new();
+            let mut params = Vec::new();
+            render_expr(&mut sql, &mut params, dialect, &schema, &[], &compiled);
+            assert_eq!(sql.matches(" OR ").count(), 2);
+            assert_eq!(sql.matches("CASE WHEN ").count(), 3);
+            assert!(sql.ends_with(" %% 2 = 1)"), "{sql}");
+            assert_eq!(params, [1, 2, 3, 1, 2, 3].map(SqlParam::Int));
         }
     }
 

@@ -2044,7 +2044,7 @@ def _rewrite_filtered_rel_q(
     prefix: str,
     replacement: str,
 ) -> tuple[Q | None, str | None]:
-    if type(q_obj) is not Q or q_obj.connector not in (Q.AND, Q.OR):
+    if type(q_obj) is not Q or q_obj.connector not in (Q.AND, Q.OR, Q.XOR):
         return None, "has_annotations_or_expressions"
     new_children: list[Any] = []
     prefix_sep = prefix + "__"
@@ -9216,6 +9216,8 @@ def _build_atom_filter(
 
 
 def _combine_filters(filters: list[NativeFilter], connector: str) -> NativeFilter:
+    if connector == Q.XOR:
+        return filters[0] if len(filters) == 1 else NativeFilter.combine_xor(filters)
     combined = filters[0]
     for nxt in filters[1:]:
         if connector == Q.AND:
@@ -9280,13 +9282,17 @@ def _build_q_filter(
 ) -> tuple[NativeFilter | None, NativeFilter | None, NativeFilter | None, str | None, bool]:
     if type(q_obj) is not Q:
         return None, None, None, "has_annotations_or_expressions", False
-    if q_obj.connector not in (Q.AND, Q.OR):
+    if q_obj.connector not in (Q.AND, Q.OR, Q.XOR):
         return None, None, None, "has_unsupported_lookup", False
 
     child_negated = under_negation or bool(q_obj.negated)
     base_cur_neg = under_negation if current_negated is None else current_negated
     child_cur_negated = bool(base_cur_neg) ^ bool(q_obj.negated)
-    couple_qualify = force_qualify_on_mixed or child_cur_negated == (q_obj.connector == Q.AND)
+    couple_qualify = (
+        force_qualify_on_mixed
+        or q_obj.connector == Q.XOR
+        or child_cur_negated == (q_obj.connector == Q.AND)
+    )
     must_couple = (
         force_having_on_mixed
         or q_obj.connector != Q.AND

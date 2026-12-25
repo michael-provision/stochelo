@@ -28,7 +28,7 @@ if not settings.configured:
 from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
 from django.db import IntegrityError, ProgrammingError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
-from django.db.models import Count, F, OuterRef, Subquery, Sum, Value
+from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
 import pytest
 
 import stochelo
@@ -1964,6 +1964,44 @@ def test_sqlite_wide_integer_lookups(sqlite_read_env, lookup, value):
             with pytest.raises(OverflowError) as actual:
                 CpiComment.objects.using(alias).filter(**kwargs).count()
             assert str(actual.value) == str(expected.value)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        Q(user_id=1) ^ Q(score__gt=20),
+        Q(user_id=1) ^ Q(score__gt=20) ^ Q(id__gte=3),
+        Q(pk__in=[]) ^ Q(user_id__isnull=True) ^ Q(score=10),
+        Q(id__gt=32767) ^ Q(id__lte=3) ^ Q(text__startswith="f"),
+        Q(user_id=1) ^ (Q(score__lt=20) | Q(text="third")) ^ ~Q(id=2) ^ Q(score=50),
+        Q(user__email__contains="@") ^ Q(score=50),
+        Q(user_id=1) ^ ~Q(user_id=2),
+        Q(user_id__isnull=True) ^ Q(user_id__lt=32768),
+        Q.create([~Q(user_id=1)], connector=Q.XOR),
+        (~Q(user_id=1) & ~Q(user_id__gt=-(2**70))) | Q(id=1),
+    ],
+)
+def test_async_xor_and_nested_negation(pg_read_env, sqlite_read_env, condition):
+    pg_stock, pg_native, _ = pg_read_env
+    sq_stock, sq_native, _ = sqlite_read_env
+
+    def queries(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        return [q.values_list("id", flat=True) for q in (rows.filter(condition), rows.exclude(condition))]
+
+    expected = [list(q) for q in queries(pg_stock)]
+    sqlite_expected = [list(q) for q in queries(sq_stock)]
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert [[item async for item in q] for q in queries(alias)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(q) for q in queries(sq_native)] == sqlite_expected
+        stochelo.reset_async_wire_telemetry()
+        for alias in (pg_stock, pg_native):
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
 def test_impossible_integer_lookups_skip_postgres(pg_read_env):
