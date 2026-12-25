@@ -3332,7 +3332,7 @@ def native_model_save(
             if auto_pk is not None:
                 setattr(instance, pk_attname, auto_pk)
                 pk_val = inst_dict.get(pk_attname)
-        pk_set = pk_val is not None
+        pk_set = instance._is_pk_set() if isinstance(pk_val, DatabaseDefault) else pk_val is not None
         effective_force_insert = force_insert or (
             not force_update and instance._state.adding and write_meta.pk_has_default
         )
@@ -3495,12 +3495,7 @@ def native_model_save(
             )
     else:
         inst_dict = instance.__dict__
-        pk_present = (
-            all(inst_dict.get(s.attname) is not None for s in schema.pk_specs)
-            if schema.is_composite_pk
-            else inst_dict.get(pk_attname) is not None
-        )
-        if not force_insert and db_alias == instance._state.db and pk_present:
+        if not force_insert and db_alias == instance._state.db and instance._is_pk_set():
             deferred_fields = [s.attname for s in write_meta.non_pk_fields if s.attname not in inst_dict]
             if deferred_fields:
                 deferred_set = set(deferred_fields)
@@ -3511,11 +3506,7 @@ def native_model_save(
                     update_fields_set = frozenset(loaded_fields)
 
     if not std_update_base_mgr:
-        pre_pk_set = (
-            all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
-            if schema.is_composite_pk
-            else instance.__dict__.get(pk_attname) is not None
-        )
+        pre_pk_set = instance._is_pk_set()
         pre_eff_force_insert = force_insert or (
             not force_update and instance._state.adding and write_meta.pk_has_default
         )
@@ -3555,27 +3546,17 @@ def native_model_save(
                 using=db_alias,
             )
 
-    if schema.is_composite_pk:
-        pk_set = all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
-        if not pk_set:
-            auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
-            if auto_pk is not None and isinstance(auto_pk, tuple):
-                for pks, v_pk in zip(schema.pk_specs, auto_pk):
-                    if v_pk is not None and instance.__dict__.get(pks.attname) is None:
-                        setattr(instance, pks.attname, v_pk)
-                pk_set = all(instance.__dict__.get(s.attname) is not None for s in schema.pk_specs)
-    else:
-        pk_val = instance.__dict__.get(pk_attname)
-        pk_set = pk_val is not None
-        if not pk_set:
-            auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(instance)
-            if auto_pk is not None:
-                setattr(instance, pk_attname, auto_pk)
-                pk_val = instance.__dict__.get(pk_attname)
-                pk_set = pk_val is not None
+    pk_set = instance._is_pk_set()
+    pk_field = concrete_cls._meta.pk
+    if not pk_set and not isinstance(instance.__dict__.get(pk_field.attname), DatabaseDefault):
+        auto_pk = pk_field.get_pk_value_on_save(instance)
+        if auto_pk is not None:
+            setattr(instance, pk_field.attname, auto_pk)
+            pk_set = instance._is_pk_set()
 
     if not pk_set and (force_update or update_fields_set):
-        raise ValueError("Cannot force an update in save() with no primary key.")
+        with transaction.mark_for_rollback_on_error(using=db_alias):
+            raise ValueError("Cannot force an update in save() with no primary key.")
 
     effective_force_insert = force_insert
     if (

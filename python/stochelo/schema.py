@@ -1096,7 +1096,7 @@ def _extract_const_db_default(field: models.Field) -> tuple[bool, Any, bool]:
     if is_json_null(db_def):
         return False, None, False
     is_pg_arr = _is_standard_pg_array_field(field)
-    if field.primary_key or (not _is_standard_field_class(field) and not is_pg_arr):
+    if isinstance(field, models.AutoField) or (not _is_standard_field_class(field) and not is_pg_arr):
         return False, None, False
     if type(db_def) is Value and db_def.value is None:
         db_def = None
