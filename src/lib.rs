@@ -3349,7 +3349,7 @@ pub(crate) mod py_bindings {
                         descending,
                         nulls_first: None,
                     }];
-                    (&pk_term, false)
+                    (&pk_term, self.reversed)
                 } else {
                     (
                         self.effective_ordering(),
@@ -4693,14 +4693,6 @@ pub(crate) mod py_bindings {
 
         fn with_reversed(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
-            if !next.is_ordered() {
-                next.order_by = vec![OrderTerm {
-                    target: OrderTarget::Col(ColRef::base(next.schema.pk_column.clone())),
-                    descending: false,
-                    nulls_first: None,
-                }];
-                next.order_by_explicit = true;
-            }
             next.reversed = !next.reversed;
             next
         }
@@ -5089,13 +5081,13 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeCombinatorPlan {
         #[staticmethod]
-        #[pyo3(signature = (op, all, branches, *, limits_from=None))]
+        #[pyo3(signature = (op, all, branches, *, inherit_from=None))]
         fn make(
             py: Python<'_>,
             op: &str,
             all: bool,
             branches: Vec<Bound<'_, PyAny>>,
-            limits_from: Option<&Self>,
+            inherit_from: Option<&Self>,
         ) -> PyResult<Self> {
             let comb_op = CombinatorOp::from_name(op, all)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported combinator: {op} (all={all})")))?;
@@ -5127,14 +5119,22 @@ pub(crate) mod py_bindings {
                 }
             }
 
+            let reversed = match inherit_from {
+                Some(source) => source.plan.reversed,
+                None => match parsed_branches.first() {
+                    Some(CombinatorBranch::Leaf(leaf)) => leaf.reversed,
+                    Some(CombinatorBranch::Compound(child)) => child.reversed,
+                    None => false,
+                },
+            };
             Ok(Self {
                 plan: CombinatorPlan {
                     op: comb_op,
                     branches: parsed_branches,
                     order_by: Vec::new(),
-                    reversed: false,
-                    slice: limits_from.map(|source| source.plan.slice).unwrap_or_default(),
-                    force_empty: limits_from.is_some_and(|source| source.plan.force_empty),
+                    reversed,
+                    slice: inherit_from.map(|source| source.plan.slice).unwrap_or_default(),
+                    force_empty: inherit_from.is_some_and(|source| source.plan.force_empty),
                 },
                 opaque_values,
             })

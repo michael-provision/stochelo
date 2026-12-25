@@ -763,17 +763,16 @@ def _clear_combined_ordering(qs: QuerySet, *, reset_outer: bool) -> QuerySet | N
         return None
     branches = (primary, *branches[1:])
     plan = NativeCombinatorPlan.make(
-        qs._native_combinator_op, qs._native_combinator_all, [_get_branch_plan(b) for b in branches]
+        qs._native_combinator_op,
+        qs._native_combinator_all,
+        [_get_branch_plan(b) for b in branches],
+        inherit_from=qs._native_combinator_plan,
     )
-    if qs._native_combinator_plan.is_force_empty():
-        plan = plan.with_empty()
     error = False
     if reset_outer and not any(op == "order_by" and not fields for op, fields in ops):
         terms, error = _combinator_default_order_terms(qs)
         if terms:
             plan = plan.with_order_by(terms)
-    if sum(op == "reverse" for op, _ in ops) % 2:
-        plan = plan.with_reversed()
     cleared = clone_combinator_queryset(qs, plan, ops)
     cleared._native_combinator_branches = branches
     cleared._native_combinator_default_order_error = error
@@ -962,8 +961,6 @@ def _build_combinator_with_extra_order_cols(
     qs: QuerySet,
     parsed_terms: list[tuple[str, bool]],
     next_ops: tuple[Any, ...],
-    *,
-    rev_count: int = 0,
 ) -> QuerySet | None:
     if not _can_project_extra_order_cols(qs):
         return None
@@ -1003,13 +1000,10 @@ def _build_combinator_with_extra_order_cols(
         qs._native_combinator_op,
         qs._native_combinator_all,
         [_get_branch_plan(b) for b in projected],
+        inherit_from=qs._native_combinator_plan,
     )
-    if qs._native_combinator_plan.is_force_empty():
-        next_plan = next_plan.with_empty()
     if terms:
         next_plan = next_plan.with_order_by(terms)
-    if rev_count % 2 == 1:
-        next_plan = next_plan.with_reversed()
 
     vis_cols = n_base if extra_fields else None
     return _init_combinator_queryset(
@@ -1083,13 +1077,10 @@ def _reapply_combinator_ordering(
     orig_ops: tuple[Any, ...],
 ) -> QuerySet | None:
     last_order: tuple[Any, ...] | None = None
-    rev_count = 0
-    for op_kind, payload in orig_ops:
+    for op_kind, payload in reversed(orig_ops):
         if op_kind == "order_by":
             last_order = payload
-            rev_count = 0
-        elif op_kind == "reverse":
-            rev_count += 1
+            break
     if last_order is None:
         return projected_qs
     parsed = _parse_combinator_order_items(last_order)
@@ -1108,11 +1099,8 @@ def _reapply_combinator_ordering(
             projected_qs,
             parsed,
             projected_qs._native_combinator_ops,
-            rev_count=rev_count,
         )
     next_plan = projected_qs._native_combinator_plan.with_order_by(terms)
-    if rev_count % 2 == 1:
-        next_plan = next_plan.with_reversed()
     return clone_combinator_queryset(projected_qs, next_plan, projected_qs._native_combinator_ops)
 
 
@@ -1147,9 +1135,8 @@ def apply_combinator_values(
         qs._native_combinator_op,
         qs._native_combinator_all,
         [_get_branch_plan(b) for b in projected],
+        inherit_from=comb_plan,
     )
-    if comb_plan.is_force_empty():
-        next_plan = next_plan.with_empty()
     res = _init_combinator_queryset(
         projected[0],
         qs._native_combinator_op,
@@ -1200,9 +1187,8 @@ def apply_combinator_values_list(
         qs._native_combinator_op,
         qs._native_combinator_all,
         [_get_branch_plan(b) for b in projected],
+        inherit_from=comb_plan,
     )
-    if comb_plan.is_force_empty():
-        next_plan = next_plan.with_empty()
     res = _init_combinator_queryset(
         projected[0],
         qs._native_combinator_op,
@@ -1593,7 +1579,7 @@ def _combinator_exists_plan(
         qs._native_combinator_op,
         False,
         [_get_branch_plan(branch) for branch in branches],
-        limits_from=plan,
+        inherit_from=plan,
     )
 
 
