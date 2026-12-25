@@ -1003,6 +1003,73 @@ def _snapshot_authors(authors: list[W17Author], *, extra_attrs: tuple[str, ...] 
     return rows
 
 
+def test_async_iterator_prefetch_respects_chunks(pg_setup):
+    native, standard, _, _ = pg_setup
+
+    async def scenario(alias, size, *, direct=False):
+        books = (
+            W17Book.objects.using(alias)
+            .filter(slug__in=["engines", "notes"])
+            .prefetch_related("author")
+            .order_by("id")
+        )
+        stream = books.aiterator(chunk_size=size)
+        try:
+            first = await anext(stream)
+            if direct:
+                assert stochelo.get_async_wire_telemetry().async_prefetch_queries == 1
+            first.author.bio = "edited in memory"
+            second = await anext(stream)
+            assert books._result_cache is None
+            return first.author is second.author, second.author.bio == first.author.bio
+        finally:
+            await stream.aclose()
+
+    assert asyncio.run(scenario(standard, 1)) == (False, False)
+    assert asyncio.run(scenario(standard, 2)) == (True, True)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            for size in (1, 2):
+                stochelo.reset_async_wire_telemetry()
+                assert asyncio.run(scenario(alias, size, direct=True)) == (size == 2, size == 2)
+                telemetry = stochelo.get_async_wire_telemetry()
+                assert telemetry.async_prefetch_queries == (2 if size == 1 else 1)
+                assert telemetry.async_wire_fallbacks == 0
+
+
+def test_async_iterator_prefetch_uses_current_transaction(pg_setup, monkeypatch):
+    alias, _, _, _ = pg_setup
+
+    async def scenario():
+        books = (
+            W17Book.objects.using(alias)
+            .filter(slug__in=["engines", "notes"])
+            .prefetch_related("author")
+            .order_by("id")
+        )
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=alias):
+                stream = books.aiterator(chunk_size=1)
+                first = await anext(stream)
+                author = W17Author.objects.using(alias).filter(pk=first.author_id)
+                await author.aupdate(bio="pending")
+                assert (await anext(stream)).author.bio == "pending"
+                await stream.aclose()
+
+                stream = books.aiterator(chunk_size=1)
+                await anext(stream)
+                original = models.sql.Query.add_q
+                with monkeypatch.context() as patch:
+                    patch.setattr(models.sql.Query, "add_q", lambda *a, **kw: original(*a, **kw))
+                    with pytest.raises(NotSupportedError, match="aatomic"):
+                        await anext(stream)
+                raise RuntimeError("roll back")
+        assert (await author.aget()).bio == first.author.bio
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(scenario())
+
+
 def test_async_concurrent_prefetch_related_and_pgbouncer_postgres(pg_setup):
     uni_alias, std_alias, pgb_alias, seeded = pg_setup
     a1 = seeded["authors"][0]
