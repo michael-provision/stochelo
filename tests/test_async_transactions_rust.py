@@ -991,6 +991,62 @@ def test_async_bulk_update_rolls_back_caught_exception(pg_aliases, backend, batc
 
 @pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
 @pytest.mark.parametrize("instance", [False, True])
+def test_async_delete_set_null(pg_aliases, backend, instance):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+    remove = categories.create(slug="remove", title="old")
+    keep = categories.create(slug="keep", title="current")
+    accounts.create(code="move", created_at=_base_dt(), category=remove)
+    accounts.create(code="keep", created_at=_base_dt(), category=keep)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="new", created_at=_base_dt(), category=remove)
+            if instance:
+                result = await remove.adelete(using=alias)
+                assert remove.pk is None
+            else:
+                result = await categories.filter(accounts__code__in=["move", "new"]).adelete()
+            assert result == (1, {AsyncTxCategory._meta.label: 1})
+            assert await accounts.filter(category_id=None).acount() == 2
+            assert await categories.acount() == 1
+
+    asyncio.run(write())
+    assert list(accounts.values_list("category_id", flat=True)) == [None, keep.pk, None]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_async_delete_set_null_rollback(pg_aliases):
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+    parent = categories.create(slug="kept", title="before")
+    accounts.create(code="child", created_at=_base_dt(), category=parent)
+
+    def fail_delete(execute, sql, params, many, context):
+        if sql.startswith("DELETE"):
+            raise ValueError("blocked delete")
+        return execute(sql, params, many, context)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await categories.aupdate(title="after")
+            async with stochelo.aatomic(using=alias):
+                with connections[alias].execute_wrapper(fail_delete):
+                    with pytest.raises(ValueError, match="blocked delete"):
+                        await categories.adelete()
+                with pytest.raises(TransactionManagementError):
+                    await accounts.acount()
+            assert (await accounts.aget()).category_id == parent.pk
+
+    asyncio.run(write())
+    assert categories.get().title == "after"
+    assert accounts.get().category_id == parent.pk
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
+@pytest.mark.parametrize("instance", [False, True])
 def test_async_reverse_many_to_many_delete(pg_aliases, backend, instance):
     alias = pg_aliases[backend]
     accounts = AsyncTxAccount.objects.using(alias)
