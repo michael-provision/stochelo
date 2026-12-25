@@ -799,6 +799,78 @@ def test_prefetch_duplicate_parent_backlinks(request, aliases, custom):
         assert asyncio.run(async_result(native)) == expected
 
 
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("load_author", [True, False])
+def test_nested_prefetch_only_runs_for_fetched_authors(request, aliases, load_author):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def query(alias):
+        books = W16Book.objects.using(alias)
+        selected = books.filter(title="Kernels")
+        authors = W16Author.objects.using(alias).prefetch_related(
+            Prefetch("books", queryset=selected),
+            Prefetch("books", queryset=selected, to_attr="chosen"),
+        )
+        rows = books.filter(title="Systems")
+        if load_author:
+            rows = rows.select_related("author")
+        return rows.prefetch_related(Prefetch("author", queryset=authors))
+
+    def scenario(alias):
+        with transaction.atomic(using=alias):
+            author = list(query(alias))[0].author
+            results = (
+                hasattr(author, "chosen"),
+                [book.title for book in author.books.all()],
+                author.books.all().update(pages=123),
+                list(W16Book.objects.using(alias).filter(pages=123).values_list("title", flat=True)),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    async def async_result(alias):
+        author = [book.author async for book in query(alias)][0]
+        return hasattr(author, "chosen"), await author.books.acount()
+
+    expected = scenario(standard)
+    titles = ["Systems", "Kernels"] if load_author else ["Kernels"]
+    assert expected == (not load_author, titles, len(titles), titles)
+    expected_async = asyncio.run(async_result(standard))
+    assert expected_async == (not load_author, len(titles))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+        assert asyncio.run(async_result(native)) == expected_async
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("field", ["profile", "books", "tags"])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_nested_prefetch_respects_loaded_relations(request, aliases, field, mixed):
+    standard, native, _ = request.getfixturevalue(aliases)
+    target = {"profile": W16Profile, "books": W16Book, "tags": W16Tag}[field]
+    back = "authors" if field == "tags" else "author"
+
+    def scenario(alias):
+        authors = W16Author.objects.using(alias).filter(name__in=["Ada", "Grace"])
+        rows = list(authors)
+        models.prefetch_related_objects(rows[:1] if mixed else rows, field)
+        children = target.objects.using(alias).prefetch_related(Prefetch(back, to_attr="chosen"))
+        models.prefetch_related_objects(rows, Prefetch(field, queryset=children))
+
+        def has_selection(author):
+            related = getattr(author, field)
+            children = [related] if field == "profile" else list(related.all())
+            assert children
+            return {hasattr(child, "chosen") for child in children}
+
+        return [has_selection(row) for row in rows]
+
+    expected = scenario(standard)
+    assert expected == [{False}, {mixed}]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
 def test_fast_prefetch_equivalence_sqlite(sqlite_aliases):
     std_alias, uni_alias, _ = sqlite_aliases
 

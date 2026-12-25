@@ -1076,7 +1076,7 @@ def _prefetch_generic_fk(
         to_attr,
     )
 
-    return True, already_objs + all_hydrated_objs, ct_deferred_extras
+    return True, all_hydrated_objs, ct_deferred_extras
 
 
 def _prefetch_forward_fk(
@@ -1151,7 +1151,7 @@ def _prefetch_forward_fk(
         instances, cur_model, fk.fk_name, to_attr, is_multi=False
     )
     if not uncached:
-        return True, already_objs, extra_lookups
+        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
         uncached, fk.fk_attname, target_spec, need_exact_map=False
@@ -1257,7 +1257,7 @@ def _prefetch_forward_fk(
         reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
     )
 
-    return True, already_objs + hydrated_objs, extra_lookups
+    return True, hydrated_objs, extra_lookups
 
 
 def _prefetch_reverse_o2o(
@@ -1339,7 +1339,7 @@ def _prefetch_reverse_o2o(
         instances, cur_model, rev.cache_name, to_attr, is_multi=False
     )
     if not uncached:
-        return True, already_objs, extra_lookups
+        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
         uncached, rev.source_attname, target_fk_spec, need_exact_map=False
@@ -1445,7 +1445,7 @@ def _prefetch_reverse_o2o(
         child_back_link_name=rev.target_fk_name if to_attr is None else None,
     )
 
-    return True, already_objs + hydrated_objs, extra_lookups
+    return True, hydrated_objs, extra_lookups
 
 
 def _prefetch_reverse_fk(
@@ -1533,7 +1533,7 @@ def _prefetch_reverse_fk(
         instances, cur_model, rev.cache_name, to_attr, is_multi=True
     )
     if not uncached:
-        return True, already_objs, extra_lookups
+        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
         uncached, rev.source_attname, target_fk_spec, need_exact_map=(to_attr is None)
@@ -1675,7 +1675,7 @@ def _prefetch_reverse_fk(
             copy_mutable_dicts=copy_mut,
         )
 
-    return True, already_objs + all_children, extra_lookups
+    return True, all_children, extra_lookups
 
 
 def _m2m_prefetch_val_alias(desc: Any, m2m: M2MRelSpec) -> str:
@@ -1776,7 +1776,7 @@ def _prefetch_m2m(
         instances, cur_model, m2m.cache_name, to_attr, is_multi=True
     )
     if not uncached:
-        return True, already_objs, extra_lookups
+        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
         uncached, m2m.source_attname, src_spec, need_exact_map=(to_attr is None)
@@ -2242,7 +2242,7 @@ def _prefetch_m2m(
             copy_mutable_dicts=copy_mut,
         )
 
-    return True, already_objs + all_targets, extra_lookups
+    return True, all_targets, extra_lookups
 
 
 def _has_conflicting_or_duplicate_lookups(lookups: tuple[Any, ...]) -> bool:
@@ -2353,7 +2353,7 @@ def _prepare_pipelined_forward_fk(
     if target_spec is None or not _is_supported_pk_spec(target_spec):
         return None
 
-    uncached, already_objs = _partition_uncached(
+    uncached, _ = _partition_uncached(
         instances, cur_model, fk.fk_name, to_attr, is_multi=False
     )
     if not uncached:
@@ -2409,7 +2409,6 @@ def _prepare_pipelined_forward_fk(
         "fk": fk,
         "to_attr": to_attr,
         "uncached": uncached,
-        "already_objs": already_objs,
         "extra_lookups": extra_lookups,
     }
 
@@ -2493,7 +2492,7 @@ def _prepare_pipelined_reverse_o2o(
     ):
         return None
 
-    uncached, already_objs = _partition_uncached(
+    uncached, _ = _partition_uncached(
         instances, cur_model, rev.cache_name, to_attr, is_multi=False
     )
     if not uncached:
@@ -2549,7 +2548,6 @@ def _prepare_pipelined_reverse_o2o(
         "rev": rev,
         "to_attr": to_attr,
         "uncached": uncached,
-        "already_objs": already_objs,
         "extra_lookups": extra_lookups,
     }
 
@@ -2643,7 +2641,7 @@ def _prepare_pipelined_reverse_fk(
     ):
         return None
 
-    uncached, already_objs = _partition_uncached(
+    uncached, _ = _partition_uncached(
         instances, cur_model, rev.cache_name, to_attr, is_multi=True
     )
     if not uncached:
@@ -2715,7 +2713,6 @@ def _prepare_pipelined_reverse_fk(
         "rev": rev,
         "to_attr": to_attr,
         "uncached": uncached,
-        "already_objs": already_objs,
         "extra_lookups": extra_lookups,
         "base_qs_cls": base_qs_cls,
         "source_qs": source_qs,
@@ -2859,7 +2856,7 @@ def _prepare_pipelined_m2m(
     ):
         return None
 
-    uncached, already_objs = _partition_uncached(
+    uncached, _ = _partition_uncached(
         instances, cur_model, m2m.cache_name, to_attr, is_multi=True
     )
     if not uncached:
@@ -2944,7 +2941,6 @@ def _prepare_pipelined_m2m(
         "m2m": m2m,
         "to_attr": to_attr,
         "uncached": uncached,
-        "already_objs": already_objs,
         "extra_lookups": extra_lookups,
         "base_qs_cls": base_qs_cls,
         "source_qs": source_qs,
@@ -2967,7 +2963,7 @@ def _prepare_pipelined_generic_fk(
     lookup_idx: int,
     is_leaf: bool,
 ) -> dict[str, Any] | None:
-    uncached, already_objs = _partition_uncached(
+    uncached, _ = _partition_uncached(
         instances, cur_model, gfk.name, to_attr, is_multi=False
     )
     if not uncached:
@@ -3014,7 +3010,6 @@ def _prepare_pipelined_generic_fk(
         "gfk": gfk,
         "to_attr": to_attr,
         "uncached": uncached,
-        "already_objs": already_objs,
     }
 
 
@@ -3279,7 +3274,6 @@ def _try_run_pipelined_top_level_prefetch(
         start, end = cand["wire_slice"]
         to_attr = cand["to_attr"]
         uncached: list[Model] = cand["uncached"]
-        already_objs: list[Model] = cand["already_objs"]
         cur_full_to = cand["cur_full_to"]
 
         if kind == "generic_fk":
@@ -3344,7 +3338,7 @@ def _try_run_pipelined_top_level_prefetch(
                 gfk.name,
                 to_attr,
             )
-            next_objs = already_objs + all_hydrated_objs
+            next_objs = all_hydrated_objs
             done_queries[cur_full_to] = next_objs
             if cand["is_leaf"]:
                 pipelined_leaf_indices.add(cand["lookup_idx"])
@@ -3395,7 +3389,7 @@ def _try_run_pipelined_top_level_prefetch(
                 to_attr,
                 reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
             )
-            next_objs = already_objs + hydrated_objs
+            next_objs = hydrated_objs
             record_native_execution(
                 empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
             )
@@ -3438,7 +3432,7 @@ def _try_run_pipelined_top_level_prefetch(
                 to_attr,
                 child_back_link_name=rev.target_fk_name if to_attr is None else None,
             )
-            next_objs = already_objs + hydrated_objs
+            next_objs = hydrated_objs
             record_native_execution(
                 empty_short_circuit=(not hydrated_objs and exec_plan.is_known_empty())
             )
@@ -3512,7 +3506,7 @@ def _try_run_pipelined_top_level_prefetch(
                     prepped_exact_by_key=cand["prepped_exact_by_key"],
                     copy_mutable_dicts=copy_mut,
                 )
-            next_objs = already_objs + all_children
+            next_objs = all_children
             record_native_execution(
                 empty_short_circuit=(not all_children and exec_plan.is_known_empty())
             )
@@ -3589,7 +3583,7 @@ def _try_run_pipelined_top_level_prefetch(
                     prepped_exact_by_key=cand["prepped_exact_by_key"],
                     copy_mutable_dicts=copy_mut,
                 )
-            next_objs = already_objs + all_targets
+            next_objs = all_targets
             record_native_execution(
                 empty_short_circuit=(not all_targets and exec_plan.is_known_empty())
             )
@@ -3716,7 +3710,7 @@ def _prefetch_heterogeneous_merged_forward_fk(
                 combined_prepped.append(pv)
 
     if not uncached_per_group:
-        return True, all_already, extra_lookups
+        return True, all_already, ()
 
     hydrated_objs: list[Model] = []
     if combined_unique:
@@ -3811,7 +3805,7 @@ def _prefetch_heterogeneous_merged_forward_fk(
             reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
         )
 
-    return True, all_already + hydrated_objs, extra_lookups
+    return True, hydrated_objs, extra_lookups
 
 
 def _prefetch_heterogeneous_level(
