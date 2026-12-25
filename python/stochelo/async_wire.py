@@ -892,6 +892,7 @@ class _AsyncTxState:
     sync_obs_conn: Any = None
     has_parent_exec: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    related_writer: asyncio.Task[Any] | None = None
     sync_lock: asyncio.Lock | None = None
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
@@ -948,6 +949,91 @@ def _guard_fallback_alias(alias: str, name: str) -> None:
             )
 
 
+_RELATED_CREATE_METHODS = ("create", "get_or_create", "update_or_create")
+
+
+@asynccontextmanager
+async def _related_write_scope(state: _AsyncTxState) -> AsyncIterator[None]:
+    async with state.write_lock:
+        _get_active_async_tx(state.db_alias)
+        state.related_writer = asyncio.current_task()
+        try:
+            yield
+        except BaseException:
+            state.needs_rollback = True
+            raise
+        finally:
+            state.related_writer = None
+
+
+async def _async_m2m_write(
+    manager: Any, state: _AsyncTxState, name: str, *items: Any, **options: Any
+) -> Any:
+    alias = state.db_alias
+    if options.pop("through_defaults", None):
+        _guard_fallback_alias(alias, "a" + name)
+    result = None
+    if name in _RELATED_CREATE_METHODS:
+        targets = manager.using(alias)
+        result = await getattr(targets, "a" + name)(**options)
+        obj, created = (result, True) if name == "create" else result
+        if not created:
+            return result
+        name = "add"
+        items = (obj,)
+    elif name == "set":
+        objs = options["objs"]
+        if isinstance(objs, QuerySet):
+            objs = [obj async for obj in objs]
+        items = tuple(objs)
+    manager._remove_prefetched_objects()
+    if name == "remove" and not items:
+        return
+    rows = manager.through._default_manager.using(alias)
+    field = manager.target_field
+    async with _related_write_scope(state):
+        if name == "clear" or (name == "set" and options.get("clear")):
+            targets = manager.model._default_manager.using(alias)
+            await rows.filter(manager._build_remove_filters(targets)).adelete()
+        elif name == "remove":
+            ids = {
+                field.get_foreign_related_value(obj)[0] if isinstance(obj, manager.model) else obj
+                for obj in items
+            }
+            await rows.filter(manager._build_remove_filters(ids)).adelete()
+        elif name == "set":
+            current = manager.using(alias).values_list(field.target_field.attname, flat=True)
+            removed = {pk async for pk in current}
+            added = []
+            for obj in items:
+                pk = (
+                    field.get_foreign_related_value(obj)[0]
+                    if isinstance(obj, manager.model)
+                    else field.get_prep_value(obj)
+                )
+                if pk in removed:
+                    removed.remove(pk)
+                else:
+                    added.append(obj)
+            if removed:
+                await rows.filter(manager._build_remove_filters(removed)).adelete()
+            items = tuple(added)
+        if name in ("add", "set") and items:
+            target_ids = manager._get_target_ids(manager.target_field_name, items)
+
+            async def insert_links(source: str, target: str) -> None:
+                links = [
+                    manager.through(**{source: manager.related_val[0], target: target_id})
+                    for target_id in target_ids
+                ]
+                await rows.abulk_create(links, ignore_conflicts=True)
+
+            await insert_links(manager.source_field.attname, field.attname)
+            if manager.symmetrical:
+                await insert_links(field.attname, manager.source_field.attname)
+    return result
+
+
 def guard_related_manager_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
@@ -960,10 +1046,25 @@ def guard_related_manager_fallback(bridge: Any) -> Any:
                 instance = manager.instance
                 through = getattr(manager, "through", None)
                 name = method.__name__
-                if through is not None and name in ("create", "get_or_create", "update_or_create"):
-                    alias = router.db_for_write(type(instance), instance=instance)
-                    _guard_fallback_alias(alias, "a" + name)
                 alias = router.db_for_write(through or manager.model, instance=instance)
+                if through is not None:
+                    if name in _RELATED_CREATE_METHODS:
+                        create_alias = router.db_for_write(type(instance), instance=instance)
+                        if create_alias != alias:
+                            _guard_fallback_alias(create_alias, "a" + name)
+                            _guard_fallback_alias(alias, "a" + name)
+                            return bridge(method, *args, **kwargs)
+                    state = _get_active_async_tx(alias)
+                    if (
+                        state is not None
+                        and state.tx is not None
+                        and state.vendor == "postgresql"
+                        and (name in _RELATED_CREATE_METHODS or name in ("add", "remove", "clear", "set"))
+                        and type(manager).__bases__[0] is models.Manager
+                        and through._meta.auto_created
+                        and manager._get_add_plan(alias, manager.source_field_name)[2]
+                    ):
+                        return functools.partial(_async_m2m_write, manager, state, name)
                 _guard_fallback_alias(alias, "a" + name)
         return bridge(method, *args, **kwargs)
 
@@ -3900,7 +4001,9 @@ async def _resolve_async_pg_target_for_db(
             return None, "shadow_mode_enabled"
         if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
             return None, "cross_db_subquery"
-        await _wait_for_transaction_write(active_tx.write_lock, db_alias)
+        related_write = active_tx.related_writer is asyncio.current_task()
+        if not related_write:
+            await _wait_for_transaction_write(active_tx.write_lock, db_alias)
         if active_tx.requires_rollback:
             raise TransactionManagementError(
                 "An error occurred in the current transaction. You can't "
@@ -3919,7 +4022,7 @@ async def _resolve_async_pg_target_for_db(
                 prepare_threshold=active_tx.prepare_threshold,
                 obs=obs,
                 tx_state=active_tx,
-                write_lock=active_tx.write_lock,
+                write_lock=None if related_write else active_tx.write_lock,
                 in_transaction=True,
             ),
             None,

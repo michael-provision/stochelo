@@ -105,7 +105,9 @@ async def publish_article(article_id: int):
         await Article.objects.filter(pk=article.pk).aupdate(published=True)
 ```
 
-Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. This includes async related-manager writes such as `account.tags.aadd(tag)` when Django would run them on another connection. Other aliases keep their usual behavior.
+Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
+
+Inside a PostgreSQL `aatomic()` block, many-to-many managers can add, remove, clear and replace links and create or update related objects on the transaction's connection. This path supports Django's standard manager and automatically generated join tables. Custom through models, nonempty `through_defaults` and `m2m_changed` listeners still require Django's fallback and are guarded inside a native transaction.
 
 Inside a synchronous transaction, use `asgiref.sync.async_to_sync()` to call async code that may fall back to Django. With the direct driver enabled, `asyncio.run()` can reuse a supported Rust session, but Django's synchronous fallback would use a different connection. Stochelo raises `NotSupportedError` for that fallback so writes cannot escape a rollback and reads cannot miss pending changes.
 
