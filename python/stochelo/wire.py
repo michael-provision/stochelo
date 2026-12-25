@@ -45,6 +45,7 @@ from django.utils.connection import ConnectionProxy as _ConnectionProxy
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo import _SHARED_SQLITE
+from stochelo._sqlite_runtime import connection_has_pending_rows
 from stochelo._native import (
     RustPgSession,
     RustSqliteSession,
@@ -189,9 +190,13 @@ except Exception:
 try:
     from django.db.backends.sqlite3.base import (
         DatabaseOperations as _DjangoSqliteDatabaseOperations,
+        DatabaseWrapper as _DjangoSqliteDatabaseWrapper,
+        SQLiteCursorWrapper as _DjangoSqliteCursorWrapper,
     )
 except Exception:
     _DjangoSqliteDatabaseOperations = None
+    _DjangoSqliteDatabaseWrapper = None
+    _DjangoSqliteCursorWrapper = None
 
 _PG_MAKE_DEBUG_CURSOR = (
     _DjangoPgDatabaseWrapper.make_debug_cursor
@@ -320,13 +325,40 @@ def _is_unified_conn(conn: Any) -> bool:
         return False
 
 
+_STOCK_SQLITE_CURSOR = (
+    _DjangoSqliteDatabaseWrapper.create_cursor if _DjangoSqliteDatabaseWrapper else None
+)
+
+
+def _tracked_sqlite_cursor(conn, name=None):
+    cursor = _STOCK_SQLITE_CURSOR(conn, name)
+    if type(cursor) is not _DjangoSqliteCursorWrapper:
+        return cursor
+    tracked = getattr(conn, "_stochelo_sqlite_cursors", None)
+    if tracked is None:
+        tracked = conn._stochelo_sqlite_cursors = weakref.WeakSet()
+    tracked.add(cursor)
+    return cursor
+
+
 def enable_direct_driver() -> None:
     global _DIRECT_DRIVER_ENABLED
+    if (
+        _SHARED_SQLITE
+        and _STOCK_SQLITE_CURSOR is not None
+        and _DjangoSqliteDatabaseWrapper.create_cursor is _STOCK_SQLITE_CURSOR
+    ):
+        _DjangoSqliteDatabaseWrapper.create_cursor = _tracked_sqlite_cursor
     _DIRECT_DRIVER_ENABLED = True
 
 
 def disable_direct_driver() -> None:
     global _DIRECT_DRIVER_ENABLED
+    if (
+        _DjangoSqliteDatabaseWrapper is not None
+        and _DjangoSqliteDatabaseWrapper.create_cursor is _tracked_sqlite_cursor
+    ):
+        _DjangoSqliteDatabaseWrapper.create_cursor = _STOCK_SQLITE_CURSOR
     _DIRECT_DRIVER_ENABLED = False
 
 
@@ -1811,6 +1843,8 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             return None, None, "memory_sqlite"
         if not _SHARED_SQLITE:
             return None, None, "separate_sqlite_runtime"
+        if connection_has_pending_rows(conn):
+            return None, None, "sqlite_pending_cursor"
         return "sqlite", path_str, None
 
     dsn, err = resolve_pg_pool_dsn(conn)
