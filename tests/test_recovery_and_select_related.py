@@ -555,6 +555,37 @@ def test_import_time_clean_queryset_direct_writes_and_select_related(sqlite_data
         assert snap.fallback_executions == 0, f"Unexpected fallbacks: {snap.fallback_reasons}"
 
 
+@pytest.mark.parametrize("body", ["note-a", "missing"])
+def test_recovery_keeps_original_scope_with_custom_clone(sqlite_data, body):
+    class CustomClone(QuerySet):
+        def _clone(self):
+            return self.model.objects.using(self.db).all()
+
+    selected = W9CustomNote.objects.filter(body=body)
+    scoped = CustomClone(W9CustomNote, query=selected.query)
+    write = CustomClone(W9CustomNote, query=selected.query.clone())
+    expected = list(selected)
+
+    with transaction.atomic(), stochelo.patch_django():
+        assert scoped.count() == len(expected)
+        assert scoped.exists() == bool(expected)
+        assert scoped.aggregate(n=Count("pk")) == {"n": len(expected)}
+        assert list(scoped.iterator()) == expected
+        assert list(scoped) == expected
+        assert write.update(body="edited") == len(expected)
+        assert list(W9CustomNote.objects.filter(body="edited")) == expected
+        transaction.set_rollback(True)
+
+
+def test_raw_delete_empty_predicate_preserves_no_statement_result(sqlite_data):
+    empty = W9CustomNote.objects.filter(pk__in=[]).order_by()
+    assert empty._raw_delete("default") is None
+    with stochelo.patch_django():
+        assert empty._raw_delete("default") is None
+        assert W9CustomNote.objects.filter(pk__in=[])._raw_delete("default") is None
+        assert W9CustomNote.objects.filter(body="missing")._raw_delete("default") == 0
+
+
 def test_mutated_pre_install_querysets_are_never_misrecovered(sqlite_data):
     assert not stochelo.is_installed()
     o1, o2 = sqlite_data["orgs"]

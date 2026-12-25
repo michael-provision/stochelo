@@ -395,6 +395,8 @@ def _extract_order_by_terms(
 def extract_recoverable_django_query(
     q: Any,
     model: type[models.Model],
+    *,
+    for_delete: bool = False,
 ) -> RecoveredQuerySpec | None:
     """Inspect `q` without mutating it and return a `RecoveredQuerySpec` when
     `q` is either an untouched `sql.Query(model)` or carries only sound base-table
@@ -531,7 +533,7 @@ def extract_recoverable_django_query(
     else:
         return None
 
-    order_by_terms = _extract_order_by_terms(q.order_by, q.default_ordering, schema)
+    order_by_terms = _extract_order_by_terms(q.order_by, for_delete or q.default_ordering, schema)
     if order_by_terms is None:
         return None
 
@@ -609,6 +611,7 @@ def can_recover_queryset(
     qs: QuerySet,
     *,
     allow_cached: bool = False,
+    for_delete: bool = False,
 ) -> RecoveredQuerySpec | None:
     """Return a `RecoveredQuerySpec` iff `qs` holds a recoverable `sql.Query`
     (empty, filtered, `select_related`, and/or simple `order_by`) with default
@@ -628,7 +631,7 @@ def can_recover_queryset(
         or (not allow_cached and qs._result_cache is not None)
     ):
         return None
-    return extract_recoverable_django_query(qs._query, qs.model)
+    return extract_recoverable_django_query(qs._query, qs.model, for_delete=for_delete)
 
 
 def _attach_recovered_plan(
@@ -727,11 +730,12 @@ def try_build_recovered_clone(
     *,
     joins_mask: int,
     allow_cached: bool = False,
+    for_delete: bool = False,
 ) -> QuerySet | None:
     """Fast-path native clone builder for `QuerySet` instances carrying a
     recoverable `sql.Query`. Never mutates `qs`.
     """
-    spec = can_recover_queryset(qs, allow_cached=allow_cached)
+    spec = can_recover_queryset(qs, allow_cached=allow_cached, for_delete=for_delete)
     if spec is None:
         return None
     shell = _make_blank_shell(qs)
