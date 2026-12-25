@@ -1360,6 +1360,8 @@ def _prep_scalar_value(
     spec: FieldSpec,
     value: Any,
     lookup_name: str,
+    *,
+    tuple_component: bool = False,
 ) -> tuple[bool, Any]:
     if isinstance(value, (BaseExpression, Combinable, QuerySet)):
         return False, None
@@ -1382,12 +1384,16 @@ def _prep_scalar_value(
         iv: int | None = None
         if type(value) is int:
             iv = value
-        elif isinstance(value, int) and not isinstance(value, bool):
-            iv = int(value)
-        elif isinstance(value, str) and len(value) <= 64:
+        elif tuple_component and type(value) in (str, bytes, tuple, list, bytearray, memoryview):
+            return True, DeferredDbPrep(spec.field, value, lookup_name)
+        elif (
+            isinstance(value, int)
+            or type(value) in (float, Decimal, bytes, bytearray, memoryview)
+            or (isinstance(value, str) and len(value) <= 64)
+        ):
             try:
                 iv = int(value)
-            except ValueError:
+            except (TypeError, ValueError, OverflowError):
                 return False, None
         if iv is not None and I64_MIN <= iv <= I64_MAX:
             if spec.int_min is not None and iv < spec.int_min:
@@ -6579,6 +6585,14 @@ def _build_lookup_atom(
     if lookup_name in ("gt", "gte", "lt", "lte"):
         if value is None:
             return None, "has_unsupported_lookup"
+        if (
+            spec.is_fast_int
+            and not spec.is_foreign_key
+            and type(value) is float
+            and lookup_name in ("gte", "lt")
+            and math.isfinite(value)
+        ):
+            value = math.ceil(value)
         ok, prepped = _prep_scalar_value(spec, value, lookup_name)
         if not ok:
             return None, "has_unsupported_lookup"

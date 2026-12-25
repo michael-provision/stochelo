@@ -1814,6 +1814,63 @@ def test_invalid_async_write_lookup(pg_read_env, operation, kwargs, error):
             asyncio.run(write(alias))
 
 
+@pytest.mark.parametrize(
+    "lookup, value",
+    [
+        ("id", True),
+        ("id__in", [False, b"2"]),
+        ("id__range", [1.3, 3.9]),
+        ("id__gte", 1.2),
+        ("id__lt", 1.2),
+        ("score__gte", -0.1),
+        ("score__lt", -0.1),
+        ("pk__gt", (1, 1.2)),
+        ("pk__lt", (1, 1.2)),
+    ],
+)
+def test_async_integer_lookup_values(pg_read_env, lookup, value):
+    stock, native, seed = pg_read_env
+    key = seed["comments"][0].pk
+    entries = CpiComment.objects.using(stock)
+    entries.filter(pk=key).update(score=-1)
+    kwargs = {lookup: value}
+    expected = list(entries.filter(**kwargs).values_list("tenant_id", "id"))
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = CpiComment.objects.using(alias).filter(**kwargs).values_list("tenant_id", "id")
+            assert [pk async for pk in rows] == expected
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            for alias in (stock, native):
+                asyncio.run(read(alias))
+    finally:
+        entries.filter(pk=key).update(score=10)
+
+
+@pytest.mark.parametrize("lookup", ["pk", "pk__gt", "pk__in"])
+def test_invalid_async_integer_key_component(pg_read_env, lookup):
+    stock, native, _ = pg_read_env
+    pair = (1, "bad")
+    kwargs = {lookup: [pair] if lookup == "pk__in" else pair}
+    query = CpiComment.objects.using(stock).filter(**kwargs)
+    with pytest.raises(ValueError) as expected:
+        query.count()
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = CpiComment.objects.using(alias).filter(**kwargs)
+            with pytest.raises(ValueError) as actual:
+                await rows.acount()
+            assert str(actual.value) == str(expected.value)
+            assert await CpiComment.objects.using(alias).acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+
+
 def test_upsert_defaults_with_key(pg_read_env):
     stock, native, seed = pg_read_env
     first, second = seed["tenants"]

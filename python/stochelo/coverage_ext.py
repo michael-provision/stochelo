@@ -5357,7 +5357,7 @@ def build_composite_pk_filter(
             if raw_v is None:
                 prepped_vals.append(None)
                 continue
-            ok_v, pv = bridge._prep_scalar_value(sp, raw_v, lookup_name)
+            ok_v, pv = bridge._prep_scalar_value(sp, raw_v, lookup_name, tuple_component=True)
             if not ok_v:
                 return None, "has_unsupported_lookup"
             prepped_vals.append(pv)
@@ -5378,7 +5378,7 @@ def build_composite_pk_filter(
                 if raw_v is None:
                     p_row.append(None)
                     continue
-                ok_v, pv = bridge._prep_scalar_value(sp, raw_v, "in")
+                ok_v, pv = bridge._prep_scalar_value(sp, raw_v, "in", tuple_component=True)
                 if not ok_v:
                     return None, "has_unsupported_lookup"
                 p_row.append(pv)
