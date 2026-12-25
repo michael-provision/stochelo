@@ -239,9 +239,12 @@ class _RustSqliteDbapiCursor:
         if lastrowid is not None:
             self.lastrowid = lastrowid
 
-        if col_meta is None:
-            return self
+        if col_meta is not None:
+            self._set_columns(col_meta)
+        self._rows = rows
+        return self
 
+    def _set_columns(self, col_meta: list[tuple[str, str | None]]) -> None:
         desc_entries = []
         for idx, (raw_name, decl_type) in enumerate(col_meta):
             col_name, conv = _extract_col_name_and_converter(
@@ -252,8 +255,6 @@ class _RustSqliteDbapiCursor:
                 self._converters.append((idx, conv))
 
         self.description = tuple(desc_entries)
-        self._rows = rows
-        return self
 
     def executemany(self, query: str, param_list: Any) -> "_RustSqliteDbapiCursor":
         self._check_open()
@@ -272,10 +273,25 @@ class _RustSqliteDbapiCursor:
         self._clear_result()
         self._executing = True
         try:
-            self._rowcount = self._session.dbapi_executemany(query, param_list)
+            self._rowcount = self._session.dbapi_executemany(
+                query, param_list, cursor=self
+            )
+        except BaseException:
+            self._rowcount = -1
+            raise
         finally:
             self._executing = False
         return self
+
+    def _executemany_returning(
+        self,
+        key: int,
+        rows: list[tuple[Any, ...]],
+        invalid_text: dict[tuple[int, int], str],
+    ) -> None:
+        self._write_key = key
+        self._invalid_text = invalid_text
+        self._rows = rows
 
     def fetchone(self) -> tuple[Any, ...] | None:
         self._check_open()

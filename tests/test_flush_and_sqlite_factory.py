@@ -1007,6 +1007,109 @@ def test_sqlite_fetch_size_preserves_remaining_rows(size, default):
         assert read(native) == read(stock)
 
 
+@pytest.mark.parametrize("generator", [False, True])
+@pytest.mark.parametrize(
+    "sql, rows",
+    [
+        ("INSERT INTO t VALUES (?) RETURNING x", [(3,)]),
+        ("INSERT INTO t VALUES (?) RETURNING x", [(3,), (4,)]),
+        ("UPDATE t SET x=x+:n RETURNING x", [{"n": 2}]),
+        ("DELETE FROM t WHERE x=? RETURNING x", [(8,), (2,)]),
+        ("DELETE FROM t WHERE x=? RETURNING x", [(8,), (9,)]),
+        ("UPDATE t SET x=x+1 RETURNING x", [(), ()]),
+        ("INSERT INTO t VALUES (?) RETURNING x", []),
+        ("INSERT INTO t VALUES (?) RETURNING x", [(3,), ()]),
+        ("INSERT INTO t VALUES (:x) RETURNING x", [{"x": 3}, {}]),
+        ("INSERT INTO t VALUES (?) RETURNING x", [(3,), (object(),)]),
+        ("INSERT INTO t VALUES (4) RETURNING x", [()] * 5),
+        ("WITH c AS (SELECT 1) DELETE FROM t WHERE x=? RETURNING x", []),
+    ],
+)
+def test_sqlite_executemany_returning_matches_sqlite3(sql, rows, generator):
+    def write(conn):
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (x INTEGER)")
+        cur.execute("INSERT INTO t VALUES (1), (2)")
+        conn.commit()
+        error = None
+        try:
+            cur.executemany(sql, iter(rows) if generator else rows)
+        except sqlite3.Error as exc:
+            error = type(exc), str(exc)
+        result = cur.description, cur.rowcount, cur.fetchone(), cur.fetchall(), cur.rowcount, cur.lastrowid
+        stored = conn.execute("SELECT x FROM t ORDER BY x").fetchall()
+        conn.rollback()
+        assert conn.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,)]
+        return error, result, stored
+
+    with (
+        closing(sqlite3.connect(":memory:")) as stock,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+    ):
+        assert write(native) == write(stock)
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("INSERT INTO t VALUES (?)", 1),
+        ("UPDATE t SET x=? WHERE 0", 0),
+        ("INSERT INTO t VALUES (?) RETURNING x", 0),
+    ],
+)
+@pytest.mark.parametrize("stop", ["commit", "error", "done"])
+def test_sqlite_batch_generator_sees_progress(sql, expected, stop):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.execute("CREATE TABLE t (x INTEGER)")
+        returning = "RETURNING" in sql
+
+        def rows():
+            yield (1,)
+            assert cur.rowcount == expected
+            assert bool(cur.description) == returning
+            if stop == "commit":
+                if returning:
+                    with pytest.raises(sqlite3.OperationalError, match="statements in progress"):
+                        conn.commit()
+                else:
+                    conn.commit()
+            if stop == "error":
+                raise ValueError("empty input")
+            yield (2,)
+
+        if returning or stop == "error":
+            with pytest.raises(ValueError if stop == "error" else sqlite3.InterfaceError):
+                cur.executemany(sql, rows())
+            assert cur.rowcount == -1
+            assert bool(cur.description) == returning
+            assert cur.fetchall() == []
+        else:
+            cur.executemany(sql, rows())
+            assert cur.rowcount == 2 * expected
+        conn.rollback()
+        saved = [(1,), (2,)] if stop == "commit" and expected else []
+        assert conn.execute("SELECT x FROM t").fetchall() == saved
+
+
+@pytest.mark.parametrize("generator", [False, True])
+def test_sqlite_batch_returning_waits_for_final_fetch(tmp_path, generator):
+    path = str(tmp_path / "batch.sqlite3")
+    with (
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as writer,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as reader,
+    ):
+        writer.isolation_level = None
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        cur = writer.cursor()
+        params = [(3,)]
+        cur.executemany("INSERT INTO t VALUES (?) RETURNING x", iter(params) if generator else params)
+        assert cur.lastrowid is None
+        assert reader.execute("SELECT x FROM t").fetchall() == []
+        assert cur.fetchall() == [(3,)]
+        assert cur.rowcount == 1
+        assert reader.execute("SELECT x FROM t").fetchall() == [(3,)]
+
+
 @pytest.mark.parametrize("finish", ["fetchone", "fetchall", "close", "execute", "discard"])
 def test_sqlite_autocommit_waits_for_unread_returning_rows(tmp_path, finish):
     path = str(tmp_path / "autocommit.sqlite3")
