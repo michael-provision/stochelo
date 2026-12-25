@@ -3137,7 +3137,7 @@ async def _target_exec_write_batch(
                 target.wire_execs += 1
             return res
 
-        if atomic and target.kind == "pool" and len(statements) > 1:
+        if atomic and target.kind == "pool":
             iso_sql = _resolve_pg_isolation_level_sql(target.conn.settings_dict)
             begin_sql = f"BEGIN ISOLATION LEVEL {iso_sql}" if iso_sql else "BEGIN"
             b_start = time.monotonic() if obs.queries_logged else 0.0
@@ -7566,6 +7566,22 @@ async def patched_aupdate_impl(
     return int(wire_res[0])
 
 
+async def _exec_atomic_write_batch(
+    target: _AsyncExecTarget,
+    statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
+) -> list[tuple[int, Any]] | None:
+    before = target.wire_execs
+    try:
+        atomic = len(statements) > 1 or target.obs.has_wrappers
+        results = await _target_exec_write_batch(target, statements, atomic)
+    except BaseException:
+        target.mark_for_rollback()
+        raise
+    if results is None and target.wire_execs != before:
+        target.mark_for_rollback()
+    return results
+
+
 def _resolve_async_m2m_only_delete_edges(
     schema: ModelNativeSchema,
 ) -> list[tuple[str, str, str]] | None:
@@ -7749,7 +7765,7 @@ async def patched_adelete_impl(
                 )
             )
             stmt_labels.append(self.model._meta.label)
-        batch_res = await _target_exec_write_batch(target, statements, not target.in_transaction)
+        batch_res = await _exec_atomic_write_batch(target, statements)
         if batch_res is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
             return await orig_adelete(self)
@@ -8576,7 +8592,7 @@ async def patched_abulk_update_impl(
             return await _fb("non_primitive_or_converter")
         statements.append((sql_str, resolved_chunk, None))
 
-    batch_results = await _target_exec_write_batch(target, statements, len(statements) > 1)
+    batch_results = await _exec_atomic_write_batch(target, statements)
     if batch_results is None:
         return await _fb("async_wire_exec_fallback")
 
@@ -9761,7 +9777,7 @@ async def patched_model_adelete_impl(
             stmt_labels.append(through_label)
         statements.append((sql_str, resolved_params, None))
         stmt_labels.append(model._meta.label)
-        batch_res = await _target_exec_write_batch(target, statements, not target.in_transaction)
+        batch_res = await _exec_atomic_write_batch(target, statements)
         if batch_res is None:
             return await _fb("async_wire_exec_fallback")
         counts: dict[str, int] = {}

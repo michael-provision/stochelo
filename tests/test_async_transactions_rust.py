@@ -831,6 +831,79 @@ def test_async_many_to_many_delete_validates_before_writes(pg_aliases, option):
     asyncio.run(write())
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("instance", [False, True])
+def test_async_delete_batch_rolls_back_caught_exception(pg_aliases, backend, instance):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    account = accounts.create(code="keep", created_at=_base_dt())
+    tag = AsyncTxTag.objects.using(alias).create(code="tag", label="keep")
+    account.tags.add(tag)
+    statements = []
+
+    def stop_parent_delete(execute, sql, params, many, context):
+        if sql.startswith("DELETE"):
+            statements.append(sql)
+            if len(statements) == 2:
+                raise ValueError("stop parent delete")
+        return execute(sql, params, many, context)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.filter(pk=account.pk).aupdate(balance=1)
+            async with stochelo.aatomic(using=alias):
+                with connections[alias].execute_wrapper(stop_parent_delete):
+                    with pytest.raises(ValueError, match="stop parent delete"):
+                        if instance:
+                            await account.adelete(using=alias)
+                        else:
+                            await accounts.filter(pk=account.pk).adelete()
+            assert await account.tags.acount() == 1
+            assert await accounts.acount() == 1
+
+    asyncio.run(write())
+    assert len(statements) == 2
+    assert AsyncTxAccount.tags.through._meta.db_table in statements[0]
+    assert account.pk is not None
+    assert accounts.get().balance == 1
+    assert list(account.tags.all()) == [tag]
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("scope", ["pool", "transaction", "savepoint"])
+def test_async_bulk_update_rolls_back_caught_exception(pg_aliases, backend, batch_size, scope):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    rows = accounts.bulk_create([AsyncTxAccount(code=str(i), created_at=_base_dt()) for i in range(2)])
+    for row in rows:
+        row.balance = 7
+
+    def fail_after_update(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if sql.startswith("UPDATE"):
+            raise ValueError("after update")
+        return result
+
+    async def write():
+        outer = stochelo.aatomic(using=alias) if scope != "pool" else nullcontext()
+        async with outer:
+            await accounts.aupdate(note="kept")
+            async with stochelo.aatomic(using=alias) if scope == "savepoint" else nullcontext():
+                with connections[alias].execute_wrapper(fail_after_update):
+                    with pytest.raises(ValueError, match="after update"):
+                        await accounts.abulk_update(rows, ["balance"], batch_size=batch_size)
+                if scope != "pool":
+                    with pytest.raises(TransactionManagementError):
+                        await accounts.acount()
+            if scope != "transaction":
+                assert await accounts.filter(balance=0).acount() == 2
+
+    asyncio.run(write())
+    note = "" if scope == "transaction" else "kept"
+    assert list(accounts.values_list("note", "balance")) == [(note, 0), (note, 0)]
+
+
 def test_async_delete_allows_plain_distinct(pg_aliases):
     alias = pg_aliases["uni"]
 
