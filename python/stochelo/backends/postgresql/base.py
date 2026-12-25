@@ -18,7 +18,8 @@ from psycopg import sql as psycopg_sql
 from psycopg._copy_base import _parse_row_text, format_row_text
 from psycopg._queries import PostgresClientQuery
 from psycopg.adapt import AdaptersMap, PyFormat, Transformer
-from psycopg.pq import Format
+from psycopg.pq import ExecStatus, Format
+from psycopg.rows import tuple_row
 from psycopg.types.array import ListDumper
 from psycopg.types.datetime import TimestamptzLoader
 from psycopg.types.json import Json, Jsonb
@@ -969,7 +970,59 @@ class _RustPgCopy:
         format_row_text(row, self._transformer, self._pending)
 
 
+class _PgResultMetadata:
+    def __init__(self, columns: list[Column] | None, count: int | None):
+        self._columns = columns or ()
+        self.nfields = len(self._columns)
+        self.ntuples = count or 0
+        self.status = (
+            ExecStatus.TUPLES_OK
+            if columns is not None and count is not None
+            else ExecStatus.COMMAND_OK
+        )
+
+    def fname(self, index: int) -> bytes | None:
+        if 0 <= index < self.nfields:
+            return self._columns[index].name.encode()
+        return None
+
+    def ftype(self, index: int) -> int:
+        return self._columns[index].type_code if 0 <= index < self.nfields else 0
+
+
 class _RustPgCursorMixin(DjangoPgCursorMixin):
+    _encoding = "utf-8"
+    _make_row: Callable[..., Any]
+    _has_result = False
+    _result_size: int | None = None
+
+    @property
+    def pgresult(self) -> _PgResultMetadata | None:
+        if not self._has_result or self._closed:
+            return None
+        return _PgResultMetadata(self.description, self._result_size)
+
+    @property
+    def row_factory(self):
+        return self._row_factory
+
+    @row_factory.setter
+    def row_factory(self, factory):
+        self._row_factory = factory
+        if self._has_result:
+            self._set_row_maker()
+
+    def _set_row_maker(self) -> None:
+        self._has_result = True
+        if self._row_factory is tuple_row:
+            self._make_row = tuple
+            return
+        maker = self._row_factory(self)
+        if psycopg.pq.__impl__ == "python" and maker is not tuple:
+            self._make_row = lambda row: maker(list(row))
+        else:
+            self._make_row = maker
+
     @property
     def closed(self) -> bool:
         return self._closed
@@ -996,12 +1049,15 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self,
         conn: "_RustPgDbapiConnection",
         wrapper: "DatabaseWrapper | None",
+        *,
+        row_factory: Any = None,
     ) -> None:
         self.connection = conn
+        self._row_factory = row_factory or getattr(conn, "row_factory", tuple_row)
         self._session: RustPgSession = conn._session
         self._wrapper = wrapper
         self._col_meta: list[tuple[Any, ...]] | None = None
-        self._description_cache: tuple[Column, ...] | None = None
+        self._description_cache: list[Column] | None = None
         self.rowcount: int = -1
         self._last_sql: str | None = None
         self._last_params: Any = None
@@ -1011,9 +1067,9 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._closed: bool = False
 
     @property
-    def description(self) -> tuple[Column, ...] | None:
+    def description(self) -> list[Column] | None:
         if self._description_cache is None and self._col_meta is not None:
-            self._description_cache = tuple(
+            self._description_cache = [
                 Column(
                     name,
                     oid,
@@ -1025,11 +1081,11 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
                     _resolve_pg_type_display(self.connection, oid),
                 )
                 for name, oid, dsize, isize, prec, scale in self._col_meta
-            )
+            ]
         return self._description_cache
 
     @description.setter
-    def description(self, value: tuple[Column, ...] | None) -> None:
+    def description(self, value: list[Column] | None) -> None:
         self._col_meta = None
         self._description_cache = value
 
@@ -1046,6 +1102,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
     def _reset_result(self) -> None:
         self._rows.clear()
+        self._has_result = False
         self._idx = 0
         self._col_meta = None
         self._description_cache = None
@@ -1093,6 +1150,8 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._col_meta = col_meta
         if col_meta is not None:
             self._rows = rows
+        self._result_size = len(self._rows)
+        self._set_row_maker()
         return self
 
     def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
@@ -1141,15 +1200,23 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             copy_sql = self.connection.compose_client_sql(copy_sql, params)
         return _RustPgCopy(self, copy_sql)
 
-    def fetchone(self) -> tuple[Any, ...] | None:
+    def fetchone(self) -> Any:
+        if self._idx < len(self._rows):
+            return self.__next__()
+        self._check_result()
+        return None
+
+    def __next__(self):
         self._check_result()
         if self._idx >= len(self._rows):
-            return None
+            raise StopIteration
         row = self._rows[self._idx]
+        if self._make_row is not tuple:
+            row = self._make_row(row)
         self._idx += 1
         return row
 
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+    def fetchmany(self, size: int | None = None) -> list[Any]:
         self._check_result()
         n = size or self.arraysize
         end = min(self._idx + n, len(self._rows))
@@ -1158,29 +1225,28 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         if end <= self._idx:
             return []
         out = self._rows[self._idx : end]
+        if self._make_row is not tuple:
+            out = list(map(self._make_row, out))
         self._idx = end
         return out
 
-    def fetchall(self) -> list[tuple[Any, ...]]:
+    def fetchall(self) -> list[Any]:
         self._check_result()
         if self._idx >= len(self._rows):
             return []
         out = self._rows[self._idx :]
+        if self._make_row is not tuple:
+            out = list(map(self._make_row, out))
         self._idx = len(self._rows)
         return out
 
     def close(self) -> None:
         self._closed = True
         self._reset_result()
+        self._make_row = tuple
 
     def __iter__(self):
         return self
-
-    def __next__(self):
-        row = self.fetchone()
-        if row is None:
-            raise StopIteration
-        return row
 
     def __enter__(self):
         return self
@@ -1199,10 +1265,12 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         wrapper: "DatabaseWrapper | None",
         *,
         name: str,
+        row_factory: Any = None,
         scrollable: bool | None = None,
         withhold: bool = False,
     ) -> None:
         self.connection = conn
+        self._row_factory = row_factory or getattr(conn, "row_factory", tuple_row)
         self._session: RustPgSession = conn._session
         self._wrapper = wrapper
         self._owner_thread_ident = _thread.get_ident()
@@ -1213,7 +1281,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self.itersize: int = 2000
         self.rowcount: int = -1
         self._col_meta: list[tuple[Any, ...]] | None = None
-        self._description_cache: tuple[Column, ...] | None = None
+        self._description_cache: list[Column] | None = None
         self._last_sql: str | None = None
         self._last_params: Any = None
         self._last_query_cache: str | None = None
@@ -1221,14 +1289,14 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._declared: bool = False
         self._exhausted: bool = False
         self._closed: bool = False
-        self._iter_buf: list[tuple[Any, ...]] = []
+        self._iter_buf: list[Any] = []
         self._iter_idx: int = 0
 
     def _resolve_tz(self) -> tuple[bool, zoneinfo.ZoneInfo | Any]:
         return _resolve_wrapper_tz(self._wrapper)
 
     @property
-    def description(self) -> tuple[Column, ...] | None:
+    def description(self) -> list[Column] | None:
         if (
             self._description_cache is None
             and self._col_meta is None
@@ -1242,7 +1310,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             )
             self._col_meta = col_meta
         if self._description_cache is None and self._col_meta is not None:
-            self._description_cache = tuple(
+            self._description_cache = [
                 Column(
                     name,
                     oid,
@@ -1254,11 +1322,11 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
                     _resolve_pg_type_display(self.connection, oid),
                 )
                 for name, oid, dsize, isize, prec, scale in self._col_meta
-            )
+            ]
         return self._description_cache
 
     @description.setter
-    def description(self, value: tuple[Column, ...] | None) -> None:
+    def description(self, value: list[Column] | None) -> None:
         self._col_meta = None
         self._description_cache = value
 
@@ -1279,6 +1347,8 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             self._session.close_server_cursor(self.name, with_hold=self.withhold)
             self._declared = False
         self._pos = 0
+        self._has_result = False
+        self._result_size = None
         self._exhausted = False
         self._iter_buf = []
         self._iter_idx = 0
@@ -1309,16 +1379,26 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         )
         self._declared = True
         self.rowcount = -1
+        self._describe_rows()
         return self
+
+    def _describe_rows(self) -> None:
+        try:
+            self._set_row_maker()
+        except BaseException:
+            self._has_result = False
+            raise
 
     @property
     def rownumber(self) -> int | None:
         return self._pos if self._declared else None
 
-    def _fetch(self, size: int | None) -> list[tuple[Any, ...]]:
+    def _fetch(self, size: int | None) -> list[Any]:
         self._check_open()
         if not self._declared:
             return []
+        if not self._has_result:
+            self._describe_rows()
         use_tz, tz = self._resolve_tz()
         if size is None or (type(size) is int and size > 0):
             rows, col_meta = self._session.fetch_server_cursor(
@@ -1342,21 +1422,24 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         record_server_side_cursor_fetch()
         if self._col_meta is None:
             self._col_meta = col_meta
+        self._result_size = len(rows)
+        if self._make_row is not tuple:
+            return list(map(self._make_row, rows))
         return rows
 
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+    def fetchmany(self, size: int | None = None) -> list[Any]:
         rows = self._fetch(size or self.arraysize)
         self._pos += len(rows)
         return rows
 
-    def fetchone(self) -> tuple[Any, ...] | None:
+    def fetchone(self) -> Any:
         rows = self._fetch(1)
         if not rows:
             return None
         self._pos += 1
         return rows[0]
 
-    def fetchall(self) -> list[tuple[Any, ...]]:
+    def fetchall(self) -> list[Any]:
         rows = self._fetch(None)
         self._pos += len(rows)
         return rows
@@ -1365,6 +1448,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         if self._closed:
             return
         self._closed = True
+        self._make_row = tuple
         self._iter_buf = []
         self._iter_idx = 0
         if self._declared:
@@ -1440,6 +1524,7 @@ class _RustPgDbapiConnection:
         self._broken = False
         self.isolation_level = isolation_level
         self.cursor_factory = cursor_factory
+        self.row_factory = tuple_row
         self._owner_pid = os.getpid()
         self._info = _RustPgConnectionInfo(session, self)
         self.adapters = AdaptersMap(psycopg.adapters if adapters is None else adapters)
@@ -1525,6 +1610,7 @@ class _RustPgDbapiConnection:
         name: str | None = None,
         scrollable: bool | None = None,
         withhold: bool = False,
+        row_factory: Any = None,
         **kwargs: Any,
     ) -> _RustPgDbapiCursor | _RustPgServerSideCursor:
         self._check_open()
@@ -1533,10 +1619,11 @@ class _RustPgDbapiConnection:
                 self,
                 self._wrapper,
                 name=name,
+                row_factory=row_factory,
                 scrollable=scrollable,
                 withhold=withhold,
             )
-        return _RustPgDbapiCursor(self, self._wrapper)
+        return _RustPgDbapiCursor(self, self._wrapper, row_factory=row_factory)
 
     def commit(self) -> None:
         self._check_open()

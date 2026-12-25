@@ -192,6 +192,99 @@ def pg_pair():
             _unregister_alias(PTI_UNIFIED_ALIAS)
 
 
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize(
+    "factory",
+    [psycopg.rows.dict_row, psycopg.rows.namedtuple_row, psycopg.rows.scalar_row],
+)
+def test_pg_row_factory_overrides_and_reuse(pg_pair, named, factory):
+    def read(alias):
+        conn = connections[alias]
+        conn.ensure_connection()
+        raw = conn.connection
+        options = {"name": "pti_rows", "withhold": True} if named else {}
+        with raw.cursor(row_factory=factory, **options) as cur:
+            cur.execute("SELECT i AS id, i * 2 AS value FROM generate_series(1, 4) AS t(i)")
+            first = cur.fetchone()
+            fields = getattr(first, "_fields", None)
+            batch = cur.fetchmany(2)
+            cur.row_factory = psycopg.rows.dict_row
+            rest = cur.fetchall()
+            cur.execute('SELECT 5 AS "fifth"')
+            return first, fields, batch, rest, list(cur)
+
+    stock, unified, _ = pg_pair
+    assert read(unified) == read(stock)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_row_factory_errors_and_none_results(pg_pair, named):
+    def read(alias):
+        events = []
+
+        def factory(cursor):
+            events.append([c.name for c in cursor.description])
+
+            def make(values):
+                events.append((type(values), values[0]))
+                if values[0] == 2:
+                    raise ValueError("second row")
+                return values[0]
+
+            return make
+
+        conn = connections[alias]
+        conn.ensure_connection()
+        opts = {"name": "pti_fail", "withhold": True} if named else {}
+        with conn.connection.cursor(row_factory=factory, **opts) as cur:
+            cur.execute("SELECT i AS id FROM generate_series(1, 4) AS t(i)")
+            with pytest.raises(ValueError, match="second row"):
+                cur.fetchmany(2)
+            cur.row_factory = psycopg.rows.tuple_row
+            remaining = cur.fetchall()
+            cur.row_factory = psycopg.rows.scalar_row
+            cur.execute("SELECT NULL::int UNION ALL SELECT 2")
+            return events, remaining, list(cur)
+
+    stock, unified, _ = pg_pair
+    assert read(unified) == read(stock)
+
+
+def test_pg_row_factory_failure_on_server_cursor_never_returns_unconverted_rows(pg_pair):
+    def reject(cursor):
+        raise ValueError("no result")
+
+    for alias in pg_pair[:2]:
+        conn = connections[alias]
+        conn.ensure_connection()
+        with conn.connection.cursor(name="pti_reject", withhold=True, row_factory=reject) as cur:
+            with pytest.raises(ValueError, match="no result"):
+                cur.execute("SELECT 1")
+            for _ in range(2):
+                with pytest.raises(ValueError, match="no result"):
+                    cur.fetchone()
+            cur.row_factory = psycopg.rows.tuple_row
+            assert cur.fetchone() == (1,)
+
+
+def test_pg_row_factory_on_open_connection_applies_to_orm(pg_pair):
+    _, alias, uids = pg_pair
+    conn = connections[alias]
+    conn.ensure_connection()
+    raw = conn.connection
+    with raw.cursor() as existing:
+        try:
+            raw.row_factory = psycopg.rows.args_row(lambda label: (label.upper(),))
+            existing.execute("SELECT 'old'")
+            assert existing.fetchone() == ("old",)
+            with stochelo.patch_django(), stochelo.direct_driver():
+                q = PtiRecord.objects.using(alias).filter(uid=uids[2]).values_list("unit", flat=True)
+                assert list(q) == ["BOX"]
+                assert list(q.iterator(chunk_size=1)) == ["BOX"]
+        finally:
+            raw.row_factory = psycopg.rows.tuple_row
+
+
 def test_column_namedtuple_and_lazy_cursor_description():
     col = Column("unit", 1043, 42, None, None, None, None)
     assert len(col) == 7
