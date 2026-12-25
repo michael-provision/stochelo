@@ -6041,31 +6041,42 @@ mod py_wire_v2 {
             &self,
             idx: usize,
             value: &Bound<'py, PyAny>,
+            pending_result: bool,
         ) -> PyResult<Bound<'py, PyAny>> {
             let py = value.py();
             let adapted = self.adapt.bind(py).call1((value, self.protocol.bind(py), value))?;
-            if adapted.is_none()
+            let value = if adapted.is_none()
                 || adapted.is_instance_of::<PyInt>()
                 || adapted.is_instance_of::<PyFloat>()
                 || adapted.is_instance_of::<PyString>()
                 || adapted.is_instance_of::<PyBytes>()
             {
-                return Ok(adapted);
+                adapted
+            } else if unsafe { ffi::PyObject_CheckBuffer(adapted.as_ptr()) } != 0 {
+                sqlite_buffer_bytes(&adapted)?
+            } else if pending_result {
+                return Err(sqlite_database_err_to_py(py, "another row available".to_owned()));
+            } else {
+                let ty = adapted.get_type().name()?;
+                return Err(sqlite_programming_err_to_py(
+                    py,
+                    format!("Error binding parameter {idx}: type '{ty}' is not supported"),
+                ));
+            };
+            if pending_result {
+                return Err(PyErr::from_value(py.import("sqlite3")?.call_method1(
+                    "InterfaceError",
+                    ("bad parameter or other API misuse",),
+                )?));
             }
-            if unsafe { ffi::PyObject_CheckBuffer(adapted.as_ptr()) } != 0 {
-                return sqlite_buffer_bytes(&adapted);
-            }
-            let ty = adapted.get_type().name()?;
-            Err(sqlite_programming_err_to_py(
-                py,
-                format!("Error binding parameter {idx}: type '{ty}' is not supported"),
-            ))
+            Ok(value)
         }
 
         fn adapt_row<'py>(
             &self,
             names: &[Option<String>],
             row: &Bound<'py, PyAny>,
+            pending_result: bool,
         ) -> PyResult<Bound<'py, PyTuple>> {
             let py = row.py();
             let mut values = Vec::with_capacity(names.len());
@@ -6089,7 +6100,7 @@ mod py_wire_v2 {
                             err
                         }
                     })?;
-                    values.push(self.adapt_value(idx, &value)?);
+                    values.push(self.adapt_value(idx, &value, pending_result)?);
                 }
             } else {
                 let seq = row.cast::<PySequence>().map_err(|_| {
@@ -6117,7 +6128,7 @@ mod py_wire_v2 {
                             1,
                         )?;
                     }
-                    values.push(self.adapt_value(i + 1, &seq.get_item(i)?)?);
+                    values.push(self.adapt_value(i + 1, &seq.get_item(i)?, pending_result)?);
                 }
             }
             PyTuple::new(py, values)
@@ -6979,7 +6990,7 @@ mod py_wire_v2 {
                         let stmt = Self::prepare_bindings(&guard, py, sql, false)?;
                         Self::parameter_names(&stmt)
                     };
-                    Some(SqliteAdapters::get(py)?.adapt_row(&names, row)?)
+                    Some(SqliteAdapters::get(py)?.adapt_row(&names, row, false)?)
                 }
                 _ => None,
             };
@@ -7059,11 +7070,13 @@ mod py_wire_v2 {
             res
         }
 
+        #[pyo3(signature = (sql, param_list, *, cursor=None))]
         fn dbapi_executemany(
             &self,
             py: Python<'_>,
             sql: &str,
             param_list: &Bound<'_, PyAny>,
+            cursor: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<i64> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
@@ -7072,11 +7085,13 @@ mod py_wire_v2 {
             let mut rows = param_list.try_iter()?;
             let mut total = 0;
             let mut pending = None;
-            let names = {
+            let (names, returns_rows) = {
                 let state = self.dbapi_guard(py)?;
                 let guard = state.read(py)?;
                 let mut stmt = Self::prepare_bindings(&guard, py, sql, true)?;
-                if !Self::may_have_named_params(sql)
+                let returns_rows = stmt.column_count() != 0;
+                if !returns_rows
+                    && !Self::may_have_named_params(sql)
                     && (param_list.is_exact_instance_of::<PyList>()
                         || param_list.is_exact_instance_of::<PyTuple>())
                 {
@@ -7092,18 +7107,75 @@ mod py_wire_v2 {
                         return Ok(rowcount(total));
                     }
                 }
-                Self::parameter_names(&stmt)
+                (Self::parameter_names(&stmt), returns_rows)
             };
 
-            for item in pending.into_iter().chain(rows) {
-                let row = adapters.adapt_row(&names, &item?)?;
-                let state = self.dbapi_guard(py)?;
-                let guard = state.read(py)?;
-                let conn = Self::dbapi_connection(py, &guard)?;
-                let mut stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-                total += Self::execute_batch_row(py, &mut stmt, row.as_any())?;
+            if let Some(cursor) = cursor {
+                cursor.setattr("_rowcount", rowcount(total))?;
             }
-            Ok(rowcount(total))
+            let mut active = None;
+            let result = (|| -> PyResult<i64> {
+                let mut last = None;
+                for item in pending.into_iter().chain(rows) {
+                    let row = adapters.adapt_row(&names, &item?, active.is_some())?;
+                    let state = self.dbapi_guard(py)?;
+                    let guard = state.read(py)?;
+                    let conn = Self::dbapi_connection(py, &guard)?;
+                    if returns_rows {
+                        let key = match active {
+                            Some(key) => key,
+                            None => conn.open_rows(
+                                sql,
+                                |err| sqlite_err_to_py(py, err),
+                                |stmt| {
+                                    stmt.clear_bindings();
+                                    bind_sqlite_params(py, stmt, Some(row.as_any()))
+                                },
+                            )?,
+                        };
+                        let invalid = PyDict::new(py);
+                        let chunk = Self::next_write_rows(py, conn, key, Some(&invalid), 1)?;
+                        active = chunk.more.then_some(key);
+                        if !chunk.more {
+                            total += conn.changes() as i64;
+                        }
+                        if last.is_none() && let Some(cursor) = cursor {
+                            let columns = match chunk.columns {
+                                Some(columns) => columns,
+                                None => {
+                                    let stmt = conn.prepare_cached(sql)
+                                        .map_err(|e| sqlite_err_to_py(py, e))?;
+                                    Self::dbapi_columns(&stmt)
+                                }
+                            };
+                            cursor.call_method1("_set_columns", (columns,))?;
+                        }
+                        last = Some((chunk.rows, invalid));
+                    } else {
+                        let mut stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+                        total += Self::execute_batch_row(py, &mut stmt, row.as_any())?;
+                    }
+                    if let Some(cursor) = cursor {
+                        cursor.setattr("_rowcount", rowcount(total))?;
+                    }
+                }
+                if let Some(key) = active && let Some((data, invalid)) = last {
+                    if let Some(cursor) = cursor {
+                        cursor.call_method1("_executemany_returning", (key, data, invalid))?;
+                    } else {
+                        let state = self.dbapi_guard(py)?;
+                        let guard = state.read(py)?;
+                        let conn = Self::dbapi_connection(py, &guard)?;
+                        Self::next_write_rows(py, conn, key, None, 0)?;
+                        total = conn.changes() as i64;
+                    }
+                }
+                Ok(rowcount(total))
+            })();
+            if result.is_err() && let Some(key) = active {
+                self.dbapi_close_write(py, key)?;
+            }
+            result
         }
 
         #[allow(clippy::too_many_arguments)]
