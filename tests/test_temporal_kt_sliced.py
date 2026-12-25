@@ -9,6 +9,7 @@ Runs across four backend modes:
 - Unified PostgreSQL 18 (`stochelo.backends.postgresql`)
 """
 
+import asyncio
 import datetime
 from decimal import Decimal
 import os
@@ -32,7 +33,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import connections, models
+from django.db import connections, models, transaction
 from django.db.models import (
     CharField,
     Count,
@@ -51,6 +52,7 @@ from django.db.models import (
 )
 from django.db.models.fields.json import KT, KeyTextTransform, KeyTransform
 from django.db.models.functions import (
+    Cast,
     Coalesce,
     Concat,
     Extract,
@@ -1223,6 +1225,61 @@ def test_year_annotation_validates_bounds_before_update(env, extract, request):
     scenario(standard)
     with stochelo.patch_django(), stochelo.direct_driver():
         scenario(native)
+
+
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("source", ["day_start", "start"])
+def test_truncated_date_preserves_sql_type_in_expressions(env, source, request):
+    standard, native = request.getfixturevalue(env)
+    _seed_tz_data(standard)
+
+    def scenario(alias):
+        dates = W14Schedule.objects.using(alias).annotate(
+            period=TruncMonth(source, output_field=DateField())
+        )
+        rows = list(dates.order_by("id").values_list("period", flat=True))
+        assert all(type(d) is datetime.date or d is None for d in rows)
+        bounds = dates.aggregate(first=models.Min("period"), last=models.Max("period"))
+        text = dates.alias(rendered=Cast("period", CharField()))
+        with transaction.atomic(using=alias):
+            changed = text.filter(rendered__contains=":").update(factor_int=88)
+            transaction.set_rollback(True, using=alias)
+        return changed, bounds, rows
+
+    expected = scenario(standard)
+    with stochelo.patch_django():
+        assert scenario(standard) == expected
+        with stochelo.direct_driver():
+            assert scenario(native) == expected
+
+
+def test_truncated_date_in_async_aggregates(pg_aliases):
+    standard, native = pg_aliases
+    _seed_tz_data(standard)
+
+    def dates(alias):
+        return W14Schedule.objects.using(alias).annotate(
+            month=TruncMonth("day_start"),
+            local_day=TruncDay("start", output_field=DateField()),
+        )
+
+    metrics = {
+        "first": models.Min("month"),
+        "last": models.Max("local_day"),
+        "ordinary": models.Min("day_start"),
+    }
+    expected = dates(standard).aggregate(**metrics)
+    expected_rows = list(dates(standard).order_by("id").values_list("month", "local_day"))
+
+    async def fetch():
+        async with stochelo.aatomic(using=native):
+            query = dates(native)
+            _assert_equal(await query.aaggregate(**metrics), expected)
+            rows = [row async for row in query.order_by("id").values_list("month", "local_day")]
+            _assert_equal(rows, expected_rows)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(fetch())
 
 
 def test_trunc_extract_tzinfo_sqlite(sqlite_aliases):

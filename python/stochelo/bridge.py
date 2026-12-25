@@ -1178,6 +1178,10 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
     if val is None:
         return 0 if coerce_kind == "count" else None
     if isinstance(coerce_kind, tuple):
+        if coerce_kind[0] == "trunc_date":
+            if isinstance(val, datetime.datetime):
+                return val.date()
+            return coerce_output_value(val, "date", is_sqlite, conn)
         if coerce_kind[0] == "trunc_datetime":
             if isinstance(val, str):
                 parsed_dt = parse_datetime(val)

@@ -110,6 +110,7 @@ COERCE_ARRAY = 16
 COERCE_RANGE = 17
 COERCE_HSTORE = 18
 COERCE_RANGE_NAIVE = 19
+COERCE_TRUNC_DATE = 20
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -2649,6 +2650,12 @@ def _get_model_wire_meta(
     return entry
 
 
+def _wire_date_expression_coercion(conn: Any, tz_key: tuple[Any, ...] | None) -> int:
+    if conn.vendor == "postgresql":
+        return _wire_datetime_coercion(conn, tz_key) or COERCE_DATE
+    return COERCE_DATE
+
+
 def _map_expr_coercion(
     coerce_kind: str | tuple[Any, ...] | None,
     value_kind: str,
@@ -2656,6 +2663,10 @@ def _map_expr_coercion(
     tz_key: tuple[Any, ...] | None = None,
 ) -> int | None:
     if isinstance(coerce_kind, tuple):
+        if coerce_kind[0] == "trunc_date":
+            if conn.vendor == "sqlite":
+                return COERCE_DATE
+            return COERCE_TRUNC_DATE if _wire_datetime_coercion(conn, tz_key) is not None else None
         return None
     is_sqlite = conn.vendor == "sqlite"
     if coerce_kind == "bool_cast":
@@ -2671,7 +2682,7 @@ def _map_expr_coercion(
     if coerce_kind == "decimal" or (coerce_kind is None and value_kind == "decimal"):
         return COERCE_DECIMAL
     if coerce_kind == "date" or (coerce_kind is None and value_kind == "date"):
-        return COERCE_DATE
+        return _wire_date_expression_coercion(conn, tz_key)
     if coerce_kind == "datetime" or (coerce_kind is None and value_kind == "datetime"):
         return _wire_datetime_coercion(conn, tz_key)
     if coerce_kind == "time" or (coerce_kind is None and value_kind == "time"):
@@ -2727,7 +2738,7 @@ def _map_agg_coercion(
     if coerce_kind == "decimal":
         return COERCE_DECIMAL
     if coerce_kind == "date":
-        return COERCE_DATE
+        return _wire_date_expression_coercion(conn, tz_key)
     if coerce_kind == "datetime":
         return _wire_datetime_coercion(conn, tz_key)
     if coerce_kind == "time":
@@ -3235,7 +3246,7 @@ def _get_items_wire_coercions_hybrid(
                             any_tz = True
                 else:
                     if isinstance(sm.coerce_kind, tuple):
-                        if sm.coerce_kind[0] != "trunc_datetime":
+                        if sm.coerce_kind[0] not in ("trunc_date", "trunc_datetime"):
                             return False, b"", ()
                         try:
                             hash(sm.coerce_kind)
@@ -3243,11 +3254,11 @@ def _get_items_wire_coercions_hybrid(
                             return False, b"", ()
                         any_tz = True
                     key_parts.append(("e", sm.coerce_kind, sm.value_kind))
-                    if sm.coerce_kind == "datetime" or sm.value_kind == "datetime":
+                    if sm.coerce_kind == "datetime" or sm.value_kind in ("date", "datetime"):
                         any_tz = True
             elif kind == "agg":
                 key_parts.append(("a", payload.coerce_kind, payload.value_kind))
-                if payload.coerce_kind == "datetime":
+                if payload.coerce_kind in ("date", "datetime"):
                     any_tz = True
             else:
                 return False, b"", ()
