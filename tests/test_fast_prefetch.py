@@ -1004,6 +1004,47 @@ def test_nested_prefetch_respects_loaded_relations(request, aliases, field, mixe
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_nested_to_attr_preserves_reverse_parent(request, aliases, pipeline):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def publishers(alias):
+        parents = W16Publisher.objects.using(alias)
+        authors = W16Author.objects.using(alias).prefetch_related(
+            Prefetch("home_pub", queryset=parents.filter(code="SP"), to_attr="selected")
+        )
+        qs = parents.filter(code__in=["NP", "SP"])
+        if pipeline:
+            qs = qs.prefetch_related("coded_authors")
+        return qs.prefetch_related(Prefetch("authors", queryset=authors)).order_by("code")
+
+    def read(rows):
+        north, south = rows
+        ada = list(north.authors.all())[0]
+        grace = list(south.authors.all())[0]
+        assert ada.selected is None
+        assert grace.selected.code == "SP"
+        assert grace.selected is not south
+        assert ada.home_pub is north
+        assert grace.home_pub is south
+
+    def scenario(alias):
+        rows = list(publishers(alias))
+        with CaptureQueriesContext(connections[alias]) as queries:
+            read(rows)
+        assert len(queries) == 0
+
+    async def async_scenario(alias):
+        read([parent async for parent in publishers(alias)])
+
+    scenario(standard)
+    asyncio.run(async_scenario(standard))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+        asyncio.run(async_scenario(native))
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("many", [False, True])
 @pytest.mark.parametrize("annotated", [False, True])
 def test_related_clones_keep_nested_prefetch(request, aliases, many, annotated):
