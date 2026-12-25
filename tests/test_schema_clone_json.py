@@ -20,6 +20,7 @@ if not settings.configured:
     )
     django.setup()
 
+from django.core.exceptions import FieldError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connections, models, transaction
 from django.db.models import Avg, Case, Count, F, Max, Min, Q, Sum, Value, When
@@ -890,6 +891,46 @@ def test_foreign_key_filter_writes(legacy_nodes):
     with stochelo.patch_django(), stochelo.direct_driver():
         stochelo.reset_telemetry()
         assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("path", ["parent__pk", "reference__slug"])
+def test_update_rejects_joined_case_condition(legacy_nodes, path):
+    def scenario():
+        rows = legacy_nodes
+        condition = Q(**{path + "__isnull": True}) | Q(id=2)
+        value = Value(7, output_field=W12LegacyNode._meta.pk)
+        assignment = Case(When(condition, then=value), default=F("parent_id"))
+        with pytest.raises(FieldError) as exc:
+            rows.update(parent_id=assignment)
+        assert str(exc.value) == "Joined field references are not permitted in this query"
+        node = rows.get(pk=2)
+        node.slug = Case(When(condition, then=Value("changed")), default=F("slug"))
+        with pytest.raises(FieldError) as saved:
+            node.save(using=rows.db, update_fields=["slug"])
+        assert str(saved.value) == str(exc.value)
+        assert rows.get(pk=2).slug == "linked"
+        assert list(rows.values_list("parent_id", flat=True)) == [None, 1, 99]
+
+    scenario()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario()
+
+
+def test_update_allows_local_case_condition_and_target_value(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes
+        with transaction.atomic(using=rows.db):
+            value = Value(7, output_field=W12LegacyNode._meta.pk)
+            assignment = Case(When(parent__isnull=True, then=value), default=F("parent__pk"))
+            assert rows.update(parent_id=assignment) == 3
+            assert list(rows.values_list("parent_id", flat=True)) == [7, 1, 99]
+            transaction.set_rollback(True, using=rows.db)
+
+    scenario()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        scenario()
         assert stochelo.get_telemetry().fallback_executions == 0
 
 

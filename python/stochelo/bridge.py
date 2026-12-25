@@ -11385,44 +11385,40 @@ def prepare_create_payload(
     return True, tuple(db_params), tuple(all_values), fields_cache, include_pk, tuple(omitted_entries), None
 
 
-def _expr_references_mti_parent(schema: ModelNativeSchema, node: Any) -> bool:
-    if node is None:
+def _requires_update_join_check(schema: ModelNativeSchema, node: Any) -> bool:
+    if not (schema.is_mti or schema.has_foreign_keys or schema.forward_foreign_objects_by_name):
+        return False
+    if node is None or type(node) is Value:
         return False
     if isinstance(node, F):
+        if not schema.is_mti:
+            return False
         head = node.name.split("__", 1)[0]
-        if head in ("pk",):
-            spec = schema.pk_spec
-        else:
-            spec = schema.fields_by_lookup_name.get(head)
-        if spec is None or spec.parent_join_key is not None:
-            return True
-        return False
+        spec = schema.pk_spec if head == "pk" else schema.fields_by_lookup_name.get(head)
+        return spec is None or spec.parent_join_key is not None
     if isinstance(node, Subquery):
-        return True
+        return schema.is_mti
     if isinstance(node, Q):
         for child in node.children:
             if isinstance(child, tuple) and len(child) == 2:
-                lhs, rhs = child
+                lhs, child = child
                 if isinstance(lhs, str):
-                    head = lhs.split("__", 1)[0]
+                    head, sep, tail = lhs.partition("__")
                     spec = schema.pk_spec if head == "pk" else schema.fields_by_lookup_name.get(head)
-                    if spec is None or spec.parent_join_key is not None:
+                    if schema.is_mti and (spec is None or spec.parent_join_key is not None):
                         return True
-                if _expr_references_mti_parent(schema, rhs):
-                    return True
-            elif _expr_references_mti_parent(schema, child):
+                    if sep:
+                        if head in schema.forward_foreign_objects_by_name:
+                            return True
+                        if spec is not None and _field_name_exists_on_related(spec, tail.partition("__")[0]):
+                            return True
+            if _requires_update_join_check(schema, child):
                 return True
-        return False
-    if isinstance(node, When):
-        if _expr_references_mti_parent(schema, node.condition):
-            return True
-        if _expr_references_mti_parent(schema, node.result):
-            return True
         return False
     get_sources = getattr(node, "get_source_expressions", None)
     if callable(get_sources):
         for src in get_sources():
-            if _expr_references_mti_parent(schema, src):
+            if _requires_update_join_check(schema, src):
                 return True
     return False
 
@@ -11552,7 +11548,7 @@ def prepare_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
-            if schema.is_mti and _expr_references_mti_parent(schema, val):
+            if _requires_update_join_check(schema, val):
                 return None, "has_joins_or_relations"
             if spec.is_json and is_json_null(val):
                 ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
@@ -11661,6 +11657,8 @@ def prepare_internal_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if _requires_update_join_check(schema, val):
+                return None, "has_joins_or_relations"
             if spec.is_json and is_json_null(val):
                 ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
                 if not ok:
