@@ -4059,6 +4059,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         )
     order_subquery_dbs: set[str] = set()
     allowed_grp_exprs: frozenset[str] | None = None
+    grp_col_set = None
     if plan.has_group_by():
         cur_gb = self._native_group_by
         grp_col_set = {p for k, p in cur_gb if k == "col"}
@@ -4078,6 +4079,7 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
         selected_agg_aliases,
         subquery_dbs=order_subquery_dbs,
         allowed_grouped_expr_aliases=allowed_grp_exprs,
+        grouped_columns=grp_col_set,
         filtered_relations=self._native_filtered_relations,
     )
     if reason is not None or order_items is None:

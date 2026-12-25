@@ -2734,6 +2734,7 @@ def _replay_inner_ops_with_outer(
                 else frozenset(a for a, m in annotations.items() if m.is_agg)
             )
             allowed_grp_exprs: frozenset[str] | None = None
+            grp_col_set = None
             if plan.has_group_by():
                 grp_col_set = {p for k, p in group_by_items if k == "col"}
                 if not all(ref in grp_col_set for ref in inner_schema.select_refs):
@@ -2750,6 +2751,7 @@ def _replay_inner_ops_with_outer(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
                 allowed_grouped_expr_aliases=allowed_grp_exprs,
+                grouped_columns=grp_col_set,
                 filtered_relations=filtered_relations,
             )
             if reason is not None or order_items is None:
@@ -9668,6 +9670,19 @@ def build_native_filter(
     return combined_w, combined_h, required_joins, None, False
 
 
+def _requires_django_aggregate_ordering(
+    item: Any,
+    expr: ScalarExprMeta,
+    grouped_columns: set[tuple[str | None, str]] | None,
+) -> bool:
+    if getattr(item, "contains_aggregate", False):
+        return True
+    for ref in expr.ungrouped_col_refs:
+        if grouped_columns is None or ref not in grouped_columns:
+            return True
+    return False
+
+
 def build_native_order_by(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
@@ -9677,6 +9692,7 @@ def build_native_order_by(
     subquery_dbs: set[str] | None = None,
     allowed_grouped_expr_aliases: frozenset[str] | None = None,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
+    grouped_columns: set[tuple[str | None, str]] | None = None,
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -9697,6 +9713,7 @@ def build_native_order_by(
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
                 allowed_grouped_expr_aliases=allowed_grouped_expr_aliases,
+                grouped_columns=grouped_columns,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -9766,6 +9783,10 @@ def build_native_order_by(
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
+            if expr_meta.contains_agg and _requires_django_aggregate_ordering(
+                item, expr_meta, grouped_columns
+            ):
+                return None, {}, "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 if nulls_first is None:
                     items.append(("col", expr_meta.col_ref, desc))
@@ -9846,6 +9867,10 @@ def build_native_order_by(
             )
             if reason is not None or expr_meta is None:
                 return None, {}, reason or "has_annotations_or_expressions", False
+            if expr_meta.contains_agg and _requires_django_aggregate_ordering(
+                item, expr_meta, grouped_columns
+            ):
+                return None, {}, "has_annotations_or_expressions", False
             if expr_meta.col_ref is not None:
                 items.append(("col", expr_meta.col_ref, False))
             else:
