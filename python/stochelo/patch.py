@@ -7884,6 +7884,11 @@ def _patched_in_bulk_impl(
         _raise_django_api_error(
             TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
         )
+    if HAS_FETCH_MODES and id_list is not None and not id_list:
+        record_native_execution(empty_short_circuit=True)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        return {}
     iter_cls = self._iterable_class
     is_model_iter = issubclass(iter_cls, ModelIterable)
     if not is_model_iter:

@@ -462,12 +462,18 @@ def test_django60_and_61_compat_baseline(sqlite_aliases):
         # values_list().in_bulk(): TypeError on Django 6.0, native dict on Django 6.1+
         vl_qs = W23Book.objects.using(uni_alias).values_list("title", flat=True)
         if IS_DJANGO_61:
+            assert qs.in_bulk([], field_name="pages") == {}
+            assert vl_qs.in_bulk([], field_name="missing") == {}
+            with pytest.raises(TypeError):
+                qs.all()[:1].in_bulk([], field_name="pages")
             stochelo.reset_telemetry()
             got = vl_qs.in_bulk([b.pk for b in books])
             snap = stochelo.get_telemetry()
             assert got == {b.pk: b.title for b in books}
             assert snap.fallback_executions == 0, snap.fallback_reasons
         else:
+            with pytest.raises(ValueError):
+                qs.in_bulk([], field_name="pages")
             with pytest.raises(TypeError):
                 vl_qs.in_bulk([b.pk for b in books])
 

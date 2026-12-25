@@ -6653,6 +6653,8 @@ async def patched_ain_bulk_impl(
 
     if plan.is_sliced():
         raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
+    if HAS_FETCH_MODES and id_list is not None and not id_list:
+        return {}
     if not issubclass(self._iterable_class, ModelIterable):
         if HAS_FETCH_MODES:
             return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
@@ -6693,9 +6695,14 @@ async def patched_ain_bulk_impl(
     extra_select_related: str | None = None
     undefer_names: tuple[str, ...] | None = None
     clear_defer = False
+    load_key = field_name != "pk"
+    if HAS_FETCH_MODES and load_key:
+        from django.db.models.fetch_modes import FETCH_RAISE
+
+        load_key = self._fetch_mode is not FETCH_RAISE
 
     if (
-        field_name != "pk"
+        load_key
         and field_spec is not None
         and field_spec.is_foreign_key
         and field_name != field_spec.attname
@@ -6717,7 +6724,7 @@ async def patched_ain_bulk_impl(
             _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
-    if field_name != "pk" and deferred and deferred[0]:
+    if load_key and deferred and deferred[0]:
         ok_def, base_specs, _ = resolve_deferred_projection(
             schema,
             deferred,
