@@ -1148,12 +1148,12 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         return not _uses_server_side_binding(self._wrapper)
 
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
-        return self._execute(query, params, many=False)
-
-    def _execute(self, query: Any, params: Any, *, many: bool) -> "_RustPgDbapiCursor":
         self._check_open()
         self._reset_result()
-        sql_str = self._to_query_text(query)
+        self._results = self._execute(self._to_query_text(query), params, many=False)
+        return self.set_result(0)
+
+    def _execute(self, sql_str: str, params: Any, *, many: bool) -> list[tuple]:
         exec_params = params
         client_binding = self._bind_on_client()
         if params and client_binding and _needs_client_side_params(sql_str, params):
@@ -1180,8 +1180,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             many=many,
         )
         results.insert(0, first)
-        self._results = results
-        return self.set_result(0)
+        return results
 
     def set_result(self, index: int) -> "_RustPgDbapiCursor":
         count = len(self._results)
@@ -1209,7 +1208,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             while self.nextset():
                 yield self
 
-    def executemany(self, query: Any, param_list: Any) -> "_RustPgDbapiCursor":
+    def executemany(self, query: Any, param_list: Any, *, returning: bool = False) -> None:
         self._check_open()
         self._reset_result()
         sql_str = self._to_query_text(query)
@@ -1223,7 +1222,8 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         owns_transaction = (streamed or len(rows) > 1) and self._session.suspend_autocommit_for_batch(sql_str)
         try:
             if (
-                streamed
+                returning
+                or streamed
                 or (rows and not rows[0])
                 or (client_binding and _needs_client_side_params(sql_str, rows, many=True))
             ):
@@ -1234,8 +1234,11 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
                         parameterless = row is None
                     elif parameterless and row is not None:
                         raise TypeError("cannot mix parameter rows after a missing parameter set")
-                    rowcount += self._execute(sql_str, row, many=True).rowcount
-                self._reset_result()
+                    results = self._execute(sql_str, row, many=True)
+                    if returning:
+                        self._results.extend(results)
+                    else:
+                        rowcount += max(0, results[0][2])
             else:
                 if client_binding:
                     rows = [pg_client_numeric_params(row) for row in rows]
@@ -1243,18 +1246,21 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             if owns_transaction:
                 self._session.commit()
         except BaseException:
-            self._reset_result()
+            if not returning:
+                self._reset_result()
             if owns_transaction:
                 self._session.rollback()
             raise
         finally:
             if owns_transaction:
                 self._session.autocommit = True
-        self.rowcount = rowcount
+            if returning and self._results:
+                self.set_result(0)
+        if not returning:
+            self.rowcount = rowcount
         self._last_sql = sql_str
         self._last_params = None
         self._last_query_cache = sql_str
-        return self
 
     def copy(self, statement: Any, params: Any = None) -> _RustPgCopy:
         """Return a context manager for a COPY ... TO STDOUT or FROM STDIN statement."""
