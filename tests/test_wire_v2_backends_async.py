@@ -803,6 +803,32 @@ def test_async_postgres_nonfinite_float_writes(pg_unified, value):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("batch_size", [None, 1, 2])
+def test_async_postgres_float_zero_sign(pg_unified, batch_size):
+    alias, _ = pg_unified
+    expected = {None: [-0.0] * 3, 1: [0.0] * 3, 2: [-0.0, -0.0, 0.0]}[batch_size]
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        members = S13Member.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            rows = [S13Member(name="async", ratio=-0.0) for _ in range(3)]
+            await members.abulk_create(rows, batch_size=batch_size)
+            assert [(await members.aget(pk=obj.pk)).ratio.hex() for obj in rows] == [v.hex() for v in expected]
+            assert all(obj.ratio.hex() == (-0.0).hex() for obj in rows)
+            assert await members.abulk_update(rows, ["ratio"]) == 3
+            assert [(await members.aget(pk=obj.pk)).ratio.hex() for obj in rows] == [0.0.hex()] * 3
+            single = await members.acreate(name="single", ratio="-0.0")
+            assert (await members.aget(pk=single.pk)).ratio.hex() == 0.0.hex()
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+
+
 def test_postgres_live_concurrent_async_gather_parity(pg_unified):
     alias, seeded = pg_unified
     item_pks = [it.pk for it in seeded["items"][:20]]
