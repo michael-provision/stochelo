@@ -163,6 +163,21 @@ def _convert_pk_values(schema: ModelNativeSchema, raw_pks: list[Any], conn: Any)
     return _convert_field_values(schema, schema.pk_spec, raw_pks, conn)
 
 
+def supports_native_delete_pk(instance: models.Model) -> bool:
+    if type(instance).__hash__ is not models.Model.__hash__:
+        return False
+    pk = instance.pk
+    if type(pk) is int or type(pk) is str:
+        return True
+    try:
+        hash(pk)
+    except TypeError:
+        return False
+    if isinstance(pk, tuple):
+        return not any(hasattr(value, "resolve_expression") for value in pk)
+    return not hasattr(pk, "resolve_expression")
+
+
 def _prep_pk_param(pk_spec: FieldSpec, pk: Any, conn: Any) -> Any:
     if (pk_spec.is_fast_int and type(pk) is int) or (pk_spec.is_fast_str and type(pk) is str):
         return pk
@@ -1698,18 +1713,18 @@ def try_native_model_delete(
     ok_del, del_reason = can_native_delete(schema)
     if ok_del:
         qn = conn.ops.quote_name
-        if schema.is_composite_pk:
-            pk_params = tuple(
-                _prep_pk_param(s, getattr(instance, s.attname), conn)
-                for s in schema.pk_specs
-            )
-            where_sql = " AND ".join(f"{qn(s.column)} = %s" for s in schema.pk_specs)
-            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {where_sql}"
-        else:
-            raw_pk = getattr(instance, schema.pk_spec.attname)
-            pk_params = (_prep_pk_param(schema.pk_spec, raw_pk, conn),)
-            sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
         with transaction.mark_for_rollback_on_error(using=db_alias):
+            if schema.is_composite_pk:
+                pk_params = tuple(
+                    _prep_pk_param(s, getattr(instance, s.attname), conn)
+                    for s in schema.pk_specs
+                )
+                where_sql = " AND ".join(f"{qn(s.column)} = %s" for s in schema.pk_specs)
+                sql_str = f"DELETE FROM {qn(schema.table)} WHERE {where_sql}"
+            else:
+                raw_pk = getattr(instance, schema.pk_spec.attname)
+                pk_params = (_prep_pk_param(schema.pk_spec, raw_pk, conn),)
+                sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
             wire_ok, wire_res = try_execute_wire_write(conn, sql_str, pk_params)
             if wire_ok and wire_res is not None:
                 deleted = wire_res[0]

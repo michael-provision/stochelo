@@ -515,6 +515,23 @@ def test_aatomic_upsert_release_respects_nested_savepoints(pg_aliases, debug, mo
     assert list(rows.order_by("slug").values_list("title", flat=True)) == ["committed", "other"]
 
 
+def test_aatomic_delete_checks_many_to_many_keys_before_writing(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await AsyncTxCategory.objects.using(alias).acreate(slug="prior", title="before")
+            with pytest.raises(ValueError):
+                await AsyncTxAccount(pk="invalid").adelete(using=alias)
+            missing = AsyncTxAccount(pk=321)
+            assert await missing.adelete(using=alias) == (0, {})
+            assert missing.pk is None
+
+    asyncio.run(write())
+    assert AsyncTxCategory.objects.using(alias).get(slug="prior").title == "before"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
