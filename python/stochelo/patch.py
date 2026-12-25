@@ -3370,6 +3370,36 @@ def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
             _release_read_probe_if_held()
 
 
+def _references_aggregate(name: str, aliases: set[str]) -> bool:
+    if name in aliases:
+        return True
+    return "__" in name and any(name.startswith(alias + "__") for alias in aliases)
+
+
+def _aggregate_alias_conflict(
+    annotations: dict[str, AnnotationMeta],
+    items: dict[str, Any],
+) -> bool:
+    if not annotations and len(items) <= 1:
+        return False
+
+    shadowed = annotations.keys() & items.keys()
+    for alias, expr in items.items():
+        if shadowed:
+            if not isinstance(expr, BaseExpression):
+                return True
+            for node in expr.flatten():
+                if type(node) is F and _references_aggregate(node.name, shadowed):
+                    return True
+                if isinstance(node, Q) and any(
+                    isinstance(child, tuple) and _references_aggregate(child[0], shadowed)
+                    for child in node.children
+                ):
+                    return True
+        shadowed.add(alias)
+    return False
+
+
 def _patched_aggregate_impl(
     self: QuerySet,
     args: tuple[Any, ...],
@@ -3489,6 +3519,10 @@ def _patched_aggregate_impl(
                 record_fallback_execution("has_annotations_or_expressions")
                 return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
             agg_kwargs[alias] = arg
+
+    if _aggregate_alias_conflict(all_annotations, agg_kwargs):
+        record_fallback_execution("has_annotations_or_expressions")
+        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
     if all_annotations:
         annotations: dict[str, AnnotationMeta] = {
@@ -3911,6 +3945,9 @@ def prepare_aggregate_for_async(
         except (AttributeError, TypeError):
             return None
         agg_kwargs[alias] = arg
+
+    if _aggregate_alias_conflict(all_annotations, agg_kwargs):
+        return None
 
     if all_annotations:
         annotations: dict[str, AnnotationMeta] = {
