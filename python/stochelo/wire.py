@@ -604,6 +604,8 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         return True
     if getattr(conn.connection, "text_factory", str) is not str:
         return True
+    if getattr(conn.connection, "row_factory", None) is not None:
+        return True
     for live, expected in ((db.adapters, adapters), (db.converters, converters)):
         if len(live) != len(expected):
             return True

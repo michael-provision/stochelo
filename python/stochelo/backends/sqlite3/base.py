@@ -123,10 +123,13 @@ def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
 
 class _RustSqliteDbapiCursor:
     _arraysize = 1
+    row_factory: Any = None
+    _metadata: Database.Cursor | None = None
     _result_key: int | None = None
 
     def __init__(self, conn: "_RustSqliteDbapiConnection") -> None:
         self.connection = conn
+        self.row_factory = conn.row_factory
         self._session: RustSqliteSession = conn._session
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self._rowcount: int = -1
@@ -203,6 +206,7 @@ class _RustSqliteDbapiCursor:
 
     def _clear_result(self) -> None:
         self._finish_rows()
+        self._metadata = None
         self.description = None
         self._converters.clear()
         self._invalid_text.clear()
@@ -295,10 +299,16 @@ class _RustSqliteDbapiCursor:
         self._invalid_text = invalid_text
         self._rows = rows
 
-    def fetchone(self) -> tuple[Any, ...] | None:
+    def fetchone(self) -> Any:
+        if self._rows:
+            return self.__next__()
+        self._check_open()
+        return None
+
+    def __next__(self):
         self._check_open()
         if not self._rows:
-            return None
+            raise StopIteration
         row = self._rows[0]
         if self._converters or self._invalid_text or self.connection.text_factory is not str:
             self._executing = True
@@ -322,7 +332,18 @@ class _RustSqliteDbapiCursor:
             finally:
                 self._executing = False
         self._fetch_rows(1)
-        return row
+        factory = self.row_factory
+        if factory is None:
+            return row
+        if isinstance(factory, type) and issubclass(factory, Database.Row):
+            if self._metadata is None:
+                fields = ", ".join(
+                    'NULL AS "' + column[0].replace('"', '""') + '"'
+                    for column in self.description
+                )
+                self._metadata = self.connection._converter_db().execute(f"SELECT {fields} LIMIT 0")
+            return factory(self._metadata, row)
+        return factory(self, row)
 
     def _convert_text(self, values: list[Any], start: int, end: int) -> None:
         for idx in range(start, end):
@@ -341,22 +362,32 @@ class _RustSqliteDbapiCursor:
                     raise Database.OperationalError(message[:limit].decode("ascii", errors="replace"))
                 values[idx] = factory(value)
 
-    def fetchmany(self, size: Any = _DEFAULT_FETCH_SIZE) -> list[tuple[Any, ...]]:
+    def fetchmany(self, size: Any = _DEFAULT_FETCH_SIZE) -> list[Any]:
         self._check_open()
         n = self._arraysize if size is _DEFAULT_FETCH_SIZE else _sqlite_fetch_size(size)
         if n <= 0:
             return self.fetchall() if _LEGACY_FETCH_SIZE else []
         if not self._rows:
             return []
-        if self._converters or self._invalid_text or self.connection.text_factory is not str:
+        if (
+            self.row_factory is not None
+            or self._converters
+            or self._invalid_text
+            or self.connection.text_factory is not str
+        ):
             return list(islice(self, n))
         return self._fetch_rows(n)
 
-    def fetchall(self) -> list[tuple[Any, ...]]:
+    def fetchall(self) -> list[Any]:
         self._check_open()
         if not self._rows:
             return []
-        if self._converters or self._invalid_text or self.connection.text_factory is not str:
+        if (
+            self.row_factory is not None
+            or self._converters
+            or self._invalid_text
+            or self.connection.text_factory is not str
+        ):
             return list(self)
         return self._fetch_rows(0)
 
@@ -364,18 +395,13 @@ class _RustSqliteDbapiCursor:
         self._check_open(closing=True)
         self._closed = True
         self._finish_rows()
+        self._metadata = None
         self._converters.clear()
         self._invalid_text.clear()
         self._rows = []
 
     def __iter__(self):
         return self
-
-    def __next__(self):
-        row = self.fetchone()
-        if row is None:
-            raise StopIteration
-        return row
 
     def __enter__(self):
         return self
@@ -385,24 +411,29 @@ class _RustSqliteDbapiCursor:
 
 
 class _RustSqliteDbapiConnection:
+    row_factory: Any = None
+
     def __init__(
         self, session: RustSqliteSession, *, detect_types: int = _DEFAULT_DETECT_TYPES
     ) -> None:
         self._session = session
         self._detect_types = detect_types
         self.text_factory: Any = str
-        self._float_formatter: Database.Connection | None = None
+        self._converter_conn: Database.Connection | None = None
         self._closed = False
+
+    def _converter_db(self) -> Database.Connection:
+        if self._converter_conn is None:
+            self._converter_conn = Database.connect(
+                ":memory:", cached_statements=1, check_same_thread=False
+            )
+        return self._converter_conn
 
     def _converter_bytes(self, value: Any) -> bytes:
         if isinstance(value, bytes):
             return value
         if isinstance(value, float):
-            if self._float_formatter is None:
-                self._float_formatter = Database.connect(
-                    ":memory:", cached_statements=1, check_same_thread=False
-                )
-            return self._float_formatter.execute(
+            return self._converter_db().execute(
                 "SELECT CAST(? AS BLOB)", (_UnadaptedFloat(value),)
             ).fetchone()[0]
         return str(value).encode()
@@ -429,9 +460,9 @@ class _RustSqliteDbapiConnection:
 
     def close(self) -> None:
         self._session.close()
-        if self._float_formatter is not None:
-            self._float_formatter.close()
-            self._float_formatter = None
+        if self._converter_conn is not None:
+            self._converter_conn.close()
+            self._converter_conn = None
         self._closed = True
 
     @property

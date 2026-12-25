@@ -1332,7 +1332,10 @@ class AsyncAtomic:
             return existing
 
         conn = connections[db_alias]
-        if not is_supported_native_vendor(conn) or conn.vendor not in ("postgresql", "sqlite"):
+        if (
+            not is_supported_native_vendor(conn, require_tuple_rows=False)
+            or conn.vendor not in ("postgresql", "sqlite")
+        ):
             raise NotSupportedError(
                 "stochelo.aatomic() requires a PostgreSQL or SQLite database connection."
             )

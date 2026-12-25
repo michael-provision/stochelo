@@ -1011,6 +1011,108 @@ with closing(RustSqliteSession(":memory:")) as session:
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
+def test_sqlite_cursor_inherits_the_row_factory_when_created():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        old = conn.cursor()
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        conn.row_factory = None
+        assert old.row_factory is None
+        assert cur.row_factory is sqlite3.Row
+        assert conn.cursor().row_factory is None
+        cur.execute('SELECT 1 AS ID, 2 AS "na""mé", 3 AS ID, NULL AS ""')
+        row = cur.fetchone()
+        assert type(row) is sqlite3.Row
+        assert row.keys() == ["ID", 'na"mé', "ID", ""]
+        assert row["id"] == 1
+        assert tuple(row) == (1, 2, 3, None)
+        cur.execute("SELECT 4 AS next_column")
+        assert cur.fetchone()["next_column"] == 4
+
+
+@pytest.mark.parametrize("fetch", ["one", "many", "all", "iter"])
+def test_sqlite_row_factory_sees_converted_rows_and_live_counts(fetch):
+    def read(conn):
+        events = []
+
+        def factory(cursor, row):
+            events.append((cursor is cur, cursor.rowcount, row))
+            return None if len(events) == 1 else row[0]
+
+        conn.text_factory = bytes
+        conn.execute("CREATE TABLE words (word TEXT)")
+        cur = conn.execute("INSERT INTO words VALUES ('one'), ('two') RETURNING word")
+        cur.row_factory = factory
+        if fetch == "one":
+            result = [cur.fetchone(), cur.fetchone()]
+        elif fetch == "many":
+            result = cur.fetchmany(2)
+        elif fetch == "all":
+            result = cur.fetchall()
+        else:
+            result = list(cur)
+        return result, events, cur.rowcount
+
+    with (
+        closing(sqlite3.connect(":memory:")) as stock,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as native,
+    ):
+        assert read(native) == read(stock)
+
+
+def test_sqlite_failed_row_factory_consumes_only_the_current_row():
+    def fail(cursor, row):
+        raise ValueError(row[0])
+
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.row_factory = fail
+        cur = conn.execute("SELECT 1 UNION ALL SELECT 2")
+        with pytest.raises(ValueError, match="1"):
+            cur.fetchall()
+        cur.row_factory = None
+        assert cur.fetchall() == [(2,)]
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_sqlite_orm_honors_connection_row_factories(tmp_path, engine, reopen):
+    from django.db.backends.signals import connection_created
+
+    alias = "w20_factory_results"
+    _register_alias(alias, {"ENGINE": engine, "NAME": tmp_path / "factory.db"})
+    conn = connections[alias]
+
+    def configure(connection, **kwargs):
+        if connection.alias == alias:
+            connection.connection.row_factory = sqlite3.Row
+
+    def uppercase(cursor, row):
+        return tuple(value.upper() if isinstance(value, str) else value for value in row)
+
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W20Item)
+        if reopen:
+            conn.close()
+            connection_created.connect(configure)
+        else:
+            configure(conn)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            items = W20Item.objects.using(alias)
+            created = items.bulk_create([W20Item(label="one"), W20Item(label="two")])
+            assert [item.pk for item in created] == [1, 2]
+            assert [item.label for item in items] == ["one", "two"]
+            conn.connection.row_factory = uppercase
+            assert items.get(pk=1).label == "ONE"
+            assert list(items.values_list("label", flat=True)) == ["ONE", "TWO"]
+            conn.connection.row_factory = None
+            assert list(items.values_list("label", flat=True)) == ["one", "two"]
+    finally:
+        connection_created.disconnect(configure)
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 def test_sqlite_empty_statement_resets_results_without_updating_lastrowid():
     with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
