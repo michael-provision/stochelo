@@ -803,7 +803,13 @@ def combine_querysets(
             return primary
 
     branches = None
-    if all_native_combinator(primary, other_qs):
+    shared_projection = (
+        primary._native_combinator_plan is not None
+        and primary._fields is not None
+        and any(other is primary for other in other_qs)
+        and not _can_use_combined_in_ordering(primary, clear=False)
+    )
+    if not shared_projection and all_native_combinator(primary, other_qs):
         others = tuple(_cleared_branch(b) for b in other_qs) if _DJANGO_61 else other_qs
         if not any(b is None for b in others):
             branches = (primary, *others)
@@ -813,6 +819,8 @@ def combine_querysets(
             mat_primary, "_native_combinator_plan", None
         ) is not None:
             materialize_fn(mat_primary, "has_joins_or_relations")
+        if shared_projection:
+            other_qs = tuple(mat_primary if q is primary else q for q in other_qs)
         if combinator == "union":
             return orig_fn(mat_primary, *other_qs, all=all)
         return orig_fn(mat_primary, *other_qs)
@@ -914,6 +922,31 @@ def _parse_combinator_order_items(
         else:
             return None
     return parsed
+
+
+def _can_use_combined_in_ordering(qs: QuerySet, *, clear: bool = True) -> bool:
+    plan = qs._native_combinator_plan
+    if qs._native_combinator_visible_cols is not None:
+        return False
+    clear = clear and not plan.is_sliced()
+    if not clear:
+        if qs._native_combinator_default_order_error:
+            return False
+        if plan.is_ordered():
+            for op, fields in reversed(qs._native_combinator_ops):
+                if op == "order_by":
+                    break
+            else:
+                fields = qs.model._meta.ordering
+            terms = _parse_combinator_order_items(fields)
+            if terms is None or any(name not in qs._native_select_keys for name, _ in terms):
+                return False
+    for branch in qs._native_combinator_branches:
+        if branch._native_combinator_plan is not None and not _can_use_combined_in_ordering(
+            branch, clear=clear and _DJANGO_61
+        ):
+            return False
+    return True
 
 
 def _can_project_extra_order_cols(qs: QuerySet) -> bool:
