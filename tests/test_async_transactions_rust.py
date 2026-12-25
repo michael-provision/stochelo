@@ -1134,6 +1134,92 @@ def test_aatomic_decorator_forms(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("sync_parent", [False, True])
+@pytest.mark.parametrize("buffered", [False, True])
+def test_aiterator_locks_only_fetched_batches(pg_aliases, sync_parent, buffered, monkeypatch):
+    alias = pg_aliases["uni"]
+    monkeypatch.setitem(connections[alias].settings_dict, "DISABLE_SERVER_SIDE_CURSORS", buffered)
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.bulk_create([AsyncTxAccount(code=c, created_at=_base_dt()) for c in "abcd"])
+
+    with _open_psycopg_conn() as observer:
+        observer.autocommit = True
+
+        def available():
+            return [
+                row[0]
+                for row in observer.execute(
+                    "SELECT code FROM stochelo_async_tx_account ORDER BY code FOR UPDATE SKIP LOCKED"
+                )
+            ]
+
+        async def iterate():
+            locked = accounts.order_by("code").select_for_update(skip_locked=True)
+            stream = locked.aiterator(chunk_size=2)
+            try:
+                assert (await anext(stream)).code == "a"
+                assert available() == ([] if buffered else ["c", "d"])
+                assert (await anext(stream)).code == "b"
+            finally:
+                await stream.aclose()
+            assert available() == ([] if buffered else ["c", "d"])
+            assert await accounts.acount() == 4
+
+        async def in_transaction():
+            async with stochelo.aatomic(using=alias):
+                await iterate()
+
+        if sync_parent:
+            with transaction.atomic(using=alias):
+                async_to_sync(iterate)()
+                with connections[alias].cursor() as cursor:
+                    cursor.execute("SELECT name FROM pg_cursors WHERE name <> '' AND NOT is_holdable")
+                    assert cursor.fetchall() == []
+        else:
+            asyncio.run(in_transaction())
+        assert available() == list("abcd")
+
+
+def test_aiterator_nowait_fails_on_the_conflicting_batch(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.bulk_create([AsyncTxAccount(code=c, created_at=_base_dt()) for c in "ab"])
+
+    async def iterate():
+        async with stochelo.aatomic(using=alias):
+            locked = accounts.order_by("code").select_for_update(nowait=True).values("code")
+            stream = locked.aiterator(chunk_size=1)
+            assert await anext(stream) == {"code": "a"}
+            with pytest.raises(OperationalError, match="could not obtain lock"):
+                await anext(stream)
+
+    with _open_psycopg_conn() as holder:
+        holder.execute("SELECT id FROM stochelo_async_tx_account WHERE code = 'b' FOR UPDATE")
+        asyncio.run(iterate())
+
+
+def test_aiterator_closes_after_savepoint_rollback_without_caching_cursor_names(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.create(code="a", created_at=_base_dt())
+
+    async def iterate():
+        async with stochelo.aatomic(using=alias) as state:
+            locked = accounts.select_for_update()
+            stream = locked.aiterator(chunk_size=1)
+            with pytest.raises(ValueError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    assert (await anext(stream)).code == "a"
+                    raise ValueError("undo")
+            await stream.aclose()
+            assert [x.code async for x in locked.aiterator(chunk_size=1)] == ["a"]
+            warmed = state.tx.cached_stmt_count
+            assert [x.code async for x in locked.aiterator(chunk_size=1)] == ["a"]
+            assert state.tx.cached_stmt_count == warmed
+
+    asyncio.run(iterate())
+
+
 def test_aatomic_select_for_update_locks_nowait_skip_locked_of_and_outside_error(pg_aliases):
     alias = pg_aliases["uni"]
 
