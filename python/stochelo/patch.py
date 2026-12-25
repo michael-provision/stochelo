@@ -262,6 +262,7 @@ from stochelo.upserts import (
     try_pg_unnest_bulk_group,
 )
 from stochelo.async_wire import (
+    _get_active_async_tx,
     guard_async_fallback,
     guard_related_manager_fallback,
     patched_aaggregate_impl,
@@ -11263,9 +11264,17 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
 def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
     """Let Django dispatch a recovery probe to the worker that executes the sync read."""
     if qs._native_tuple_packs is not None and qs._native_combinator_plan is None:
-        if qs._query is not None and not is_tracked_query(qs._query):
-            return qs
-        return _build_stock_queryset_for_read(qs, "has_joins_or_relations")
+        plan = qs._native_plan
+        single_key = (
+            plan is not None
+            and len(qs._native_tuple_packs) == 1
+            and not plan.is_distinct()
+            and not plan.has_qualify()
+        )
+        if not single_key and _get_active_async_tx(qs.db) is None:
+            if qs._query is not None and not is_tracked_query(qs._query):
+                return qs
+            return _build_stock_queryset_for_read(qs, "has_joins_or_relations")
     if not _should_bypass_for_builder():
         return qs if _CIRCUIT_OPEN else None
     if qs._query is not None and not is_tracked_query(qs._query):

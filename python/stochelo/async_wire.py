@@ -129,7 +129,7 @@ from stochelo.combinators import (
     _combinator_exists_plan,
     _compile_combinator_count,
     _has_combinator_order_error,
-    _pack_combinator_rows,
+    _pack_projection_rows,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
     _union_exists_projection,
@@ -6024,7 +6024,7 @@ async def _try_async_wire_combinator_select(
         return False, None
 
     if qs._native_tuple_packs:
-        result = _pack_combinator_rows(qs, result)
+        result = _pack_projection_rows(qs, result)
     _record_target_wire_execution(target)
     return True, result
 
@@ -6196,7 +6196,7 @@ async def try_async_wire_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
-    iterable_cls = qs._iterable_class
+    iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
     if iterable_cls not in (
         ModelIterable,
         ValuesIterable,
@@ -6420,6 +6420,8 @@ async def try_async_wire_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, None
 
+    if qs._native_tuple_packs:
+        result = _pack_projection_rows(qs, result)
     _record_target_wire_execution(target)
     return True, result
 
