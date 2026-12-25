@@ -1071,6 +1071,28 @@ def test_binary_wire_param_binding_bytes_bytearray_memoryview(sqlite_file_db, pg
             assert rows == [("E1", raw)]
 
 
+def test_async_update_uuid_foreign_key(pg_unified_db):
+    alias, seeded = pg_unified_db
+    first, second = seeded["accounts"]
+    entry = seeded["entries"][0]
+
+    class Rollback(Exception):
+        pass
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            rows = WrtLedgerEntry.objects.using(alias).filter(pk=entry.pk)
+            assert await rows.aupdate(account_id=first) == 1
+            assert (await rows.aget()).account_id == first.pk
+            assert await rows.aupdate(account=second) == 1
+            assert (await rows.aget()).account_id == second.pk
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        asyncio.run(update())
+    assert WrtLedgerEntry.objects.using(alias).get(pk=entry.pk).account_id == entry.account_id
+
+
 def test_async_pg_wire_rich_types_and_resolved_params(pg_unified_db):
     alias, seeded = pg_unified_db
     u1 = seeded["entries"][0].ext_uuid

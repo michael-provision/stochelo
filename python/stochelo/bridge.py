@@ -11661,6 +11661,8 @@ def prepare_pg_update_binding(
             continue
         if server_binding:
             if spec.is_fast_int and type(value) in (int, str, float, Decimal, bytes):
+                if spec.is_foreign_key and value == "":
+                    continue
                 validate_pg_integer_bindings(conn, spec, (int(value),), async_tx=async_tx)
             continue
         if type(value) is Value:
@@ -11785,7 +11787,7 @@ def prepare_update_assignments(
             assignments.append((spec.column, expr_meta.native_expr))
             continue
 
-        if spec.is_foreign_key and key == spec.name:
+        if spec.is_foreign_key and key == spec.name and prepare_value is None:
             if val is None:
                 assignments.append((spec.column, None))
                 continue
