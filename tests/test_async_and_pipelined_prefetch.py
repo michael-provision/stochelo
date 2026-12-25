@@ -1021,6 +1021,88 @@ def test_aatomic_rejects_unsafe_prebuilt_reads(pg_unified_alias):
         asyncio.run(read())
 
 
+@pytest.mark.parametrize("routed", [False, True])
+def test_aatomic_recovers_prebuilt_writes(pg_unified_alias, pg_standard_alias, monkeypatch, routed):
+    from django.db import router
+
+    alias = pg_standard_alias if routed else pg_unified_alias[0]
+    items = W15StandaloneItem.objects.using(alias)
+    prefix = f"prebuilt-write-{routed}-"
+    first, second, other = items.all().bulk_create(
+        [W15StandaloneItem(code=prefix + str(i), score=i) for i in range(3)]
+    )
+    source = W15StandaloneItem.objects.all() if routed else items
+    target = source.filter(name=prefix).exclude(pk=other.pk)
+    update = items.filter(name=prefix).exclude(pk=other.pk)
+    remove = update.all()
+    assert list(update) == list(remove) == []
+    original = target._query
+
+    class WriteRouter:
+        def db_for_read(self, model, **hints):
+            return "default"
+
+        def db_for_write(self, model, **hints):
+            return alias
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        rows = W15StandaloneItem.objects.using(alias).filter(pk__in=[first.pk, second.pk, other.pk])
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                assert await rows.aupdate(name=prefix) == 3
+                assert await update.aupdate(score=F("score") + 10) == 2
+                assert update._result_cache is None and update._for_write
+                assert await target.aget_or_create(code=first.code) == (first, False)
+                assert target._for_write
+                obj, created = await target.aupdate_or_create(
+                    code=second.code, defaults={"score": F("score") + 1}
+                )
+                assert not created and obj.pk == second.pk
+                assert (await rows.aget(pk=second.pk)).score == 12
+                first.score = other.score = 42
+                assert await target.abulk_update([first, other], ["score"], batch_size=1) == 1
+                assert (await rows.aget(pk=first.pk)).score == 42
+                assert await remove.adelete() == (2, {W15StandaloneItem._meta.label: 2})
+                assert remove._result_cache is None and not remove._for_write
+                assert (await rows.aget()).score == 2
+                assert target._query is original and target._native_plan is None
+                raise Rollback
+
+    if routed:
+        monkeypatch.setattr(router, "routers", [WriteRouter()])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+    assert list(items.filter(code__startswith=prefix).values_list("score", flat=True)) == [0, 1, 2]
+
+
+def test_aatomic_rejects_unsafe_prebuilt_writes(pg_unified_alias):
+    alias, _ = pg_unified_alias
+    items = W15StandaloneItem.objects.using(alias)
+
+    class CustomClone(QuerySet):
+        def _clone(self):
+            return self.model.objects.using(self.db)
+
+    queries = [items.extra(where=["1 = 0"]), CustomClone(W15StandaloneItem, using=alias)]
+    queries[1].query.add_q(Q(pk=-1))
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            for query in queries:
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await query.aupdate(score=9)
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await query.adelete()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(write())
+
+
 def test_aatomic_resolves_callable_only_after_finding_locked_row(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem.objects.using(alias).create(code="lock-default", score=1)

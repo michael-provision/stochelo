@@ -4284,7 +4284,9 @@ def _flush_async_deferred_filter(qs: QuerySet) -> None:
         has_non_shadow_query(qs)
 
 
-def _prepare_async_read(qs: QuerySet, method: str) -> QuerySet:
+def _prepare_async_queryset(
+    qs: QuerySet, method: str, *, for_write: bool = False
+) -> QuerySet:
     _flush_async_deferred_filter(qs)
     if (
         getattr(qs, "_native_plan", None) is not None
@@ -4293,16 +4295,28 @@ def _prepare_async_read(qs: QuerySet, method: str) -> QuerySet:
         or not _has_standard_qs_methods(qs, (method, "_clone"))
     ):
         return qs
-    tx = _get_active_async_tx(qs.db)
+    alias = qs._db or (router.db_for_write(qs.model, **qs._hints) if for_write else qs.db)
+    tx = _get_active_async_tx(alias)
     if tx is None or tx.vendor != "postgresql":
         return qs
 
-    from stochelo.patch import _should_bypass_unprobed_read, _try_recover_clean_clone, is_installed
+    from stochelo.patch import (
+        _should_bypass_for_write,
+        _should_bypass_unprobed_read,
+        _try_recover_clean_clone,
+        is_installed,
+    )
 
-    if not is_installed() or _should_bypass_unprobed_read():
+    bypass = _should_bypass_for_write if for_write else _should_bypass_unprobed_read
+    if not is_installed() or bypass():
         return qs
     recovered = _try_recover_clean_clone(qs, allow_cached=True)
-    return recovered if recovered is not None else qs
+    if recovered is None:
+        return qs
+    if for_write:
+        recovered._db = alias
+        recovered._for_write = True
+    return recovered
 
 
 async def _prepare_async_model_select_spec(
@@ -6452,7 +6466,7 @@ async def try_async_wire_select(
             qs, comb_plan, defer_peers=iterator_peers is not None
         )
 
-    qs = _prepare_async_read(qs, "_fetch_all")
+    qs = _prepare_async_queryset(qs, "_fetch_all")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6714,7 +6728,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     if comb_plan is not None:
         return await _try_async_wire_combinator_count(qs, comb_plan)
 
-    qs = _prepare_async_read(qs, "count")
+    qs = _prepare_async_queryset(qs, "count")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6816,7 +6830,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if comb_plan is not None:
         return await _try_async_wire_combinator_exists(qs, comb_plan)
 
-    qs = _prepare_async_read(qs, "exists")
+    qs = _prepare_async_queryset(qs, "exists")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6944,7 +6958,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
     if not _has_standard_read_methods(self, "get"):
         return await orig_aget(self, *args, **kwargs)
-    self = _prepare_async_read(self, "get")
+    self = _prepare_async_queryset(self, "get")
     if _is_async_wire_active():
         comb_plan = getattr(self, "_native_combinator_plan", None)
         if comb_plan is not None:
@@ -7040,7 +7054,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
     cache = self._result_cache
-    self = _prepare_async_read(self, "first")
+    self = _prepare_async_queryset(self, "first")
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)
         if getattr(self, "_native_combinator_plan", None) is not None:
@@ -7069,7 +7083,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
     if not _has_standard_read_methods(self, "last"):
         return await orig_alast(self)
-    self = _prepare_async_read(self, "last")
+    self = _prepare_async_queryset(self, "last")
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)
         if getattr(self, "_native_combinator_plan", None) is not None:
@@ -7219,7 +7233,7 @@ async def patched_ain_bulk_impl(
     if not is_supported_native_vendor(conn_in_bulk) or conn_in_bulk.vendor != "postgresql":
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
-    self = _prepare_async_read(self, "in_bulk")
+    self = _prepare_async_queryset(self, "in_bulk")
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -7372,7 +7386,7 @@ async def _patched_aearliest_or_alatest_impl(
     reverse: bool,
     *fields: Any,
 ) -> Any:
-    self = _prepare_async_read(self, method_name)
+    self = _prepare_async_queryset(self, method_name)
     if (
         _is_async_wire_active()
         and _has_standard_read_methods(self, method_name)
@@ -7444,7 +7458,7 @@ async def patched_acontains_impl(
         raise ValueError("QuerySet.contains() cannot be used on unsaved objects.")
     if self._result_cache is not None:
         return obj in self._result_cache
-    self = _prepare_async_read(self, "contains")
+    self = _prepare_async_queryset(self, "contains")
     if getattr(self, "_native_plan", None) is not None:
         if self._native_plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
@@ -7658,7 +7672,7 @@ async def patched_aaggregate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_aaggregate(self, *args, **kwargs)
 
-    self = _prepare_async_read(self, "aggregate")
+    self = _prepare_async_queryset(self, "aggregate")
     target, reason = await _resolve_async_pg_target(self)
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
@@ -7826,7 +7840,8 @@ async def patched_aupdate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_aupdate(self, **kwargs)
 
-    _flush_async_deferred_filter(self)
+    source = self
+    self = _prepare_async_queryset(self, "update", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None or has_non_shadow_query(self):
@@ -7862,13 +7877,13 @@ async def patched_aupdate_impl(
         return await orig_aupdate(self, **kwargs)
 
     if not kwargs:
-        self._result_cache = None
+        source._result_cache = None
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return 0
 
-    self._for_write = True
+    source._for_write = True
     db_alias = self.db
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
@@ -7911,7 +7926,7 @@ async def patched_aupdate_impl(
 
     is_empty, sql_str, params = plan.compile_update("postgresql", assignments)
     if is_empty:
-        self._result_cache = None
+        source._result_cache = None
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
@@ -7930,7 +7945,7 @@ async def patched_aupdate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_aupdate(self, **kwargs)
 
-    self._result_cache = None
+    source._result_cache = None
     _record_target_wire_execution(target)
     return int(wire_res[0])
 
@@ -7988,7 +8003,8 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_adelete(self)
 
-    _flush_async_deferred_filter(self)
+    source = self
+    self = _prepare_async_queryset(self, "delete", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None or has_non_shadow_query(self):
@@ -8055,14 +8071,14 @@ async def patched_adelete_impl(
         else:
             pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
             if pk_plan.is_known_empty():
-                self._result_cache = None
+                source._result_cache = None
                 record_native_execution(empty_short_circuit=True)
                 _ASYNC_WIRE_TELEMETRY.record_execution()
                 record_external_wire_execution()
                 return 0, {}
             is_empty, pk_sql, pk_params = pk_plan.compile_select("postgresql")
             if is_empty:
-                self._result_cache = None
+                source._result_cache = None
                 record_native_execution(empty_short_circuit=True)
                 _ASYNC_WIRE_TELEMETRY.record_execution()
                 record_external_wire_execution()
@@ -8082,7 +8098,7 @@ async def patched_adelete_impl(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
                 return await orig_adelete(self)
         if not pk_vals:
-            self._result_cache = None
+            source._result_cache = None
             _record_target_wire_execution(target)
             return 0, {}
         dedup_pks = tuple(
@@ -8128,7 +8144,7 @@ async def patched_adelete_impl(
             if n > 0:
                 counts[label] = counts.get(label, 0) + n
                 total_deleted += n
-        self._result_cache = None
+        source._result_cache = None
         _record_target_wire_execution(target)
         return total_deleted, counts
 
@@ -8137,7 +8153,7 @@ async def patched_adelete_impl(
     else:
         is_empty, sql_str, params = plan.compile_delete("postgresql")
     if is_empty:
-        self._result_cache = None
+        source._result_cache = None
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
@@ -8157,7 +8173,7 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_adelete(self)
 
-    self._result_cache = None
+    source._result_cache = None
     _record_target_wire_execution(target)
     deleted_int = int(wire_res[0]) if wire_res[0] and wire_res[0] > 0 else 0
     return deleted_int, ({self.model._meta.label: deleted_int} if deleted_int else {})
@@ -8845,7 +8861,8 @@ async def patched_abulk_update_impl(
     if not _has_standard_qs_methods(self, _BULK_UPDATE_METHODS):
         return await _fb("custom_queryset_method")
 
-    _flush_async_deferred_filter(self)
+    source = self
+    self = _prepare_async_queryset(self, "bulk_update", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if schema is None:
@@ -8895,7 +8912,7 @@ async def patched_abulk_update_impl(
         if type(obj) is not model_cls:
             return await _fb("unsupported_filter_or_value")
 
-    self._for_write = True
+    source._for_write = True
     db_alias = self.db
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
@@ -9195,7 +9212,8 @@ async def patched_aget_or_create_impl(
     if not _has_standard_qs_methods(self, _GET_OR_CREATE_METHODS):
         return await _fb("custom_queryset_method")
 
-    _flush_async_deferred_filter(self)
+    source = self
+    self = _prepare_async_queryset(self, "get_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if (
@@ -9238,7 +9256,7 @@ async def patched_aget_or_create_impl(
     if not can_fast_direct_create(schema) or not can_hydrate_model_natively(schema):
         return await _fb("custom_save_or_init")
 
-    self._for_write = True
+    source._for_write = True
     db_alias = self.db
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
@@ -9510,7 +9528,8 @@ async def patched_aupdate_or_create_impl(
     update_defaults = defaults or {}
     effective_create_defaults = update_defaults if create_defaults is None else create_defaults
 
-    _flush_async_deferred_filter(self)
+    source = self
+    self = _prepare_async_queryset(self, "update_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if (
@@ -9567,7 +9586,7 @@ async def patched_aupdate_or_create_impl(
 
     full_save = not cls._meta._non_pk_concrete_field_names.issuperset(update_defaults)
 
-    self._for_write = True
+    source._for_write = True
     db_alias = self.db
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
