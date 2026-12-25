@@ -1301,6 +1301,60 @@ def test_distinct_count_hidden_ordering_async_pg_wire(pg_db):
     assert asyncio.run(count()) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_grouped_distinct_default_ordering_projection(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        invoices = _invoice_groups(alias).distinct()
+        totals = invoices.values_list("total", flat=True)
+        tickets = (
+            JogTicket.objects.using(alias)
+            .values("department_id")
+            .annotate(n=Count("id"))
+            .distinct()
+        )
+        return (
+            invoices.count(),
+            invoices[2:5].count(),
+            invoices[4:].exists(),
+            invoices.ordered,
+            sorted((row["status"], row["total"]) for row in invoices),
+            sorted(totals.iterator(chunk_size=2)),
+            sorted(totals.order_by()),
+            sorted(totals.order_by("id")),
+            sorted(row["n"] for row in tickets.iterator()),
+            tickets[3:6].count(),
+        )
+
+    expected = scenario()
+    assert expected[:4] == (2, 3, False, False)
+    assert expected[5:] == ([1] * 6, [3], [1] * 6, [1] * 6, 3)
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_grouped_distinct_default_ordering_async_pg_wire(pg_db):
+    def grouped():
+        return _invoice_groups(pg_db).values_list("total", flat=True).distinct()
+
+    expected = grouped()[2:5].count(), sorted(grouped())
+
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_async_wire_telemetry()
+            count = await grouped()[2:5].acount()
+            totals = sorted([value async for value in grouped()])
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+            return count, totals
+
+    assert asyncio.run(scenario()) == expected
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 

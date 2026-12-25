@@ -5972,7 +5972,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
         return False, None
 
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
-    if schema.has_unsupported_default_ordering and not order_explicit and not plan.has_group_by():
+    if (
+        schema.has_unsupported_default_ordering
+        and not order_explicit
+        and (not plan.has_group_by() or plan.is_distinct())
+    ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
@@ -6206,7 +6210,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         (plan.is_sliced() or plan.has_distinct_on())
         and schema.has_unsupported_default_ordering
         and not order_explicit
-        and not plan.has_group_by()
+        and (not plan.has_group_by() or plan.is_distinct())
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, 0

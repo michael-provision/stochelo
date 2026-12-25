@@ -1524,7 +1524,7 @@ def _can_execute_plan(
     if (
         schema.has_unsupported_default_ordering
         and not qs._native_order_explicit
-        and not plan.has_group_by()
+        and (not plan.has_group_by() or plan.is_distinct())
     ):
         return False, "has_annotations_or_expressions", None
 
