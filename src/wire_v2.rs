@@ -2396,6 +2396,11 @@ pub(crate) enum PgSqlMode {
     Native,
 }
 
+fn is_django_cursor_command(sql: &str, mode: PgSqlMode) -> bool {
+    mode == PgSqlMode::Django
+        && (sql.starts_with("DECLARE ") || sql.starts_with("FETCH ") || sql.starts_with("CLOSE "))
+}
+
 #[cfg(feature = "python")]
 struct PgStmtEntry {
     stmt: AsyncPgStatement,
@@ -2531,6 +2536,9 @@ impl<T> PgStmtLru<T> {
     }
 
     pub(crate) fn record_hit(&mut self, sql: &str, mode: PgSqlMode, param_oids: &[u32]) {
+        if is_django_cursor_command(sql, mode) {
+            return;
+        }
         let cap = self.max_entries.max(DEFAULT_MAX_PREPARED_STATEMENTS);
         if self.hit_counts.len() >= cap {
             self.hit_counts.clear();
@@ -2928,7 +2936,7 @@ impl PgSessionCore {
     }
 
     fn should_prepare(&self, sql: &str, mode: PgSqlMode, param_oids: &[u32]) -> bool {
-        if self.stmts.max_entries() == 0 {
+        if self.stmts.max_entries() == 0 || is_django_cursor_command(sql, mode) {
             return false;
         }
         if self.stmts.contains(sql, mode, param_oids) {
@@ -3704,7 +3712,7 @@ impl AsyncPgClientEntry {
     }
 
     fn should_prepare(&self, django_sql: &str, param_oids: &[u32]) -> bool {
-        if self.stmts.max_entries() == 0 {
+        if self.stmts.max_entries() == 0 || is_django_cursor_command(django_sql, PgSqlMode::Django) {
             return false;
         }
         if self.stmts.contains(django_sql, PgSqlMode::Django, param_oids) {

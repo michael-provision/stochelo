@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import functools
 import itertools
 import math
+import operator
 import os
 import re
 import threading
@@ -398,6 +399,7 @@ def close_async_wire_pools() -> None:
 
 
 _UPSERT_SP_COUNTER = itertools.count(1)
+_LOCK_CURSOR_COUNTER = itertools.count(1)
 
 
 def _resolve_future_ok(fut: asyncio.Future[Any], val: Any) -> None:
@@ -5987,11 +5989,52 @@ async def _try_async_wire_combinator_exists(
     return True, bool(result)
 
 
+@dataclass(slots=True)
+class _AsyncLockingCursor:
+    chunk_size: int
+    name: str = field(default_factory=lambda: f"stochelo_lock_{next(_LOCK_CURSOR_COUNTER)}")
+    target: _AsyncExecTarget | None = None
+
+    async def fetch_sql(
+        self, target: _AsyncExecTarget, sql: str, params: tuple[Any, ...]
+    ) -> tuple[str, tuple[Any, ...]]:
+        if self.target is None:
+            self.target = target
+            result = await _target_exec_write(
+                target, f"DECLARE {self.name} NO SCROLL CURSOR FOR {sql}", params
+            )
+            if result is None or target.last_short_circuited:
+                raise NotSupportedError("Could not open the select_for_update() cursor.")
+        elif (
+            target.tx_state is not self.target.tx_state
+            or target.rust_session is not self.target.rust_session
+        ):
+            raise TransactionManagementError("Cannot move a locking iterator between transactions.")
+        return f"FETCH FORWARD {self.chunk_size} FROM {self.name}", ()
+
+    async def close(self, *, exhausted: bool = False) -> None:
+        target = self.target
+        if target is None:
+            return
+        self.target = None
+        state = target.tx_state
+        if state is not None:
+            if state.tx is None or state.tx.is_closed or state.requires_rollback:
+                return
+        elif target.conn.needs_rollback or target.rust_session.transaction_state != (True, False):
+            return
+        if exhausted or await _target_exec_exists(
+            target, "SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %s", (self.name,)
+        ):
+            await _target_exec_write(target, f"CLOSE {self.name}", ())
+
+
 async def try_async_wire_select(
     qs: QuerySet,
     *,
     prefetch_chunk_size: int | None = None,
     iterator_peers: _AsyncIteratorPeers | None = None,
+    iterator_cursor: _AsyncLockingCursor | None = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _is_async_wire_active():
         return False, None
@@ -6123,6 +6166,10 @@ async def try_async_wire_select(
 
         if iterator_peers is not None:
             iterator_peers.rel_chain = model_spec.get("rel_chain", ())
+        if iterator_cursor is not None and for_update_args is not None:
+            model_spec["sql"], model_spec["params"] = await iterator_cursor.fetch_sql(
+                target, model_spec["sql"], model_spec["params"]
+            )
         result = await _exec_async_model_select_spec(model_spec, target)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -6145,7 +6192,9 @@ async def try_async_wire_select(
             )
             if not ok_pf:
                 _ASYNC_WIRE_TELEMETRY.record_fallback(pf_reason or "prefetch_related")
-                return False, None
+                if iterator_cursor is None or iterator_cursor.target is None:
+                    return False, None
+                await _prefetch_iterator_batch_with_django(qs, batch)
 
         _record_target_wire_execution(target)
         return True, result
@@ -6188,6 +6237,8 @@ async def try_async_wire_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
 
+    if iterator_cursor is not None and for_update_args is not None:
+        sql_str, resolved_params = await iterator_cursor.fetch_sql(target, sql_str, resolved_params)
     if iterable_cls is ValuesIterable:
         result = await _target_exec_values(
             target,
@@ -6673,17 +6724,41 @@ async def patched_aiterator_impl(
         peers = None
         if self._iterable_class is ModelIterable and getattr(mode, "track_peers", False):
             peers = _AsyncIteratorPeers(mode)
-        ok, rows = await try_async_wire_select(
-            self, prefetch_chunk_size=chunk_size, iterator_peers=peers
-        )
-        if ok and rows is not None:
-            lookups = self._prefetch_related_lookups
-            if len(rows) <= chunk_size:
+        cursor = None
+        if (
+            getattr(self, "_native_for_update", None) is not None
+            and not connections[self.db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
+        ):
+            cursor = _AsyncLockingCursor(operator.index(chunk_size))
+        try:
+            while True:
+                ok, rows = await try_async_wire_select(
+                    self,
+                    prefetch_chunk_size=chunk_size,
+                    iterator_peers=peers,
+                    iterator_cursor=cursor,
+                )
+                if not ok or rows is None:
+                    if cursor is not None and cursor.target is not None:
+                        raise NotSupportedError(
+                            "Cannot restart a locking iterator on another connection."
+                        )
+                    break
+                lookups = self._prefetch_related_lookups
+                if len(rows) > chunk_size:
+                    break
+                if cursor is not None and len(rows) < chunk_size:
+                    await cursor.close(exhausted=True)
                 if peers is not None and not lookups:
                     peers.include(rows)
                 for item in rows:
                     yield item
-                return
+                if cursor is None or cursor.target is None:
+                    return
+        finally:
+            if cursor is not None:
+                await cursor.close()
+        if ok and rows is not None:
             rows.reverse()
             for offset in range(0, len(rows), chunk_size):
                 batch = [rows.pop() for _ in range(min(chunk_size, len(rows)))]

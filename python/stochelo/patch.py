@@ -1,5 +1,5 @@
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import aclosing, contextmanager, nullcontext
 import copy
 import datetime
 from decimal import Decimal
@@ -10965,10 +10965,10 @@ async def _patched_aiterator(self: QuerySet, chunk_size=2000):
             async for item in _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size):
                 yield item
             return
-    async for item in patched_aiterator_impl(
-        self, _ASYNC_QS_FALLBACKS["aiterator"], chunk_size=chunk_size
-    ):
-        yield item
+    stream = patched_aiterator_impl(self, _ASYNC_QS_FALLBACKS["aiterator"], chunk_size=chunk_size)
+    async with aclosing(stream):
+        async for item in stream:
+            yield item
 
 
 async def _patched_ain_bulk(
