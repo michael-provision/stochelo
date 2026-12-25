@@ -2192,6 +2192,47 @@ def test_aiterator_closes_after_savepoint_rollback_without_caching_cursor_names(
     asyncio.run(iterate())
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+def test_async_joined_upsert(pg_aliases, backend, method):
+    alias = pg_aliases[backend]
+    aux = pg_aliases["aux"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    tag = AsyncTxTag.objects.using(alias).create(code="x", label="selected")
+    match = accounts.create(code="match", note="old", created_at=_base_dt())
+    match.tags.add(tag)
+    other = accounts.create(code="other", note="other", created_at=_base_dt())
+    through = AsyncTxAccount.tags.through
+    updating = method == "aupdate_or_create"
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            rows = accounts.filter(tags__label="selected")
+            upsert = getattr(rows, method)
+            defaults = {"created_at": _base_dt(), "note": "new"}
+            obj, created = await upsert(code="match", defaults=defaults)
+            assert not created and obj.pk == match.pk
+            assert obj.note == ("new" if updating else "old")
+            async with stochelo.aatomic(using=aux):
+                for model in (AsyncTxAccount, through, AsyncTxTag):
+                    unlocked = model.objects.using(aux).select_for_update(skip_locked=True)
+                    if model is AsyncTxAccount:
+                        unlocked = unlocked.filter(pk=match.pk)
+                    assert bool([row async for row in unlocked]) is not updating
+            with pytest.raises(IntegrityError):
+                await upsert(code="other", defaults=defaults)
+            assert (await accounts.aget(pk=other.pk)).note == "other"
+            obj, created = await upsert(code="missing", defaults=defaults)
+            assert created and obj.note == "new"
+            assert not await rows.filter(pk=obj.pk).aexists()
+
+    asyncio.run(write())
+    assert accounts.get(pk=match.pk).note == ("new" if updating else "old")
+    assert accounts.get(pk=other.pk).note == "other"
+    assert accounts.count() == 3
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_select_for_update_locks_nowait_skip_locked_of_and_outside_error(pg_aliases):
     alias = pg_aliases["uni"]
 
