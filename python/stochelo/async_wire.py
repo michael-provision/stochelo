@@ -1482,6 +1482,13 @@ class _AsyncExecTarget:
     write_lock: asyncio.Lock | None = None
     writing: bool = False
 
+    def mark_for_rollback(self, exc: Exception) -> None:
+        if self.conn.in_atomic_block:
+            self.conn.needs_rollback = True
+            self.conn.rollback_exc = exc
+        if self.tx_state is not None:
+            self.tx_state.needs_rollback = True
+
 
 async def _wait_for_transaction_write(lock: asyncio.Lock, alias: str) -> None:
     if lock.locked():
@@ -7437,11 +7444,7 @@ async def patched_aupdate_impl(
     try:
         rewrite = function_flags and await _validate_async_function_features(function_flags, target)
     except Exception as exc:
-        if conn.in_atomic_block:
-            conn.needs_rollback = True
-            conn.rollback_exc = exc
-        if target.tx_state is not None:
-            target.tx_state.needs_rollback = True
+        target.mark_for_rollback(exc)
         raise
     if rewrite:
         plan = plan.with_pg_legacy_uuid4()
@@ -9105,7 +9108,9 @@ async def patched_model_asave_impl(
             pk_set = pk_val is not None
 
     if not pk_set and (force_update or update_fields_set):
-        raise ValueError("Cannot force an update in save() with no primary key.")
+        error = ValueError("Cannot force an update in save() with no primary key.")
+        target.mark_for_rollback(error)
+        raise error
 
     effective_force_insert = force_insert
     if (
@@ -9223,10 +9228,15 @@ async def patched_model_asave_impl(
             self._state.adding = False
             _record_target_wire_execution(target)
             return
-        if force_update:
-            raise self.NotUpdated("Forced update did not affect any rows.")
-        if update_fields_set:
-            raise self.NotUpdated("Save with update_fields did not affect any rows.")
+        if force_update or update_fields_set:
+            message = (
+                "Forced update did not affect any rows."
+                if force_update
+                else "Save with update_fields did not affect any rows."
+            )
+            error = self.NotUpdated(message)
+            target.mark_for_rollback(error)
+            raise error
 
     if not updated:
         if schema.auto_now_or_add_fields:
@@ -9353,11 +9363,7 @@ async def patched_model_adelete_impl(
         pk_param = _prep_pk_param(schema.pk_spec, raw_pk, conn)
     except Exception as exc:
         if ok_del:
-            if conn.in_atomic_block:
-                conn.needs_rollback = True
-                conn.rollback_exc = exc
-            if target.tx_state is not None:
-                target.tx_state.needs_rollback = True
+            target.mark_for_rollback(exc)
         raise
     resolved_params = _resolve_wire_params((pk_param,), conn)
     if resolved_params is None:

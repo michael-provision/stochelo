@@ -654,8 +654,9 @@ def test_warm_save_validates_assignments_when_no_row_matches(pg_pair, use_async,
         with pytest.raises(DataError):
             async with stochelo.aatomic(using=unified):
                 for _ in range(8):
-                    with pytest.raises(PtiRecord.NotUpdated):
-                        await missing.asave(using=unified, update_fields=[field])
+                    async with stochelo.aatomic(using=unified):
+                        with pytest.raises(PtiRecord.NotUpdated):
+                            await missing.asave(using=unified, update_fields=[field])
                 setattr(missing, field, invalid)
                 await missing.asave(using=unified, update_fields=[field])
 
