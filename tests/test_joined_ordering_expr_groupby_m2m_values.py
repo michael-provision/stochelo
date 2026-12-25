@@ -1386,6 +1386,42 @@ def test_aggregate_ordering_validation_and_grouping(request, fixture):
             assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_combined_query_replays_default_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        totals = _invoice_groups(alias).values_list("total", flat=True).distinct()
+        explicit = totals.order_by("id")
+        cleared = totals.order_by().order_by("id")
+        assert explicit.all().query.default_ordering is True
+        assert cleared.all().query.default_ordering is False
+        ids = JogInvoice.objects.using(alias).order_by().values_list("id", flat=True)
+        combined = ids.union(ids).order_by("id")
+        assert combined.all().query.default_ordering is (django.VERSION >= (6, 1))
+        assert combined.order_by().query.default_ordering is False
+        if django.VERSION >= (6, 1):
+            if connections[alias].vendor == "sqlite":
+                with pytest.raises(DatabaseError, match="ORDER BY"):
+                    list(explicit.union(explicit).order_by())
+                default_result = None
+            else:
+                default_result = list(explicit.union(explicit).order_by())
+            cleared_result = list(cleared.union(cleared).order_by())
+            return default_result, cleared_result
+        return list(totals.order_by().union(totals.order_by()).order_by())
+
+    expected = scenario()
+    if django.VERSION >= (6, 1):
+        assert expected[1] == [3]
+        if connections[alias].vendor == "postgresql":
+            assert expected[0] == [1] * 6
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            assert scenario() == expected
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 
