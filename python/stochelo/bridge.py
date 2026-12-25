@@ -1858,6 +1858,28 @@ def resolve_join_path(
     return edges_t, cur_schema, cur_key, has_multi_valued, None
 
 
+def _trim_foreign_object_column(
+    schema: ModelNativeSchema,
+    edges: list[JoinEdge] | tuple[JoinEdge, ...],
+    join_key: str,
+    target: FieldSpec,
+) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str | None, FieldSpec]:
+    if edges and isinstance(edges[-1], MultiColJoinEdge):
+        edge = edges[-1]
+        parent = schema if len(edges) == 1 else edges[-2].target_schema
+        relation = parent.forward_foreign_objects_by_name.get(edge.cache_name)
+        if (
+            relation is not None
+            and edge.join_key == join_key
+            and not edge.is_multi_valued
+            and target.column in relation.to_cols
+        ):
+            source = relation.from_specs[relation.to_cols.index(target.column)]
+            parent_key = None if len(edges) == 1 else edges[-2].join_key
+            return edges[:-1], parent_key, source
+    return edges, join_key, target
+
+
 def _trim_m2m_pk_hop(
     edges: list[JoinEdge] | tuple[JoinEdge, ...],
     target_schema: ModelNativeSchema,
@@ -3805,6 +3827,9 @@ def build_native_scalar_expr(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
+                    edges, join_key, target_spec = _trim_foreign_object_column(
+                        target_ctx.schema, edges, join_key, target_spec
+                    )
                     kind = _field_value_kind(target_spec)
                     if kind == "other" and not allow_other_col:
                         return None, "has_annotations_or_expressions"
@@ -3896,15 +3921,19 @@ def build_native_scalar_expr(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
+                    edges, join_key, target_spec = _trim_foreign_object_column(
+                        schema, edges, join_key, target_spec
+                    )
                     kind = _field_value_kind(target_spec)
                     if kind == "other" and not allow_other_col:
                         return None, "has_annotations_or_expressions"
                     _record_edges(required_joins, edges)
                     eff_nullable = any(e.nullable for e in edges) or target_spec.nullable
-                    last_edge = edges[-1]
-                    parent_schema = schema if len(edges) == 1 else edges[-2].target_schema
+                    last_edge = edges[-1] if edges else None
+                    parent_schema = schema if len(edges) < 2 else edges[-2].target_schema
                     is_trimmed_fk = (
-                        target_spec.parent_join_key is None
+                        last_edge is not None
+                        and target_spec.parent_join_key is None
                         and not last_edge.is_mti_parent
                         and not isinstance(last_edge, FilteredJoinEdge)
                         and last_edge.cache_name in parent_schema.forward_fks_by_name
@@ -9959,6 +9988,9 @@ def build_native_order_by(
                 if target_spec is not None and not (
                     target_spec.is_foreign_key and target_field_name == target_spec.name
                 ):
+                    edges, join_key, target_spec = _trim_foreign_object_column(
+                        schema, edges, join_key, target_spec
+                    )
                     _record_edges(required_joins, edges)
                     items.append(
                         (
@@ -10145,6 +10177,9 @@ def build_native_distinct_fields(
             target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
             if target_spec is None:
                 return None, {}, "distinct_on_fields"
+            edges, join_key, target_spec = _trim_foreign_object_column(
+                schema, edges, join_key, target_spec
+            )
             _record_edges(required_joins, edges)
             targets.append(
                 ("col", (resolve_mti_join_key(join_key, target_spec.parent_join_key), target_spec.column))
@@ -10221,6 +10256,9 @@ def build_native_select_fields(
             ):
                 target_spec = target_schema.fields_by_lookup_name.get(parts[-1])
                 if target_spec is not None:
+                    edges, join_key, target_spec = _trim_foreign_object_column(
+                        schema, edges, join_key, target_spec
+                    )
                     _record_edges(required_joins, edges)
                     out_keys.append(item)
                     out_items.append(
