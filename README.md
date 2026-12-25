@@ -109,6 +109,8 @@ Call `stochelo.install()` before using `aatomic()`. If a patched async ORM opera
 
 Inside a PostgreSQL `aatomic()` block, many-to-many managers can add, remove, clear and replace links and create or update related objects on the transaction's connection. This path supports Django's standard manager and automatically generated join tables. Custom through models, nonempty `through_defaults` and `m2m_changed` listeners still require Django's fallback and are guarded inside a native transaction.
 
+Standard reverse foreign-key managers can also write through the active PostgreSQL transaction, including individual saves with `bulk=False`. Custom managers, overridden save methods and save signals retain the connection guard.
+
 Inside a synchronous transaction, use `asgiref.sync.async_to_sync()` to call async code that may fall back to Django. With the direct driver enabled, `asyncio.run()` can reuse a supported Rust session, but Django's synchronous fallback would use a different connection. Stochelo raises `NotSupportedError` for that fallback so writes cannot escape a rollback and reads cannot miss pending changes.
 
 When you enter `aatomic()` from a synchronous transaction on the same alias, `async_to_sync()` lets the block share the caller's connection and savepoints. Entering via `asyncio.run()` raises `NotSupportedError` because the block cannot reach that connection. An independent database alias still gets its own transaction.

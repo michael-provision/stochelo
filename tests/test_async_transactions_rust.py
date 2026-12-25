@@ -1488,6 +1488,107 @@ def test_aatomic_many_to_many_writes(pg_aliases, backend, reverse):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_aatomic_reverse_foreign_key_writes(pg_aliases, backend, bulk):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+    category = categories.create(slug="x", title="first")
+    other = categories.create(slug="y", title="second")
+    first = accounts.create(code="a", created_at=_base_dt(), category=category)
+    second = accounts.create(code="b", created_at=_base_dt(), category=other)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            owner = await categories.prefetch_related("accounts").aget(pk=category.pk)
+            manager = owner.accounts
+            with pytest.raises(AsyncTxCategory.DoesNotExist):
+                await manager.aremove(second, bulk=bulk)
+            await manager.aadd(second, bulk=bulk)
+            assert second.category is owner
+            assert await manager.acount() == 2
+            assert not await other.accounts.aexists()
+            await manager.aremove(first, bulk=bulk)
+            assert (await accounts.aget(pk=first.pk)).category_id is None
+            obj = await manager.acreate(code="c", created_at=_base_dt())
+            assert obj.category_id == owner.pk
+            assert await manager.aget_or_create(code="c") == (obj, False)
+            updated, new = await manager.aupdate_or_create(code="c", defaults={"note": "kept"})
+            assert not new and updated.note == "kept"
+            await manager.aset([first, obj], bulk=bulk)
+            assert (await accounts.aget(pk=second.pk)).category_id is None
+            await manager.aset(manager.filter(code="a"), clear=True, bulk=bulk)
+            assert [item async for item in manager.all()] == [first]
+            await manager.aclear(bulk=bulk)
+            assert not await manager.aexists()
+            await manager.aadd(second, bulk=bulk)
+
+    asyncio.run(write())
+    assert list(category.accounts.all()) == [second]
+    assert accounts.get(code="c").note == "kept"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("mode", ["one", "peers", "raise"])
+def test_async_reverse_fk_remove_loads_deferred_key(pg_aliases, mode):
+    if mode != "one" and not hasattr(models, "FETCH_PEERS"):
+        pytest.skip("Fetch modes require Django 6.1")
+    alias = pg_aliases["uni"]
+    owner = AsyncTxCategory.objects.using(alias).create(slug="owner", title="category")
+    accounts = AsyncTxAccount.objects.using(alias)
+    for code in ("one", "two"):
+        accounts.create(category=owner, code=code, created_at=_base_dt())
+
+    async def remove():
+        async with stochelo.aatomic(using=alias):
+            source = accounts.only("code").order_by("code")
+            if mode == "peers":
+                source = source.fetch_mode(models.FETCH_PEERS)
+            if mode == "raise":
+                source = source.fetch_mode(models.FETCH_RAISE)
+            first, second = [row async for row in source]
+            assert "category_id" in first.get_deferred_fields()
+            if mode == "raise":
+                from django.core.exceptions import FieldFetchBlocked
+
+                with pytest.raises(FieldFetchBlocked):
+                    await owner.accounts.aremove(first)
+                assert await owner.accounts.acount() == 2
+            else:
+                await owner.accounts.aremove(first)
+                assert first.category_id == owner.pk
+                assert ("category_id" not in second.get_deferred_fields()) == (mode == "peers")
+                assert await owner.accounts.acount() == 1
+
+    asyncio.run(remove())
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_aatomic_reverse_fk_set_preserves_children_on_error(pg_aliases, clear):
+    alias = pg_aliases["uni"]
+    owner = AsyncTxCategory.objects.using(alias).create(slug="x", title="owner")
+    child = owner.accounts.create(code="keep", created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            unsaved = AsyncTxAccount(code="next", created_at=_base_dt())
+            with pytest.raises(ValueError):
+                await owner.accounts.aadd(unsaved)
+            assert await owner.accounts.acount() == 1
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(ValueError if clear else TypeError):
+                    await owner.accounts.aset([unsaved], clear=clear)
+                with pytest.raises(TransactionManagementError):
+                    await owner.accounts.acount()
+            assert [row async for row in owner.accounts.all()] == [child]
+            await owner.accounts.aadd(unsaved, bulk=False)
+            assert unsaved.pk is not None
+
+    asyncio.run(write())
+    assert list(owner.accounts.values_list("code", flat=True)) == ["keep", "next"]
+
+
 def test_aatomic_concurrent_many_to_many_writes(pg_aliases):
     alias = pg_aliases["uni"]
     account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
@@ -1566,12 +1667,13 @@ def test_related_manager_writes_cannot_escape_aatomic(pg_aliases, backend, relat
     def reject_change(**kwargs):
         pytest.fail("unexpected relationship signal")
 
-    through = AsyncTxAccount.tags.through
-    m2m_changed.connect(reject_change, sender=through)
+    signal = pre_save if relation == "foreign_key" else m2m_changed
+    sender = AsyncTxAccount if relation == "foreign_key" else AsyncTxAccount.tags.through
+    signal.connect(reject_change, sender=sender)
     try:
         asyncio.run(write())
     finally:
-        m2m_changed.disconnect(reject_change, sender=through)
+        signal.disconnect(reject_change, sender=sender)
     assert list(manager.all()) == [current]
     assert accounts.count() == tags.count() == 2
 
