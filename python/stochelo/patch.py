@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from types import FunctionType
 from typing import Any, Iterator
 import uuid
 import warnings
@@ -11237,6 +11238,19 @@ def reconcile_accel_toggles(
         _INSTALLED_MIGRATIONS_ACCEL = False
 
 
+def _invalidate_queryset_getitem_cache() -> None:
+    """Invalidate CPython 3.13's cached subscript call after repeated class edits.
+
+    Once the type runs out of version tags, replacing __getitem__ can leave a
+    specialized call pointing at the old function. Reassigning its defaults
+    changes the function version without changing its signature or behavior.
+    """
+    if sys.version_info[:2] == (3, 13) and sys.implementation.name == "cpython":
+        method = QuerySet.__dict__["__getitem__"]
+        if isinstance(method, FunctionType):
+            method.__defaults__ = method.__defaults__
+
+
 def install(
     *,
     accelerate_migrations: bool = True,
@@ -11339,6 +11353,7 @@ def install(
     if HAS_FETCH_MODES and "fetch_mode" in QuerySet.__dict__:
         targets["fetch_mode"] = _patched_fetch_mode
 
+    _invalidate_queryset_getitem_cache()
     for name, replacement in (targets | async_targets).items():
         orig = QuerySet.__dict__[name]
         _ORIG_METHODS[name] = orig
@@ -11457,6 +11472,7 @@ def uninstall() -> None:
     _ASYNC_QS_FALLBACKS.clear()
     _ASYNC_MODEL_FALLBACKS.clear()
 
+    _invalidate_queryset_getitem_cache()
     for name, original in _ORIG_METHODS.items():
         setattr(QuerySet, name, original)
 
