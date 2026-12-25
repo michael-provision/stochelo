@@ -1350,7 +1350,11 @@ def _has_standard_qs_methods(qs: QuerySet, names: tuple[str, ...]) -> bool:
     return all(getattr(qs_cls, name) is getattr(QuerySet, name) for name in names)
 
 
-_GET_METHODS = ("get", "filter", "order_by", "_chain", "_clone", "__getitem__", "__len__", "_fetch_all")
+_FILTER_METHODS = ("filter", "_filter_or_exclude", "_filter_or_exclude_inplace", "_chain", "_clone")
+_GET_METHODS = ("get", *_FILTER_METHODS, "order_by", "__getitem__", "__len__", "_fetch_all")
+_GET_OR_CREATE_METHODS = ("get_or_create", "create", *_GET_METHODS)
+_UPDATE_OR_CREATE_METHODS = ("update_or_create", "select_for_update", *_GET_OR_CREATE_METHODS)
+_BULK_UPDATE_METHODS = ("bulk_update", "using", "update", *_FILTER_METHODS)
 _EDGE_METHODS = ("_chain", "_clone", "__getitem__", "__iter__", "_fetch_all", "order_by")
 _READ_METHODS = {
     "get": _GET_METHODS,
@@ -1358,7 +1362,7 @@ _READ_METHODS = {
     "last": ("last", "reverse", *_EDGE_METHODS),
     "earliest": ("earliest", "_earliest", *_GET_METHODS),
     "latest": ("latest", "reverse", "_earliest", *_GET_METHODS),
-    "in_bulk": ("in_bulk", "filter", "_chain", "_clone", "__iter__", "_fetch_all"),
+    "in_bulk": ("in_bulk", *_FILTER_METHODS, "__iter__", "_fetch_all"),
 }
 
 
@@ -1832,7 +1836,7 @@ def native_bulk_update(
         or getattr(qs, "_native_annotations", None)
         or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
-        or not _has_standard_qs_methods(qs, ("filter", "update"))
+        or not _has_standard_qs_methods(qs, _BULK_UPDATE_METHODS)
     ):
         return _fallback("direct_query_access")
 
@@ -2726,7 +2730,7 @@ def native_get_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, ("get", "create"))
+        or not _has_standard_qs_methods(qs, _GET_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
 
@@ -2941,7 +2945,7 @@ def native_update_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, ("get", "create", "select_for_update"))
+        or not _has_standard_qs_methods(qs, _UPDATE_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
 

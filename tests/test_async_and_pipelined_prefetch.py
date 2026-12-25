@@ -840,6 +840,70 @@ def test_single_row_queries_respect_custom_slicing(pg_unified_alias):
         asyncio.run(read(qs))
 
 
+@pytest.mark.parametrize("method", ["get_or_create", "update_or_create", "bulk_update"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_writes_respect_indirect_queryset_scope(pg_unified_alias, method, asynchronous):
+    from django.db import IntegrityError, NotSupportedError
+
+    alias, _ = pg_unified_alias
+    items = W15StandaloneItem.objects.using(alias)
+    prefix = f"scope-{method}-{asynchronous}"
+    kept = items.create(code=f"{prefix}-keep", active=False)
+    target = items.create(code=f"{prefix}-update")
+
+    class ActiveItems(QuerySet):
+        def filter(self, *args, **kwargs):
+            return super().filter(*args, active=True, **kwargs)
+
+    class ActiveBatch(QuerySet):
+        def using(self, alias):
+            return super().using(alias).filter(active=True)
+
+    async def write(qs, kwargs):
+        operation = getattr(qs, "a" + method)
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(NotSupportedError, match="separate connection"):
+                await operation(**kwargs)
+        return await operation(**kwargs)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if method == "bulk_update":
+            qs = ActiveBatch(W15StandaloneItem, using=alias)
+            kept.score = target.score = 5
+            kwargs = {"objs": [kept, target], "fields": ["score"]}
+            assert (asyncio.run(write(qs, kwargs)) if asynchronous else qs.bulk_update(**kwargs)) == 1
+            assert items.get(pk=target.pk).score == 5
+        else:
+            qs = ActiveItems(W15StandaloneItem, using=alias)
+            kwargs = {"code": kept.code, "defaults": {"score": 5}}
+            with pytest.raises(IntegrityError):
+                if asynchronous:
+                    asyncio.run(write(qs, kwargs))
+                else:
+                    getattr(qs, method)(**kwargs)
+        assert items.get(pk=kept.pk).score == 0
+
+
+def test_async_reads_respect_internal_filter_scope(pg_unified_alias):
+    alias, seeded = pg_unified_alias
+    north, south, east = seeded["publishers"]
+
+    class BritishPublishers(QuerySet):
+        def _filter_or_exclude(self, negate, args, kwargs):
+            clone = super()._filter_or_exclude(negate, args, kwargs)
+            clone.query.add_q(Q(country="UK"))
+            return clone
+
+    async def read():
+        qs = BritishPublishers(W15Publisher, using=alias)
+        assert await qs.aearliest("pk") == south
+        assert await qs.alatest("pk") == south
+        assert await qs.ain_bulk([north.pk, south.pk, east.pk]) == {south.pk: south}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def test_delete_uses_custom_clone_scope(pg_unified_alias):
     from django.db import NotSupportedError
 
