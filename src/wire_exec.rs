@@ -1699,10 +1699,10 @@ fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, Wire
             WireParam::Array(sub) => {
                 out.push_str(&format_pg_array_text_literal_wire(sub)?);
             }
-            WireParam::Bytes(_)
-            | WireParam::Duration { .. }
-            | WireParam::Range { .. }
-            | WireParam::HStore(_) => {
+            WireParam::Duration { days, micros } => {
+                let _ = write!(out, "\"{days} days {micros:+} microseconds\"");
+            }
+            WireParam::Bytes(_) | WireParam::Range { .. } | WireParam::HStore(_) => {
                 return Err(WireError::UnsupportedParam);
             }
         }
@@ -2502,7 +2502,13 @@ pub(crate) fn encode_wire_params_untyped_text(
 pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
     matches!(
         *ty,
-        Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::FLOAT4 | Type::FLOAT8
+        Type::DATE
+            | Type::TIME
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::INTERVAL
+            | Type::FLOAT4
+            | Type::FLOAT8
     )
 }
 
@@ -6814,6 +6820,7 @@ mod tests {
             (Type::FLOAT8, Type::FLOAT8_ARRAY, "1e-999"),
             (Type::DATE, Type::DATE_ARRAY, "20250201"),
             (Type::TIME, Type::TIME_ARRAY, "01:23:45.1234567"),
+            (Type::INTERVAL, Type::INTERVAL_ARRAY, "P1DT2H"),
         ] {
             let value = WireParam::Str(text.into());
             let params = [value.clone(), WireParam::Array(vec![value, WireParam::Null])];
@@ -6825,6 +6832,22 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn interval_array_text_keeps_the_sign_of_each_component() {
+        let values = [
+            WireParam::Duration {
+                days: -1,
+                micros: 86_399_999_999,
+            },
+            WireParam::Null,
+            WireParam::Duration { days: 2, micros: 3 },
+        ];
+        assert_eq!(
+            format_pg_array_text_literal_wire(&values).unwrap(),
+            r#"{"-1 days +86399999999 microseconds",NULL,"2 days +3 microseconds"}"#
+        );
     }
 
     #[test]

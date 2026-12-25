@@ -190,6 +190,7 @@ from stochelo.upserts import (
     _GET_OR_CREATE_METHODS,
     _PG_MAX_BIND_PARAMS,
     _UPDATE_OR_CREATE_METHODS,
+    _BulkCreatePlan,
     _apply_known_related_objects,
     _build_exact_lookup_plan,
     _build_upsert_lookup_plan,
@@ -1542,7 +1543,12 @@ class _AsyncExecTarget:
                 str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, list, tuple, dict
             )
             or spec.is_custom_presave_ok
-            or not (_field_is_supported_scalar(spec) or spec.is_boolean or spec.is_fast_float)
+            or not (
+                _field_is_supported_scalar(spec)
+                or spec.is_boolean
+                or spec.is_fast_float
+                or (spec.is_duration and type(value) is str)
+            )
         ):
             return False, None
         prepared = spec.field.get_db_prep_save(value, connection=self.conn)
@@ -7935,6 +7941,26 @@ def _requires_scalar_insert_bindings(specs: tuple[FieldSpec, ...], conn: Any) ->
     return False
 
 
+def _validate_duration_batches(conn: Any, plan: _BulkCreatePlan, step: int) -> None:
+    if step == 1 or len(plan.row_values) == 1 or plan.mixed_col_indices:
+        return
+    for index, spec in enumerate(plan.active_specs):
+        if not spec.is_duration:
+            continue
+        values = [row[index] for row in plan.row_values]
+        if not any(isinstance(v, str) for v in values):
+            continue
+        if _requires_scalar_insert_bindings(plan.active_specs, conn):
+            return
+        from psycopg.adapt import PyFormat, Transformer
+
+        with conn.wrap_database_errors:
+            for start in range(0, len(values), step):
+                batch = values[start : start + step]
+                if len({type(v) for v in batch if v is not None}) > 1:
+                    Transformer().dump_sequence([batch], [PyFormat.AUTO])
+
+
 def _resolve_bulk_insert_params(
     params: tuple[Any, ...] | list[Any],
     conn: Any,
@@ -8122,6 +8148,8 @@ async def patched_abulk_create_impl(
                     if plan is not None and plan.mixed_col_indices and span > step:
                         span = step
                         continue
+                    if plan is not None and can_roll_back:
+                        _validate_duration_batches(conn, plan, step)
                     if server_binding and plan is not None:
                         if (
                             len(batch) == 1
