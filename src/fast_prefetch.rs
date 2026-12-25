@@ -803,9 +803,20 @@ pub mod py_fast_prefetch {
 
         let cache_name_intern = PyString::intern(py, cache_name.to_str()?);
         let back_link_intern = match back_link_name {
-            Some(s) if unique_parents => Some(PyString::intern(py, s.to_str()?)),
-            _ => None,
+            Some(s) => Some(PyString::intern(py, s.to_str()?)),
+            None => None,
         };
+        let mut duplicate_links = Vec::new();
+        if !unique_parents && back_link_intern.is_some() {
+            duplicate_links.resize_with(buckets.len(), || None);
+            for (idx, key) in parent_keys.iter().enumerate() {
+                if let Some(key) = key
+                    && let Some(slot) = bucket_index.lookup(py, key.bind(py))?
+                {
+                    duplicate_links[slot] = Some(parents.get_item(idx)?);
+                }
+            }
+        }
         let to_attr_intern = match to_attr {
             Some(s) => Some(PyString::intern(py, s.to_str()?)),
             None => None,
@@ -877,7 +888,12 @@ pub mod py_fast_prefetch {
                     match bucket_index.lookup(py, pk_bound)? {
                         None => PyList::empty(py),
                         Some(slot) => {
-                            if let Some(ref bl) = back_link_intern {
+                            let last_parent = duplicate_links.get_mut(slot).and_then(Option::take);
+                            if let Some(ref bl) = back_link_intern
+                                && (unique_parents || last_parent.is_some())
+                            {
+                                let owner_ptr =
+                                    last_parent.as_ref().map_or(parent_ptr, Bound::as_ptr);
                                 for child in &buckets[slot] {
                                     unsafe {
                                         set_fields_cache_entry(
@@ -886,7 +902,7 @@ pub mod py_fast_prefetch {
                                             key_state.as_ptr(),
                                             key_fields_cache.as_ptr(),
                                             bl.as_ptr(),
-                                            parent_ptr,
+                                            owner_ptr,
                                             false,
                                         )?;
                                     }
