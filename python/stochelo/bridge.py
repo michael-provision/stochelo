@@ -2471,7 +2471,7 @@ def attach_default_ordering_joins(
             return plan, existing_joins
         next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, order_joins)
         return next_plan, merged_joins
-    if not schema.default_ordering_edges or plan.has_group_by():
+    if not schema.default_ordering_edges or (plan.has_group_by() and not plan.is_distinct()):
         return plan, existing_joins
     ord_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
     next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, ord_joins)
@@ -3188,7 +3188,7 @@ def build_native_subquery_plan(
         inner_plan.is_sliced()
         and inner_schema.has_unsupported_default_ordering
         and not order_explicit
-        and not inner_plan.has_group_by()
+        and (not inner_plan.has_group_by() or inner_plan.is_distinct())
     ):
         return None, None, True, "has_annotations_or_expressions"
 
@@ -3262,7 +3262,7 @@ def build_native_subquery_plan(
     if (
         inner_schema.has_unsupported_default_ordering
         and not order_explicit
-        and not inner_plan.has_group_by()
+        and (not inner_plan.has_group_by() or inner_plan.is_distinct())
     ):
         return None, None, True, "has_annotations_or_expressions"
     inner_plan, inner_joins = attach_default_ordering_joins(

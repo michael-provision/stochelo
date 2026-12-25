@@ -30,6 +30,7 @@ pub(crate) use py_bindings::{
 
 #[cfg(feature = "python")]
 pub(crate) mod py_bindings {
+    use std::borrow::Cow;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -3069,6 +3070,39 @@ pub(crate) mod py_bindings {
             }
         }
 
+        fn distinct_group_ordering(&self) -> &[OrderTerm] {
+            if self.distinct
+                && self.distinct_on.is_empty()
+                && !self.order_by_explicit
+                && !self.group_by.is_empty()
+            {
+                &self.schema.default_ordering
+            } else {
+                &[]
+            }
+        }
+
+        fn select_grouping(
+            &self,
+            keep_default: bool,
+        ) -> (Cow<'_, [SelectItem]>, Cow<'_, [GroupByTerm]>) {
+            let mut items = Cow::Borrowed(self.select_items.as_slice());
+            let mut groups = Cow::Borrowed(self.group_by.as_slice());
+            let ordering = self.distinct_group_ordering();
+            if keep_default && !ordering.is_empty() {
+                for item in collect_distinct_extra_select(&self.select_items, ordering) {
+                    if let SelectItem::Col(col) = &item {
+                        let group = GroupByTerm::Col(col.clone());
+                        if !groups.contains(&group) {
+                            groups.to_mut().push(group);
+                        }
+                    }
+                    items.to_mut().push(item);
+                }
+            }
+            (items, groups)
+        }
+
         pub(crate) fn clone_with_empty_for_prefetch(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
             next.force_empty = true;
@@ -3251,14 +3285,15 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            let (items, groups) = self.select_grouping(true);
             if matches!(self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_select_cached(
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
@@ -3279,9 +3314,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     &self.qualify,
                     &self.qualify_exprs,
@@ -3295,9 +3330,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
@@ -3316,6 +3351,7 @@ pub(crate) mod py_bindings {
             order_pk: Option<(Option<String>, String, bool)>,
             reverse_existing: bool,
         ) -> CompiledQuery {
+            let (items, groups) = self.select_grouping(order_pk.is_none());
             let pk_term: [OrderTerm; 1];
             let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
                 if let Some((join_key, col, descending)) = order_pk {
@@ -3344,9 +3380,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     eff_ordering,
                     eff_reversed,
@@ -3367,9 +3403,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     &self.qualify,
                     &self.qualify_exprs,
@@ -3383,9 +3419,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     eff_ordering,
                     eff_reversed,
@@ -3410,14 +3446,15 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            let (items, groups) = self.select_grouping(self.slice.is_sliced());
             if matches!(self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_count_cached(
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
@@ -3437,9 +3474,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     &self.qualify,
                     &self.qualify_exprs,
@@ -3453,9 +3490,9 @@ pub(crate) mod py_bindings {
                     &self.schema,
                     &self.joins,
                     dialect,
-                    &self.select_items,
+                    &items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
@@ -4082,6 +4119,7 @@ pub(crate) mod py_bindings {
         fn effective_order_refs(&self) -> Vec<(Option<String>, String)> {
             self.effective_ordering()
                 .iter()
+                .chain(self.distinct_group_ordering())
                 .filter_map(|term| match &term.target {
                     OrderTarget::Col(cref) => Some((cref.join_key.clone(), cref.col.clone())),
                     OrderTarget::Alias(a) => Some((None, a.clone())),
