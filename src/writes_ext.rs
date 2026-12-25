@@ -22,21 +22,54 @@ pub fn compile_bulk_update_sql(
     pg_cast_types: Option<&[String]>,
     row_count: usize,
 ) -> String {
+    bulk_update_sql(table, pk_col, &[], field_cols, pg_cast_types, row_count)
+}
+
+fn bulk_update_sql(
+    table: &str,
+    pk_col: &str,
+    extra_pk_cols: &[String],
+    field_cols: &[String],
+    pg_cast_types: Option<&[String]>,
+    row_count: usize,
+) -> String {
     if row_count == 0 || field_cols.is_empty() {
         return String::new();
     }
 
-    let mut when_clauses = String::with_capacity(row_count * 16);
-    for _ in 0..row_count {
-        when_clauses.push_str(" WHEN %s THEN %s");
+    let mut key = String::new();
+    let mut placeholder = String::new();
+    let mut case = String::from("CASE");
+    let mut when = String::from(" WHEN ");
+    if extra_pk_cols.is_empty() {
+        quote_identifier(&mut key, pk_col);
+        placeholder.push_str("%s");
+        case.push(' ');
+        case.push_str(&key);
+    } else {
+        key.push('(');
+        quote_identifier(&mut key, pk_col);
+        placeholder.push_str("(%s");
+        for col in extra_pk_cols {
+            key.push_str(", ");
+            quote_identifier(&mut key, col);
+            placeholder.push_str(", %s");
+        }
+        key.push(')');
+        placeholder.push(')');
+        when.push_str(&key);
+        when.push_str(" = ");
     }
+    when.push_str(&placeholder);
+    when.push_str(" THEN %s");
+    let when_clauses = when.repeat(row_count);
 
-    let mut in_placeholders = String::with_capacity(row_count * 4);
+    let mut in_placeholders = String::with_capacity(row_count * (placeholder.len() + 2));
     for idx in 0..row_count {
         if idx > 0 {
             in_placeholders.push_str(", ");
         }
-        in_placeholders.push_str("%s");
+        in_placeholders.push_str(&placeholder);
     }
 
     let est_cap = 64 + field_cols.len() * (when_clauses.len() + 48) + in_placeholders.len();
@@ -55,8 +88,7 @@ pub fn compile_bulk_update_sql(
         if cast_ty.is_some() {
             sql.push_str("CAST(");
         }
-        sql.push_str("CASE ");
-        quote_identifier(&mut sql, pk_col);
+        sql.push_str(&case);
         sql.push_str(&when_clauses);
         sql.push_str(" END");
         if let Some(pg_ty) = cast_ty {
@@ -67,7 +99,7 @@ pub fn compile_bulk_update_sql(
     }
 
     sql.push_str(" WHERE ");
-    quote_identifier(&mut sql, pk_col);
+    sql.push_str(&key);
     sql.push_str(" IN (");
     sql.push_str(&in_placeholders);
     sql.push(')');
@@ -338,17 +370,19 @@ unsafe fn value_matches_type_tag(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (table, pk_col, field_cols, row_count, pg_cast_types=None))]
+#[pyo3(signature = (table, pk_col, field_cols, row_count, pg_cast_types=None, extra_pk_cols=None))]
 pub fn compile_bulk_update(
     table: &str,
     pk_col: &str,
     field_cols: Vec<String>,
     row_count: usize,
     pg_cast_types: Option<Vec<String>>,
+    extra_pk_cols: Option<Vec<String>>,
 ) -> String {
-    compile_bulk_update_sql(
+    bulk_update_sql(
         table,
         pk_col,
+        extra_pk_cols.as_deref().unwrap_or_default(),
         &field_cols,
         pg_cast_types.as_deref(),
         row_count,
@@ -668,6 +702,27 @@ mod tests {
              \"name\" = CAST(CASE \"id\" WHEN %s THEN %s WHEN %s THEN %s END AS varchar(100)) WHERE \"id\" IN (%s, %s)"
         );
         assert_eq!(pg_sql.matches("%s").count(), 10);
+    }
+
+    #[test]
+    fn composite_bulk_update_matches_every_key_component() {
+        let sql = bulk_update_sql(
+            "notes",
+            "tenant",
+            &["row id".to_string()],
+            &["score".to_string()],
+            Some(&["integer".to_string()]),
+            2,
+        );
+        assert_eq!(
+            sql,
+            concat!(
+                r#"UPDATE "notes" SET "score" = CAST(CASE "#,
+                r#"WHEN ("tenant", "row id") = (%s, %s) THEN %s "#,
+                r#"WHEN ("tenant", "row id") = (%s, %s) THEN %s END AS integer) "#,
+                r#"WHERE ("tenant", "row id") IN ((%s, %s), (%s, %s))"#,
+            )
+        );
     }
 
     #[test]

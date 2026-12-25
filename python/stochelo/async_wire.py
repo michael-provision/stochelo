@@ -177,6 +177,7 @@ from stochelo.upserts import (
     _apply_known_related_objects,
     _build_exact_lookup_plan,
     _build_upsert_lookup_plan,
+    _bulk_update_row_width,
     _compile_bulk_update_where,
     _extract_instance_params_any,
     _get_exact_lookup_sql,
@@ -8187,8 +8188,6 @@ async def patched_abulk_update_impl(
         schema = get_native_schema(self.model)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
-    if schema.is_composite_pk:
-        return await _fb("composite_pk")
 
     if (
         plan is None
@@ -8206,10 +8205,9 @@ async def patched_abulk_update_impl(
     ):
         return await _fb("direct_query_access")
 
-    if (
-        schema.pk_spec.fast_type_tag == 0
-        and not schema.pk_spec.is_rich
-        and not schema.pk_spec.is_custom_presave_ok
+    if any(
+        not (spec.fast_type_tag or spec.is_rich or spec.is_custom_presave_ok)
+        for spec in schema.pk_specs
     ):
         return await _fb("unsupported_filter_or_value")
 
@@ -8259,7 +8257,7 @@ async def patched_abulk_update_impl(
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     batches_params = _prepare_bulk_update_batches(
-        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params),
+        conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
         where_is_empty=where_is_empty,
         async_wire=True,
         async_tx=target.tx_state,
@@ -8274,6 +8272,8 @@ async def patched_abulk_update_impl(
         return 0
 
     field_columns = [spec.column for spec in field_specs]
+    extra_pk_cols = [spec.column for spec in schema.pk_specs[1:]] or None
+    row_width = _bulk_update_row_width(len(schema.pk_specs), len(field_specs))
     pg_cast = [spec.field.cast_db_type(conn) for spec in field_specs]
     if any(not t for t in pg_cast):
         return await _fb("unsupported_filter_or_value")
@@ -8281,7 +8281,7 @@ async def patched_abulk_update_impl(
     sql_by_chunk_len: dict[int, str] = {}
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     for batch_params in batches_params:
-        chunk_len = len(batch_params) // (2 * len(field_specs) + 1)
+        chunk_len = len(batch_params) // row_width
         sql_str = sql_by_chunk_len.get(chunk_len)
         if sql_str is None:
             sql_str = compile_bulk_update(
@@ -8290,6 +8290,7 @@ async def patched_abulk_update_impl(
                 field_columns,
                 chunk_len,
                 pg_cast,
+                extra_pk_cols,
             )
             if extra_where_sql:
                 sql_str = f"{sql_str}{extra_where_sql}"
