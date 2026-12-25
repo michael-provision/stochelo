@@ -84,6 +84,21 @@ class W12Category(models.Model):
         ordering = ["priority", "id"]
 
 
+class W12LegacyNode(models.Model):
+    slug = models.CharField(max_length=32, unique=True)
+    parent = models.ForeignKey(
+        "self", null=True, db_constraint=False, on_delete=models.DO_NOTHING, related_name="+"
+    )
+    reference = models.ForeignKey(
+        "self", to_field="slug", null=True, db_constraint=False, on_delete=models.DO_NOTHING,
+        related_name="+",
+    )
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w12_legacy_node"
+
+
 class W12Item(models.Model):
     category = models.ForeignKey(
         W12Category, null=True, on_delete=models.SET_NULL, related_name="items"
@@ -134,6 +149,7 @@ class W12OtherSignalModel(models.Model):
 
 
 _W12_MODELS = [
+    W12LegacyNode,
     W12Category,
     W12Item,
     W12OrderedByParent,
@@ -775,6 +791,45 @@ def test_values_and_values_list_fast_path_bypass_and_parity(monkeypatch):
     stock_complex = _run_complex()
     with stochelo.patch_django():
         assert _run_complex() == stock_complex
+
+
+@pytest.fixture(params=["default", "pg_alias"])
+def legacy_nodes(request):
+    alias = "default" if request.param == "default" else request.getfixturevalue("pg_alias")
+    rows = W12LegacyNode.objects.using(alias)
+    rows.all().delete()
+    rows.bulk_create([
+        W12LegacyNode(id=1, slug="root"),
+        W12LegacyNode(id=2, slug="linked", parent_id=1, reference_id="root"),
+        W12LegacyNode(id=3, slug="missing", parent_id=99, reference_id="unknown"),
+    ])
+    return rows.order_by("id")
+
+
+def test_foreign_key_target_columns(legacy_nodes):
+    def scenario():
+        return (
+            list(legacy_nodes.values_list("parent__pk", "reference__slug")),
+            list(legacy_nodes.values_list("parent__id", "parent__slug", "reference__id")),
+            list(legacy_nodes.annotate(target=F("reference__slug")).values_list("target", flat=True)),
+            legacy_nodes.aggregate(parents=Count("parent__id"), refs=Count("reference__slug")),
+            list(legacy_nodes.order_by(F("parent__pk").desc(nulls_last=True)).values_list("pk", flat=True)),
+            list(legacy_nodes.values_list("parent__pk", "parent__slug", "parent_id")),
+            list(legacy_nodes.values("parent", "parent_id", "parent__pk")),
+        )
+
+    expected = scenario()
+    assert expected[0] == [(None, None), (1, "root"), (99, "unknown")]
+    assert expected[1][-1] == (99, None, None)
+    assert expected[2][-1] == "unknown"
+    assert expected[3] == {"parents": 2, "refs": 2}
+    assert expected[4] == [3, 2, 1]
+    assert expected[5][-1] == (99, None, 99)
+    assert expected[6][-1] == {"parent": 99, "parent_id": 99, "parent__pk": 99}
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
 
 
 def test_values_and_values_list_postgres_parity(pg_alias):

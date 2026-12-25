@@ -1744,6 +1744,40 @@ pub mod py_fast_filter {
             }
         }
 
+        pub(crate) fn resolve_joined_column(
+            &self,
+            hops: &mut Vec<ResolvedHop<'py>>,
+            join_key: &str,
+            field: &FastFieldMeta,
+        ) -> ColRef {
+            let mut column = ColRef {
+                join_key: resolve_mti_join_key(Some(join_key), field.parent_join_key.as_deref()),
+                col: field.column.clone(),
+            };
+            while let Some((edge, prior)) = hops.split_last() {
+                if edge.is_mti_parent
+                    || edge.is_multi_valued
+                    || column.join_key.as_deref() != Some(&edge.join_key)
+                    || column.col != edge.right_col
+                {
+                    break;
+                }
+                let parent = prior
+                    .last()
+                    .map_or(self.base_schema, |p| p.target_rust_meta.get());
+                let Some(fk) = parent.forward_fks.get(&edge.cache_name) else {
+                    break;
+                };
+                if fk.fk_col != edge.left_col {
+                    break;
+                }
+                column.join_key.clone_from(&edge.parent_join_key);
+                column.col.clone_from(&edge.left_col);
+                hops.pop();
+            }
+            column
+        }
+
         pub(crate) fn commit_hops(&mut self, hops: Vec<ResolvedHop<'py>>) {
             for hop in hops {
                 if hop.is_multi_valued {

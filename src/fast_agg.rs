@@ -415,7 +415,7 @@ pub mod py_fast_agg {
             return Ok(None);
         }
         let n = parts.len();
-        if let Some((hops, target_meta, join_key, _)) =
+        if let Some((mut hops, target_meta, join_key, _)) =
             ctx.resolve_hop_chain(&parts[..n - 1], allow_mv, false)?
         {
             let target_ref = target_meta.get();
@@ -424,19 +424,9 @@ pub mod py_fast_agg {
                 if kind == VAL_KIND_OTHER && !allow_other_col {
                     return Ok(None);
                 }
-                let col = field.column.clone();
-                let eff_jk = crate::fast_filter::resolve_mti_join_key(
-                    Some(&join_key),
-                    field.parent_join_key.as_deref(),
-                );
+                let column = ctx.resolve_joined_column(&mut hops, &join_key, field);
                 ctx.commit_hops(hops);
-                return Ok(Some((
-                    ColRef {
-                        join_key: eff_jk,
-                        col,
-                    },
-                    kind,
-                )));
+                return Ok(Some((column, kind)));
             }
         }
         if allow_other_col
