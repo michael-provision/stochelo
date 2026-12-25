@@ -293,7 +293,9 @@ pub(crate) mod py_bindings {
                 visit_coverage_ext_expr_params_mut(ext, &mut |p| map_opaque_param(p, map_idx));
             }
             ScalarExpr::Agg(agg) => map_opaque_agg(agg, map_idx),
-            ScalarExpr::Neg(inner) => map_opaque_scalar(inner, map_idx),
+            ScalarExpr::Neg(inner) | ScalarExpr::Unaliased(inner) => {
+                map_opaque_scalar(inner, map_idx)
+            }
             ScalarExpr::JsonObject(pairs) => {
                 for (_, val) in pairs {
                     map_opaque_scalar(val, map_idx);
@@ -588,6 +590,15 @@ pub(crate) mod py_bindings {
                 },
                 opaque_values: cloned.opaque_values,
             }
+        }
+
+        #[staticmethod]
+        fn unaliased(py: Python<'_>, expr: &Self) -> Self {
+            let cloned = expr.clone_with_py(py);
+            Self::from_parts(
+                ScalarExpr::Unaliased(Box::new(cloned.expr)),
+                cloned.opaque_values,
+            )
         }
 
         #[staticmethod]

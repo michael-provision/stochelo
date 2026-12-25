@@ -223,7 +223,8 @@ pub fn scalar_contains_outer_ref(expr: &ScalarExpr) -> bool {
         }
         ScalarExpr::UnaryFunc { arg, .. }
         | ScalarExpr::CastNumeric(arg)
-        | ScalarExpr::Neg(arg) => scalar_contains_outer_ref(arg),
+        | ScalarExpr::Neg(arg)
+        | ScalarExpr::Unaliased(arg) => scalar_contains_outer_ref(arg),
         ScalarExpr::NullIf { a, b } => scalar_contains_outer_ref(a) || scalar_contains_outer_ref(b),
         ScalarExpr::JsonObject(pairs) => pairs.iter().any(|(_, v)| scalar_contains_outer_ref(v)),
         ScalarExpr::Case { .. }

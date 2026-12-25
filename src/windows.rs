@@ -414,7 +414,7 @@ pub fn scalar_window_flags(expr: &ScalarExpr) -> (bool, bool, bool) {
             }
         },
         ScalarExpr::Agg(agg) => agg_window_flags(agg),
-        ScalarExpr::Neg(inner) => scalar_window_flags(inner),
+        ScalarExpr::Neg(inner) | ScalarExpr::Unaliased(inner) => scalar_window_flags(inner),
         ScalarExpr::OuterExpr { expr, .. } => scalar_window_flags(expr),
         ScalarExpr::JsonObject(pairs) => pairs.iter().fold((false, false, false), |acc, (_, v)| {
             merge_flags(acc, scalar_window_flags(v))

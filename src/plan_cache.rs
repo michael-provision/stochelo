@@ -542,6 +542,7 @@ fn hash_scalar(
         }
         ScalarExpr::OuterCol { .. }
         | ScalarExpr::OuterExpr { .. }
+        | ScalarExpr::Unaliased(_)
         | ScalarExpr::Case { .. }
         | ScalarExpr::Subquery(_)
         | ScalarExpr::Exists(_)
