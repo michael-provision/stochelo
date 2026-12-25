@@ -25,7 +25,8 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError, ObjectDoesNotExist
-from django.db import connections, models
+from django.db import connections, models, transaction
+from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Subquery, Value
 import pytest
 
@@ -1433,6 +1434,74 @@ def test_combined_composite_projections_async(pg_read_env):
             assert stochelo.get_async_wire_telemetry().async_wire_executions == 3
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_in_subquery_validation(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        users = CpiUser.objects.using(alias)
+        invalid = (
+            (Subquery(users.values("tenant_id", "id")), OutputFieldIsNoneError),
+            (users.values("pk", "tenant_id"), ValueError),
+        )
+        for subquery, error in invalid:
+            with pytest.raises(error), transaction.atomic(using=alias):
+                users.filter(pk__in=subquery).update(email="changed")
+                transaction.set_rollback(True, using=alias)
+            assert not users.filter(email="changed").exists()
+
+    scenario(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+    def valid_keys(alias):
+        users = CpiUser.objects.using(alias)
+        keys = users.filter(id=1)
+        return (
+            users.filter(pk__in=keys.values("tenant_id", "id")).count(),
+            users.filter(pk__in=Subquery(keys.values("pk"))).count(),
+        )
+
+    assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_in_subquery_repeated_aliases(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        users = CpiUser.objects.using(alias)
+        keys = users.values_list("id", "id")
+        assert list(keys.filter(id1=1)) == [(1, 1), (1, 1)]
+        if django.VERSION >= (6, 1):
+            with pytest.raises(ValueError):
+                users.filter(pk__in=keys).count()
+        else:
+            assert list(users.filter(pk__in=keys).values_list("pk", flat=True)) == [(1, 1), (2, 2)]
+
+    scenario(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_in_subquery_nullable_relation(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        comments = CpiComment.objects.using(alias)
+        keys = comments.filter(user_id=None).values("user__tenant_id", "id")
+        with transaction.atomic(using=alias):
+            changed = comments.filter(pk__in=keys).update(text="changed")
+            result = list(comments.filter(text="changed").values_list("id", flat=True))
+            transaction.set_rollback(True, using=alias)
+        return changed, result
+
+    assert scenario(stock) == (1, [5])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == (1, [5])
 
 
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):

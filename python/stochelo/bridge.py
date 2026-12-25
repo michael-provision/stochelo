@@ -6705,10 +6705,15 @@ def _build_tuple_in_subquery_exists_filter(
 
     arity = len(lhs_cols)
     rhs_entries: list[tuple[NativeExpr, str, bool]] = []
-    has_values = inner_qs._fields is not None
-    inner_joins = getattr(inner_qs, "_native_joins", {})
+    fields = inner_qs._fields
+    if isinstance(value, Subquery) and (fields != ("pk",) or "output_field" in value.__dict__):
+        return None, "has_annotations_or_expressions"
+    if fields is not None and fields != ("pk",) and (
+        len(fields) != arity or len(set(fields)) != arity or inner_qs._native_tuple_packs
+    ):
+        return None, "has_annotations_or_expressions"
 
-    if not has_values:
+    if fields is None:
         if allowed_target_model is not None and not issubclass(
             inner_qs.model, allowed_target_model._meta.concrete_model
         ):
@@ -6739,11 +6744,9 @@ def _build_tuple_in_subquery_exists_filter(
         for kind, payload in inner_select_items:
             if kind == "col":
                 col_jk, col_name = payload
-                if col_jk is None:
-                    t_sp = inner_schema.fields_by_column.get(col_name)
-                else:
-                    edge = inner_joins.get(col_jk)
-                    t_sp = edge.target_schema.fields_by_column.get(col_name) if edge is not None else None
+                if col_jk is not None:
+                    return None, "has_joins_or_relations"
+                t_sp = inner_schema.fields_by_column.get(col_name)
                 if t_sp is None:
                     return None, "has_annotations_or_expressions"
                 rk = _field_value_kind(t_sp)
@@ -6752,6 +6755,10 @@ def _build_tuple_in_subquery_exists_filter(
                 rhs_entries.append((NativeExpr.col(col_name, col_jk), rk, t_sp.nullable))
             elif kind == "expr":
                 _, expr_meta = payload
+                if inner_qs._native_joins or (
+                    _DJANGO_61 and any(k == "col" for k, _ in inner_select_items)
+                ):
+                    return None, "has_annotations_or_expressions"
                 if expr_meta is None or expr_meta.contains_window or expr_meta.contains_agg:
                     return None, "has_annotations_or_expressions"
                 if expr_meta.value_kind in ("other", "null"):
