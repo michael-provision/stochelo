@@ -2435,7 +2435,13 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
         and plan.has_group_by()
     )
     if preserve_groups:
-        plan = plan.with_ordering_columns_in_group_by()
+        has_order_by_wrapper = False
+        if plan.is_distinct() and not plan.is_sliced():
+            for op, fields in reversed(_iter_ops(qs._native_ops)):
+                if op == "order_by":
+                    has_order_by_wrapper = any(isinstance(field, OrderBy) for field in fields)
+                    break
+        plan = plan.with_ordering_columns_in_group_by(has_order_by_wrapper)
     if (
         (preserve_groups or plan.is_sliced() or plan.has_distinct_on())
         and (

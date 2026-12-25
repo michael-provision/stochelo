@@ -1249,6 +1249,58 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
             assert counts() == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_distinct_counts_with_hidden_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def counts():
+        totals = _invoice_groups(alias).values_list("total", flat=True).distinct()
+        orgs = (
+            JogInvoice.objects.using(alias)
+            .values("status", "org_id")
+            .annotate(n=Count("id"))
+            .values_list("org_id", flat=True)
+            .distinct()
+        )
+        return (
+            totals.order_by("status", "-archived").count(),
+            totals.order_by("status").count(),
+            totals.order_by(F("status").asc()).count(),
+            orgs.order_by("-n").count(),
+            totals.order_by("status", "-archived")[1:6].count(),
+        )
+
+    expected = counts()
+    assert expected == ((5, 1, 2, 3, 4) if django.VERSION >= (6, 1) else (1, 1, 1, 2, 4))
+    with stochelo.patch_django():
+        assert counts() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert counts() == expected
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_distinct_count_hidden_ordering_async_pg_wire(pg_db):
+    def totals():
+        return (
+            _invoice_groups(pg_db)
+            .values_list("total", flat=True)
+            .order_by("status", "-archived")
+            .distinct()
+        )
+
+    expected = totals().count()
+
+    async def count():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_async_wire_telemetry()
+            result = await totals().acount()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 1
+            return result
+
+    assert asyncio.run(count()) == expected
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 
