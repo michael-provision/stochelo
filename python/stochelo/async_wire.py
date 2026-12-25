@@ -7824,6 +7824,36 @@ def _requires_scalar_insert_bindings(specs: tuple[FieldSpec, ...], conn: Any) ->
     return False
 
 
+def _resolve_bulk_insert_params(
+    params: tuple[Any, ...] | list[Any],
+    conn: Any,
+    specs: tuple[FieldSpec, ...],
+    rows: int,
+    mixed_defaults: bool = False,
+) -> tuple[Any, ...] | None:
+    resolved = _resolve_wire_params(params, conn)
+    if not resolved or mixed_defaults or conn.settings_dict["OPTIONS"].get("server_side_binding"):
+        return resolved
+    if rows == 1:
+        if type(params[0]) is not list or len(params) != len(specs):
+            return resolved
+        return tuple(
+            [0.0] if spec.is_fast_float and type(column) is list and column == [0.0] else column
+            for spec, column in zip(specs, resolved)
+        )
+    if len(params) == len(specs) or not any(spec.is_fast_float for spec in specs):
+        return resolved
+    adjusted = None
+    for index, value in enumerate(params):
+        if type(value) is float and value == 0.0 and math.copysign(1, value) < 0:
+            if adjusted is None:
+                if _requires_scalar_insert_bindings(specs, conn):
+                    return resolved
+                adjusted = list(resolved)
+            adjusted[index] = value
+    return tuple(adjusted) if adjusted is not None else resolved
+
+
 async def patched_abulk_create_impl(
     self: QuerySet,
     orig_abulk_create: Any,
@@ -7995,10 +8025,10 @@ async def patched_abulk_create_impl(
                         can_return=True,
                         prepare_value=target.prepare_field_value if can_roll_back else None,
                     )
+                    if plan is not None and plan.mixed_col_indices and span > step:
+                        span = step
+                        continue
                     if server_binding and plan is not None:
-                        if plan.mixed_col_indices and span > step:
-                            span = step
-                            continue
                         if (
                             len(batch) == 1
                             or step == 1
@@ -8031,10 +8061,14 @@ async def patched_abulk_create_impl(
                     meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
                     if ret_specs and meta is None:
                         return await _fb("non_primitive_or_converter")
-                for sql, params in iter_bulk_create_statements(
+                inserts = iter_bulk_create_statements(
                     schema, plan, conn, step, on_conflict, unique_cols, update_cols
-                ):
-                    resolved = _resolve_wire_params(params, conn)
+                )
+                for index, (sql, params) in enumerate(inserts):
+                    rows = min(step, len(batch) - index * step)
+                    resolved = _resolve_bulk_insert_params(
+                        params, conn, plan.active_specs, rows, bool(plan.mixed_col_indices)
+                    )
                     if resolved is None:
                         return await _fb("non_primitive_or_converter")
                     statements.append((sql, resolved, meta[0] if meta else None))
@@ -8212,7 +8246,9 @@ async def patched_abulk_create_impl(
                     else compile_insert(schema.table, cols, chunk_len, None, ignore_conflicts)
                 )
                 chunk_params = params_with_pk[start * col_count : end * col_count]
-            resolved_chunk = _resolve_wire_params(chunk_params, conn)
+            resolved_chunk = _resolve_bulk_insert_params(
+                chunk_params, conn, schema.insert_fields_with_pk, chunk_len
+            )
             if resolved_chunk is None:
                 return await _fb("non_primitive_or_converter")
             statements.append((exec_sql, resolved_chunk, ret_pk_coercions if want_returning_with_pk else None))
@@ -8276,7 +8312,9 @@ async def patched_abulk_create_impl(
                     else compile_insert(schema.table, cols, chunk_len, ret_col, ignore_conflicts)
                 )
                 chunk_params = params_without_pk[start * col_count : end * col_count]
-            resolved_chunk = _resolve_wire_params(chunk_params, conn)
+            resolved_chunk = _resolve_bulk_insert_params(
+                chunk_params, conn, schema.insert_fields_without_pk, chunk_len
+            )
             if resolved_chunk is None:
                 return await _fb("non_primitive_or_converter")
             if want_returning_without_pk:

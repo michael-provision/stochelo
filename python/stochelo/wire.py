@@ -1990,6 +1990,8 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
         fast_types = _PG_FAST_WIRE_PARAM_TYPES
         for p in params_t:
             pt = type(p)
+            if pt is float and p == 0 and math.copysign(1, p) < 0:
+                break
             if pt not in fast_types and not (pt is datetime.datetime and p.tzinfo is not None):
                 break
         else:
