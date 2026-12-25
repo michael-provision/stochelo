@@ -96,6 +96,7 @@ from stochelo.bridge import (
     AggregateItemMeta,
     AnnotationMeta,
     ScalarExprMeta,
+    _DJANGO_61,
     _SYNTH_DECIMAL_FIELD,
     _field_name_exists_on_related,
     _get_explicit_output_field,
@@ -3782,10 +3783,28 @@ def _aggregate_subquery_plan(
     schema = qs._native_schema
     if plan.has_distinct_on() or schema.is_mti or schema.is_composite_pk:
         return None
+    aliases = {meta.alias for meta in aggregates}
+    replaced = aliases.intersection(qs._native_annotations)
+    if replaced:
+        if not plan.is_distinct() and any(
+            kind == "expr" and payload[0] in replaced
+            for kind, payload in qs._native_group_by
+        ):
+            return None
+        if plan.is_sliced() or (_DJANGO_61 and plan.has_group_by() and qs._fields):
+            for op, fields in reversed(_iter_ops(qs._native_ops)):
+                if op == "order_by":
+                    if any(
+                        not isinstance(field, str)
+                        or _references_aggregate(field.removeprefix("-"), replaced)
+                        for field in fields
+                    ):
+                        return None
+                    break
     if qs._fields is None:
         items = [("col", ref) for ref in schema.select_refs]
         for name, ann in qs._native_annotations.items():
-            if ann.selected:
+            if ann.selected and name not in replaced:
                 if ann.agg is not None:
                     items.append(("agg", ann.agg))
                 else:
@@ -3793,7 +3812,6 @@ def _aggregate_subquery_plan(
     else:
         if len(qs._native_select_keys) != len(qs._native_select_items):
             return None
-        aliases = {meta.alias for meta in aggregates}
         items = [
             item for key, item in zip(qs._native_select_keys, qs._native_select_items)
             if key not in aliases
@@ -3886,13 +3904,6 @@ def prepare_aggregate_for_async(
         or plan.has_group_by()
         or plan.has_qualify()
         or qs._native_has_agg_annotations
-        or (
-            all_annotations
-            and any(
-                ann.scalar is not None and ann.scalar.contains_window
-                for ann in all_annotations.values()
-            )
-        )
     )
 
     if not args and not kwargs:
@@ -3951,6 +3962,11 @@ def prepare_aggregate_for_async(
         return None
 
     if all_annotations:
+        if not over_select:
+            over_select = any(
+                ann.scalar is not None and ann.scalar.contains_window and name not in agg_kwargs
+                for name, ann in all_annotations.items()
+            )
         annotations: dict[str, AnnotationMeta] = {
             k: v for k, v in all_annotations.items() if v.selected
         }
@@ -3985,8 +4001,6 @@ def prepare_aggregate_for_async(
         annotations = _EMPTY_DICT
 
     if over_select:
-        if any(alias in all_annotations for alias in agg_kwargs):
-            return None
         projected = {}
         for name, ann in annotations.items():
             value = ann.agg if ann.agg is not None else ann.scalar

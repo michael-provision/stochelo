@@ -1348,6 +1348,9 @@ def test_pg_datetime_in_async_transaction(pg_aliases, engine, use_tz, db_zone):
         "distinct_group",
         "group_alias",
         "distinct_alias",
+        "replace_group",
+        "replace_window",
+        "replace_slice",
     ],
 )
 def test_async_aggregate_over_subquery(pg_aliases, shape):
@@ -1372,6 +1375,15 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
         if shape == "group_alias":
             grouped = rows.values("factor_int").annotate(item=Count("id"))
             return grouped, {"total": models.Sum("item"), "factor_int": models.Max("factor_int")}
+        if shape == "replace_group":
+            grouped = rows.values("factor_int").annotate(item=Count("id")).filter(item__gt=0)
+            return grouped, {"item": Count("factor_int")}
+        if shape == "replace_window":
+            ranked = rows.annotate(item=Window(Lag("factor_int"), order_by="id")).values("item")
+            return ranked, {"item": Count("id")}
+        if shape == "replace_slice":
+            sliced = rows.annotate(item=F("factor_int") + 1).order_by("id")[1:]
+            return sliced, {"item": models.Max("factor_dec")}
         if shape == "distinct_alias":
             grouped = rows.annotate(item=Window(Count("id"))).values("factor_int", "item")
             return grouped.distinct(), {"factor_int": Count("*")}
@@ -1518,6 +1530,21 @@ def test_window_filter_excludes_empty_list(sqlite_aliases):
         labels(standard)
     with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(FullResultSet):
         labels(native)
+
+
+def test_replaced_annotation_used_for_ordering(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def rows(alias):
+        return W14Schedule.objects.using(alias).annotate(item=Count("id")).order_by("item")[:2]
+
+    with pytest.raises(FieldError) as stock:
+        rows(standard).aggregate(item=Count("id"))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(FieldError) as patched:
+            asyncio.run(rows(native).aaggregate(item=Count("id")))
+    assert str(patched.value) == str(stock.value)
 
 
 def test_async_aggregate_preserves_masked_projection_error(pg_aliases):
